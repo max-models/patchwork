@@ -26,9 +26,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import mpiarray as mpa
 import numpy as np
 from methodcard import method
+
+from patchwork._device import DeviceCopies, array_module
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
@@ -202,6 +205,7 @@ class Accumulation:
                 )
                 self._local[number] = (array, offset)
         self._serial: tuple[list, list, list] | None = None
+        self._copies = DeviceCopies()
 
     def _serial_plan(self) -> tuple[list, list, list]:
         """The halo frames, the copies that move and their owners, for one rank."""
@@ -235,7 +239,10 @@ class Accumulation:
                 where = tuple(
                     values[chosen] + o for values, o in zip(node, offset, strict=True)
                 )
-                targets.append((array, where, chosen))
+                # the distinct nodes, and which of them each copy adds to
+                flat = np.ravel_multi_index(where, array.local_with_halos.shape)
+                unique, inverse = np.unique(flat, return_inverse=True)
+                targets.append((array, unique, inverse.reshape(-1), chosen))
         return halos, moves, targets
 
     def _execute_serial(self) -> None:
@@ -249,18 +256,25 @@ class Accumulation:
         if self._serial is None:
             self._serial = self._serial_plan()
         halos, moves, targets = self._serial
+        module = np
         for array, frame in halos:
             storage = array.local_with_halos
+            module = array_module(storage)
             for part in frame:
                 storage[part] = 0.0
+        if module is not np:  # fields on the device: the paths copied there once
+            moves, targets = self._copies.get("serial", (tuple(moves), tuple(targets)))
         charges = []
         for array, where in moves:
             storage = array.local_with_halos
             charges.append(storage[where])
             storage[where] = 0.0  # the copy is emptied before the sum is made
-        charge = np.concatenate(charges) if charges else np.empty(0)
-        for array, where, chosen in targets:
-            np.add.at(array.local_with_halos, where, charge[chosen])
+        charge = module.concatenate(charges) if charges else module.empty(0)
+        for array, unique, inverse, chosen in targets:
+            sums = module.bincount(
+                inverse, weights=charge[chosen], minlength=unique.size
+            )
+            array.local_with_halos.reshape(-1)[unique] += sums
 
     def execute(self) -> None:
         """Add the halos and move the charge. Collective over the hierarchy's communicator."""
@@ -274,7 +288,8 @@ class Accumulation:
         nodes: list[list[Any]] = [[] for _ in range(ndim)]
         for move in self._moves:
             storage = move["array"].local_with_halos
-            charge.append(np.asarray(storage[move["storage"]], dtype=np.float64))
+            # the charge travels through the host (mpiarray's migrate takes NumPy)
+            charge.append(xp.to_numpy(storage[move["storage"]]).astype(np.float64))
             storage[move["storage"]] = 0.0  # the copy is emptied before the sum is made
             destination.append(move["destination"])
             patch_number.append(move["owner"])
@@ -295,11 +310,24 @@ class Accumulation:
         for held in np.unique(number):
             array, offset = self._local[int(held)]
             chosen = number == held
-            np.add.at(
-                array.local_with_halos,
+            storage = array.local_with_halos
+            if array_module(storage) is np:
+                np.add.at(
+                    storage,
+                    tuple(
+                        values_[chosen] + o
+                        for values_, o in zip(index, offset, strict=True)
+                    ),
+                    values[chosen],
+                )
+                continue
+            flat = np.ravel_multi_index(
                 tuple(
                     values_[chosen] + o
                     for values_, o in zip(index, offset, strict=True)
                 ),
-                values[chosen],
+                storage.shape,
             )
+            unique, inverse = np.unique(flat, return_inverse=True)
+            sums = np.bincount(inverse.reshape(-1), weights=values[chosen])
+            storage.reshape(-1)[xp.to_cupy(unique)] += xp.to_cupy(sums)

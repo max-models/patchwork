@@ -54,12 +54,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import numpy as np
 import scipy.sparse as sparse
 import scipy.sparse.linalg
 import scope_profiler as sp
 from methodcard import method
 
+from patchwork._device import DeviceCopies, array_module
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import BACKENDS, Backend, LinearSystem
 from patchwork.spaces.boundaries import Dirichlet
@@ -82,6 +84,9 @@ SMOOTHERS = ("chebyshev", "gauss-seidel")
 
 #: The compiled V-cycle inverts the coarsest operator densely up to this size.
 DENSE_COARSEST = 2000
+
+#: The threads of the one block the CUDA V-cycle runs in.
+CUDA_BLOCK = 256
 
 
 def _num_threads() -> int:
@@ -520,6 +525,15 @@ class _Level:
         return x
 
 
+def _coordinate_form(
+    matrix: sparse.spmatrix,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The rows, columns and values of the stored entries of ``matrix``."""
+    csr = sparse.csr_matrix(matrix)
+    rows = np.repeat(np.arange(csr.shape[0], dtype=np.int64), np.diff(csr.indptr))
+    return rows, csr.indices.astype(np.int64), np.asarray(csr.data, dtype=float)
+
+
 @method(
     equations={
         "spaces": r"V_0 \subset \dots \subset V_L: \ \text{the composite nodes of the hierarchy without its finest levels, then of its base level coarsened by } 2^k",
@@ -626,6 +640,8 @@ class CompositeMultigrid:
         self._renumbering: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         self._transfer: tuple | None = None
         self._compiled: dict[str, Any] | None = None
+        # device copies of the kernel's arguments and of the operator, for CuPy vectors
+        self._device_copies = DeviceCopies()
         fine = system.nodes
         fine_unknowns = np.asarray(system.unknowns)
         self.hierarchies = coarser_hierarchies(fine.hierarchy, coarsest_unknowns)
@@ -954,29 +970,59 @@ class CompositeMultigrid:
         x = x + interpolation @ self._cycle(depth + 1, interpolation.T @ residual)
         return level.smooth(x, b, forward=False)
 
+    def _device_arguments(self) -> dict[str, Any]:
+        """The arguments of the ``multigrid_vcycle`` kernel on the device."""
+        arguments = self._compiled
+        assert arguments is not None
+        keys = [key for key, value in arguments.items() if not isinstance(value, int)]
+        copies = self._device_copies.get(
+            "vcycle", tuple(arguments[key] for key in keys)
+        )
+        return {**arguments, **dict(zip(keys, copies, strict=True))}
+
     def cycle(self, right_hand_side: np.ndarray) -> np.ndarray:
         """One V-cycle from zero: the preconditioner applied to ``right_hand_side``.
 
         With ``smoother="gauss-seidel"`` and a small coarsest level, the compiled
-        ``multigrid_vcycle`` kernel.
+        ``multigrid_vcycle`` kernel. A CuPy ``right_hand_side`` gets a CuPy result:
+        the kernel's CUDA version (one thread block of ``CUDA_BLOCK`` threads, the
+        operators copied to the device once), or with another smoother a cycle on
+        the host and two copies.
         """
-        b = np.asarray(right_hand_side, dtype=float)
+        module = array_module(right_hand_side)
+        b = module.asarray(right_hand_side, dtype=float)
         arguments = self._compiled
         if arguments is None:
-            return self._cycle(0, b)
+            if module is np:
+                return self._cycle(0, b)
+            return xp.to_cupy(self._cycle(0, xp.to_numpy(b)))
         from patchwork.kernels.multigrid_vcycle import kernel
 
         order = self._orders[0]
-        renumbered = np.empty_like(b)
+        launch = {}
+        if module is not np:
+            arguments = self._device_arguments()
+            order = self._device_copies.get("order", order)
+            launch = {"grid": 1, "block": CUDA_BLOCK}
+        renumbered = module.empty_like(b)
         kernel(
             arguments["levels"], arguments["offsets"], *arguments["a"],
             *arguments["p"], *arguments["r"], arguments["coarse"],
             *arguments["colours"], self.smoothing_steps, self.num_threads,
-            np.ascontiguousarray(b[order]), renumbered, *arguments["work"],
+            module.ascontiguousarray(b[order]), renumbered, *arguments["work"],
+            **launch,
         )  # fmt: skip
-        x = np.empty_like(b)
+        x = module.empty_like(b)
         x[order] = renumbered
         return x
+
+    def _device_product(self, x: Any) -> Any:
+        """``self.matrix @ x`` for a CuPy ``x``: a segment sum over the stored entries."""
+        matrix = self.matrix
+        rows, columns, values = self._device_copies.get(
+            ("matrix", id(matrix)), _coordinate_form(matrix)
+        )
+        return xp.algorithms.segment_sum(values * x[columns], rows, x.shape[0])
 
     @property
     def preconditioner(self) -> scipy.sparse.linalg.LinearOperator:
@@ -992,9 +1038,11 @@ class CompositeMultigrid:
         )
 
     def _conjugate_gradients(self, b: np.ndarray) -> np.ndarray:
-        """Preconditioned CG from zero."""
-        norm = np.linalg.norm(b)
-        x = np.zeros(b.size)
+        """Preconditioned CG from zero, on the device for a CuPy ``b``."""
+        module = array_module(b)
+        product = self.matrix.__matmul__ if module is np else self._device_product
+        norm = float(module.linalg.norm(b))
+        x = module.zeros(b.size)
         self.residuals = []
         if norm == 0.0:
             self.iterations = 0
@@ -1004,11 +1052,11 @@ class CompositeMultigrid:
         direction = z.copy()
         rz = residual @ z
         for iteration in range(1, self.max_iterations + 1):
-            image = self.matrix @ direction
+            image = product(direction)
             alpha = rz / (direction @ image)
             x += alpha * direction
             residual -= alpha * image
-            relative = float(np.linalg.norm(residual) / norm)
+            relative = float(module.linalg.norm(residual)) / norm
             self.residuals.append(relative)
             if relative <= self.rtol:
                 self.iterations = iteration
@@ -1054,13 +1102,23 @@ class CompositeMultigrid:
 
         A singular operator (no Dirichlet face, no body) gets the right-hand side
         without its mean and gives the solution of zero volume-weighted mean.
+
+        A CuPy right-hand side gets a CuPy solution: a symmetric operator is solved
+        by CG on the device (the V-cycle's CUDA kernel with
+        ``smoother="gauss-seidel"``), a non-symmetric one by GMRES on the host.
         """
-        b = np.asarray(right_hand_side, dtype=float)
+        module = array_module(right_hand_side)
+        b = module.asarray(right_hand_side, dtype=float)
+        if module is not np and not self.symmetric:
+            return xp.to_cupy(self.solve(xp.to_numpy(b)))
         if self.singular:
             b = b - b.mean()
         x = self._conjugate_gradients(b) if self.symmetric else self._gmres(b)
         if self.singular:
-            x -= (self._volumes @ x) / self._volumes.sum()
+            volumes = self._volumes
+            if module is not np:
+                volumes = self._device_copies.get("volumes", volumes)
+            x -= (volumes @ x) / float(volumes.sum())
         return x
 
 

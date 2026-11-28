@@ -45,6 +45,21 @@ patchwork
 pip install -e ".[dev]"
 ```
 
+## On a GPU
+
+With CuPy installed (and cunumpy's CuPy backend, `CUNUMPY_BACKEND=cupy`), the fields
+of the patches are CuPy arrays, and markers given as CuPy arrays stay on the GPU:
+`locate`, `CompositeNodes.deposit`, `AMRHierarchy.deposit` and `interpolate`,
+`accumulate_halos`, `exchange_halos` and `restrict` run there, every kernel through
+its CUDA version (compiled on its first launch). `CompositeMultigrid.solve` with
+`smoother="gauss-seidel"` takes a CuPy right-hand side: conjugate gradients on the
+device, the V-cycle as one CUDA kernel in a single thread block (the cycle's phases
+depend on each other; other smoothers cycle on the host). The mesh's tables are copied to the device once. Regridding is
+decided on the host: the tags are copied there.
+
+Without a GPU the CUDA versions are tested on the CPU, on cunumpy's fake CuPy with
+the launches emulated (`src/patchwork/tests/unit/test_device.py`).
+
 ## Optional plotting tools
 
 Install Matplotlib with Patchwork when you want to use `plot_patches` or run the

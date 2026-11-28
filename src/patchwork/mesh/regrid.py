@@ -204,7 +204,8 @@ def gradient_tags(
         layout = array.layout
         if layout.distributed and any(layout.halo):
             array.update_halos()  # the seams between this patch's ranks
-        storage = np.asarray(array.local_with_halos)
+        # the tags are found on the host: a copy of a field on the device
+        storage = xp.to_numpy(array.local_with_halos)
         # level indices of the storage's points
         axes = [
             lo + np.arange(b0 - h, b1 + h)

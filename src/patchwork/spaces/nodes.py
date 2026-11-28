@@ -24,6 +24,7 @@ import scipy.sparse as sparse
 import scope_profiler as sp
 from methodcard import Rule, method
 
+from patchwork._device import array_module
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.spaces.boundaries import INNER, faces_of
 from patchwork.spaces.mass import node_mass_blocks, scatter_blocks
@@ -61,9 +62,12 @@ def _has_c_strides(array: np.ndarray) -> bool:
 def _c_order(array: np.ndarray) -> np.ndarray:
     """``array`` with C strides, copied only when it has other strides.
 
-    A copy of a large array costs as much as the deposit.
+    A copy of a large array costs as much as the deposit. A CuPy array stays on the
+    device.
     """
-    return array if _has_c_strides(array) else np.array(array, order="C")
+    if _has_c_strides(array):
+        return array
+    return array_module(array).array(array, order="C")
 
 
 def _deposit_kernel(ndim: int) -> Any:
@@ -375,6 +379,8 @@ class CompositeNodes:
         self._periodic = tuple(hierarchy.periodic)
         self._spacing = np.asarray(hierarchy.spacing(finest), dtype=float)
         self._origin = np.asarray(hierarchy.lower_bound, dtype=float)
+        # the mesh arguments of the deposit kernels (`_deposit_maps`)
+        self._maps: tuple[Any, ...] | None = None
 
         # the cells of every level under a finer patch (one may lie over several patches)
         under = {}
@@ -465,8 +471,12 @@ class CompositeNodes:
         """Logical coordinates ``(ndim, k)`` of physical points (the same on uniform axes)."""
         if not self.hierarchy.graded:
             return points
-        return np.array(
-            self.hierarchy.logical_points(tuple(points)), dtype=float
+        module = array_module(points)
+        return module.stack(
+            [
+                module.asarray(row, dtype=float)
+                for row in self.hierarchy.logical_points(tuple(points))
+            ]
         ).reshape(points.shape)
 
     def arm_lengths(self, nodes: np.ndarray, axis: int, step: np.ndarray) -> np.ndarray:
@@ -566,8 +576,13 @@ class CompositeNodes:
 
         Where patches share a node the finest one's value is taken. Collective:
         every patch array is gathered (on one rank, read in place). Which nodes come from which patch is found at the first call.
+        Fields on the device give a device array.
         """
-        values = np.empty(self.num_nodes)
+        module = np
+        for patch in self.hierarchy.local_patches:
+            module = array_module(patch.field(name).local)
+            break
+        values = module.empty(self.num_nodes)
         hierarchy = self.hierarchy
         serial = hierarchy.comm.Get_size() == 1
         for patch, (nodes, index) in zip(
@@ -577,7 +592,9 @@ class CompositeNodes:
                 data = patch.field(name).local  # the whole patch, without halos
             else:
                 data = hierarchy.gather(patch, name)
-            values[nodes] = data[index]
+            if module is not np:
+                nodes, index = (module.asarray(part) for part in (nodes, index))
+            values[nodes] = module.asarray(data)[index]
         return values
 
     def face_pieces(self, face: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -749,6 +766,24 @@ class CompositeNodes:
         matrix.eliminate_zeros()
         return matrix
 
+    def _deposit_maps(self, *, on_device: bool) -> tuple[Any, ...]:
+        """The arguments of the deposit kernels that describe the mesh, on the host or device."""
+        if self._maps is None:
+            self._maps = (
+                self._origin,
+                self._spacing,
+                self._cells,
+                np.asarray(self._periodic, dtype=np.int64),
+                self._leaf_cells(),
+                self.cell_corners,
+                self.cell_lower,
+                self.cell_span,
+                self.cell_patch,
+            )
+        if on_device:
+            return self.hierarchy._device_copies.get(("deposit", id(self)), self._maps)
+        return self._maps
+
     @method(
         equations={
             "bilinear": r"Q_c = \sum_k q_k\, w_c(\mathbf{x}_k), \qquad w_{00} = (1-\xi)(1-\eta),\ w_{10} = \xi(1-\eta),\ w_{01} = (1-\xi)\eta,\ w_{11} = \xi\eta",
@@ -788,15 +823,20 @@ class CompositeNodes:
         ``patches``, an int64 array of ``k``, gets the patch of every point in the
         same pass: what `AMRHierarchy.locate` returns for it (-1 outside the
         domain), without a second pass over the points.
+
+        CuPy ``points`` and ``charges`` are deposited on the GPU by the kernel's CUDA
+        version (atomic additions), and the charge and ``patches`` are CuPy arrays:
+        the maps of the mesh are copied to the device once.
         """
-        points = np.asarray(points, dtype=float)
-        charges = np.asarray(charges, dtype=float).reshape(-1)
+        module = array_module(points, charges)
+        points = module.asarray(points, dtype=float)
+        charges = module.asarray(charges, dtype=float).reshape(-1)
         count = charges.shape[0]
         if count > points.shape[1]:
             raise ValueError(f"{points.shape[1]} points but {count} charges")
-        charge = np.zeros(self.num_nodes)
+        charge = module.zeros(self.num_nodes)
         if patches is None:
-            patches = np.empty(count, dtype=np.int64)
+            patches = module.empty(count, dtype=np.int64)
         elif patches.shape != (count,) or patches.dtype != np.int64:
             raise ValueError(
                 f"patches must be an int64 array of {count}, got "
@@ -812,15 +852,7 @@ class CompositeNodes:
             deposit_nodes(
                 _c_order(self._logical(points)),
                 _c_order(charges),
-                self._origin,
-                self._spacing,
-                self._cells,
-                np.asarray(self._periodic, dtype=np.int64),
-                self._leaf_cells(),
-                self.cell_corners,
-                self.cell_lower,
-                self.cell_span,
-                self.cell_patch,
+                *self._deposit_maps(on_device=module is not np),
                 patches,
                 charge,
             )

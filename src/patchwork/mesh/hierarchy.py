@@ -7,11 +7,14 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import mpiarray as mpa
+import numpy as np
 import scope_profiler as sp
 from maybempi import MPI
 from methodcard import Rule, method
 
+from patchwork._device import DeviceCopies, array_module
 from patchwork._profiling import PROFILE_TAGS
 
 if TYPE_CHECKING:
@@ -148,14 +151,18 @@ def _share_time(
     times: dict, patches: Sequence[Any], owner: Any, seconds: float
 ) -> None:
     """Add ``seconds`` spent on markers of several patches to ``times``, split by markers."""
-    import numpy as np
-
     if not owner.size:
         return
-    numbers, counts = np.unique(owner, return_counts=True)
+    numbers, counts = np.unique(xp.to_numpy(owner), return_counts=True)
     for number, count in zip(numbers.tolist(), counts.tolist(), strict=True):
         key = (patches[number].level, patches[number].box)
         times[key] = times.get(key, 0.0) + seconds * count / owner.size
+
+
+def _patches_with_markers(owner: Any, num_patches: int) -> Any:
+    """The numbers of the patches that have markers (``owner``: each marker's patch), on the host."""
+    counts = xp.get_array_module(owner).bincount(owner, minlength=num_patches)
+    return np.flatnonzero(xp.to_numpy(counts))
 
 
 def _by_patch(found: Any) -> Iterator[tuple[int, Any]]:
@@ -165,13 +172,12 @@ def _by_patch(found: Any) -> Iterator[tuple[int, Any]]:
     instead of a scan of all markers for every patch; the indices of a patch are
     in increasing order.
     """
-    import numpy as np
-
     if not found.size:
         return
-    order = np.argsort(found, kind="stable")
+    module = array_module(found)
+    order = module.argsort(found, kind="stable")
     ordered = found[order]
-    numbers, starts = np.unique(ordered, return_index=True)
+    numbers, starts = np.unique(xp.to_numpy(ordered), return_index=True)
     ends = np.append(starts[1:], ordered.size)
     for number, start, end in zip(numbers, starts, ends, strict=True):
         if number >= 0:
@@ -618,6 +624,8 @@ class AMRHierarchy:
             self._halo_records: dict[tuple, dict] = {}
         # which patch owns each cell of every level, rebuilt after add_patch (locate)
         self._locators: tuple[Any, ...] | None = None
+        # their device copies, and those of the node maps, for points on a GPU
+        self._device_copies = DeviceCopies()
         self._field_specs: dict[str, dict[str, Any]] = {}
         whole = tuple((0, n) for n in self.base_shape)
         boxes = (
@@ -723,10 +731,9 @@ class AMRHierarchy:
 
     def _periods(self, axis: int, values: Any) -> Any:
         """Whole periods of a periodic axis by which ``values`` lie beyond its lower bound."""
-        import numpy as np
-
         lower, upper = self.bounds[axis]
-        return np.floor((values - lower) / (upper - lower)) * (upper - lower)
+        module = array_module(values)
+        return module.floor((values - lower) / (upper - lower)) * (upper - lower)
 
     def to_physical(self, axis: int, logical: Any) -> Any:
         """The physical coordinate along ``axis`` of a logical one (arrays of any shape).
@@ -741,15 +748,17 @@ class AMRHierarchy:
         nodes = self.axis_nodes[axis]
         if nodes is None:
             return logical
-        import numpy as np
-
-        logical = np.asarray(logical, dtype=float)
+        module = array_module(logical)
+        logical = module.asarray(logical, dtype=float)
         shift = self._periods(axis, logical) if self.periodic[axis] else 0.0
         logical = logical - shift
         base = self._base_logical(axis)
-        h = base[1] - base[0]
-        cell = np.clip(
-            np.floor((logical - base[0]) / h).astype(np.int64), 0, base.size - 2
+        if module is not np:
+            nodes = self._device_copies.get(("nodes", axis), nodes)
+            base = module.asarray(base)
+        h = float(base[1] - base[0])
+        cell = module.clip(
+            module.floor((logical - base[0]) / h).astype(np.int64), 0, base.size - 2
         )
         fraction = (logical - base[cell]) / h
         return nodes[cell] + fraction * (nodes[cell + 1] - nodes[cell]) + shift
@@ -764,14 +773,16 @@ class AMRHierarchy:
         nodes = self.axis_nodes[axis]
         if nodes is None:
             return physical
-        import numpy as np
-
-        physical = np.asarray(physical, dtype=float)
+        module = array_module(physical)
+        physical = module.asarray(physical, dtype=float)
         shift = self._periods(axis, physical) if self.periodic[axis] else 0.0
         physical = physical - shift
         base = self._base_logical(axis)
-        cell = np.clip(
-            np.searchsorted(nodes, physical, side="right") - 1, 0, nodes.size - 2
+        if module is not np:
+            nodes = self._device_copies.get(("nodes", axis), nodes)
+            base = module.asarray(base)
+        cell = module.clip(
+            module.searchsorted(nodes, physical, side="right") - 1, 0, nodes.size - 2
         )
         fraction = (physical - nodes[cell]) / (nodes[cell + 1] - nodes[cell])
         return base[cell] + fraction * (base[cell + 1] - base[cell]) + shift
@@ -1409,7 +1420,7 @@ class AMRHierarchy:
             volumes = self.cell_volumes(
                 patch.level, *np.ix_(*(np.arange(lo, hi) for lo, hi in block))
             )
-            weighted = np.asarray(array.local) * volumes
+            weighted = xp.to_numpy(array.local) * volumes
             total += float(weighted[leaf].sum())
         return float(self.comm.allreduce(total, op=MPI.SUM))
 
@@ -1490,32 +1501,34 @@ class AMRHierarchy:
         wrapped coordinates are logical (`to_logical`), as the kernels of the patch
         blocks (`node_grid`) take them.
         """
-        import numpy as np
-
         from patchwork.kernels.locate_points import kernel as locate_points
 
+        # CuPy points: the CUDA kernel, with the tables copied to the device once
+        module = array_module(*coordinates)
         size = coordinates[0].size
-        points = np.zeros((3, size))
+        points = module.zeros((3, size))
         for axis, values in enumerate(self.logical_points(coordinates)):
             points[axis] = values
-        found = np.empty(size, dtype=np.int64)
-        cell = np.empty((3, size), dtype=np.int64)
-        wrapped = np.empty((3, size), dtype=float)
+        found = module.empty(size, dtype=np.int64)
+        cell = module.empty((3, size), dtype=np.int64)
+        wrapped = module.empty((3, size), dtype=float)
+        locator = self._locator()
+        if module is not np:
+            locator = self._device_copies.get("locator", locator)
         if size:  # the compiled kernel takes no empty arrays
-            locate_points(points, *self._locator(), found, cell, wrapped)
+            locate_points(points, *locator, found, cell, wrapped)
         return found, tuple(cell[: self.ndim]), tuple(wrapped[: self.ndim])
 
     def _points(self, coordinates: Sequence[Any]) -> tuple[tuple, tuple[int, ...]]:
         """Flat float arrays of the coordinates of points, and their common shape."""
-        import numpy as np
-
         if len(coordinates) != self.ndim:
             names = ", ".join("xyz"[: self.ndim])
             raise ValueError(
                 f"a {self.ndim}D hierarchy takes {self.ndim} coordinate arrays "
                 f"({names}), got {len(coordinates)}"
             )
-        arrays = [np.asarray(values, dtype=float) for values in coordinates]
+        module = array_module(*coordinates)
+        arrays = [module.asarray(values, dtype=float) for values in coordinates]
         shape = arrays[0].shape
         if any(array.shape != shape for array in arrays):
             raise ValueError(
@@ -1545,16 +1558,15 @@ class AMRHierarchy:
 
         Only the points outside the domain along a periodic axis are touched.
         """
-        import numpy as np
-
+        module = array_module(points)
         for axis, ((lower, upper), periodic) in enumerate(
             zip(self.bounds, self.periodic, strict=True)
         ):
             if periodic:
                 row = points[axis]
-                out = np.flatnonzero((row < lower) | (row >= upper))
+                out = module.flatnonzero((row < lower) | (row >= upper))
                 if out.size:
-                    row[out] = lower + np.mod(row[out] - lower, upper - lower)
+                    row[out] = lower + module.mod(row[out] - lower, upper - lower)
 
     def wrapped(self, points: Any) -> Any:
         """``points`` ``(ndim, k)`` moved into the domain along its periodic axes.
@@ -1562,22 +1574,23 @@ class AMRHierarchy:
         The array itself if no point is beyond a periodic face, else a wrapped
         copy (see `wrap`).
         """
-        import numpy as np
-
+        module = array_module(points)
         for axis, ((lower, upper), periodic) in enumerate(
             zip(self.bounds, self.periodic, strict=True)
         ):
             row = points[axis]
-            if periodic and ((row < lower) | (row >= upper)).any():
-                points = np.array(points, dtype=float)
+            if periodic and bool(((row < lower) | (row >= upper)).any()):
+                points = module.array(points, dtype=float)
                 self.wrap(points)
                 break
         return points
 
     def _owners(self, found: Any, cell: tuple[Any, ...], name: str) -> Any:
-        """The rank that holds the block of field ``name`` where each marker's cell starts."""
-        import numpy as np
+        """The rank that holds the block of field ``name`` where each marker's cell starts.
 
+        Markers on the device get a device result; those of patches on several ranks
+        are placed on the host.
+        """
         blocks = self._schedule("blocks", name, _gather_blocks)
         patches = self.patches
         # a patch on one rank: that rank, for all its markers at once
@@ -1585,8 +1598,16 @@ class AMRHierarchy:
         for number, (members, replicated) in blocks.items():
             if len(members) == 1 and not replicated:
                 single[number] = members[0][0]
+        module = array_module(found)
+        if module is not np:
+            single = module.asarray(single)
         result = single[found]  # -1 (outside the domain) picks the last entry
-        several = np.flatnonzero((result < 0) & (found >= 0))
+        several = module.flatnonzero((result < 0) & (found >= 0))
+        if module is not np and several.size:
+            host = self._owners(
+                xp.to_numpy(found), tuple(xp.to_numpy(c) for c in cell), name
+            )
+            return module.asarray(host)
         for number, part in _by_patch(found[several]):
             chosen = several[part]
             members, replicated = blocks[number]
@@ -1773,13 +1794,11 @@ class AMRHierarchy:
         cell. The blocks of the patches with markers are laid end to end in one flat
         buffer. Returns the markers in the domain, ``(flat index, weight)`` per corner,
         ``(patch number, offset, storage)`` per block, and the buffer's size.
+        Markers on the device give device arrays (the per-patch tables are copied).
         """
-        import numpy as np
-
-        inside = np.flatnonzero(found >= 0)
-        numbers = np.flatnonzero(
-            np.bincount(found[inside], minlength=len(self.patches))
-        )
+        module = array_module(found)
+        inside = module.flatnonzero(found >= 0)
+        numbers = _patches_with_markers(found[inside], len(self.patches))
         patches = self.patches
         ndim = self.ndim
         blocks = []
@@ -1811,22 +1830,25 @@ class AMRHierarchy:
         origin = np.asarray(self.lower_bound, dtype=float)
         # the flat index of each marker's lower corner, and the steps to the others
         base = start - np.einsum("pa,pa->p", first, strides)
+        inverse = 1.0 / spacing
+        if module is not np:
+            base, strides, inverse = (
+                module.asarray(a) for a in (base, strides, inverse)
+            )
         flat = base[owner]
         steps, fraction = [], []
         for axis in range(ndim):
-            index = np.asarray(cell[axis])[inside]
+            index = cell[axis][inside]
             step = strides[owner, axis]
             flat += index * step
             steps.append(step)
             fraction.append(
-                (np.asarray(wrapped[axis])[inside] - origin[axis])
-                * (1.0 / spacing)[owner, axis]
-                - index
+                (wrapped[axis][inside] - origin[axis]) * inverse[owner, axis] - index
             )
         corners = []
         for corner in itertools.product((0, 1), repeat=ndim):
             where = flat.copy()
-            weight = np.ones(inside.size)
+            weight = module.ones(inside.size)
             for axis, up in enumerate(corner):
                 if up:
                     where += steps[axis]
@@ -1849,14 +1871,13 @@ class AMRHierarchy:
         first node of that block, the block's nodes and the buffer stride; per marker the
         buffer index of the block's first node; ``(patch number, offset, storage)`` per
         block; and the buffer's size: the arguments of the ``scatter_blocks`` and
-        ``gather_blocks`` kernels.
+        ``gather_blocks`` kernels. Markers on the device give device arrays.
         """
-        import numpy as np
-
         patches = self.patches
         ndim = self.ndim
-        inside = np.flatnonzero(found >= 0)
-        numbers = np.flatnonzero(np.bincount(found[inside], minlength=len(patches)))
+        module = array_module(found)
+        inside = module.flatnonzero(found >= 0)
+        numbers = _patches_with_markers(found[inside], len(patches))
         blocks = []
         offset = 0
         first = np.zeros((len(patches), ndim), dtype=np.int64)  # level index
@@ -1889,9 +1910,13 @@ class AMRHierarchy:
             offset += storage.size
         owner = found[inside]
         origin = np.asarray(self.lower_bound, dtype=float)
-        rel = np.empty((ndim, inside.size))
+        if module is not np:
+            first, count, strides, start, scale = (
+                module.asarray(a) for a in (first, count, strides, start, scale)
+            )
+        rel = module.empty((ndim, inside.size))
         for axis in range(ndim):
-            rel[axis] = (np.asarray(wrapped[axis])[inside] - origin[axis]) * scale[
+            rel[axis] = (wrapped[axis][inside] - origin[axis]) * scale[
                 owner, axis
             ] - first[owner, axis]
         return (
@@ -1976,9 +2001,11 @@ class AMRHierarchy:
         ``times``, a dict, collects the seconds spent on the markers of every
         patch, added to the value of its ``(level, box)``: costs measured on
         this rank, for `regrid` and `rebalance` (sum them over the ranks first).
-        """
-        import numpy as np
 
+        Markers and charges on the device (CuPy, with the fields allocated on the
+        CuPy backend) are deposited there: the compiled pass runs the CUDA version of
+        ``scatter_blocks``.
+        """
         coordinates, (charge,), name = self._split(arguments, name, 1, "deposit")
         spec = self._field_specs.get(name)
         if spec is None:
@@ -1990,7 +2017,8 @@ class AMRHierarchy:
         shape = self._shape(name, splines, "deposit")
         flat, _ = self._points(coordinates)
         size = flat[0].size
-        charge = np.asarray(charge, dtype=float).reshape(-1)
+        module = array_module(*flat, charge)
+        charge = module.asarray(charge, dtype=float).reshape(-1)
         if charge.size != size:
             raise ValueError(f"{size} points but {charge.size} charges")
         found, cell, wrapped = self._cells(flat)
@@ -2009,9 +2037,11 @@ class AMRHierarchy:
                 found, cell, wrapped, name
             )
             charges = charge[inside]
-            buffer = np.zeros(total)
+            buffer = module.zeros(total)
             for flat, weight in corners:
-                buffer += np.bincount(flat, weights=charges * weight, minlength=total)
+                buffer += module.bincount(
+                    flat, weights=charges * weight, minlength=total
+                )
             for _, offset, storage in blocks:
                 storage += buffer[offset : offset + storage.size].reshape(storage.shape)
             if times is not None:
@@ -2024,7 +2054,7 @@ class AMRHierarchy:
             inside, rel, count, stride, base, blocks, total = self._block_markers(
                 found, wrapped, name, shape.degree
             )
-            buffer = np.zeros(total)
+            buffer = module.zeros(total)
             if inside.size:  # Pyccel's slices refuse empty arrays
                 scatter_blocks(
                     rel, count, stride, base, charge[inside], shape.degree, buffer
@@ -2037,7 +2067,7 @@ class AMRHierarchy:
         for number, chosen in _by_patch(found):
             start = time.perf_counter()
             storage, grid = self._patch_block(patches[number], name, shape.degree)
-            positions = np.array([w[chosen] for w in wrapped])
+            positions = module.stack([w[chosen] for w in wrapped])
             # the kernels take the nodes component-last: a view with one component
             shape.nodes.scatter_block(
                 positions, charge[chosen], storage[..., None], grid
@@ -2070,10 +2100,9 @@ class AMRHierarchy:
         `mpifield.Splines`, as for `deposit`, whose transpose this is for the same
         degree, the fold at the patch edges included.
 
-        ``times`` collects the seconds spent per patch, as in `deposit`.
+        ``times`` collects the seconds spent per patch, as in `deposit`. Markers on
+        the device are interpolated there (the CUDA version of ``gather_blocks``).
         """
-        import numpy as np
-
         coordinates, _, name = self._split(arguments, name, 0, "interpolate")
         if self.centering(name) != "node":
             raise ValueError("interpolate is for node-centered fields")
@@ -2085,17 +2114,18 @@ class AMRHierarchy:
             raise ValueError(
                 "markers must be on the rank that owns them (see owner and migrate)"
             )
-        values = np.zeros(flat[0].size)
+        module = array_module(*flat)
+        values = module.zeros(flat[0].size)
         patches = self.patches
         if _built_in(weights) and weights.degree == 1:  # all patches in one pass
             begin = time.perf_counter()
             inside, corners, blocks, total = self._linear_corners(
                 found, cell, wrapped, name
             )
-            buffer = np.empty(total)
+            buffer = module.empty(total)
             for _, offset, storage in blocks:
-                buffer[offset : offset + storage.size] = np.asarray(storage).reshape(-1)
-            gathered = np.zeros(inside.size)
+                buffer[offset : offset + storage.size] = storage.reshape(-1)
+            gathered = module.zeros(inside.size)
             for where, weight in corners:
                 gathered += weight * buffer[where]
             values[inside] = gathered
@@ -2109,10 +2139,10 @@ class AMRHierarchy:
             inside, rel, count, stride, base, blocks, total = self._block_markers(
                 found, wrapped, name, weights.degree
             )
-            buffer = np.empty(total)
+            buffer = module.empty(total)
             for _, offset, storage in blocks:
-                buffer[offset : offset + storage.size] = np.asarray(storage).reshape(-1)
-            gathered = np.zeros(inside.size)
+                buffer[offset : offset + storage.size] = storage.reshape(-1)
+            gathered = module.zeros(inside.size)
             if inside.size:  # Pyccel's slices refuse empty arrays
                 gather_blocks(
                     rel, count, stride, base, weights.degree, buffer, gathered
@@ -2124,8 +2154,8 @@ class AMRHierarchy:
         for number, chosen in _by_patch(found):
             start = time.perf_counter()
             storage, grid = self._patch_block(patches[number], name, weights.degree)
-            positions = np.array([w[chosen] for w in wrapped])
-            result = np.zeros((1, chosen.size))
+            positions = module.stack([w[chosen] for w in wrapped])
+            result = module.zeros((1, chosen.size))
             weights.nodes.gather_block(positions, storage[..., None], result, grid)
             values[chosen] = result[0]
             if times is not None:
