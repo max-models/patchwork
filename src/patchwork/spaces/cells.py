@@ -44,7 +44,7 @@ class CompositeCells:
     Cells are addressed on the *finest lattice*: the cells of the finest level
     extended over the whole domain. A leaf cell of level ``L`` spans
     ``ratio**(finest - L)`` lattice cells along each axis. The arrays below
-    have one column per axis (``ndim``, 1 or 2).
+    have one column per axis (``ndim``, 1, 2 or 3).
 
     Attributes:
         hierarchy: The patch hierarchy.
@@ -199,9 +199,31 @@ class CompositeCells:
             | (high[1:] != high[:-1])
             | (tick[1:] != tick[:-1] + 1)
         )
+        rows = 1  # 3D: the lattice faces along the last tangential axis
+        if self.hierarchy.ndim == 3:
+            rows = self.owner.shape[1 if axis == 2 else 2]
+            new[1:] |= tick[1:] % rows == 0  # a run ends with its row
         first = np.nonzero(new)[0]
         count = np.diff(np.append(first, low.size))
-        return low[first], high[first], plane[first], tick[first], count
+        low, high, plane, tick = low[first], high[first], plane[first], tick[first]
+        if self.hierarchy.ndim < 3:
+            return low, high, plane, tick, count
+        # 3D: the runs along the last tangential axis of one pair of cells on one
+        # plane stack into a rectangle (two boxes share one): its lower corner and
+        # extent along both tangential axes
+        first_t, second_t = tick // rows, tick % rows
+        order = np.lexsort((first_t, high, low, plane))
+        low, high, plane = low[order], high[order], plane[order]
+        first_t, second_t, count = first_t[order], second_t[order], count[order]
+        new = np.ones(low.size, dtype=bool)
+        new[1:] = (
+            (plane[1:] != plane[:-1]) | (low[1:] != low[:-1]) | (high[1:] != high[:-1])
+        )
+        head = np.nonzero(new)[0]
+        rows_per = np.diff(np.append(head, low.size))
+        start = np.stack([first_t[head], second_t[head]], axis=1)
+        extent = np.stack([rows_per, count[head]], axis=1)
+        return low[head], high[head], plane[head], start, extent
 
     # Faces ---------------------------------------------------------------------#
     def faces(self, axis: int) -> dict[str, np.ndarray]:
@@ -211,7 +233,8 @@ class CompositeCells:
         it; ``plane``, its finest-lattice coordinate along ``axis`` (the
         lattice size for the wrap of a periodic axis); ``start`` and ``count``,
         its extent along the other axis in lattice cells (0 and 1 in 1D, where a
-        face is a point).
+        face is a point). In 3D a face is a rectangle: ``start`` and ``count``
+        are ``(m, 2)``, along the two other axes in increasing order.
         """
         low, high, plane, start, count = self._segments(axis)
         inside = (low >= 0) & (high >= 0)
@@ -254,11 +277,26 @@ class CompositeCells:
         The area is the face length in the Cartesian plane; in r–z, ``2 pi r dz``
         for a radial face at ``r`` and ``pi (r1^2 - r0^2)`` for an axial one.
         In 1D a face is a point of area 1 (per unit area) and the middle is 0.
+        In 3D the area is that of the rectangle and the middle ``(m, 2)``, along
+        the two other axes.
         """
         hierarchy = self.hierarchy
         position = self._positions[axis][plane]
         if hierarchy.ndim == 1:
             return np.ones(position.shape), position, np.zeros(position.shape)
+        if hierarchy.ndim == 3:
+            area = np.ones(position.shape)
+            middles = []
+            for column, other in enumerate(a for a in range(3) if a != axis):
+                first, extent = start[:, column], count[:, column]
+                t0 = self._positions[other][first]
+                if hierarchy.axis_nodes[other] is None:
+                    t1 = t0 + extent * self._spacing[other]
+                else:
+                    t1 = self._positions[other][first + extent]
+                area = area * (t1 - t0)
+                middles.append(0.5 * (t0 + t1))
+            return area, position, np.stack(middles, axis=1)
         other = 1 - axis
         t0 = self._positions[other][start]
         if hierarchy.axis_nodes[other] is None:
