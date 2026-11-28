@@ -530,7 +530,8 @@ def _coordinate_form(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The rows, columns and values of the stored entries of ``matrix``."""
     csr = sparse.csr_matrix(matrix)
-    rows = np.repeat(np.arange(csr.shape[0], dtype=np.int64), np.diff(csr.indptr))
+    num_rows = csr.indptr.size - 1
+    rows = np.repeat(np.arange(num_rows, dtype=np.int64), np.diff(csr.indptr))
     return rows, csr.indices.astype(np.int64), np.asarray(csr.data, dtype=float)
 
 
