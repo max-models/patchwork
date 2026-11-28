@@ -7,6 +7,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `CellOperator` in 3D. A coarse–fine face has two directions along it: the coarse value
+  at the middle of the fine face is the coarse cell's plus the quadratic corrections along
+  each (five coarse cells). Symmetric and conservative variants both converge at second
+  order on nested cubes; the conservative one is exact for linear fields. `CompositeCells`
+  faces in 3D are rectangles: `start` and `count` are `(m, 2)` and `face_metric` gives the
+  area and the middle along both other axes.
 - Face- and edge-centered patch fields: `allocate_field(..., centering="x-face")` (a node
   along x, a cell centre along the other axes), `"x-edge"` (the opposite), and the same for y
   and z (`CENTERINGS`, `staggering`). Halo exchange (same level, periodic images, linear or

@@ -27,7 +27,10 @@ makes an energy balance (power absorbed equals power delivered) hold to
 round-off, and is second order in the mean; next to a coarse–fine edge the
 error is first order, since the difference of the fine centre and the coarse
 value is centred a quarter cell off the face. In 1D a face is a point, and the
-coarse value is that of the coarse cell itself. ``coarse_fine="conservative"``
+coarse value is that of the coarse cell itself. In 3D a face has two directions
+along it: the coarse value is the coarse cell's plus the quadratic corrections
+along each of them (five coarse cells), exact for fields quadratic along each
+direction separately and second order otherwise. ``coarse_fine="conservative"``
 instead builds a fine ghost value beyond the face, quadratic through the two
 fine cells and the interpolated coarse value, and adds that face flux to the
 fine cell and takes it from the coarse one: second order everywhere and
@@ -99,10 +102,22 @@ COMPONENTS = ("scalar", "azimuthal")
 def _face_points(
     ndim: int, axis: int, position: np.ndarray, middle: np.ndarray
 ) -> tuple[np.ndarray, ...]:
-    """The middle of faces normal to ``axis``, one array per axis: ``(x,)`` or ``(x, y)``."""
+    """The middle of faces normal to ``axis``, one array per axis: ``(x,)``, ``(x, y)`` or ``(x, y, z)``.
+
+    In 3D ``middle`` is ``(m, 2)``, along the two other axes in increasing order.
+    """
     if ndim == 1:
         return (position,)
+    if ndim == 3:
+        others = iter(middle.T)
+        return tuple(position if a == axis else next(others) for a in range(3))
     return (position, middle) if axis == 0 else (middle, position)
+
+
+def _extent(count: np.ndarray) -> np.ndarray:
+    """The size of faces in finest-lattice faces: ``count``, its product in 3D."""
+    count = np.asarray(count)
+    return count.prod(axis=1).astype(float) if count.ndim == 2 else count.astype(float)
 
 
 def _evaluate_complex(value: Any, *coordinates: np.ndarray) -> np.ndarray:
@@ -243,7 +258,7 @@ class CellOperator:
     module docstring).
 
     ``faces`` maps ``"x_lower"``, ``"x_upper"``, ``"y_lower"``, ``"y_upper"``
-    (only the first two in 1D; and ``"inner"``, the edges of a domain that
+    (only the first two in 1D, and ``"z_lower"``, ``"z_upper"`` in 3D; and ``"inner"``, the edges of a domain that
     does not fill its rectangle) to a
     `Dirichlet` or `Neumann`
     condition; a face that is not listed is a grounded Dirichlet face. Periodic
@@ -376,30 +391,17 @@ class CellOperator:
             return 0.0
         return 1.0
 
-    def _interpolation(
-        self, axis: int, coarse: np.ndarray, start: np.ndarray, count: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Cells and weights interpolating coarse values to the middle of fine faces.
+    def _along_face(
+        self, other: int, coarse: np.ndarray, start: np.ndarray, count: np.ndarray
+    ) -> tuple[np.ndarray, ...]:
+        """The coarse neighbours along ``other`` and the weights of `_interpolation`.
 
-        Along the face (the other axis): quadratic through the coarse cell and
-        its two neighbours of the same size, linear where one is missing (a
-        finer patch, a body, a wall with a value or a gradient), the coarse
-        value where both are. Across a face of the domain with no gradient
-        (``Neumann(0.0)``), and across the axis of an r–z domain, the missing
-        neighbour is the coarse cell's mirror image (its own value; minus it
-        for an azimuthal component on the axis, which vanishes there), so a
-        field symmetric about the wall, such as one that does not vary along
-        it, is interpolated exactly up to the wall. In 1D the face is a point:
-        the coarse cell's own value, with weight 1 (the two others are 0).
+        ``start`` and ``count`` are the fine faces' extent along ``other``. Returns
+        the neighbours below and above (the coarse cell itself where there is
+        none) and the weights of the coarse cell and of the two neighbours (with
+        the sign of a mirror image).
         """
         cells = self.cells
-        if cells.hierarchy.ndim == 1:
-            ones, zeros = np.ones(coarse.size), np.zeros(coarse.size)
-            return (
-                np.stack([coarse, coarse, coarse], axis=1),
-                np.stack([ones, zeros, zeros], axis=1),
-            )
-        other = 1 - axis
         span = cells.span[coarse]
         lattice = cells.lattice[coarse]
         # physical positions along the face: its middle, the coarse centre and
@@ -458,10 +460,7 @@ class CellOperator:
             w_below[only_below] = -delta[only_below]
             w_centre[only_above] = 1.0 - delta[only_above]
             w_above[only_above] = delta[only_above]
-            return (
-                np.stack([coarse, below, above], axis=1),
-                np.stack([w_centre, f_below * w_below, f_above * w_above], axis=1),
-            )
+            return below, above, w_centre, f_below * w_below, f_above * w_above
         # a graded axis: Lagrange weights at the middle of the face through the centres
         x, b, c, a = middle[both], x_below[both], centre[both], x_above[both]
         w_below[both] = (x - c) * (x - a) / ((b - c) * (b - a))
@@ -473,10 +472,52 @@ class CellOperator:
         x, c, a = middle[only_above], centre[only_above], x_above[only_above]
         w_centre[only_above] = (a - x) / (a - c)
         w_above[only_above] = (x - c) / (a - c)
-        return (
-            np.stack([coarse, below, above], axis=1),
-            np.stack([w_centre, f_below * w_below, f_above * w_above], axis=1),
-        )
+        return below, above, w_centre, f_below * w_below, f_above * w_above
+
+    def _interpolation(
+        self, axis: int, coarse: np.ndarray, start: np.ndarray, count: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Cells and weights interpolating coarse values to the middle of fine faces.
+
+        Along the face (the other axis; in 3D the sum of the corrections along
+        both, ``u_c + sum_t (q_t - u_c)`` with ``q_t`` the interpolation along
+        ``t``): quadratic through the coarse cell and
+        its two neighbours of the same size, linear where one is missing (a
+        finer patch, a body, a wall with a value or a gradient), the coarse
+        value where both are. Across a face of the domain with no gradient
+        (``Neumann(0.0)``), and across the axis of an r–z domain, the missing
+        neighbour is the coarse cell's mirror image (its own value; minus it
+        for an azimuthal component on the axis, which vanishes there), so a
+        field symmetric about the wall, such as one that does not vary along
+        it, is interpolated exactly up to the wall. In 1D the face is a point:
+        the coarse cell's own value, with weight 1 (the two others are 0).
+        """
+        cells = self.cells
+        ndim = cells.hierarchy.ndim
+        if ndim == 1:
+            ones, zeros = np.ones(coarse.size), np.zeros(coarse.size)
+            return (
+                np.stack([coarse, coarse, coarse], axis=1),
+                np.stack([ones, zeros, zeros], axis=1),
+            )
+        if ndim == 2:
+            below, above, w_centre, w_below, w_above = self._along_face(
+                1 - axis, coarse, start, count
+            )
+            return (
+                np.stack([coarse, below, above], axis=1),
+                np.stack([w_centre, w_below, w_above], axis=1),
+            )
+        # 3D: the sum of the corrections along the two tangential axes
+        columns, weights = [coarse], [np.ones(coarse.size)]
+        for column, other in enumerate(a for a in range(3) if a != axis):
+            below, above, w_centre, w_below, w_above = self._along_face(
+                other, coarse, start[:, column], count[:, column]
+            )
+            weights[0] = weights[0] + (w_centre - 1.0)
+            columns += [below, above]
+            weights += [w_below, w_above]
+        return np.stack(columns, axis=1), np.stack(weights, axis=1)
 
     def _ghost(
         self,
@@ -706,8 +747,11 @@ class CellOperator:
         low, high = low[regular], high[regular]
         strength = strength_all[regular]
         start, count = faces["start"][regular], faces["count"][regular]
-        index = np.zeros((low.size, 4), dtype=np.int64)
-        weight = np.zeros((low.size, 4))
+        width = (
+            6 if cells.hierarchy.ndim == 3 else 4
+        )  # the fine cell, the coarse stencil
+        index = np.zeros((low.size, width), dtype=np.int64)
+        weight = np.zeros((low.size, width))
         span_low, span_high = cells.span[low], cells.span[high]
         index[:, 0] = high
         weight[:, 0] = self._weight(axis, high)
@@ -871,13 +915,18 @@ class CellOperator:
             index = np.concatenate(stencil_cells)
             weight = np.concatenate(stencil_weights)
             strength = np.concatenate(strengths)
-            rows = np.concatenate([index[:, p] for p in range(4) for _ in range(4)])
-            cols = np.concatenate([index[:, q] for _ in range(4) for q in range(4)])
+            width = index.shape[1]
+            rows = np.concatenate(
+                [index[:, p] for p in range(width) for _ in range(width)]
+            )
+            cols = np.concatenate(
+                [index[:, q] for _ in range(width) for q in range(width)]
+            )
             vals = np.concatenate(
                 [
                     strength * weight[:, p] * weight[:, q]
-                    for p in range(4)
-                    for q in range(4)
+                    for p in range(width)
+                    for q in range(width)
                 ]
             )
             faces = sparse.coo_matrix((vals, (rows, cols)), shape=(n, n))
@@ -927,12 +976,6 @@ class CellOperator:
         factorize: bool = True,
     ) -> None:
         """Assemble and factorize the operator."""
-        if hierarchy.ndim == 3:
-            raise NotImplementedError(
-                "CellOperator is 1D and 2D: its coarse-fine faces interpolate along "
-                "one tangential direction. In 3D use NodalPoisson (nodes) or the "
-                "edge space"
-            )
         if coarse_fine not in ("symmetric", "conservative"):
             raise ValueError(
                 f"coarse_fine must be 'symmetric' or 'conservative', got {coarse_fine!r}"
@@ -1172,7 +1215,7 @@ class CellOperator:
         area, position, middle = cells.face_metric(
             axis, boundary["plane"], boundary["start"], boundary["count"]
         )
-        length = boundary["count"].astype(float)
+        length = _extent(boundary["count"])
         names = self._face_names(axis, boundary)
         # +1: the boundary is above the cell
         sign = np.where(boundary["side"] == 1, 1.0, -1.0)
@@ -1261,6 +1304,7 @@ class CellOperator:
         faces = cells.faces(axis)
         low, high = faces["low"], faces["high"]
         start, count = faces["start"], faces["count"]
+        size = _extent(count)
         distance = 0.5 * (cells.sizes[low, axis] + cells.sizes[high, axis])
         regular = ~self.solid[low] & ~self.solid[high]
         span_low, span_high = cells.span[low], cells.span[high]
@@ -1271,8 +1315,8 @@ class CellOperator:
             lo, hi, d = low[same], high[same], distance[same]
             middle = 0.5 * (cells.centers[lo, axis] + cells.centers[hi, axis])
             value = (wu(hi) - wu(lo)) / (d * radius(middle))
-            add(lo, 0.5 * d, value, count[same])
-            add(hi, -0.5 * d, value, count[same])
+            add(lo, 0.5 * d, value, size[same])
+            add(hi, -0.5 * d, value, size[same])
         # coarse–fine faces: the operator's interpolation of the coarse values
         if mixed.any():
             lo, hi, d = low[mixed], high[mixed], distance[mixed]
@@ -1291,10 +1335,8 @@ class CellOperator:
                     * np.sum(coefficients * u[columns], axis=1)
                     / (h_fine * radius(face))
                 )
-                add(fine, sign * 0.5 * h_fine, value, count[mixed])
-                add(
-                    coarse, -sign * 0.5 * cells.sizes[coarse, axis], value, count[mixed]
-                )
+                add(fine, sign * 0.5 * h_fine, value, size[mixed])
+                add(coarse, -sign * 0.5 * cells.sizes[coarse, axis], value, size[mixed])
             else:
                 coarse_cells, coarse_weights = self._interpolation(
                     axis, coarse, start[mixed], count[mixed]
@@ -1305,8 +1347,8 @@ class CellOperator:
                 interpolated = np.sum(coarse_weights * w * u[coarse_cells], axis=1)
                 middle = 0.5 * (cells.centers[fine, axis] + cells.centers[coarse, axis])
                 value = sign * (interpolated - wu(fine)) / (d * radius(middle))
-                add(fine, sign * 0.5 * d, value, count[mixed])
-                add(coarse, -sign * 0.5 * d, value, count[mixed])
+                add(fine, sign * 0.5 * d, value, size[mixed])
+                add(coarse, -sign * 0.5 * d, value, size[mixed])
         # body surfaces
         cut = self.solid[low] ^ self.solid[high]
         if cut.any():
@@ -1324,7 +1366,7 @@ class CellOperator:
                 * (wall * u[inside] - wu(outside))
                 / (normal * radius(0.5 * (centre + surface)))
             )
-            add(outside, sign * 0.5 * normal, value, count[cut])
+            add(outside, sign * 0.5 * normal, value, size[cut])
         self._boundary_estimates(u, axis, add, radius)
         if not parts:
             empty = np.zeros(0)

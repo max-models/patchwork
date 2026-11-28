@@ -269,5 +269,111 @@ def test_cells_of_a_3d_hierarchy() -> None:
     mesh = nested()
     cells = CompositeCells(mesh)
     assert np.isclose(cells.volumes.sum(), 3.0)
-    with pytest.raises(NotImplementedError, match="1D and 2D"):
-        CellOperator(mesh)
+    # the faces of every cell cover its surface
+    area = np.zeros(cells.num_cells)
+    for axis in range(3):
+        faces = cells.faces(axis)
+        a, _, middle = cells.face_metric(
+            axis, faces["plane"], faces["start"], faces["count"]
+        )
+        assert middle.shape == (a.size, 2)
+        np.add.at(area, faces["low"], a)
+        np.add.at(area, faces["high"], a)
+        edge = cells.boundary(axis)
+        a, _, _ = cells.face_metric(axis, edge["plane"], edge["start"], edge["count"])
+        np.add.at(area, edge["cell"], a)
+    dx, dy, dz = cells.sizes.T
+    np.testing.assert_allclose(area, 2.0 * (dx * dy + dy * dz + dz * dx))
+
+
+# The cell operator ---------------------------------------------------------------#
+def _cubic(x, y, z):
+    return np.sin(np.pi * x) * np.cos(1.3 * y) * np.cos(0.7 * z) + 0.2 * x * y - z
+
+
+def _cubic_source(x, y, z):
+    """``-laplacian`` of `_cubic`."""
+    return (
+        (np.pi**2 + 1.69 + 0.49) * np.sin(np.pi * x) * np.cos(1.3 * y) * np.cos(0.7 * z)
+    )
+
+
+def _refined_cube(n: int) -> AMRHierarchy:
+    mesh = AMRHierarchy(base_shape=(n, n, n))
+    mesh.add_patch(level=1, box=((n // 2, 3 * n // 2),) * 3)
+    mesh.add_patch(level=2, box=((3 * n // 2, 5 * n // 2),) * 3)
+    return mesh
+
+
+def test_the_conservative_cell_operator_is_exact_for_linear_fields_in_3d() -> None:
+    def linear(x, y, z):
+        return 1.0 + 2.0 * x - y + 0.5 * z
+
+    faces = {face: Dirichlet(linear) for face in faces_of(3)}
+    solver = CellOperator(_refined_cube(4), faces=faces, coarse_fine="conservative")
+    u = solver.solve(0.0)
+    np.testing.assert_allclose(u, linear(*solver.cells.centers.T), atol=1e-12)
+    np.testing.assert_allclose(
+        solver.gradient(u), np.tile([2.0, -1.0, 0.5], (u.size, 1)), atol=1e-10
+    )
+
+
+def test_the_symmetric_cell_operator_is_symmetric_in_3d() -> None:
+    solver = CellOperator(_refined_cube(4), diffusion=lambda x, y, z: 1.0 + x * y)
+    difference = solver.stiffness - solver.stiffness.T
+    assert abs(difference).max() < 1e-12
+    # the interpolation along a coarse face reproduces linear fields
+    cells = solver.cells
+    for axis in range(3):
+        faces = cells.faces(axis)
+        low, high = faces["low"], faces["high"]
+        mixed = cells.span[low] != cells.span[high]
+        coarse = np.where(cells.span[low] < cells.span[high], high, low)[mixed]
+        columns, weights = solver._interpolation(
+            axis, coarse, faces["start"][mixed], faces["count"][mixed]
+        )
+        _, _, middle = cells.face_metric(
+            axis, faces["plane"][mixed], faces["start"][mixed], faces["count"][mixed]
+        )
+        values = 1.0 + cells.centers[columns] @ np.array([2.0, -1.0, 0.5])
+        point = np.insert(middle, axis, cells.centers[coarse, axis], axis=1)
+        expected = 1.0 + point @ np.array([2.0, -1.0, 0.5])
+        np.testing.assert_allclose(np.sum(weights * values, axis=1), expected)
+
+
+@pytest.mark.parametrize("coarse_fine", ["symmetric", "conservative"])
+def test_the_cell_operator_converges_in_3d(coarse_fine) -> None:
+    errors = []
+    for n in (4, 8, 16):
+        faces = {face: Dirichlet(_cubic) for face in faces_of(3)}
+        solver = CellOperator(_refined_cube(n), faces=faces, coarse_fine=coarse_fine)
+        difference = solver.solve(_cubic_source) - _cubic(*solver.cells.centers.T)
+        errors.append(np.sqrt(np.sum(difference**2 * solver.cells.volumes)))
+    orders = np.log2(np.array(errors[:-1]) / errors[1:])
+    assert np.all(orders > 1.8), (errors, orders)
+
+
+def test_neumann_faces_and_a_periodic_axis_in_3d() -> None:
+    def u(x, y, z):
+        return np.cos(np.pi * x) * (1.0 + y) * np.cos(2 * np.pi * z)
+
+    def source(x, y, z):
+        return 5.0 * np.pi**2 * u(x, y, z) + u(x, y, z)
+
+    # du/dn on the x faces is zero, the y faces take values, z is periodic
+    faces = {
+        "x_lower": Neumann(0.0),
+        "x_upper": Neumann(0.0),
+        "y_lower": Dirichlet(u),
+        "y_upper": Dirichlet(u),
+    }
+    errors = []
+    for n in (6, 12):
+        mesh = AMRHierarchy(base_shape=(n, n, n), periodic=(False, False, True))
+        mesh.add_patch(
+            level=1, box=((2 * n // 3, 5 * n // 3), (n // 3, 4 * n // 3), (0, 2 * n))
+        )
+        solver = CellOperator(mesh, faces=faces, reaction=1.0)
+        error = solver.solve(source) - u(*solver.cells.centers.T)
+        errors.append(np.sqrt(np.sum(error**2 * solver.cells.volumes)))
+    assert np.log2(errors[0] / errors[1]) > 1.8, errors
