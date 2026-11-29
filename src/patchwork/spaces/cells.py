@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from methodcard import method
 
+from patchwork._device import array_module
 from patchwork.spaces.boundaries import EmbeddedDirichlet, EmbeddedFloating
 
 if TYPE_CHECKING:
@@ -344,13 +345,14 @@ class CompositeCells:
             block = np.ones(index.shape[1], dtype=bool)
             for values_, (b0, b1) in zip(index, bounds, strict=True):
                 block &= (values_ >= b0) & (values_ < b1)
-            local = np.asarray(array.local)
+            local = array.local
+            module = array_module(local)  # a field on the device gets device indices
             local[
                 tuple(
-                    values_[block] - b0
+                    module.asarray(values_[block] - b0)
                     for values_, (b0, _) in zip(index, bounds, strict=True)
                 )
-            ] = values[mine][block]
+            ] = module.asarray(values[mine][block])
             array.local[...] = local
         hierarchy.restrict(name)
 

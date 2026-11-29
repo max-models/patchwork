@@ -1,10 +1,11 @@
-"""The multigrid_vcycle kernel: Pyccel and NumPy versions with the same arguments.
+"""The multigrid_vcycle kernel: Pyccel, NumPy and CUDA versions with the same arguments.
 
-``kernel(...)`` runs the Pyccel version, or the NumPy version if Pyccel is unavailable
-(see ``cunumpy.kernels.set_host_kernel_implementation`` to choose).
+``kernel(...)`` runs the CUDA version on CuPy arrays (one thread block: launch with
+``grid=1, block=...``), else the Pyccel version, or the NumPy version if Pyccel is
+unavailable (see ``cunumpy.kernels.set_host_kernel_implementation`` to choose).
 """
 
 from patchwork.kernels import KERNEL_PACKAGE
 
-# host kernels only: no CUDA version, so CuPy arrays fall back to the host one
-kernel = KERNEL_PACKAGE.from_folder(__name__, missing_cuda="fallback")
+# the launch shape is given by the caller: one block
+kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=None)

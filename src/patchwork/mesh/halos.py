@@ -31,6 +31,7 @@ import mpiarray as mpa
 import numpy as np
 from methodcard import ConvergenceProblem, method
 
+from patchwork._device import DeviceCopies, array_module, on_device
 from patchwork.mesh.hierarchy import staggering
 
 if TYPE_CHECKING:
@@ -375,10 +376,15 @@ class _Bilinear:
     def __init__(self, array: Any, index: tuple, buffer: Any, flat: Any, weights: Any):
         self.array, self.index, self.buffer = array, index, buffer
         self.flat, self.weights = flat, weights
+        self._copies = DeviceCopies()
 
     def apply(self) -> None:
-        values = np.asarray(self.buffer.local_with_halos).reshape(-1)[self.flat]
-        self.array.local_with_halos[self.index] = (values * self.weights).sum(axis=1)
+        source = self.buffer.local_with_halos
+        index, flat, weights = self.index, self.flat, self.weights
+        if on_device(source):
+            index, flat, weights = self._copies.get("schedule", (index, flat, weights))
+        values = source.reshape(-1)[flat]
+        self.array.local_with_halos[index] = (values * weights).sum(axis=1)
 
 
 INTERPOLATIONS = ("bilinear", "quadratic")
@@ -496,10 +502,11 @@ def interpolate_from_below(
 
 def _minmod(*values: np.ndarray) -> np.ndarray:
     """The value of smallest magnitude where all have one sign, else zero."""
-    stacked = np.stack(values)
-    same = np.all(stacked > 0, axis=0) | np.all(stacked < 0, axis=0)
-    smallest = np.min(np.abs(stacked), axis=0)
-    return np.where(same, np.sign(stacked[0]) * smallest, 0.0)
+    module = array_module(*values)
+    stacked = module.stack(values)
+    same = module.all(stacked > 0, axis=0) | module.all(stacked < 0, axis=0)
+    smallest = module.min(module.abs(stacked), axis=0)
+    return module.where(same, module.sign(stacked[0]) * smallest, 0.0)
 
 
 class _Conservative:
@@ -516,26 +523,33 @@ class _Conservative:
     ):
         self.array, self.index, self.buffer = array, index, buffer
         self.flat, self.available, self.offsets = flat, available, offsets
+        self._copies = DeviceCopies()
 
     def apply(self) -> None:
-        values = np.asarray(self.buffer.local_with_halos).reshape(-1)[self.flat]
+        source = self.buffer.local_with_halos
+        module = array_module(source)
+        schedule = (self.index, self.flat, self.available, self.offsets)
+        if module is not np:
+            schedule = self._copies.get("schedule", schedule)
+        index, flat, available, offsets = schedule
+        values = source.reshape(-1)[flat]
         centre = values[:, 0]
         result = centre.copy()
-        for axis in range(self.offsets.shape[1]):
+        for axis in range(offsets.shape[1]):
             below, above = values[:, 1 + 2 * axis], values[:, 2 + 2 * axis]
-            has_below = self.available[:, 2 * axis]
-            has_above = self.available[:, 2 * axis + 1]
+            has_below = available[:, 2 * axis]
+            has_above = available[:, 2 * axis + 1]
             up, down = above - centre, centre - below
             # monotonized central (MC) where both neighbours exist; flat where
             # one is missing, since a one-sided slope can undershoot (e.g. go
             # negative) on the side without a neighbour
-            slope = np.where(
+            slope = module.where(
                 has_below & has_above,
                 _minmod(2.0 * up, 2.0 * down, 0.5 * (up + down)),
                 0.0,
             )
-            result += slope * self.offsets[:, axis]
-        self.array.local_with_halos[self.index] = result
+            result += slope * offsets[:, axis]
+        self.array.local_with_halos[index] = result
 
 
 @method(
@@ -1110,6 +1124,7 @@ class Restriction:
         self._nodal = nodal
         self._ratio = ratio
         self._hierarchy = hierarchy
+        self._copies = DeviceCopies()
         # one plan per fine level, finest first: a level gets its finer values
         # before it gives them to the one below
         self._steps: list[tuple[int, Any, list[tuple]]] = []
@@ -1125,7 +1140,7 @@ class Restriction:
         r = self._ratio
         hierarchy = self._hierarchy
         for array, target, buffer, (level, first) in writes:
-            fine = np.asarray(buffer.local_with_halos)
+            fine = buffer.local_with_halos
             nodal = self._nodal
             if all(nodal):
                 coarse = fine[(slice(None, None, r),) * fine.ndim]
@@ -1147,6 +1162,8 @@ class Restriction:
                     weight = hierarchy.cell_volumes(
                         level, first + np.arange(n * r), np.zeros(1, dtype=np.int64)
                     )
+                    if on_device(fine):
+                        weight = self._copies.get(("volumes", level, first), weight)
                     weighted = (fine * weight[:, None]).reshape(n, r, m, r)
                     # each coarse cell: r x r fine cells, r of each radial weight
                     total = r * weight.reshape(n, r).sum(axis=1)

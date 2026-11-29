@@ -1,10 +1,11 @@
-"""The deposit_nodes kernel: Pyccel and NumPy versions with the same arguments.
+"""The deposit_nodes kernel: Pyccel, NumPy and CUDA versions with the same arguments.
 
-``kernel(...)`` runs the Pyccel version, or the NumPy version if Pyccel is unavailable
-(see ``cunumpy.kernels.set_host_kernel_implementation`` to choose).
+``kernel(...)`` runs the CUDA version on CuPy arrays (one thread per point, atomic
+additions), else the Pyccel version, or the NumPy version if Pyccel is unavailable (see
+``cunumpy.kernels.set_host_kernel_implementation`` to choose).
 """
 
-from patchwork.kernels import KERNEL_PACKAGE
+from patchwork.kernels import KERNEL_PACKAGE, points_of_charges
 
-# host kernels only: no CUDA version, so CuPy arrays fall back to the host one
-kernel = KERNEL_PACKAGE.from_folder(__name__, missing_cuda="fallback")
+# one thread per deposited point: as many as charges, the second argument
+kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=points_of_charges)

@@ -1,10 +1,17 @@
-"""The scatter_blocks kernel: Pyccel and NumPy versions with the same arguments.
+"""The scatter_blocks kernel: Pyccel, NumPy and CUDA versions with the same arguments.
 
-``kernel(...)`` runs the Pyccel version, or the NumPy version if Pyccel is unavailable
-(see ``cunumpy.kernels.set_host_kernel_implementation`` to choose).
+``kernel(...)`` runs the CUDA version on CuPy arrays (one thread per marker, atomic
+additions), else the Pyccel version, or the NumPy version if Pyccel is unavailable (see
+``cunumpy.kernels.set_host_kernel_implementation`` to choose).
 """
+
+import cunumpy as xp
 
 from patchwork.kernels import KERNEL_PACKAGE
 
-# host kernels only: no CUDA version, so CuPy arrays fall back to the host one
-kernel = KERNEL_PACKAGE.from_folder(__name__, missing_cuda="fallback")
+# one thread per marker (rel is (ndim, n)); the stencils from mpifield's spline_cell.cuh
+kernel = KERNEL_PACKAGE.from_folder(
+    __name__,
+    n_threads_from="last_axis",
+    include_dirs=xp.kernels.source_roots("cunumpy", "mpifield"),
+)
