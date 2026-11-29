@@ -14,6 +14,7 @@ from patchwork import (
     EmbeddedDirichlet,
     Neumann,
 )
+from patchwork.solvers.cell_operator import MAX_REUSE_ITERATIONS
 
 FACES = ("x_lower", "x_upper", "y_lower", "y_upper")
 
@@ -311,3 +312,70 @@ def test_conditions_are_checked() -> None:
         CellOperator(AMRHierarchy(base_shape=(4, 4)), diffusion=0.0)
     with pytest.raises(ValueError, match="coarse_fine"):
         CellOperator(AMRHierarchy(base_shape=(4, 4)), coarse_fine="other")
+
+
+@pytest.mark.parametrize("coarse_fine", ["symmetric", "conservative"])
+@pytest.mark.parametrize("bodies", [False, True], ids=["free", "body"])
+def test_set_diffusion_is_a_new_assembly(coarse_fine, bodies) -> None:
+    """A new coefficient on the kept pattern gives the matrix of a fresh operator."""
+    mesh = _refined(8)
+    embedded = (
+        [
+            EmbeddedDirichlet(
+                lambda p: (p[0] - 0.3) ** 2 + (p[1] - 0.6) ** 2 < 0.01, value=1.0
+            )
+        ]
+        if bodies
+        else []
+    )
+    faces = {"x_lower": Dirichlet(_exact), "y_upper": Neumann(0.5)}
+    options = {"faces": faces, "coarse_fine": coarse_fine, "embedded": embedded}
+    operator = CellOperator(mesh, diffusion=1.0, reaction=_reaction, **options)
+    operator.set_diffusion(_diffusion)
+    fresh = CellOperator(mesh, diffusion=_diffusion, reaction=_reaction, **options)
+    assert abs(operator.matrix - fresh.matrix).max() < 1e-13
+    assert abs(operator.stiffness - fresh.stiffness).max() < 1e-13
+    np.testing.assert_allclose(
+        operator.solve(_source), fresh.solve(_source), rtol=0, atol=1e-12
+    )
+    with pytest.raises(ValueError, match="must not be negative"):
+        operator.set_diffusion(-1.0)
+
+
+def test_a_reused_factorization_preconditions_until_it_is_too_far_off() -> None:
+    mesh = _refined(8)
+    faces = {"x_lower": Dirichlet(_exact)}
+    operator = CellOperator(
+        mesh,
+        diffusion=_diffusion,
+        reaction=1e3,
+        faces=faces,
+        coarse_fine="conservative",
+        reuse_factorization=True,
+    )
+    operator.solve(_source)
+    assert operator.last_solve == "direct"
+    # a small change: a few corrections with the old factorization
+    operator.set_diffusion(lambda x, y: 1.01 * _diffusion(x, y))
+    operator.set_reaction(1.01e3)
+    assert operator._factorization is None
+    u = operator.solve(_source)
+    assert isinstance(operator.last_solve, int)
+    assert 0 < operator.last_solve <= MAX_REUSE_ITERATIONS
+    fresh = CellOperator(
+        mesh,
+        diffusion=lambda x, y: 1.01 * _diffusion(x, y),
+        reaction=1.01e3,
+        faces=faces,
+        coarse_fine="conservative",
+    )
+    exact = fresh.solve(_source)
+    np.testing.assert_allclose(u, exact, rtol=0, atol=1e-10 * np.abs(exact).max())
+    # a large one: factorized again
+    operator.set_reaction(1.0)
+    operator.solve(_source)
+    assert operator.last_solve == "direct"
+    # a complex reaction is never preconditioned by a real factorization
+    operator.set_reaction(1e3 + 1e2j)
+    operator.solve(_source)
+    assert operator.last_solve == "direct"
