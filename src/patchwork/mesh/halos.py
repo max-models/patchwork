@@ -27,11 +27,11 @@ from __future__ import annotations
 import itertools
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import mpiarray as mpa
 import numpy as np
 from methodcard import ConvergenceProblem, method
 
-from patchwork._device import DeviceCopies, array_module, on_device
 from patchwork.mesh.hierarchy import staggering
 
 if TYPE_CHECKING:
@@ -376,12 +376,12 @@ class _Bilinear:
     def __init__(self, array: Any, index: tuple, buffer: Any, flat: Any, weights: Any):
         self.array, self.index, self.buffer = array, index, buffer
         self.flat, self.weights = flat, weights
-        self._copies = DeviceCopies()
+        self._copies = xp.memory.DeviceCopies()
 
     def apply(self) -> None:
         source = self.buffer.local_with_halos
         index, flat, weights = self.index, self.flat, self.weights
-        if on_device(source):
+        if xp.is_gpu(source):
             index, flat, weights = self._copies.get("schedule", (index, flat, weights))
         values = source.reshape(-1)[flat]
         self.array.local_with_halos[index] = (values * weights).sum(axis=1)
@@ -502,7 +502,7 @@ def interpolate_from_below(
 
 def _minmod(*values: np.ndarray) -> np.ndarray:
     """The value of smallest magnitude where all have one sign, else zero."""
-    module = array_module(*values)
+    module = xp.get_array_module(*values)
     stacked = module.stack(values)
     same = module.all(stacked > 0, axis=0) | module.all(stacked < 0, axis=0)
     smallest = module.min(module.abs(stacked), axis=0)
@@ -523,13 +523,14 @@ class _Conservative:
     ):
         self.array, self.index, self.buffer = array, index, buffer
         self.flat, self.available, self.offsets = flat, available, offsets
-        self._copies = DeviceCopies()
+        self._copies = xp.memory.DeviceCopies()
 
     def apply(self) -> None:
         source = self.buffer.local_with_halos
-        module = array_module(source)
+        module = xp.get_array_module(source)
+        on_gpu = xp.is_gpu(source)
         schedule = (self.index, self.flat, self.available, self.offsets)
-        if module is not np:
+        if on_gpu:
             schedule = self._copies.get("schedule", schedule)
         index, flat, available, offsets = schedule
         values = source.reshape(-1)[flat]
@@ -1124,7 +1125,7 @@ class Restriction:
         self._nodal = nodal
         self._ratio = ratio
         self._hierarchy = hierarchy
-        self._copies = DeviceCopies()
+        self._copies = xp.memory.DeviceCopies()
         # one plan per fine level, finest first: a level gets its finer values
         # before it gives them to the one below
         self._steps: list[tuple[int, Any, list[tuple]]] = []
@@ -1162,7 +1163,7 @@ class Restriction:
                     weight = hierarchy.cell_volumes(
                         level, first + np.arange(n * r), np.zeros(1, dtype=np.int64)
                     )
-                    if on_device(fine):
+                    if xp.is_gpu(fine):
                         weight = self._copies.get(("volumes", level, first), weight)
                     weighted = (fine * weight[:, None]).reshape(n, r, m, r)
                     # each coarse cell: r x r fine cells, r of each radial weight

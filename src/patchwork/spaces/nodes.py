@@ -19,12 +19,12 @@ import itertools
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import numpy as np
 import scipy.sparse as sparse
 import scope_profiler as sp
 from methodcard import Rule, method
 
-from patchwork._device import array_module
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.spaces.boundaries import INNER, faces_of
 from patchwork.spaces.mass import node_mass_blocks, scatter_blocks
@@ -67,7 +67,7 @@ def _c_order(array: np.ndarray) -> np.ndarray:
     """
     if _has_c_strides(array):
         return array
-    return array_module(array).array(array, order="C")
+    return xp.get_array_module(array).array(array, order="C")
 
 
 def _deposit_kernel(ndim: int) -> Any:
@@ -471,7 +471,7 @@ class CompositeNodes:
         """Logical coordinates ``(ndim, k)`` of physical points (the same on uniform axes)."""
         if not self.hierarchy.graded:
             return points
-        module = array_module(points)
+        module = xp.get_array_module(points)
         return module.stack(
             [
                 module.asarray(row, dtype=float)
@@ -578,9 +578,10 @@ class CompositeNodes:
         every patch array is gathered (on one rank, read in place). Which nodes come from which patch is found at the first call.
         Fields on the device give a device array.
         """
-        module = np
+        module, on_gpu = np, False
         for patch in self.hierarchy.local_patches:
-            module = array_module(patch.field(name).local)
+            local = patch.field(name).local
+            module, on_gpu = xp.get_array_module(local), xp.is_gpu(local)
             break
         values = module.empty(self.num_nodes)
         hierarchy = self.hierarchy
@@ -592,7 +593,7 @@ class CompositeNodes:
                 data = patch.field(name).local  # the whole patch, without halos
             else:
                 data = hierarchy.gather(patch, name)
-            if module is not np:
+            if on_gpu:
                 nodes, index = (module.asarray(part) for part in (nodes, index))
             values[nodes] = module.asarray(data)[index]
         return values
@@ -828,7 +829,16 @@ class CompositeNodes:
         version (atomic additions), and the charge and ``patches`` are CuPy arrays:
         the maps of the mesh are copied to the device once.
         """
-        module = array_module(points, charges)
+        module = xp.get_array_module(points, charges)
+        on_gpu = any(
+            map(
+                xp.is_gpu,
+                (
+                    points,
+                    charges,
+                ),
+            )
+        )
         points = module.asarray(points, dtype=float)
         charges = module.asarray(charges, dtype=float).reshape(-1)
         count = charges.shape[0]
@@ -852,7 +862,7 @@ class CompositeNodes:
             deposit_nodes(
                 _c_order(self._logical(points)),
                 _c_order(charges),
-                *self._deposit_maps(on_device=module is not np),
+                *self._deposit_maps(on_device=on_gpu),
                 patches,
                 charge,
             )

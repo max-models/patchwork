@@ -31,8 +31,6 @@ import mpiarray as mpa
 import numpy as np
 from methodcard import method
 
-from patchwork._device import DeviceCopies, array_module
-
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
 
@@ -205,7 +203,7 @@ class Accumulation:
                 )
                 self._local[number] = (array, offset)
         self._serial: tuple[list, list, list] | None = None
-        self._copies = DeviceCopies()
+        self._copies = xp.memory.DeviceCopies()
 
     def _serial_plan(self) -> tuple[list, list, list]:
         """The halo frames, the copies that move and their owners, for one rank."""
@@ -256,13 +254,14 @@ class Accumulation:
         if self._serial is None:
             self._serial = self._serial_plan()
         halos, moves, targets = self._serial
-        module = np
+        module, on_gpu = np, False
         for array, frame in halos:
             storage = array.local_with_halos
-            module = array_module(storage)
+            module = xp.get_array_module(storage)
+            on_gpu = xp.is_gpu(storage)
             for part in frame:
                 storage[part] = 0.0
-        if module is not np:  # fields on the device: the paths copied there once
+        if on_gpu:  # fields on the device: the paths copied there once
             moves, targets = self._copies.get("serial", (tuple(moves), tuple(targets)))
         charges = []
         for array, where in moves:
@@ -311,7 +310,7 @@ class Accumulation:
             array, offset = self._local[int(held)]
             chosen = number == held
             storage = array.local_with_halos
-            if array_module(storage) is np:
+            if not xp.is_gpu(storage):
                 np.add.at(
                     storage,
                     tuple(
