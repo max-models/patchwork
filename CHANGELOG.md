@@ -7,14 +7,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `CellOperator.set_diffusion`: a new diffusion coefficient on the kept mesh, stencils and
-  sparsity pattern (the assembly sums values with `bincount` into a pattern found once,
-  and skips the zero-weight stencil pairs). `CellOperator(reuse_factorization=True)`: a new
-  matrix is not factorized; `solve` runs GMRES preconditioned by the last factorization to
-  `rtol` and factorizes again only after `MAX_REUSE_ITERATIONS` iterations
-  (`last_solve` tells which). For a backward-Euler diffusion whose coefficients change a
-  little each step, a step on 64 x 32 cells takes 2.8 ms instead of 8.3 (one GMRES
-  iteration, 1e-15 from the direct solve). `CompositeCells` keeps its faces per axis.
+- `CellOperator.set_diffusion`: a new diffusion coefficient on the kept geometry and
+  sparsity pattern (the faces, metrics and coarse–fine stencils of the first assembly,
+  each entry's face and weight; a new assembly is a gather and a `bincount`). The CSR
+  `stiffness` is built when asked for. `CellOperator(reuse_factorization=True)`: a new
+  matrix is not factorized; `solve` corrects the last factorization's solution (defect
+  correction) to `rtol` and factorizes again only after `MAX_REUSE_ITERATIONS`
+  corrections or when one stalls (`last_solve` tells which). A backward-Euler step whose
+  coefficients change a little each step costs, on 64 x 32 cells, 1.8 ms instead of 8.3
+  (4–6 corrections, 1e-12 from the direct solve). `CompositeCells` keeps its faces per
+  axis.
 - `CellOperator` in 3D. A coarse–fine face has two directions along it: the coarse value
   at the middle of the fine face is the coarse cell's plus the quadratic corrections along
   each (five coarse cells). Symmetric and conservative variants both converge at second

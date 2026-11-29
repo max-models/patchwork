@@ -14,6 +14,7 @@ from patchwork import (
     EmbeddedDirichlet,
     Neumann,
 )
+from patchwork.solvers.cell_operator import MAX_REUSE_ITERATIONS
 
 FACES = ("x_lower", "x_upper", "y_lower", "y_upper")
 
@@ -354,12 +355,13 @@ def test_a_reused_factorization_preconditions_until_it_is_too_far_off() -> None:
     )
     operator.solve(_source)
     assert operator.last_solve == "direct"
-    # a small change: a few GMRES iterations with the old factorization
+    # a small change: a few corrections with the old factorization
     operator.set_diffusion(lambda x, y: 1.01 * _diffusion(x, y))
     operator.set_reaction(1.01e3)
     assert operator._factorization is None
     u = operator.solve(_source)
-    assert isinstance(operator.last_solve, int) and operator.last_solve <= 3
+    assert isinstance(operator.last_solve, int)
+    assert 0 < operator.last_solve <= MAX_REUSE_ITERATIONS
     fresh = CellOperator(
         mesh,
         diffusion=lambda x, y: 1.01 * _diffusion(x, y),

@@ -97,7 +97,7 @@ if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
 
 COMPONENTS = ("scalar", "azimuthal")
-#: The GMRES iterations a solve with a reused factorization may take before the
+#: The corrections a solve with a reused factorization may take before the
 #: operator is factorized again (`CellOperator`, ``reuse_factorization``).
 MAX_REUSE_ITERATIONS = 8
 
@@ -281,9 +281,9 @@ class CellOperator:
     anchors it.
 
     With ``reuse_factorization`` a new matrix (`set_reaction`, `set_diffusion`)
-    is not factorized: `solve` runs GMRES preconditioned by the last
-    factorization, to the relative residual ``rtol``, and factorizes only when
-    that takes more than `MAX_REUSE_ITERATIONS` iterations. For a time step
+    is not factorized: `solve` corrects the solution of the last factorization
+    (defect correction) to the relative residual ``rtol``, and factorizes only
+    when that takes more than `MAX_REUSE_ITERATIONS` iterations or stalls. For a time step
     whose coefficients change little from step to step (an implicit diffusion
     with the density in its coefficients), most steps then cost a few triangular
     solves instead of a factorization; `last_solve` tells which it was.
@@ -609,6 +609,12 @@ class CellOperator:
         )
         return columns, coefficients
 
+    def _memo(self, key: tuple, compute: Callable[[], Any]) -> Any:
+        """``compute()``, kept: the geometry of the operator, found at its first assembly."""
+        if key not in self._geometry:
+            self._geometry[key] = compute()
+        return self._geometry[key]
+
     def _conservative_fluxes(
         self,
         axis: int,
@@ -629,8 +635,9 @@ class CellOperator:
         """
         cells = self.cells
         h_fine = cells.sizes[fine, axis]
-        columns, coefficients = self._ghost(
-            axis, fine, coarse, fine_below, start, count
+        columns, coefficients = self._memo(
+            ("ghost", axis),
+            lambda: self._ghost(axis, fine, coarse, fine_below, start, count),
         )
         # the face's strength with the distance of a fine cell, between the fine
         # centre and the ghost, whose mean radius is the face's own
@@ -738,11 +745,19 @@ class CellOperator:
     ) -> None:
         """The faces normal to ``axis`` between two cells: stencils, or surfaces."""
         cells = self.cells
-        faces = cells.faces(axis)
-        low, high = faces["low"], faces["high"]
-        area, position, _ = cells.face_metric(
-            axis, faces["plane"], faces["start"], faces["count"]
+        faces, (area, position, _) = self._memo(
+            ("faces", axis),
+            lambda: (
+                cells.faces(axis),
+                cells.face_metric(
+                    axis,
+                    cells.faces(axis)["plane"],
+                    cells.faces(axis)["start"],
+                    cells.faces(axis)["count"],
+                ),
+            ),
         )
+        low, high = faces["low"], faces["high"]
         distance = 0.5 * (cells.sizes[low, axis] + cells.sizes[high, axis])
         kappa = self._face_mean(self.diffusion[low], self.diffusion[high])
         middle = 0.5 * (cells.centers[low, axis] + cells.centers[high, axis])
@@ -790,8 +805,11 @@ class CellOperator:
             low_fine = span_low < span_high
             fine = np.where(low_fine, low, high)[fine_coarse]
             coarse = np.where(low_fine, high, low)[fine_coarse]
-            coarse_cells, coarse_weights = self._interpolation(
-                axis, coarse, start[fine_coarse], count[fine_coarse]
+            coarse_cells, coarse_weights = self._memo(
+                ("interpolation", axis),
+                lambda: self._interpolation(
+                    axis, coarse, start[fine_coarse], count[fine_coarse]
+                ),
             )
             index[fine_coarse, 0] = fine
             weight[fine_coarse, 0] = self._weight(axis, fine)
@@ -812,21 +830,27 @@ class CellOperator:
                 names[boundary["rectangle"] & (boundary["side"] == side)] = face
         return names
 
+    def _boundary_geometry(self, axis: int) -> tuple[dict, tuple, np.ndarray]:
+        """The free cells' faces on the domain's boundary normal to ``axis``, their metric and names."""
+        cells = self.cells
+        boundary = cells.boundary(axis)
+        keep = ~self.solid[boundary["cell"]]
+        boundary = {key: value[keep] for key, value in boundary.items()}
+        metric = cells.face_metric(
+            axis, boundary["plane"], boundary["start"], boundary["count"]
+        )
+        return boundary, metric, self._face_names(axis, boundary)
+
     def _domain_boundary(self, axis: int, diagonal: np.ndarray) -> None:
         """Dirichlet and Neumann faces of the domain, and the axis."""
         cells = self.cells
         hierarchy = cells.hierarchy
-        boundary = cells.boundary(axis)
-        cell = boundary["cell"]
-        keep = ~self.solid[cell]
-        boundary = {key: value[keep] for key, value in boundary.items()}
+        boundary, (area, position, middle), names = self._memo(
+            ("boundary", axis), lambda: self._boundary_geometry(axis)
+        )
         cell = boundary["cell"]
         if not cell.size:
             return
-        area, position, middle = cells.face_metric(
-            axis, boundary["plane"], boundary["start"], boundary["count"]
-        )
-        names = self._face_names(axis, boundary)
         on_axis = np.zeros(cell.size, dtype=bool)
         if hierarchy.on_axis and axis == 0:
             on_axis = names == "x_lower"
@@ -896,16 +920,46 @@ class CellOperator:
                 )
 
     # Assembly ------------------------------------------------------------------#
-    def _find_pattern(
-        self, rows: np.ndarray, cols: np.ndarray, n: int
+    def _entries(
+        self,
+        stencil_cells: list[np.ndarray],
+        stencil_weights: list[np.ndarray],
+        unsymmetric: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+        n: int,
     ) -> dict[str, Any]:
-        """Where every assembled entry goes in the CSR stiffness (and the CSC free block).
+        """The entries of the assembly and where each goes in the matrices.
 
-        Entries of one row and column are summed: ``bincount`` of the values over
-        the returned positions gives the data of the matrices.
+        A stencil entry is the product of two of its columns' weights times the
+        strength of its face: ``entry_face`` and ``entry_weight`` (only the pairs of
+        columns with weights; a face between two cells of one size has two). Then
+        the conservative coarse–fine entries and the diagonal. ``bincount`` of the
+        values over ``csr`` (``free_csc``) gives the data of the CSR stiffness (the
+        CSC free block, without bodies).
         """
-        result: dict[str, Any] = {"entries": int(rows.size), "free_csc": None}
-        for name, major, minor in (("csr", rows, cols), ("csc", cols, rows)):
+        rows, cols, faces, weights = [], [], [], []
+        if stencil_cells:
+            index = np.concatenate(stencil_cells)
+            weight = np.concatenate(stencil_weights)
+            numbers = np.arange(index.shape[0])
+            for p in range(index.shape[1]):
+                for q in range(index.shape[1]):
+                    keep = (weight[:, p] != 0.0) & (weight[:, q] != 0.0)
+                    rows.append(index[keep, p])
+                    cols.append(index[keep, q])
+                    faces.append(numbers[keep])
+                    weights.append((weight[:, p] * weight[:, q])[keep])
+        every = np.arange(n)
+        rows += [r for r, _, _ in unsymmetric] + [every]
+        cols += [c for _, c, _ in unsymmetric] + [every]
+        rows_all, cols_all = np.concatenate(rows), np.concatenate(cols)
+        result: dict[str, Any] = {
+            "entry_face": np.concatenate(faces) if faces else np.zeros(0, int),
+            "entry_weight": np.concatenate(weights) if weights else np.zeros(0),
+        }
+        for name, major, minor in (
+            ("csr", rows_all, cols_all),
+            ("csc", cols_all, rows_all),
+        ):
             keys, position = np.unique(major * n + minor, return_inverse=True)
             result[name if name == "csr" else "free_csc"] = position
             result[f"{name}_size"] = int(keys.size)
@@ -914,7 +968,6 @@ class CellOperator:
                 keys // n, np.arange(n + 1)
             ).astype(np.int32)
             if name == "csc":
-                every = np.arange(n)
                 result["csc_diagonal"] = np.searchsorted(keys, every * n + every)
         if self.solid.any():
             result["free_csc"] = None
@@ -946,45 +999,26 @@ class CellOperator:
         for axis in range(cells.hierarchy.ndim):
             self._interior(axis, stencil_cells, stencil_weights, strengths, diagonal)
             self._domain_boundary(axis, diagonal)
-        parts_rows, parts_cols, parts_vals = [], [], []
-        if stencil_cells:
-            index = np.concatenate(stencil_cells)
-            weight = np.concatenate(stencil_weights)
-            strength = np.concatenate(strengths)
-            width = index.shape[1]
-            # only the pairs of stencil columns with weights (a face between two
-            # cells of one size has two): the weights depend on the mesh only
-            for p in range(width):
-                for q in range(width):
-                    keep = (weight[:, p] != 0.0) & (weight[:, q] != 0.0)
-                    parts_rows.append(index[keep, p])
-                    parts_cols.append(index[keep, q])
-                    parts_vals.append((strength * weight[:, p] * weight[:, q])[keep])
-        for rows, cols, vals in self._unsymmetric:
-            parts_rows.append(rows)
-            parts_cols.append(cols)
-            parts_vals.append(vals)
-        every = np.arange(n)
-        parts_rows.append(every)
-        parts_cols.append(every)
-        parts_vals.append(diagonal)
-        vals = np.concatenate(parts_vals)
         self.free = np.nonzero(~self.solid)[0]
-        # the sparsity pattern depends on the mesh, the bodies and the conditions
-        # only: found once, then a new assembly (`set_diffusion`) only sums values
-        if self._pattern is None or self._pattern["entries"] != vals.size:
-            self._pattern = self._find_pattern(
-                np.concatenate(parts_rows), np.concatenate(parts_cols), n
+        strength = np.concatenate(strengths) if strengths else np.zeros(0)
+        unsymmetric = [vals for _, _, vals in self._unsymmetric]
+        if self._pattern is None:
+            # the entries and the sparsity pattern depend on the mesh, the bodies and
+            # the conditions only: found once; a new assembly (`set_diffusion`) then
+            # only multiplies and sums values
+            self._pattern = self._entries(
+                stencil_cells, stencil_weights, self._unsymmetric, n
             )
         pattern = self._pattern
-        self.stiffness = sparse.csr_matrix(
-            (
-                np.bincount(pattern["csr"], vals, minlength=pattern["csr_size"]),
-                pattern["csr_indices"],
-                pattern["csr_indptr"],
-            ),
-            shape=(n, n),
+        vals = np.concatenate(
+            [
+                strength[pattern["entry_face"]] * pattern["entry_weight"],
+                *unsymmetric,
+                diagonal,
+            ]
         )
+        self._values_assembled = vals
+        self._stiffness = None
         if pattern["free_csc"] is not None:
             # no bodies: the free block is the whole matrix, kept as CSC for the LU
             self._stiffness_free = sparse.csc_matrix(
@@ -1065,8 +1099,10 @@ class CellOperator:
         self.reuse_factorization = bool(reuse_factorization)
         self.rtol = float(rtol)
         self._pattern: dict[str, Any] | None = None
+        self._stiffness: sparse.csr_matrix | None = None
+        self._geometry: dict[tuple, Any] = {}
         self._preconditioner: Any = None
-        #: How the last `solve` went: ``"direct"``, or the GMRES iterations it took
+        #: How the last `solve` went: ``"direct"``, or the corrections it took
         #: with the previous factorization (``reuse_factorization``).
         self.last_solve: str | int = "direct"
         self._embedded: tuple[Body, ...] = tuple(embedded)
@@ -1077,6 +1113,27 @@ class CellOperator:
         self._classify_bodies()
         self._assemble()
         self.set_reaction(reaction)
+
+    @property
+    def stiffness(self) -> sparse.csr_matrix:
+        """The face couplings on all leaf cells (CSR), with the walls' and surfaces' diagonal terms."""
+        if self._stiffness is None:
+            pattern = self._pattern
+            assert pattern is not None
+            n = self.cells.num_cells
+            self._stiffness = sparse.csr_matrix(
+                (
+                    np.bincount(
+                        pattern["csr"],
+                        self._values_assembled,
+                        minlength=pattern["csr_size"],
+                    ),
+                    pattern["csr_indices"],
+                    pattern["csr_indptr"],
+                ),
+                shape=(n, n),
+            )
+        return self._stiffness
 
     # Values ---------------------------------------------------------------------#
     def _update_values(self) -> None:
@@ -1235,46 +1292,35 @@ class CellOperator:
         return self._constant
 
     def _preconditioned(self, right_hand_side: np.ndarray) -> np.ndarray | None:
-        """GMRES preconditioned by the previous factorization; ``None`` if it is slow.
+        """Defect correction with the previous factorization; ``None`` if it is slow.
 
-        A few iterations while the matrix is close to the factorized one; once
-        it takes more than ``MAX_REUSE_ITERATIONS`` (or misses ``rtol``), the
-        caller factorizes the new matrix.
+        ``x += LU^{-1} (b - A x)`` until the residual is ``rtol`` of ``b``: one
+        product and one pair of triangular solves per iteration, converging at the
+        rate of the change of the matrix since the factorization. Once that takes
+        more than `MAX_REUSE_ITERATIONS` iterations, or an iteration does not
+        reduce the residual tenfold, the caller factorizes the new matrix.
         """
         if np.iscomplexobj(right_hand_side):
             if np.any(np.imag(right_hand_side) != 0.0):
                 return None
             right_hand_side = np.real(right_hand_side)
         factorization = self._preconditioner
-        preconditioner = scipy.sparse.linalg.LinearOperator(
-            shape=self.matrix.shape,
-            matvec=factorization.solve,  # type: ignore[call-arg]
-            dtype=float,
-        )
-        iterations = 0
-
-        def count(_: Any) -> None:
-            nonlocal iterations
-            iterations += 1
-
-        guess = factorization.solve(right_hand_side)
-        unknowns, info = scipy.sparse.linalg.gmres(
-            self.matrix,
-            right_hand_side,
-            x0=guess,
-            M=preconditioner,
-            rtol=self.rtol,
-            atol=0.0,
-            restart=MAX_REUSE_ITERATIONS,
-            maxiter=1,
-            callback=count,
-            callback_type="pr_norm",
-        )
-        if info != 0:
-            self._preconditioner = None
-            return None
-        self.last_solve = iterations
-        return unknowns
+        matrix = self.matrix
+        target = self.rtol * float(np.linalg.norm(right_hand_side))
+        unknowns = factorization.solve(right_hand_side)
+        previous = np.inf
+        for iteration in range(1, MAX_REUSE_ITERATIONS + 1):
+            residual = right_hand_side - matrix @ unknowns
+            size = float(np.linalg.norm(residual))
+            if size <= target:
+                self.last_solve = iteration - 1
+                return unknowns
+            if size > 0.1 * previous:
+                break
+            previous = size
+            unknowns = unknowns + factorization.solve(residual)
+        self._preconditioner = None
+        return None
 
     @sp.profile("patchwork.cell_operator_solve", tags=PROFILE_TAGS)
     def solve(
