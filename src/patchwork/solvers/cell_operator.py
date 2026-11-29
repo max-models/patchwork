@@ -97,6 +97,9 @@ if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
 
 COMPONENTS = ("scalar", "azimuthal")
+#: The GMRES iterations a solve with a reused factorization may take before the
+#: operator is factorized again (`CellOperator`, ``reuse_factorization``).
+MAX_REUSE_ITERATIONS = 8
 
 
 def _face_points(
@@ -276,6 +279,14 @@ class CellOperator:
     before: an operator only assembled (for `stiffness`, `apply`,
     `gradient` or `curl`) never needs it, nor a condition that
     anchors it.
+
+    With ``reuse_factorization`` a new matrix (`set_reaction`, `set_diffusion`)
+    is not factorized: `solve` runs GMRES preconditioned by the last
+    factorization, to the relative residual ``rtol``, and factorizes only when
+    that takes more than `MAX_REUSE_ITERATIONS` iterations. For a time step
+    whose coefficients change little from step to step (an implicit diffusion
+    with the density in its coefficients), most steps then cost a few triangular
+    solves instead of a factorization; `last_solve` tells which it was.
 
     Attributes:
         cells: The `CompositeCells` of the hierarchy.
@@ -885,6 +896,30 @@ class CellOperator:
                 )
 
     # Assembly ------------------------------------------------------------------#
+    def _find_pattern(
+        self, rows: np.ndarray, cols: np.ndarray, n: int
+    ) -> dict[str, Any]:
+        """Where every assembled entry goes in the CSR stiffness (and the CSC free block).
+
+        Entries of one row and column are summed: ``bincount`` of the values over
+        the returned positions gives the data of the matrices.
+        """
+        result: dict[str, Any] = {"entries": int(rows.size), "free_csc": None}
+        for name, major, minor in (("csr", rows, cols), ("csc", cols, rows)):
+            keys, position = np.unique(major * n + minor, return_inverse=True)
+            result[name if name == "csr" else "free_csc"] = position
+            result[f"{name}_size"] = int(keys.size)
+            result[f"{name}_indices"] = (keys % n).astype(np.int32)
+            result[f"{name}_indptr"] = np.searchsorted(
+                keys // n, np.arange(n + 1)
+            ).astype(np.int32)
+            if name == "csc":
+                every = np.arange(n)
+                result["csc_diagonal"] = np.searchsorted(keys, every * n + every)
+        if self.solid.any():
+            result["free_csc"] = None
+        return result
+
     def _assemble(self) -> None:
         """The face energy (real, symmetric) and the boundary couplings."""
         cells = self.cells
@@ -911,32 +946,59 @@ class CellOperator:
         for axis in range(cells.hierarchy.ndim):
             self._interior(axis, stencil_cells, stencil_weights, strengths, diagonal)
             self._domain_boundary(axis, diagonal)
+        parts_rows, parts_cols, parts_vals = [], [], []
         if stencil_cells:
             index = np.concatenate(stencil_cells)
             weight = np.concatenate(stencil_weights)
             strength = np.concatenate(strengths)
             width = index.shape[1]
-            rows = np.concatenate(
-                [index[:, p] for p in range(width) for _ in range(width)]
-            )
-            cols = np.concatenate(
-                [index[:, q] for _ in range(width) for q in range(width)]
-            )
-            vals = np.concatenate(
-                [
-                    strength * weight[:, p] * weight[:, q]
-                    for p in range(width)
-                    for q in range(width)
-                ]
-            )
-            faces = sparse.coo_matrix((vals, (rows, cols)), shape=(n, n))
-        else:
-            faces = sparse.coo_matrix((n, n))
+            # only the pairs of stencil columns with weights (a face between two
+            # cells of one size has two): the weights depend on the mesh only
+            for p in range(width):
+                for q in range(width):
+                    keep = (weight[:, p] != 0.0) & (weight[:, q] != 0.0)
+                    parts_rows.append(index[keep, p])
+                    parts_cols.append(index[keep, q])
+                    parts_vals.append((strength * weight[:, p] * weight[:, q])[keep])
         for rows, cols, vals in self._unsymmetric:
-            faces = faces + sparse.coo_matrix((vals, (rows, cols)), shape=(n, n))
-        self.stiffness = sparse.csr_matrix(faces + sparse.diags(diagonal))
+            parts_rows.append(rows)
+            parts_cols.append(cols)
+            parts_vals.append(vals)
+        every = np.arange(n)
+        parts_rows.append(every)
+        parts_cols.append(every)
+        parts_vals.append(diagonal)
+        vals = np.concatenate(parts_vals)
         self.free = np.nonzero(~self.solid)[0]
-        self._stiffness_free = self.stiffness[self.free][:, self.free].tocsc()
+        # the sparsity pattern depends on the mesh, the bodies and the conditions
+        # only: found once, then a new assembly (`set_diffusion`) only sums values
+        if self._pattern is None or self._pattern["entries"] != vals.size:
+            self._pattern = self._find_pattern(
+                np.concatenate(parts_rows), np.concatenate(parts_cols), n
+            )
+        pattern = self._pattern
+        self.stiffness = sparse.csr_matrix(
+            (
+                np.bincount(pattern["csr"], vals, minlength=pattern["csr_size"]),
+                pattern["csr_indices"],
+                pattern["csr_indptr"],
+            ),
+            shape=(n, n),
+        )
+        if pattern["free_csc"] is not None:
+            # no bodies: the free block is the whole matrix, kept as CSC for the LU
+            self._stiffness_free = sparse.csc_matrix(
+                (
+                    np.bincount(
+                        pattern["free_csc"], vals, minlength=pattern["csc_size"]
+                    ),
+                    pattern["csc_indices"],
+                    pattern["csc_indptr"],
+                ),
+                shape=(n, n),
+            )
+        else:
+            self._stiffness_free = self.stiffness[self.free][:, self.free].tocsc()
         self._volumes_free = cells.volumes[self.free]
         self._position = np.full(n, -1, dtype=np.int64)
         self._position[self.free] = np.arange(self.free.size)
@@ -974,6 +1036,8 @@ class CellOperator:
         min_fraction: float = 1.0e-3,
         cells: CompositeCells | None = None,
         factorize: bool = True,
+        reuse_factorization: bool = False,
+        rtol: float = 1.0e-12,
     ) -> None:
         """Assemble and factorize the operator."""
         if coarse_fine not in ("symmetric", "conservative"):
@@ -998,6 +1062,13 @@ class CellOperator:
         self._mean = mean
         self._min_fraction = float(min_fraction)
         self._factorize = bool(factorize)
+        self.reuse_factorization = bool(reuse_factorization)
+        self.rtol = float(rtol)
+        self._pattern: dict[str, Any] | None = None
+        self._preconditioner: Any = None
+        #: How the last `solve` went: ``"direct"``, or the GMRES iterations it took
+        #: with the previous factorization (``reuse_factorization``).
+        self.last_solve: str | int = "direct"
         self._embedded: tuple[Body, ...] = tuple(embedded)
         self._faces = self._face_conditions(hierarchy, faces)
         self.diffusion = self.cells.evaluate(diffusion)
@@ -1095,6 +1166,19 @@ class CellOperator:
                 self.matrix, permc_spec="MMD_AT_PLUS_A"
             )
 
+    def _new_matrix(self) -> None:
+        """The matrix changed: factorize it, or keep the old factorization to precondition."""
+        previous = getattr(self, "_factorization", None) or self._preconditioner
+        reuse = (
+            self.reuse_factorization
+            and previous is not None
+            and not np.iscomplexobj(self.matrix)
+        )
+        self._preconditioner = previous if reuse else None
+        self._factorization = None
+        if self._factorize and not reuse:
+            self._factorize_matrix()
+
     @sp.profile("patchwork.cell_operator_factorize", tags=PROFILE_TAGS)
     def set_reaction(self, reaction: CellValue) -> None:
         """Use a new reaction coefficient ``c``: refactorize, without assembling.
@@ -1105,9 +1189,19 @@ class CellOperator:
         if np.all(np.imag(c) == 0.0):
             c = np.real(c)
         self.reaction = c
-        free_block = self._stiffness_free + sparse.diags(
-            c[self.free] * self._volumes_free
-        )
+        pattern = self._pattern
+        if pattern is not None and pattern["free_csc"] is not None:
+            # no bodies: add the reaction on the diagonal of the kept pattern
+            stiffness = self._stiffness_free
+            data = stiffness.data.astype(np.result_type(stiffness.data, c))
+            data[pattern["csc_diagonal"]] += c * self._volumes_free
+            free_block = sparse.csc_matrix(
+                (data, stiffness.indices, stiffness.indptr), shape=stiffness.shape
+            )
+        else:
+            free_block = self._stiffness_free + sparse.diags(
+                c[self.free] * self._volumes_free
+            )
         if self._floating:
             self.matrix = sparse.bmat(
                 [
@@ -1118,15 +1212,69 @@ class CellOperator:
         else:
             self.matrix = free_block.tocsc()
         self._update_values()
-        self._factorization = None
-        if self._factorize:
-            self._factorize_matrix()
+        self._new_matrix()
+
+    @sp.profile("patchwork.cell_operator_set_diffusion", tags=PROFILE_TAGS)
+    def set_diffusion(self, diffusion: CellValue) -> None:
+        """Use a new diffusion coefficient ``a``: assemble the values again, not the mesh.
+
+        The faces, their stencils and the sparsity pattern are those of the
+        first assembly; only the coefficients change. The reaction stays.
+        """
+        values = self.cells.evaluate(diffusion)
+        if np.any(values < 0.0):
+            raise ValueError("the diffusion coefficient must not be negative")
+        self.diffusion = values
+        self._assemble()
+        self.set_reaction(self.reaction)
 
     # Solving --------------------------------------------------------------------#
     @property
     def constant(self) -> np.ndarray:
         """The share of the right-hand side of the unknowns that prescribed values give."""
         return self._constant
+
+    def _preconditioned(self, right_hand_side: np.ndarray) -> np.ndarray | None:
+        """GMRES preconditioned by the previous factorization; ``None`` if it is slow.
+
+        A few iterations while the matrix is close to the factorized one; once
+        it takes more than ``MAX_REUSE_ITERATIONS`` (or misses ``rtol``), the
+        caller factorizes the new matrix.
+        """
+        if np.iscomplexobj(right_hand_side):
+            if np.any(np.imag(right_hand_side) != 0.0):
+                return None
+            right_hand_side = np.real(right_hand_side)
+        factorization = self._preconditioner
+        preconditioner = scipy.sparse.linalg.LinearOperator(
+            shape=self.matrix.shape,
+            matvec=factorization.solve,  # type: ignore[call-arg]
+            dtype=float,
+        )
+        iterations = 0
+
+        def count(_: Any) -> None:
+            nonlocal iterations
+            iterations += 1
+
+        guess = factorization.solve(right_hand_side)
+        unknowns, info = scipy.sparse.linalg.gmres(
+            self.matrix,
+            right_hand_side,
+            x0=guess,
+            M=preconditioner,
+            rtol=self.rtol,
+            atol=0.0,
+            restart=MAX_REUSE_ITERATIONS,
+            maxiter=1,
+            callback=count,
+            callback_type="pr_norm",
+        )
+        if info != 0:
+            self._preconditioner = None
+            return None
+        self.last_solve = iterations
+        return unknowns
 
     @sp.profile("patchwork.cell_operator_solve", tags=PROFILE_TAGS)
     def solve(
@@ -1163,12 +1311,17 @@ class CellOperator:
         if self._floating:
             right_hand_side = np.concatenate([right_hand_side, self._float_source])
         result = self._values.copy()
-        if self._factorization is None and self._num_unknowns:
+        unknowns = None
+        self.last_solve = "direct"
+        if self._factorization is None and self._preconditioner is not None:
+            unknowns = self._preconditioned(right_hand_side)
+        if unknowns is None and self._factorization is None and self._num_unknowns:
             self._factorize_matrix()
-        if self._factorization is not None:
+        if unknowns is None and self._factorization is not None:
             unknowns = _solve(
                 self._factorization, right_hand_side, np.iscomplexobj(self.matrix)
             )
+        if unknowns is not None:
             result[self.free] = unknowns[: self.free.size]
             for k, number in enumerate(self._floating):
                 result[self._owner == number] = unknowns[self.free.size + k]

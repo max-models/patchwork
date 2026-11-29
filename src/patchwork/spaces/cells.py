@@ -168,8 +168,8 @@ class CompositeCells:
         result = np.asarray(value, dtype=dtype)
         return np.broadcast_to(result, (self.num_cells,)).copy()
 
-    def _segments(self, axis: int):
-        """Runs of lattice faces with one pair of cells: low, high, plane, start, count."""
+    def _find_segments(self, axis: int):
+        """`_segments`, found on the lattice."""
         # the cells along ``axis`` first, the other axis (if any) flattened after it
         n = self.owner.shape[axis]
         own = np.moveaxis(self.owner, axis, 0).reshape(n, -1)
@@ -225,6 +225,17 @@ class CompositeCells:
         start = np.stack([first_t[head], second_t[head]], axis=1)
         extent = np.stack([rows_per, count[head]], axis=1)
         return low[head], high[head], plane[head], start, extent
+
+    def _segments(self, axis: int):
+        """Runs of lattice faces with one pair of cells: low, high, plane, start, count.
+
+        Found once per axis and kept: the leaf cells of a `CompositeCells` do not
+        change.
+        """
+        cache = self.__dict__.setdefault("_segment_cache", {})
+        if axis not in cache:
+            cache[axis] = self._find_segments(axis)
+        return cache[axis]
 
     # Faces ---------------------------------------------------------------------#
     def faces(self, axis: int) -> dict[str, np.ndarray]:
