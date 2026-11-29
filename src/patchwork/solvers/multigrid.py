@@ -61,7 +61,6 @@ import scipy.sparse.linalg
 import scope_profiler as sp
 from methodcard import method
 
-from patchwork._device import DeviceCopies, array_module
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import BACKENDS, Backend, LinearSystem
 from patchwork.spaces.boundaries import Dirichlet
@@ -642,7 +641,7 @@ class CompositeMultigrid:
         self._transfer: tuple | None = None
         self._compiled: dict[str, Any] | None = None
         # device copies of the kernel's arguments and of the operator, for CuPy vectors
-        self._device_copies = DeviceCopies()
+        self._device_copies = xp.memory.DeviceCopies()
         fine = system.nodes
         fine_unknowns = np.asarray(system.unknowns)
         self.hierarchies = coarser_hierarchies(fine.hierarchy, coarsest_unknowns)
@@ -990,18 +989,19 @@ class CompositeMultigrid:
         operators copied to the device once), or with another smoother a cycle on
         the host and two copies.
         """
-        module = array_module(right_hand_side)
+        module = xp.get_array_module(right_hand_side)
+        on_gpu = xp.is_gpu(right_hand_side)
         b = module.asarray(right_hand_side, dtype=float)
         arguments = self._compiled
         if arguments is None:
-            if module is np:
+            if not on_gpu:
                 return self._cycle(0, b)
             return xp.to_cupy(self._cycle(0, xp.to_numpy(b)))
         from patchwork.kernels.multigrid_vcycle import kernel
 
         order = self._orders[0]
         launch = {}
-        if module is not np:
+        if on_gpu:
             arguments = self._device_arguments()
             order = self._device_copies.get("order", order)
             launch = {"grid": 1, "block": CUDA_BLOCK}
@@ -1040,8 +1040,9 @@ class CompositeMultigrid:
 
     def _conjugate_gradients(self, b: np.ndarray) -> np.ndarray:
         """Preconditioned CG from zero, on the device for a CuPy ``b``."""
-        module = array_module(b)
-        product = self.matrix.__matmul__ if module is np else self._device_product
+        module = xp.get_array_module(b)
+        on_gpu = xp.is_gpu(b)
+        product = self.matrix.__matmul__ if not on_gpu else self._device_product
         norm = float(module.linalg.norm(b))
         x = module.zeros(b.size)
         self.residuals = []
@@ -1108,16 +1109,17 @@ class CompositeMultigrid:
         by CG on the device (the V-cycle's CUDA kernel with
         ``smoother="gauss-seidel"``), a non-symmetric one by GMRES on the host.
         """
-        module = array_module(right_hand_side)
+        module = xp.get_array_module(right_hand_side)
+        on_gpu = xp.is_gpu(right_hand_side)
         b = module.asarray(right_hand_side, dtype=float)
-        if module is not np and not self.symmetric:
+        if on_gpu and not self.symmetric:
             return xp.to_cupy(self.solve(xp.to_numpy(b)))
         if self.singular:
             b = b - b.mean()
         x = self._conjugate_gradients(b) if self.symmetric else self._gmres(b)
         if self.singular:
             volumes = self._volumes
-            if module is not np:
+            if on_gpu:
                 volumes = self._device_copies.get("volumes", volumes)
             x -= (volumes @ x) / float(volumes.sum())
         return x

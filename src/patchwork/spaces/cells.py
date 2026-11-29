@@ -12,10 +12,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import numpy as np
 from methodcard import method
 
-from patchwork._device import array_module
 from patchwork.spaces.boundaries import EmbeddedDirichlet, EmbeddedFloating
 
 if TYPE_CHECKING:
@@ -346,7 +346,7 @@ class CompositeCells:
             for values_, (b0, b1) in zip(index, bounds, strict=True):
                 block &= (values_ >= b0) & (values_ < b1)
             local = array.local
-            module = array_module(local)  # a field on the device gets device indices
+            module = xp.get_array_module(local)
             local[
                 tuple(
                     module.asarray(values_[block] - b0)

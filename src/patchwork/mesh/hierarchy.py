@@ -14,7 +14,6 @@ import scope_profiler as sp
 from maybempi import MPI
 from methodcard import Rule, method
 
-from patchwork._device import DeviceCopies, array_module
 from patchwork._profiling import PROFILE_TAGS
 
 if TYPE_CHECKING:
@@ -174,7 +173,7 @@ def _by_patch(found: Any) -> Iterator[tuple[int, Any]]:
     """
     if not found.size:
         return
-    module = array_module(found)
+    module = xp.get_array_module(found)
     order = module.argsort(found, kind="stable")
     ordered = found[order]
     numbers, starts = np.unique(xp.to_numpy(ordered), return_index=True)
@@ -625,7 +624,7 @@ class AMRHierarchy:
         # which patch owns each cell of every level, rebuilt after add_patch (locate)
         self._locators: tuple[Any, ...] | None = None
         # their device copies, and those of the node maps, for points on a GPU
-        self._device_copies = DeviceCopies()
+        self._device_copies = xp.memory.DeviceCopies()
         self._field_specs: dict[str, dict[str, Any]] = {}
         whole = tuple((0, n) for n in self.base_shape)
         boxes = (
@@ -732,7 +731,7 @@ class AMRHierarchy:
     def _periods(self, axis: int, values: Any) -> Any:
         """Whole periods of a periodic axis by which ``values`` lie beyond its lower bound."""
         lower, upper = self.bounds[axis]
-        module = array_module(values)
+        module = xp.get_array_module(values)
         return module.floor((values - lower) / (upper - lower)) * (upper - lower)
 
     def to_physical(self, axis: int, logical: Any) -> Any:
@@ -748,12 +747,13 @@ class AMRHierarchy:
         nodes = self.axis_nodes[axis]
         if nodes is None:
             return logical
-        module = array_module(logical)
+        module = xp.get_array_module(logical)
+        on_gpu = xp.is_gpu(logical)
         logical = module.asarray(logical, dtype=float)
         shift = self._periods(axis, logical) if self.periodic[axis] else 0.0
         logical = logical - shift
         base = self._base_logical(axis)
-        if module is not np:
+        if on_gpu:
             nodes = self._device_copies.get(("nodes", axis), nodes)
             base = module.asarray(base)
         h = float(base[1] - base[0])
@@ -773,12 +773,13 @@ class AMRHierarchy:
         nodes = self.axis_nodes[axis]
         if nodes is None:
             return physical
-        module = array_module(physical)
+        module = xp.get_array_module(physical)
+        on_gpu = xp.is_gpu(physical)
         physical = module.asarray(physical, dtype=float)
         shift = self._periods(axis, physical) if self.periodic[axis] else 0.0
         physical = physical - shift
         base = self._base_logical(axis)
-        if module is not np:
+        if on_gpu:
             nodes = self._device_copies.get(("nodes", axis), nodes)
             base = module.asarray(base)
         cell = module.clip(
@@ -1504,7 +1505,8 @@ class AMRHierarchy:
         from patchwork.kernels.locate_points import kernel as locate_points
 
         # CuPy points: the CUDA kernel, with the tables copied to the device once
-        module = array_module(*coordinates)
+        module = xp.get_array_module(*coordinates)
+        on_gpu = any(map(xp.is_gpu, (*coordinates,)))
         size = coordinates[0].size
         points = module.zeros((3, size))
         for axis, values in enumerate(self.logical_points(coordinates)):
@@ -1513,7 +1515,7 @@ class AMRHierarchy:
         cell = module.empty((3, size), dtype=np.int64)
         wrapped = module.empty((3, size), dtype=float)
         locator = self._locator()
-        if module is not np:
+        if on_gpu:
             locator = self._device_copies.get("locator", locator)
         if size:  # the compiled kernel takes no empty arrays
             locate_points(points, *locator, found, cell, wrapped)
@@ -1527,7 +1529,7 @@ class AMRHierarchy:
                 f"a {self.ndim}D hierarchy takes {self.ndim} coordinate arrays "
                 f"({names}), got {len(coordinates)}"
             )
-        module = array_module(*coordinates)
+        module = xp.get_array_module(*coordinates)
         arrays = [module.asarray(values, dtype=float) for values in coordinates]
         shape = arrays[0].shape
         if any(array.shape != shape for array in arrays):
@@ -1558,7 +1560,7 @@ class AMRHierarchy:
 
         Only the points outside the domain along a periodic axis are touched.
         """
-        module = array_module(points)
+        module = xp.get_array_module(points)
         for axis, ((lower, upper), periodic) in enumerate(
             zip(self.bounds, self.periodic, strict=True)
         ):
@@ -1574,7 +1576,7 @@ class AMRHierarchy:
         The array itself if no point is beyond a periodic face, else a wrapped
         copy (see `wrap`).
         """
-        module = array_module(points)
+        module = xp.get_array_module(points)
         for axis, ((lower, upper), periodic) in enumerate(
             zip(self.bounds, self.periodic, strict=True)
         ):
@@ -1598,12 +1600,13 @@ class AMRHierarchy:
         for number, (members, replicated) in blocks.items():
             if len(members) == 1 and not replicated:
                 single[number] = members[0][0]
-        module = array_module(found)
-        if module is not np:
+        module = xp.get_array_module(found)
+        on_gpu = xp.is_gpu(found)
+        if on_gpu:
             single = module.asarray(single)
         result = single[found]  # -1 (outside the domain) picks the last entry
         several = module.flatnonzero((result < 0) & (found >= 0))
-        if module is not np and several.size:
+        if on_gpu and several.size:
             host = self._owners(
                 xp.to_numpy(found), tuple(xp.to_numpy(c) for c in cell), name
             )
@@ -1796,7 +1799,8 @@ class AMRHierarchy:
         ``(patch number, offset, storage)`` per block, and the buffer's size.
         Markers on the device give device arrays (the per-patch tables are copied).
         """
-        module = array_module(found)
+        module = xp.get_array_module(found)
+        on_gpu = xp.is_gpu(found)
         inside = module.flatnonzero(found >= 0)
         numbers = _patches_with_markers(found[inside], len(self.patches))
         patches = self.patches
@@ -1831,7 +1835,7 @@ class AMRHierarchy:
         # the flat index of each marker's lower corner, and the steps to the others
         base = start - np.einsum("pa,pa->p", first, strides)
         inverse = 1.0 / spacing
-        if module is not np:
+        if on_gpu:
             base, strides, inverse = (
                 module.asarray(a) for a in (base, strides, inverse)
             )
@@ -1875,7 +1879,8 @@ class AMRHierarchy:
         """
         patches = self.patches
         ndim = self.ndim
-        module = array_module(found)
+        module = xp.get_array_module(found)
+        on_gpu = xp.is_gpu(found)
         inside = module.flatnonzero(found >= 0)
         numbers = _patches_with_markers(found[inside], len(patches))
         blocks = []
@@ -1910,7 +1915,7 @@ class AMRHierarchy:
             offset += storage.size
         owner = found[inside]
         origin = np.asarray(self.lower_bound, dtype=float)
-        if module is not np:
+        if on_gpu:
             first, count, strides, start, scale = (
                 module.asarray(a) for a in (first, count, strides, start, scale)
             )
@@ -2017,7 +2022,7 @@ class AMRHierarchy:
         shape = self._shape(name, splines, "deposit")
         flat, _ = self._points(coordinates)
         size = flat[0].size
-        module = array_module(*flat, charge)
+        module = xp.get_array_module(*flat, charge)
         charge = module.asarray(charge, dtype=float).reshape(-1)
         if charge.size != size:
             raise ValueError(f"{size} points but {charge.size} charges")
@@ -2114,7 +2119,7 @@ class AMRHierarchy:
             raise ValueError(
                 "markers must be on the rank that owns them (see owner and migrate)"
             )
-        module = array_module(*flat)
+        module = xp.get_array_module(*flat)
         values = module.zeros(flat[0].size)
         patches = self.patches
         if _built_in(weights) and weights.degree == 1:  # all patches in one pass
