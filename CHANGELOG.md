@@ -8,7 +8,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - A C version of the 2D deposit kernel `deposit_nodes` (`CompositeNodes.deposit` on a 2D
-  mesh): the same charge and patches bit for bit, 13-14 to 8.2 ns per point on one core
+  mesh): the same patches, the charge to round-off (the same bits as a Pyccel build without
+  fused multiply-adds), 13-14 to 8.2 ns per point on one core
   (picnic's `extraction_2d`, 31k points on 9595 nodes). The Pyccel version stays for strided
   arrays and builds without a C compiler.
 - `CellOperator.set_diffusion`: a new diffusion coefficient on the kept geometry and

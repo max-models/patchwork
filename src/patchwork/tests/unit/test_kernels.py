@@ -310,7 +310,10 @@ def test_the_deposit_takes_a_single_point_with_any_strides() -> None:
 
 @pytest.mark.parametrize("name", ["nested", "periodic", "ell"])
 def test_the_c_deposit_is_the_pyccel_one(name: str) -> None:
-    """The C version of the 2D deposit: the charge and patches of the Pyccel one, bit for bit."""
+    """The C version of the 2D deposit: the patches of the Pyccel one, the charge to round-off.
+
+    Not bit for bit: a Pyccel build may fuse multiply-adds, the C version does not.
+    """
     from patchwork.kernels.deposit_nodes import kernel
 
     host = kernel.host_kernel.kernel
@@ -331,5 +334,5 @@ def test_the_c_deposit_is_the_pyccel_one(name: str) -> None:
         logical = np.ascontiguousarray(nodes._logical(points))
         host.get(implementation)(logical, charges, *maps, patches, charge)
         results[implementation] = charge, patches
-    assert np.array_equal(results["c"][0], results["pyccel"][0])
+    assert np.allclose(results["c"][0], results["pyccel"][0], rtol=1e-13, atol=1e-13)
     assert np.array_equal(results["c"][1], results["pyccel"][1])
