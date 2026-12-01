@@ -306,3 +306,33 @@ def test_the_deposit_takes_a_single_point_with_any_strides() -> None:
     expected = nodes.deposit(np.array(column, order="C"), [2.0])
     assert np.array_equal(nodes.deposit(column, [2.0]), expected)
     assert expected.sum() == 2.0
+
+
+@pytest.mark.parametrize("name", ["nested", "periodic", "ell"])
+def test_the_c_deposit_is_the_pyccel_one(name: str) -> None:
+    """The C version of the 2D deposit: the patches of the Pyccel one, the charge to round-off.
+
+    Not bit for bit: a Pyccel build may fuse multiply-adds, the C version does not.
+    """
+    from patchwork.kernels.deposit_nodes import kernel
+
+    host = kernel.host_kernel.kernel
+    for implementation in ("c", "pyccel"):
+        if not host.available(implementation):
+            pytest.skip(
+                f"no {implementation} version: {host.errors.get(implementation)}"
+            )
+    mesh = _meshes()[name]
+    nodes = CompositeNodes(mesh)
+    points = np.stack(_points(mesh))
+    charges = np.random.default_rng(5).normal(size=points.shape[1])
+    maps = nodes._deposit_maps(on_device=False)
+    results = {}
+    for implementation in ("c", "pyccel"):
+        patches = np.full(points.shape[1], -2, dtype=np.int64)
+        charge = np.zeros(nodes.num_nodes)
+        logical = np.ascontiguousarray(nodes._logical(points))
+        host.get(implementation)(logical, charges, *maps, patches, charge)
+        results[implementation] = charge, patches
+    assert np.allclose(results["c"][0], results["pyccel"][0], rtol=1e-13, atol=1e-13)
+    assert np.array_equal(results["c"][1], results["pyccel"][1])
