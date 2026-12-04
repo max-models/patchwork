@@ -404,6 +404,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The wheel ships the C kernels (`*.c`, and `*.h` for their headers): an installed (not
+  editable) patchwork had no `deposit_nodes_c.c` and deposited with the Pyccel version.
 - The multigrid's interpolations drop the round-off weights (below 1e-12) of fine nodes on
   coarse nodes: they widened the Galerkin stencils to two cells (10% more entries on a
   halved 3D level).
