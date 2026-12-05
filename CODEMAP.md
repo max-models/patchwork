@@ -7,8 +7,8 @@ cells (nodal Poisson, cell-centred diffusion-reaction, curl-curl). It builds on 
 (distributed patch arrays and transport), mpifield (per-block deposit and interpolation
 weights), cunumpy (kernel dispatch and the Pyccel build cache), maybempi (MPI or a serial
 stand-in), scope-profiler (profiling regions) and methodcard (method cards of the
-numerics). picnic and wellbalanced list it as a dependency; the fluid and MHD models in
-carafe are meant to use its meshes and spaces.
+numerics). picnic and carafe (the fluid and MHD models, formerly wellbalanced) use it: carafe builds
+on its meshes and spaces.
 
 ## Layout
 
