@@ -272,33 +272,24 @@ def test_regrid_places_the_blocks_along_the_morton_curve() -> None:
 
 
 @pytest.mark.parametrize("centering", ["node", "cell"])
-def test_kept_patches_reuse_their_halo_geometry(centering, monkeypatch) -> None:
-    from patchwork.mesh import halos
-
+def test_a_regridded_mesh_fills_its_halos_as_one_built_patch_by_patch(
+    centering,
+) -> None:
     def blob(cx):
         return lambda x, y: np.hypot(x - cx, y - 0.5) < 0.12
 
     mesh = AMRHierarchy(base_shape=(32, 32), placement="morton")
     mesh.allocate_field("u", centering=centering, halo=2)
-    for _ in range(2):
+    for cx in (0.4, 0.4, 0.42):
+        mesh.exchange_halos("u")
         mesh = mesh.regrid(
-            function_tags(mesh, blob(0.4), levels=2), method="quadtree", block_size=4
+            function_tags(mesh, blob(cx), levels=2), method="quadtree", block_size=4
         )
-    mesh.exchange_halos("u")  # the records of this mesh
-
-    built = []
-    record = halos.HaloExchange._record
-    monkeypatch.setattr(
-        halos.HaloExchange,
-        "_record",
-        lambda self, *args: built.append(args[1]) or record(self, *args),
-    )
-    moved = mesh.regrid(
-        function_tags(mesh, blob(0.42), levels=2), method="quadtree", block_size=4
-    )
-    kept = {(p.level, p.box) for p in mesh.patches} & {
-        (p.level, p.box) for p in moved.patches
-    }
+    built = AMRHierarchy(base_shape=(32, 32), placement="morton")
+    for patch in mesh.patches:
+        if patch.level:
+            built.add_patch(patch.level, patch.box)
+    built.allocate_field("u", centering=centering, halo=2)
 
     def fill(hierarchy):
         for patch in hierarchy.local_patches:
@@ -307,25 +298,20 @@ def test_kept_patches_reuse_their_halo_geometry(centering, monkeypatch) -> None:
                 if centering == "node"
                 else patch.local_cell_centers(hierarchy, "u")
             )
-            patch.field("u").local[...] = (
-                1.0 + 2.0 * coordinates[0] - 3.0 * coordinates[1]
-            )
+            patch.field("u").local[...] = np.sin(3.0 * coordinates[0]) * coordinates[1]
+        hierarchy.exchange_halos("u")
 
-    fill(moved)
-    moved.exchange_halos("u")
-    reused = len(moved.patches) - len(built)
-    assert 0 < reused <= len(kept)  # only kept patches can reuse their geometry
-    # the same halos as a hierarchy that finds every patch's geometry again
-    fresh = moved.regrid(
-        function_tags(mesh, blob(0.42), levels=2), method="quadtree", block_size=4
+    fill(mesh)
+    fill(built)
+    assert sorted((p.level, p.box) for p in mesh.patches) == sorted(
+        (p.level, p.box) for p in built.patches
     )
-    fresh._halo_records.clear()
-    assert [(p.level, p.box) for p in fresh.patches] == [
-        (p.level, p.box) for p in moved.patches
-    ]
-    fill(fresh)
-    fresh.exchange_halos("u")
-    for a, b in zip(moved.local_patches, fresh.local_patches, strict=True):
+    # the ranks may place the patches differently: compare those local in both
+    others = {(p.level, p.box): p for p in built.local_patches}
+    for a in mesh.local_patches:
+        b = others.get((a.level, a.box))
+        if b is None:
+            continue
         np.testing.assert_array_equal(
             np.asarray(a.field("u").local_with_halos),
             np.asarray(b.field("u").local_with_halos),

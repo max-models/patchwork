@@ -5,6 +5,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The halo exchange and the restriction are index schedules: their geometry comes from a
+  compiled kernel (`mesh_schedules`, C++ with a Pyccel version), as rows of points, and they
+  run on one flat array per field and rank, which the patch arrays now live in
+  (`patchwork.mesh.schedules`). Between ranks the values travel in one `mpiarray.IndexPlan`.
+  On B4's meshes (one core) building both schedules takes 6.7 ms instead of 0.5 s for 1024
+  patches in 2D, a halo fill 0.055 ms instead of 7.0 and a restriction 0.085 ms instead of
+  11.3 (AMReX: 0.66 and 0.29); 512 patches in 3D: 0.55 and 0.13 ms (AMReX 1.3 and 0.20).
+  The halo geometry is no longer kept across `add_patch` and `regrid`: finding it again
+  costs less than looking it up did.
+
 ### Added
 
 - A C version of the 2D deposit kernel `deposit_nodes` (`CompositeNodes.deposit` on a 2D

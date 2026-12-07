@@ -1,0 +1,306 @@
+"""Schedules as index arrays: the fields of a rank in one flat array, and where every point is.
+
+The halo exchange and the restriction (`patchwork.mesh.halos`) take their geometry
+from the compiled ``mesh_schedules`` kernel as rows of points, each point a patch
+and its index in the patch's *storage box* (its own points and the halo, in C
+order). This module turns those rows into what a rank executes:
+
+- `flat_field`: the storage of every patch of a field that the rank holds, one
+  after the other in one flat array (each patch's array then lives there, see
+  `mpiarray.DistributedArray.use_storage`), so that a schedule is a few gathers and
+  scatters over all patches at once instead of a loop over them;
+- `Placement`: for points of patches, the rank that holds them and their index in
+  that rank's flat array;
+- `geometry`: the kernel's rows for a field.
+
+Moving values between ranks is `mpiarray.IndexPlan`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import cunumpy as xp
+import numpy as np
+
+from patchwork.mesh.hierarchy import staggering
+
+if TYPE_CHECKING:
+    from patchwork.mesh.hierarchy import AMRHierarchy
+
+
+@dataclass
+class FlatField:
+    """The storage of a field's patches on this rank, one after the other.
+
+    ``data`` is the flat array (NumPy or CuPy); ``offsets[p]`` is where patch ``p``
+    (numbered as `AMRHierarchy.patches`) starts in it, ``-1`` where this rank does
+    not hold the patch.
+    """
+
+    data: Any
+    offsets: np.ndarray
+
+
+def flat_field(hierarchy: AMRHierarchy, name: str) -> FlatField:
+    """The flat array of field ``name`` on this rank, made on first use and kept.
+
+    Moves the storage of every patch this rank holds into it (the arrays stay the
+    same objects); made again after `AMRHierarchy.add_patch`. Not collective.
+    """
+    found = hierarchy._flats.get(name)
+    if found is not None:
+        return found
+    patches = hierarchy.patches
+    offsets = np.full(len(patches), -1, dtype=np.int64)
+    arrays = []
+    total = 0
+    for number, patch in enumerate(patches):
+        if patch.is_local:
+            array = patch.field(name)
+            offsets[number] = total
+            total += int(np.prod(array.local_with_halos.shape))
+            arrays.append((number, array))
+    dtype = hierarchy._field_specs[name]["dtype"]
+    data = xp.zeros(max(total, 1), dtype=dtype)
+    for number, array in arrays:
+        storage = array.local_with_halos
+        start = int(offsets[number])
+        size = int(np.prod(storage.shape))
+        array.use_storage(data[start : start + size].reshape(storage.shape))
+    found = FlatField(data, offsets)
+    hierarchy._flats[name] = found
+    return found
+
+
+def _padded(values: tuple, fill: int) -> np.ndarray:
+    return np.array(tuple(values) + (fill,) * (3 - len(values)), dtype=np.int64)
+
+
+def geometry(
+    hierarchy: AMRHierarchy,
+    centering: str,
+    width: int,
+    *,
+    source_width: int = 0,
+    halos: bool = False,
+    restriction: bool = False,
+    quadratic: bool = False,
+    level: int | None = None,
+) -> dict[str, np.ndarray]:
+    """The rows of the ``mesh_schedules`` kernel for a field of ``centering`` and halo ``width``.
+
+    See ``patchwork/kernels/mesh_schedules/mesh_schedules_pyccel.py`` for what they
+    are. ``source_width`` is the halo of the field interpolated from. Returns the
+    used rows of ``same``, ``interp_target``, ``interp_slots``, ``interp_weights``,
+    ``slots``, ``restrict_target`` and ``restrict_samples``, and ``patches``: the
+    patches as the kernel numbers them.
+    """
+    from patchwork.kernels.mesh_schedules import kernel
+
+    ndim = hierarchy.ndim
+    patches = hierarchy.patches
+    nodal = staggering(centering, ndim)
+    boxes = np.zeros((len(patches), 3, 2), dtype=np.int64)
+    boxes[:, :, 1] = 1
+    if patches:
+        boxes[:, :ndim] = np.array([patch.box for patch in patches]).reshape(
+            len(patches), ndim, 2
+        )
+    levels = np.array([patch.level for patch in patches], dtype=np.int64)
+    own = boxes[:, :, 1] - boxes[:, :, 0] + _padded(nodal, 0)
+    store = own + np.where(np.arange(3) < ndim, 2 * width, 0)
+    chosen = np.ones(len(patches), dtype=bool) if level is None else levels == level
+    halo_points = int(np.sum((np.prod(store, axis=1) - np.prod(own, axis=1))[chosen]))
+    columns = (3 if quadratic else 2) ** ndim
+    ratio = hierarchy.refinement_ratio
+    samples = ratio ** (ndim - sum(nodal))
+    nodal_axes = sum(nodal)
+    under = np.prod(boxes[:, :, 1] - boxes[:, :, 0], axis=1) // ratio**ndim
+    restricted = int(np.sum(under[levels > 0])) * 2 ** (nodal_axes + 1) + 1
+    capacity = [
+        halo_points if halos else 0,
+        halo_points if halos else 0,
+        halo_points * columns if halos else 0,
+        restricted if restriction else 0,
+    ]
+    arguments = (
+        int(halos) + 2 * int(restriction),
+        ndim,
+        levels,
+        boxes,
+        ratio,
+        _padded(hierarchy.base_shape, 1),
+        _padded(tuple(int(p) for p in hierarchy.periodic), 0),
+        _padded(tuple(int(n) for n in nodal), 0),
+        int(width),
+        int(source_width),
+        int(quadratic),
+        -1 if level is None else int(level),
+    )
+    while True:
+        counts = np.zeros(4, dtype=np.int64)
+        outputs = {
+            "same": np.zeros((max(capacity[0], 1), 4), dtype=np.int64),
+            "interp_target": np.zeros((max(capacity[1], 1), 2), dtype=np.int64),
+            "interp_slots": np.zeros((max(capacity[1], 1), columns), dtype=np.int64),
+            "interp_weights": np.zeros((max(capacity[1], 1), columns)),
+            "slots": np.zeros((max(capacity[2], 1), 3), dtype=np.int64),
+            "restrict_target": np.zeros((max(capacity[3], 1), 3), dtype=np.int64),
+            "restrict_samples": np.zeros(
+                (max(capacity[3], 1), samples), dtype=np.int64
+            ),
+        }
+        kernel(*arguments, counts, *outputs.values())
+        if all(int(c) <= max(k, 1) for c, k in zip(counts, capacity, strict=True)):
+            break
+        capacity = [int(c) for c in counts]  # too small an estimate: once more
+    used = dict(
+        zip(("same", "interp", "slots", "restrict"), counts.tolist(), strict=True)
+    )
+    result = {
+        "same": outputs["same"][: used["same"]],
+        "interp_target": outputs["interp_target"][: used["interp"]],
+        "interp_slots": outputs["interp_slots"][: used["interp"]],
+        "interp_weights": outputs["interp_weights"][: used["interp"]],
+        "slots": outputs["slots"][: used["slots"]],
+        "restrict_target": outputs["restrict_target"][: used["restrict"]],
+        "restrict_samples": outputs["restrict_samples"][: used["restrict"]],
+    }
+    result["storage_shapes"] = store
+    return result
+
+
+class Placement:
+    """Where the points of a field's patches are: the rank, and the index in its flat array.
+
+    A point is a patch (numbered as `AMRHierarchy.patches`) and its index in the
+    patch's storage box. A patch on one rank stores that box as it is. A patch
+    split over several ranks has one block per rank (`mpiarray.Layout`): a point
+    is read from the block that owns it, and written on the rank whose block,
+    extended by the halo at the patch's walls, holds it (the halos between the
+    blocks are `DistributedArray.update_halos`'s); a patch replicated on its ranks
+    is read from its first and written on all. Collective over the hierarchy's
+    communicator if a patch is on several ranks (one ``allgather`` of the blocks).
+    """
+
+    def __init__(self, hierarchy: AMRHierarchy, name: str) -> None:
+        """Find the blocks of the field's patches."""
+        spec = hierarchy._field_specs[name]
+        patches = hierarchy.patches
+        self.rank = hierarchy.comm.Get_rank()
+        self.halo = int(spec["halo"])
+        ndim = hierarchy.ndim
+        nodal = staggering(spec["centering"], ndim)
+        self.shapes = np.array(
+            [
+                [hi - lo + on for (lo, hi), on in zip(patch.box, nodal, strict=True)]
+                for patch in patches
+            ],
+            dtype=np.int64,
+        ).reshape(len(patches), ndim)
+        self.offsets = flat_field(hierarchy, name).offsets
+        self.first_rank = np.array(
+            [patch.ranks[0] for patch in patches], dtype=np.int64
+        )
+        self.shared = [n for n, patch in enumerate(patches) if len(patch.ranks) > 1]
+        # the blocks of the shared patches: (rank, replicated, index bounds), per patch
+        self.blocks: dict[int, list[tuple[int, bool, int, np.ndarray]]] = {}
+        if self.shared:
+            mine = []
+            for number in self.shared:
+                patch = patches[number]
+                if patch.is_local:
+                    layout = patch.field(name).layout
+                    mine.append(
+                        (
+                            number,
+                            self.rank,
+                            not layout.distributed,
+                            layout.rank,
+                            tuple(layout.index_bounds),
+                        )
+                    )
+            for found in hierarchy.comm.allgather(mine):
+                for number, rank, replicated, order, bounds in found:
+                    self.blocks.setdefault(number, []).append(
+                        (rank, replicated, order, np.array(bounds, dtype=np.int64))
+                    )
+
+    def _flat(
+        self, number: int, rank: int, point: np.ndarray, bounds: np.ndarray | None
+    ) -> np.ndarray:
+        """The flat indices on ``rank`` of global points of a shared patch (0 elsewhere)."""
+        if rank != self.rank:
+            return np.zeros(point.shape[1], dtype=np.int64)
+        h = self.halo
+        shape = self.shapes[number]
+        start = np.zeros(len(shape), dtype=np.int64) if bounds is None else bounds[:, 0]
+        extent = shape if bounds is None else bounds[:, 1] - bounds[:, 0]
+        local = point - start[:, None] + h
+        return self.offsets[number] + np.ravel_multi_index(
+            tuple(local), tuple(extent + 2 * h)
+        )
+
+    def locate(
+        self, patch: np.ndarray, index: np.ndarray, *, write: bool
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The ranks and flat indices of points ``(patch, index)``.
+
+        Returns ``(row, rank, flat)``: for every place a point is read from (one)
+        or written to (one, or every rank of a replicated patch), the number of
+        the point in the input, the rank and the index in that rank's flat array
+        (valid on this rank, 0 for the others); in the order of the points, so
+        that reading gives one entry per point in the input's order.
+        """
+        patch = np.asarray(patch, dtype=np.int64)
+        index = np.asarray(index, dtype=np.int64)
+        rows = np.arange(patch.size, dtype=np.int64)
+        rank = self.first_rank[patch] if patch.size else np.zeros(0, dtype=np.int64)
+        offset = self.offsets[patch] if patch.size else np.zeros(0, dtype=np.int64)
+        flat = np.where(offset >= 0, offset + index, 0)
+        if not self.shared or not patch.size:
+            return rows, rank, flat
+        alone = ~np.isin(patch, self.shared)
+        found = [(rows[alone], rank[alone], flat[alone])]
+        h = self.halo
+        for number in self.shared:
+            chosen = np.flatnonzero(patch == number)
+            if not chosen.size:
+                continue
+            shape = self.shapes[number]
+            point = np.stack(
+                np.unravel_index(index[chosen], tuple(shape + 2 * h)), axis=0
+            )
+            point -= h  # global indices in the patch, the halo beyond its range
+            blocks = self.blocks[number]
+            if blocks[0][1]:  # replicated: read from the first rank, written on all
+                ordered = sorted(blocks, key=lambda block: block[2])
+                targets = ordered if write else ordered[:1]
+                for block_rank, _, _, _ in targets:
+                    found.append(
+                        (
+                            chosen,
+                            np.full(chosen.size, block_rank),
+                            self._flat(number, block_rank, point, None),
+                        )
+                    )
+                continue
+            for block_rank, _, _, bounds in blocks:
+                inside = np.ones(chosen.size, dtype=bool)
+                for axis, (start, end) in enumerate(bounds):
+                    lower = start - h if write and start == 0 else start
+                    upper = end + h if write and end == shape[axis] else end
+                    inside &= (point[axis] >= lower) & (point[axis] < upper)
+                if inside.any():
+                    found.append(
+                        (
+                            chosen[inside],
+                            np.full(int(inside.sum()), block_rank),
+                            self._flat(number, block_rank, point[:, inside], bounds),
+                        )
+                    )
+        row, rank, flat = (np.concatenate(parts) for parts in zip(*found, strict=True))
+        order = np.argsort(row, kind="stable")  # in the order of the points
+        return row[order], rank[order], flat[order]
