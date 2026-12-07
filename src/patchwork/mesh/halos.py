@@ -785,13 +785,12 @@ class HaloExchange:
             values = slot_flat[stencil[mine]]
         else:
             # every coarse value a rank needs, once, into its scratch array
+            # one key per (rank, slot), sorted by rank, then slot
+            count = max(slots.shape[0], 1)
             needed = np.unique(
-                np.stack(
-                    [np.repeat(rank, stencil.shape[1]), stencil.reshape(-1)], axis=1
-                ),
-                axis=0,
+                np.repeat(rank, stencil.shape[1]) * count + stencil.reshape(-1)
             )
-            needed_rank, needed_slot = needed[:, 0], needed[:, 1]
+            needed_rank, needed_slot = np.divmod(needed, count)
             first = np.searchsorted(needed_rank, needed_rank, side="left")
             place = np.arange(needed_rank.size) - first
             columns[0] = tuple(
@@ -851,6 +850,28 @@ class HaloExchange:
             patch.field(self._name).update_halos()
 
 
+def _numbered(ranks: np.ndarray) -> np.ndarray:
+    """The place of every entry among the entries of its rank, in their order."""
+    order = np.argsort(ranks, kind="stable")
+    place = np.empty(ranks.size, dtype=np.int64)
+    first = np.searchsorted(ranks[order], ranks[order], side="left")
+    place[order] = np.arange(ranks.size) - first
+    return place
+
+
+def _gathered(
+    target: np.ndarray, samples: np.ndarray, weights: np.ndarray
+) -> tuple | None:
+    """The targets, sample indices and weights of a weighted gather, on the device; None if empty."""
+    if not target.size:
+        return None
+    return (
+        xp.asarray(target.astype(np.intp)),
+        xp.asarray(samples.astype(np.intp)),
+        xp.asarray(weights),
+    )
+
+
 @method(
     equations={
         "cells": r"u_c = \frac{\sum_{f \subset c} V_f\, u_f}{\sum_{f \subset c} V_f}",
@@ -872,8 +893,9 @@ class Restriction:
     (the mean value over a coarse face, or along a coarse edge). Only the points of each
     rank's block are written; the halos follow with `HaloExchange`.
     The geometry comes from the ``mesh_schedules`` kernel; each fine level is one
-    weighted gather over the field's flat array (with the fine values first brought
-    to the coarse points' ranks by an `mpiarray.IndexPlan` under MPI).
+    weighted gather over the field's flat array. Under MPI a coarse point whose fine
+    values are on one rank is averaged there and the mean sent to the point's rank;
+    the fine values of the others travel to it (one `mpiarray.IndexPlan` for both).
     Collective over the hierarchy's communicator, as is `execute`.
     """
 
@@ -914,7 +936,7 @@ class Restriction:
         places = Placement(hierarchy, name)
         comm = hierarchy.comm
         me = comm.Get_rank()
-        self._steps: list[tuple[int, Any, Any, tuple]] = []
+        self._steps: list[tuple] = []
         # one step per fine level, finest first: a level gets its finer values
         # before it gives them to the one below
         for level in sorted(np.unique(levels[targets[:, 2]]).tolist(), reverse=True):
@@ -929,39 +951,53 @@ class Restriction:
                 step_samples.reshape(-1),
                 write=False,
             )
-            plan = scratch = None
-            if comm.Get_size() == 1:
-                values = sample_flat.reshape(step_samples.shape)[mine]
-            else:
-                # the samples of every coarse point to its rank's scratch array
-                width = samples.shape[1]
-                order = np.argsort(rank, kind="stable")
-                position = np.empty(rank.size, dtype=np.int64)
-                start = np.searchsorted(rank[order], rank[order], side="left")
-                position[order] = np.arange(rank.size) - start
-                place = (position[:, None] * width + np.arange(width)).reshape(-1)
-                zeros = np.zeros(place.size, dtype=np.int64)
+            weight = weights[chosen][row]
+            width = samples.shape[1]
+            flats = sample_flat.reshape(-1, width)
+            ranks = sample_rank.reshape(-1, width)
+            # a coarse point whose samples are on one rank is averaged there; the
+            # mean travels to the point's rank unless it is the same
+            whole = np.all(ranks == ranks[:, :1], axis=1)
+            local = whole & (ranks[:, 0] == rank)
+            sent = whole & ~local
+            split = ~whole  # samples on several ranks: they travel, averaged on arrival
+            plan = scratch = means = remote = mean = None
+            if sent.any() or split.any():
+                mean_rank = ranks[sent, 0]
+                mean_place = _numbered(mean_rank)
+                scratch_rank = rank[split]
+                place = (
+                    _numbered(scratch_rank)[:, None] * width + np.arange(width)
+                ).reshape(-1)
                 plan = mpa.IndexPlan(
-                    sample_rank,
-                    zeros,
-                    sample_flat,
-                    np.repeat(rank, width),
-                    zeros,
-                    place,
+                    np.concatenate([mean_rank, ranks[split].reshape(-1)]),
+                    np.concatenate([np.ones_like(mean_rank), np.zeros_like(place)]),
+                    np.concatenate([mean_place, flats[split].reshape(-1)]),
+                    np.concatenate([rank[sent], np.repeat(scratch_rank, width)]),
+                    np.concatenate([np.zeros_like(mean_rank), np.ones_like(place)]),
+                    np.concatenate([flat[sent], place]),
                     comm=comm,
                 )
-                values = place.reshape(-1, width)[mine]
-                scratch = xp.zeros(max(int(mine.sum()) * width, 1), dtype=spec["dtype"])
+                averaged = mean_rank == me
+                means = xp.zeros(max(int(averaged.sum()), 1), dtype=spec["dtype"])
+                mean = _gathered(
+                    mean_place[averaged], flats[sent][averaged], weight[sent][averaged]
+                )
+                ours = scratch_rank == me
+                scratch = xp.zeros(max(int(ours.sum()) * width, 1), dtype=spec["dtype"])
+                remote = _gathered(
+                    flat[split][ours],
+                    place.reshape(-1, width)[ours],
+                    weight[split][ours],
+                )
+            local &= mine
             self._steps.append(
                 (
                     level,
                     plan,
-                    scratch,
-                    (
-                        xp.asarray(flat[mine].astype(np.intp)),
-                        xp.asarray(values.astype(np.intp)),
-                        xp.asarray(weights[chosen][row][mine]),
-                    ),
+                    (means, mean),
+                    _gathered(flat[local], flats[local], weight[local]),
+                    (scratch, remote),
                 )
             )
 
@@ -971,11 +1007,15 @@ class Restriction:
         Collective over the hierarchy's communicator.
         """
         data = self._field.data
-        for fine_level, plan, scratch, (target, samples, weights) in self._steps:
-            if level is None or fine_level == level + 1:
-                source = data
-                if plan is not None:
-                    plan.execute([data], [scratch])
-                    source = scratch
-                if target.size:
-                    data[target] = (source[samples] * weights).sum(axis=1)
+        for fine_level, plan, (means, mean), local, (scratch, remote) in self._steps:
+            if level is not None and fine_level != level + 1:
+                continue
+            for target, source, gathered in ((means, data, mean), (data, data, local)):
+                if gathered is not None:
+                    places, samples, weights = gathered
+                    target[places] = (source[samples] * weights).sum(axis=1)
+            if plan is not None:
+                plan.execute([data, means], [data, scratch])
+            if remote is not None:
+                places, samples, weights = remote
+                data[places] = (scratch[samples] * weights).sum(axis=1)
