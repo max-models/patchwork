@@ -382,7 +382,11 @@ def mesh_schedules(
     image = np.zeros((2, 3), dtype=np.int64)
     part = np.zeros((2, 3), dtype=np.int64)
     buffer = np.zeros((2, 3), dtype=np.int64)
-    if (what & 1) == 1:
+    y = np.zeros(3, dtype=np.int64)
+    # the two bits of ``what`` (no ``&`` in a comparison: Pyccel's C drops its parentheses)
+    halos = what % 2
+    restriction = (what - halos) // 2
+    if halos == 1:
         corners = 2**ndim
         points = 3**ndim
         columns = interp_slots.shape[1]
@@ -410,7 +414,6 @@ def mesh_schedules(
         fraction = np.zeros(3, dtype=float)
         lagrange = np.zeros((3, 3), dtype=float)
         digits = np.zeros(3, dtype=np.int64)
-        y = np.zeros(3, dtype=np.int64)
         cols = np.zeros(27, dtype=np.int64)
         weights = np.zeros(27, dtype=float)
         for p in range(n):
@@ -691,7 +694,7 @@ def mesh_schedules(
                             for m in range(columns):
                                 interp_slots[row, m] = cols[m]
                                 interp_weights[row, m] = weights[m]
-    if (what & 2) == 2:
+    if restriction == 1:
         samples = restrict_samples.shape[1]
         for f in range(n):
             level = levels[f]

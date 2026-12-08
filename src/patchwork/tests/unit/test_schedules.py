@@ -50,10 +50,13 @@ CASES = [
 
 
 @pytest.mark.parametrize(
+    ("halos", "restriction"), [(True, True), (True, False), (False, True)]
+)
+@pytest.mark.parametrize(
     ("ndim", "periodic", "notch", "centering", "quadratic", "level"), CASES
 )
 def test_the_kernel_versions_give_the_same_rows(
-    ndim, periodic, notch, centering, quadratic, level, monkeypatch
+    ndim, periodic, notch, centering, quadratic, level, halos, restriction, monkeypatch
 ) -> None:
     if ndim == 1:
         h = AMRHierarchy(base_shape=(8,), periodic=(periodic,))
@@ -75,16 +78,17 @@ def test_the_kernel_versions_give_the_same_rows(
             centering,
             2,
             source_width=1,
-            halos=True,
-            restriction=True,
+            halos=halos,
+            restriction=restriction,
             quadratic=quadratic,
             level=level,
         )
     assert "python" in found and len(found) >= 2
     reference = found.pop("python")
-    assert reference["same"].size and reference["restrict_target"].size
+    assert bool(reference["same"].size) == halos
+    assert bool(reference["restrict_target"].size) == restriction
     if level != 0:
-        assert reference["interp_target"].size
+        assert bool(reference["interp_target"].size) == halos
     for rows in found.values():
         for key, values in reference.items():
             np.testing.assert_array_equal(rows[key], values, err_msg=key)
