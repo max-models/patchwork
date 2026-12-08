@@ -2301,7 +2301,7 @@ wheels = [
 [[package]]
 name = "mpiarray"
 version = "0.2.1"
-source = { git = "https://github.com/max-models/mpiarray?branch=devel#59884298fd49826a07f0d2321c8c85f93965f388" }
+source = { git = "https://github.com/max-models/mpiarray?branch=devel#ac41dddb94af129d0dab353d1be675dcd51fcf51" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
