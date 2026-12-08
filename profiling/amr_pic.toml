@@ -1,0 +1,51 @@
+# Strong scaling of a particle-in-cell cycle on an adaptive mesh that follows a moving beam
+# (benchmarks/quadtree/bench_quadtree.py): tag, regrid, migrate, deposit, halos and gather.
+#
+#   scope-profiler jobs run profiling/amr_pic.toml --upload   # on a cluster: SLURM jobs
+#   scope-profiler jobs run profiling/amr_pic.toml --scheduler dry-run
+#
+# Each rank count runs three meshes, which the catalogue shows as variants of one run size
+# (np4 · cluster, np4 · quadtree, ...): clustered patches, quadtree blocks placed by cells, and
+# quadtree blocks on a Morton curve weighted by the markers. --upload pushes every finished run
+# to the profiling catalogue, where the Profiling section of the docs picks it up
+# (profiling.yaml), and starts a docs build ([store] below).
+
+[case]
+label = "amr_pic"
+name = "PIC cycle on an adaptive mesh, strong scaling"
+description = "Tag, regrid, migrate, deposit, halos and gather on three levels that follow a moving beam of markers."
+command = ["python", "{case_dir}/bench_quadtree.py", "--profile-out", "{profile}", "{args}"]
+inputs = ["../benchmarks/quadtree/bench_quadtree.py"]
+env = { OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" }
+metadata = { base = 256, levels = 3, markers = 4000000, steps = 20 }
+
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64]
+args = ["--base", "256", "--levels", "3", "--markers", "4000000", "--steps", "20", "--no-solve",
+        "--method", "cluster", "--max-patch-size", "32"]
+metadata = { mesh = "cluster" }
+sbatch = { time = "00:20:00" }
+
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64]
+args = ["--base", "256", "--levels", "3", "--markers", "4000000", "--steps", "20", "--no-solve",
+        "--method", "quadtree", "--block-size", "16"]
+metadata = { mesh = "quadtree" }
+sbatch = { time = "00:20:00" }
+
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64]
+args = ["--base", "256", "--levels", "3", "--markers", "4000000", "--steps", "20", "--no-solve",
+        "--method", "quadtree", "--block-size", "16", "--placement", "morton",
+        "--marker-cost", "0.1"]
+metadata = { mesh = "quadtree, morton" }
+sbatch = { time = "00:20:00" }
+
+[store]
+url = "https://github.com/max-models/profiling-catalog.git"
+path = "patchwork/{label}"
+# The catalogue is public: host names and private paths are left out of the packaged metadata.
+public = true
+# Rebuild the docs after every push, so the Profiling section shows the new run at once (needs a
+# logged-in `gh`; without one the run is pushed anyway and the next docs build shows it).
+after_push = ["gh workflow run docs.yml -R max-models/patchwork --ref devel"]

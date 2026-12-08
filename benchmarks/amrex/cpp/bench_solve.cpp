@@ -27,6 +27,8 @@
 #include <string>
 #include <vector>
 
+#include "profiled.hpp"
+
 using namespace amrex;
 
 namespace {
@@ -95,6 +97,7 @@ int main(int argc, char* argv[]) {
         pp.query("repeats", repeats);
         pp.query("reltol", reltol);
         pp.query("verbose", verbose);
+        bench::Profile profile(pp);
         const bool nodal = mode == "nodal";
 
         double t0 = now();
@@ -195,7 +198,11 @@ int main(int argc, char* argv[]) {
         Array<LinOpBCType, AMREX_SPACEDIM> dirichlet{
             AMREX_D_DECL(LinOpBCType::Dirichlet, LinOpBCType::Dirichlet, LinOpBCType::Dirichlet)};
         double t_data = now() - t0;
+        double cells = 0;
+        for (int lev = 0; lev < nlevels; ++lev) cells += bench::local_cells(grids[lev], dmap[lev]);
+        bench::Phases phases;
         t0 = now();
+        phases.next("b2.setup", cells);
         if (nodal) {
             auto op = std::make_unique<MLNodeLaplacian>(geom, grids, dmap, info);
             op->setDomainBC(dirichlet, dirichlet);
@@ -215,6 +222,7 @@ int main(int argc, char* argv[]) {
         MLMG mlmg(*linop);
         mlmg.setVerbose(verbose);
         mlmg.setMaxIter(200);
+        phases.stop();
         double t_build = now() - t0;
 
         std::vector<double> times;
@@ -223,7 +231,9 @@ int main(int argc, char* argv[]) {
             for (int lev = 0; lev < nlevels; ++lev) solution[lev].setVal(0.0);
             t0 = now();
             const int m = static_cast<int>(std::lround((centre(r) - 0.5) / 0.04));
+            phases.next(r ? "b2.solve" : "b2.first_solve", cells);
             mlmg.solve(GetVecOfPtrs(solution), GetVecOfConstPtrs(rhss[m]), reltol, 0.0);
+            phases.stop();
             times.push_back(now() - t0);
             iterations = mlmg.getNumIters();
         }

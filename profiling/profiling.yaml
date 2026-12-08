@@ -1,0 +1,156 @@
+# The Profiling section of the docs: `make profiling` fetches the runs (fetch_data.sh) and writes
+# the pages with `scope-profiler site profiling/profiling.yaml -o docs --section profiling`.
+# The runs come from max-models/profiling-catalog, where `scope-profiler jobs run <case>.toml
+# --upload` puts them; every uploaded folder is an execution of its case, so new runs need no
+# change here. Keys: https://max-models.github.io/scope-profiler/reference/cli/#scope-profiler-site
+title: Profiling
+description: Profiling runs of patchwork, with patchwork's own regions turned on.
+base: /patchwork
+
+cases:
+  - id: amr-pic
+    title: PIC cycle on an adaptive mesh
+    group: Cycles
+    description: >-
+      Tag, regrid, migrate, deposit, halos and gather on three levels that follow a moving beam
+      of markers, from 1 to 64 ranks; clustered patches, quadtree blocks, and quadtree blocks on a
+      Morton curve weighted by the markers.
+    tags: [cpu, mpi, strong-scaling, amr]
+    scaling: strong
+    # facts of each run in the runs table, from the run_metadata.json the script writes
+    columns: [patches, refined_cells, load_imbalance, marker_imbalance]
+    code:
+      - path: ../benchmarks/quadtree/bench_quadtree.py
+        url: https://github.com/max-models/patchwork/blob/devel/benchmarks/quadtree/bench_quadtree.py
+      - path: amr_pic.toml
+        url: https://github.com/max-models/patchwork/blob/devel/profiling/amr_pic.toml
+    executions:
+      path: "data/patchwork/amr_pic/{execution}/run*/profiling_data.h5"
+
+  - id: poisson-3d-strong
+    title: Nodal Poisson in 3D, strong scaling
+    description: >-
+      NodalPoisson on three levels with PETSc and BoomerAMG against AMReX's MLNodeLaplacian, from 1 to 512 ranks, the same 64^3 base on every rank count: numbering, assembly and AMG setup (b2.setup), then the solves (b2.solve).
+    group: Solvers
+    tags: [cpu, mpi, strong-scaling, petsc, amrex]
+    scaling: strong
+    columns: [n_cell, points, peak_mb]
+    code:
+      - path: ../benchmarks/amrex/bench_solve.py
+        url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_solve.py
+      - path: poisson_3d.toml
+        url: https://github.com/max-models/patchwork/blob/devel/profiling/poisson_3d.toml
+    executions:
+      path: "data/patchwork/poisson_3d_strong/{execution}/run*/profiling_data.h5"
+
+  - id: poisson-3d-weak
+    title: Nodal Poisson in 3D, weak scaling
+    description: >-
+      NodalPoisson on three levels with PETSc and BoomerAMG against AMReX's MLNodeLaplacian, from 1 to 512 ranks, the cells per axis grown by the cube root of the ranks: numbering, assembly and AMG setup (b2.setup), then the solves (b2.solve).
+    group: Solvers
+    tags: [cpu, mpi, weak-scaling, petsc, amrex]
+    scaling: weak
+    columns: [n_cell, points, peak_mb]
+    code:
+      - path: ../benchmarks/amrex/bench_solve.py
+        url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_solve.py
+      - path: poisson_3d.toml
+        url: https://github.com/max-models/patchwork/blob/devel/profiling/poisson_3d.toml
+    executions:
+      path: "data/patchwork/poisson_3d_weak/{execution}/run*/profiling_data.h5"
+
+  - id: halos-2d-strong
+    title: Halos and restriction in 2D, strong scaling
+    description: >-
+      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 16 cells (placement balanced), from 1 to 512 ranks, the same 512-cell base on every rank count: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
+    group: Mesh
+    tags: [cpu, mpi, strong-scaling, amrex]
+    scaling: strong
+    columns: [n_cell, patches, cells]
+    code:
+      - path: ../benchmarks/amrex/bench_mesh.py
+        url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_mesh.py
+      - path: halos.toml
+        url: https://github.com/max-models/patchwork/blob/devel/profiling/halos.toml
+    executions:
+      path: "data/patchwork/halos_2d_strong/{execution}/run*/profiling_data.h5"
+
+  - id: halos-2d-weak
+    title: Halos and restriction in 2D, weak scaling
+    description: >-
+      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 16 cells (placement balanced), from 1 to 512 ranks, the cells per axis grown by the square root of the ranks: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
+    group: Mesh
+    tags: [cpu, mpi, weak-scaling, amrex]
+    scaling: weak
+    columns: [n_cell, patches, cells]
+    code:
+      - path: ../benchmarks/amrex/bench_mesh.py
+        url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_mesh.py
+      - path: halos.toml
+        url: https://github.com/max-models/patchwork/blob/devel/profiling/halos.toml
+    executions:
+      path: "data/patchwork/halos_2d_weak/{execution}/run*/profiling_data.h5"
+
+  - id: halos-3d-strong
+    title: Halos and restriction in 3D, strong scaling
+    description: >-
+      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 8 cells (placement balanced), from 1 to 512 ranks, the same 64-cell base on every rank count: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
+    group: Mesh
+    tags: [cpu, mpi, strong-scaling, amrex]
+    scaling: strong
+    columns: [n_cell, patches, cells]
+    code:
+      - path: ../benchmarks/amrex/bench_mesh.py
+        url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_mesh.py
+      - path: halos.toml
+        url: https://github.com/max-models/patchwork/blob/devel/profiling/halos.toml
+    executions:
+      path: "data/patchwork/halos_3d_strong/{execution}/run*/profiling_data.h5"
+
+  - id: halos-3d-weak
+    title: Halos and restriction in 3D, weak scaling
+    description: >-
+      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 8 cells (placement balanced), from 1 to 512 ranks, the cells per axis grown by the cube root of the ranks: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
+    group: Mesh
+    tags: [cpu, mpi, weak-scaling, amrex]
+    scaling: weak
+    columns: [n_cell, patches, cells]
+    code:
+      - path: ../benchmarks/amrex/bench_mesh.py
+        url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_mesh.py
+      - path: halos.toml
+        url: https://github.com/max-models/patchwork/blob/devel/profiling/halos.toml
+    executions:
+      path: "data/patchwork/halos_3d_weak/{execution}/run*/profiling_data.h5"
+
+  - id: markers-strong
+    title: Markers, strong scaling
+    description: >-
+      mpiparticles markers on patchwork against AMReX's AmrParticleContainer, on three 2D levels, from 1 to 512 ranks, a million markers on every rank count: migrate (b6.migrate), deposit and accumulation (b6.deposit), gather (b6.gather) and a sort by patch and cell (b6.sort).
+    group: Markers
+    tags: [cpu, mpi, strong-scaling, mpiparticles, amrex]
+    scaling: strong
+    columns: [n_cell, markers]
+    code:
+      - path: ../benchmarks/amrex/bench_particles.py
+        url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_particles.py
+      - path: markers.toml
+        url: https://github.com/max-models/patchwork/blob/devel/profiling/markers.toml
+    executions:
+      path: "data/patchwork/markers_strong/{execution}/run*/profiling_data.h5"
+
+  - id: markers-weak
+    title: Markers, weak scaling
+    description: >-
+      mpiparticles markers on patchwork against AMReX's AmrParticleContainer, on three 2D levels, from 1 to 512 ranks, the cells per axis grown by the square root of the ranks and the markers by the ranks: migrate (b6.migrate), deposit and accumulation (b6.deposit), gather (b6.gather) and a sort by patch and cell (b6.sort).
+    group: Markers
+    tags: [cpu, mpi, weak-scaling, mpiparticles, amrex]
+    scaling: weak
+    columns: [n_cell, markers]
+    code:
+      - path: ../benchmarks/amrex/bench_particles.py
+        url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_particles.py
+      - path: markers.toml
+        url: https://github.com/max-models/patchwork/blob/devel/profiling/markers.toml
+    executions:
+      path: "data/patchwork/markers_weak/{execution}/run*/profiling_data.h5"

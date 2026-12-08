@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+#include "profiled.hpp"
+
 using namespace amrex;
 
 namespace {
@@ -123,13 +125,18 @@ int halo_mode(int n_cell, int tile, int repeats) {
     }
     Interpolater* interp = &cell_bilinear_interp;
     std::vector<double> fill, restrict;
+    const double cells = bench::local_cells(b0, d0) + bench::local_cells(b1, d1);
+    bench::Phases phases;
     for (int r = 0; r <= repeats; ++r) {
         double t0 = now();
+        phases.next(r ? "b4.fill" : "b4.first_fill", cells);
         u0.FillBoundary(g0.periodicity());
         amrex::FillPatchTwoLevels(u1, 0.0, {&u0}, {0.0}, {&u1}, {0.0}, 0, 0, 1, g0, g1,
                                   noop, 0, noop, 0, IntVect(2), interp, bcs, 0);
         double t1 = now();
+        if (r) phases.next("b4.restrict", cells);
         amrex::average_down(u1, u0, g1, g0, 0, 1, 2);
+        phases.stop();
         double t2 = now();
         if (r) {
             fill.push_back(t1 - t0);
@@ -263,6 +270,7 @@ int main(int argc, char* argv[]) {
         pp.query("max_level", max_level);
         pp.query("threshold", threshold);
         pp.query("blocking_factor", blocking_factor);
+        bench::Profile profile(pp);
         if (mode == "halo") {
             halo_mode(n_cell, tile, repeats);
         } else {

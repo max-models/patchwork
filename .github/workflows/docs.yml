@@ -26,6 +26,8 @@ jobs:
     with:
       node-version: "24"
       pyodide: true
+      # fetch the profiling runs and write the Profiling section (profiling/profiling.yaml)
+      pre-build: make profiling PYTHON=.venv/bin/python
       smoke-paths: |
         getting-started/installation/index.html
         getting-started/live-demo/index.html
@@ -33,3 +35,7 @@ jobs:
         numerics/index.html
         numerics/solvers-nodal-poisson/index.html
         api/patchwork/index.html
+        guides/profiling/index.html
+        profiling/index.html
+        profiling/cycles/amr-pic/index.html
+        profiling/mesh/halos-2d-strong/index.html

@@ -1,55 +1,28 @@
-# patchwork on a cluster: strong and weak scaling
+# patchwork on a cluster
 
-`campaign.py` runs patchwork's benchmarks over many ranks and nodes and turns the results
-into efficiency tables. The cases:
-
-| Case | Driver | What is timed |
-|---|---|---|
-| B2 | `../amrex/bench_solve.py --mode nodal --ndim 3` | `NodalPoisson` on three levels: setup (numbering, assembly, AMG setup) and solve; peak memory |
-| B4-2d, B4-3d | `../amrex/bench_mesh.py --mode halo` | `exchange_halos` (first call with the schedule, then repeated) and `restrict` on many fine patches |
-| B6 | `../amrex/bench_particles.py` | markers: migrate, deposit, gather, sort (mpiparticles) |
-| MHD | `bench_mhd.py` | a step of carafe's `MHD2D` (Orszag-Tang, three levels regridded on the current) and a regrid |
-
-Strong scaling keeps the size of a case (the sizes in `CASES`); weak scaling grows the cells
-per axis by `P^(1/d)` and the markers by `P`. A run is its own `srun` (or `mpiexec`) with a
-time limit and prints one JSON line, which `campaign.py label` tags with the case, the
-scaling, the ranks and the nodes and appends to the results file.
-
-## On the cluster
-
-Generate the scripts on the cluster (they `cd` to this directory), in an environment with
-patchwork (`mpi`, `pyccel`, `petsc` extras), mpiparticles, carafe and slurm-script-generator:
+The strong- and weak-scaling cases of patchwork are `scope-profiler jobs` case files in
+[`profiling/`](../../profiling): B2 (`poisson_3d.toml`, `NodalPoisson` in 3D), B4
+(`halos.toml`, halos and restriction in 2D and 3D), B6 (`markers.toml`, markers with
+mpiparticles) and the quadtree PIC cycle (`amr_pic.toml`). On a cluster,
 
 ```sh
-python campaign.py jobs --nodes 1 2 4 8 --tasks-per-node 72 \
-    --cluster pitagora --account <account> \
-    --setup "source /path/to/max-models/.venv/bin/activate" --out jobs/
-jobs/submit.sh                       # one job per node count
-python campaign.py report results/scaling.jsonl > RESULTS.md
+scope-profiler jobs run profiling/halos.toml --upload               # every variant
+scope-profiler jobs run profiling/halos.toml --variant 3d_weak --upload
 ```
 
-The one-node job runs 1, 2, 4, ... ranks up to the full node (the scaling inside a node);
-the others run every case on all their cores. `--cluster` takes slurm-script-generator's
-presets (partition and QOS); `--partition`, `--qos`, `--module` and `--time` set them by
-hand. `--cases` and `--scaling` choose a subset.
+submits one job per run and pushes the profiles to
+[max-models/profiling-catalog](https://github.com/max-models/profiling-catalog), from where
+the Profiling section of the docs shows them: the scaling charts, the comparison of two runs
+and the time per cell or marker of every region (`make profiling` builds it locally). The
+drivers profile themselves with `--profile-out` and grow with the ranks with `--weak`
+(`benchmarks/amrex/profiled.py`). Their regions (`b2.setup`, `b4.fill`, `b6.migrate`, ...)
+carry the names of the AMReX drivers' timers.
 
-## Here
+## The MHD step
 
-```sh
-python campaign.py local --ranks 1 2 4 --small --backend amg --out results/local.jsonl
-python campaign.py report results/local.jsonl
-```
-
-runs the same commands with `mpiexec`, at small sizes (`--small`), to check the drivers and the
-scripts before a cluster job (a few seconds per run). `--backend amg` uses pyamg for B2
-where PETSc is not installed.
-
-## What the results are for
-
-They set the targets of the open performance steps of `plans/patchwork_plan.md` (todo
-repo): 8n (the solver setup distributed over the ranks), what is left of 8k (halos and
-restriction without a Python loop per patch), 8g (setup and memory of the solvers) and later
-8i (GPU). A profile of one run shows where a case spends its time:
+`bench_mhd.py` times a step of carafe's `MHD2D` (Orszag-Tang, three levels regridded on the
+current) and a regrid. It needs carafe, which depends on patchwork, so its profiling case
+belongs to carafe's own Profiling section. A profile of one run shows where it spends its time:
 
 ```sh
 scope-profiler run --enable-tag patchwork --enable-tag carafe -o prof.h5 \

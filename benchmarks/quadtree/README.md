@@ -15,3 +15,7 @@ python benchmarks/quadtree/run.py --out /tmp/quadtree --steps 40 --base 128   # 
 ```
 
 `RESULTS.md` has the numbers of the last run.
+
+With `--profile-out prof.h5`, `bench_quadtree.py` profiles itself with patchwork's regions on and
+writes its mesh line into `run_metadata.json` beside the profile. `profiling/amr_pic.toml` runs
+it so on a cluster, from 1 to 64 ranks, for the Profiling section of the docs.

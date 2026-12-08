@@ -10,17 +10,17 @@ The same cases as ``cpp/bench_mesh.cpp``:
   cell-centered: per step `gradient_tags` and `regrid` (``max_patch_size=32``), which
   also moves the density.
 
-Prints one JSON line.
+Prints one JSON line. ``--profile-out`` and ``--weak``: see ``profiled.py``.
 """
 
 from __future__ import annotations
 
 import argparse
 import itertools
-import json
 import time
 
 import numpy as np
+import profiled
 from mpi4py import MPI
 
 from patchwork import AMRHierarchy, gradient_tags
@@ -55,21 +55,25 @@ def halo_mode(ndim: int, n: int, tile: int, repeats: int, placement: str) -> dic
     comm = mesh.comm
     for patch in mesh.local_patches:
         patch.field("u").local[...] = patch.level + 1.0
+    work = profiled.cells(mesh)
     comm.Barrier()
     start = time.perf_counter()
-    mesh.exchange_halos("u")
-    mesh.restrict("u")
-    comm.Barrier()
+    with profiled.region("b4.first_fill", work, "cell"):
+        mesh.exchange_halos("u")
+        mesh.restrict("u")
+        comm.Barrier()
     first = time.perf_counter() - start
     fill, restrict = [], []
     for _ in range(repeats):
         comm.Barrier()
         start = time.perf_counter()
-        mesh.exchange_halos("u")
-        comm.Barrier()
+        with profiled.region("b4.fill", work, "cell"):
+            mesh.exchange_halos("u")
+            comm.Barrier()
         middle = time.perf_counter()
-        mesh.restrict("u")
-        comm.Barrier()
+        with profiled.region("b4.restrict", work, "cell"):
+            mesh.restrict("u")
+            comm.Barrier()
         fill.append(middle - start)
         restrict.append(time.perf_counter() - middle)
     fine = mesh.patches_at_level(1)
@@ -137,13 +141,20 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--threshold", type=float, default=10.0)
     parser.add_argument("--placement", default="balanced")
+    profiled.add_arguments(parser)
     args = parser.parse_args()
-    if args.mode == "halo":
-        result = halo_mode(args.ndim, args.n, args.tile, args.repeats, args.placement)
-    else:
-        result = regrid_mode(args.steps, args.threshold)
-    if MPI.COMM_WORLD.rank == 0:
-        print(json.dumps({"code": "patchwork", **result}))
+    comm = MPI.COMM_WORLD
+    # the fine level spans n//2 to 3n//2 in tiles: n stays a multiple of two tiles
+    if args.weak:
+        args.n = profiled.weak(args.n, args.ndim, 2 * args.tile, comm.size)
+    with profiled.session(args):
+        if args.mode == "halo":
+            result = halo_mode(
+                args.ndim, args.n, args.tile, args.repeats, args.placement
+            )
+        else:
+            result = regrid_mode(args.steps, args.threshold)
+    profiled.report(args, result, comm.rank)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""One step of carafe's MHD on patches, for the scaling campaign (needs carafe).
+"""One step of carafe's MHD on patches, timed on many ranks (needs carafe).
 
 The Orszag-Tang vortex on a periodic ``n x n`` base, regridded on the current density up to
 ``--levels`` refined levels (the tags of the initial state, so the mesh is the same on any
