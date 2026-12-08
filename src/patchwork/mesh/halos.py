@@ -768,10 +768,9 @@ class HaloExchange:
         _, source_rank, source_flat = places.locate(
             same[row, 2], same[row, 3], write=False
         )
-        columns = [
-            (source_rank, np.zeros_like(row), source_flat),
-            (target_rank, np.zeros_like(row), target_flat),
-        ]
+        # the rows of the plan: (rank, array, flat index) read and written
+        reads = [(source_rank, np.zeros_like(row), source_flat)]
+        writes = [(target_rank, np.zeros_like(row), target_flat)]
         # the interpolated points: written on their rank from coarse values
         target = rows["interp_target"]
         row, rank, flat = places.locate(target[:, 0], target[:, 1], write=True)
@@ -793,32 +792,24 @@ class HaloExchange:
             needed_rank, needed_slot = np.divmod(needed, count)
             first = np.searchsorted(needed_rank, needed_rank, side="left")
             place = np.arange(needed_rank.size) - first
-            columns[0] = tuple(
-                np.concatenate(pair)
-                for pair in zip(
-                    columns[0],
-                    (
-                        slot_rank[needed_slot],
-                        np.ones_like(needed_slot),
-                        slot_flat[needed_slot],
-                    ),
-                    strict=True,
+            reads.append(
+                (
+                    slot_rank[needed_slot],
+                    np.ones_like(needed_slot),
+                    slot_flat[needed_slot],
                 )
             )
-            columns[1] = tuple(
-                np.concatenate(pair)
-                for pair in zip(
-                    columns[1],
-                    (needed_rank, np.ones_like(needed_slot), place),
-                    strict=True,
-                )
-            )
+            writes.append((needed_rank, np.ones_like(needed_slot), place))
             ours = needed_rank == me
             values = place[ours][
                 np.searchsorted(needed_slot[ours], stencil[mine].reshape(-1))
             ].reshape(stencil[mine].shape)
             self._scratch = xp.zeros(max(int(ours.sum()), 1), dtype=spec["dtype"])
-        self._plan = mpa.IndexPlan(*columns[0], *columns[1], comm=comm)
+        self._plan = mpa.IndexPlan(
+            *(np.concatenate(column) for column in zip(*reads, strict=True)),
+            *(np.concatenate(column) for column in zip(*writes, strict=True)),
+            comm=comm,
+        )
         if mine.any():
             self._interpolated = (
                 xp.asarray(flat[mine].astype(np.intp)),
