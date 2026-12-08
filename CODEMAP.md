@@ -19,6 +19,7 @@ src/patchwork/
   mesh/                  the hierarchy and what moves data between patches
     hierarchy.py         AMRHierarchy, Patch, IndexBox; fields, markers, deposit
     halos.py             HaloExchange, Restriction, coarse-to-fine interpolation
+    schedules.py         flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     accumulate.py        Accumulation: summing a deposit's halo and duplicate nodes
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
@@ -66,9 +67,11 @@ Mesh (`src/patchwork/mesh/`):
 - `Patch` (`mesh/hierarchy.py`): dataclass with `level`, `box`, `ranks`, `comm`;
   `field(name)` gives the patch's mpiarray array (only where `is_local`).
 - `IndexBox`: type alias, half-open integer cell bounds per axis on the patch's level.
-- `HaloExchange`, `Restriction` (`mesh/halos.py`): schedules built once per field,
-  `execute()` runs one Alltoallv (`mpiarray.CopyPlan`). Used by `exchange_halos` and
-  `restrict`.
+- `HaloExchange`, `Restriction` (`mesh/halos.py`): schedules built once per field from the
+  rows of the C++ kernel `kernels/mesh_schedules` (`mesh/schedules.py`: `geometry`,
+  `Placement`), executed as gathers and scatters on the field's flat array per rank
+  (`flat_field`; the patch arrays live in it) with one Alltoallv (`mpiarray.IndexPlan`).
+  Used by `exchange_halos` and `restrict`.
 - `gradient_tags`, `function_tags`, `marker_tags`, `marker_counts`, `cluster`,
   `quadtree_boxes`, `curve_ranks`, `knapsack_ranks`, `box_costs` (`mesh/regrid.py`);
   `transfer` moves a field from the old to the new hierarchy.

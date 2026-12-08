@@ -8,6 +8,8 @@ iterative backends at their defaults (the errors match LU's). Every solve has a 
 so no backend starts from the last answer. The patchwork peak memory includes about 83 MB of
 interpreter and imports. Times are medians of 5 (3 for the largest) repeats of one run per
 case, not of several runs: differences under about 20% are within the noise.
+B4, B5 and the halo3d case of B7 were run again on 2026-12-07 (same kind of container, AMReX
+25.11 built the same way) after the halos and the restriction became index schedules.
 
 ## Findings
 
@@ -34,15 +36,21 @@ case, not of several runs: differences under about 20% are within the noise.
 
 **Mesh operations (B4, B5), one core.**
 
-- `exchange_halos` and `restrict` cost 6-33x AMReX's `FillPatchTwoLevels` and
-  `average_down`, about 15 µs per fine patch in 2D and 50 µs in 3D: Python overhead per
-  patch (0.66 ms against 15 ms for 1024 patches).
-- Building the halo schedule grows faster than the number of patches: 12 ms for 16 patches,
-  0.8 s for 256, 9.9 s for 1024 (2D); 4.7 s for 512 patches in 3D. AMReX builds its
-  communication metadata in well under a millisecond. This is quadratic and the first thing
-  to fix.
-- Tagging and regridding the moving charge: 9 ms per step against 0.22 ms (40x), to the same
-  depth, with fewer cells covered (5592 against 5940 with blocking factor 2, 8768 with 8).
+- `exchange_halos` beats AMReX's `FillPatchTwoLevels` from 64 fine patches on in 2D (0.077
+  ms against 0.91 for 1024 patches, 12x) and at 512 patches in 3D (0.61 against 1.09 ms);
+  with few large patches the interpolation of the values dominates and AMReX is up to 2.7x
+  faster (8 patches in 3D). `restrict` costs about 0.1 ms whatever the number of patches:
+  4x faster than AMReX's `average_down` with 1024 patches in 2D, the same with 512 in 3D,
+  2-3x slower with few patches. The halos and the restriction are index schedules over one
+  flat array per field and rank, their geometry from a C++ kernel.
+- Building the schedules: 23 ms for 1024 patches in 2D and 31 ms for 512 in 3D on the
+  first call, about 10 ms of it loading the kernel (it was 9.9 s and 4.7 s with the
+  per-patch Python schedule). AMReX builds its communication metadata in well under a
+  millisecond.
+- Tagging and regridding the moving charge: 12 ms per step against 0.24 ms (50x), to the
+  same depth, with fewer cells covered (5592 against 5940 with blocking factor 2, 8768 with
+  8). The halo schedules are not this cost: the code before them takes 12.2 ms on the same
+  machine.
 
 **Markers (B6), one core.** Deposit and gather are 5-9x slower than AMReX's
 `ParticleToMesh`/`MeshToParticle` (1e7 markers in 2D: 1.5 s against 0.2 s), sorting 2-3x;
@@ -54,7 +62,8 @@ that.
 
 **Scaling (B7), 1 to 4 ranks.** 3D Poisson solve: AMReX 2.6x on 4 ranks, patchwork's PETSc
 backend 2.3x, but its 8.5-9.6 s build does not scale (assembled on every rank). Halos: AMReX
-2.1x, patchwork 1.7x, and the schedule build grows with the ranks (121 to 181 ms). 4M
+2.4x, patchwork 2.1x (fill) and 1.9x (restriction), each still 2.9-3.6x slower than AMReX's
+with these 64 large patches; the schedule build takes 49-71 ms on 1-4 ranks. 4M
 markers: deposit scales 4.6x in patchwork (3.2x in AMReX) but stays 5x slower; migrate does
 not scale (106 to 123 ms). Beyond 4 ranks, and on GPUs, not measured.
 
@@ -150,28 +159,28 @@ not scale (106 to 123 ms). Beyond 4 ranks, and on GPUs, not measured.
 
 | dim | base | tile | code | fine patches | first (schedule) ms | fill ms | restrict ms | note |
 |---|---|---|---|---|---|---|---|---|
-| 2 | 128 | 32 | AMReX | 16 |  | 0.0147 | 0.0387 |  |
-| 2 | 128 | 32 | patchwork | 16 | 12.2 | 0.39 | 0.353 |  |
-| 2 | 128 | 16 | AMReX | 64 |  | 0.0435 | 0.0535 |  |
-| 2 | 128 | 16 | patchwork | 64 | 58.2 | 1.05 | 0.712 |  |
-| 2 | 128 | 8 | AMReX | 256 |  | 0.21 | 0.12 |  |
-| 2 | 128 | 8 | patchwork | 256 | 796 | 4.76 | 2.88 |  |
-| 2 | 128 | 4 | AMReX | 1024 |  | 0.659 | 0.29 |  |
-| 2 | 128 | 4 | patchwork | 1024 | 9.91e+03 | 15 | 8.67 |  |
-| 3 | 32 | 16 | AMReX | 8 |  | 0.103 | 0.0438 |  |
-| 3 | 32 | 16 | patchwork | 8 | 11.9 | 0.603 | 0.526 |  |
-| 3 | 32 | 8 | AMReX | 64 |  | 0.211 | 0.06 |  |
-| 3 | 32 | 8 | patchwork | 64 | 135 | 3.25 | 1.28 |  |
-| 3 | 32 | 4 | AMReX | 512 |  | 1.3 | 0.204 |  |
-| 3 | 32 | 4 | patchwork | 512 | 4.67e+03 | 26.9 | 6.78 |  |
+| 2 | 128 | 32 | AMReX | 16 |  | 0.018 | 0.0464 |  |
+| 2 | 128 | 32 | patchwork | 16 | 9.7 | 0.0253 | 0.101 |  |
+| 2 | 128 | 16 | AMReX | 64 |  | 0.0392 | 0.0578 |  |
+| 2 | 128 | 16 | patchwork | 64 | 11.8 | 0.0325 | 0.104 |  |
+| 2 | 128 | 8 | AMReX | 256 |  | 0.206 | 0.126 |  |
+| 2 | 128 | 8 | patchwork | 256 | 13 | 0.0451 | 0.101 |  |
+| 2 | 128 | 4 | AMReX | 1024 |  | 0.908 | 0.417 |  |
+| 2 | 128 | 4 | patchwork | 1024 | 22.6 | 0.0771 | 0.102 |  |
+| 3 | 32 | 16 | AMReX | 8 |  | 0.0987 | 0.0455 |  |
+| 3 | 32 | 16 | patchwork | 8 | 14.7 | 0.263 | 0.141 |  |
+| 3 | 32 | 8 | AMReX | 64 |  | 0.217 | 0.0586 |  |
+| 3 | 32 | 8 | patchwork | 64 | 16.8 | 0.322 | 0.137 |  |
+| 3 | 32 | 4 | AMReX | 512 |  | 1.09 | 0.149 |  |
+| 3 | 32 | 4 | patchwork | 512 | 30.8 | 0.605 | 0.153 |  |
 
 ## B5: tag and regrid the moving charge (per step)
 
 | code | regrid ms | levels | patches | cells | note |
 |---|---|---|---|---|---|
-| AMReX bf=2 | 0.222 | 5 | 15 | 5940 |  |
-| AMReX bf=8 | 0.222 | 5 | 13 | 8768 |  |
-| patchwork | 8.98 | 5 | 11 | 5592 |  |
+| AMReX bf=2 | 0.246 | 5 | 15 | 5940 |  |
+| AMReX bf=8 | 0.24 | 5 | 13 | 8768 |  |
+| patchwork | 12 | 5 | 11 | 5592 |  |
 
 ## B6: markers (one rank)
 
@@ -198,19 +207,19 @@ poisson3d: build and solve; halo3d: schedule and fill; markers2d: migrate and de
 |---|---|---|---|---|---|---|
 | poisson3d | 1 | AMReX | 8.7 | 1.4e+03 | err 8.4e-04 |  |
 | poisson3d | 1 | patchwork petsc | 9.57e+03 | 5.49e+03 | err 7.7e-04 |  |
-| halo3d | 1 | AMReX |  | 0.6 | restrict 0.45 |  |
-| halo3d | 1 | patchwork | 121 | 4.43 | restrict 4.27 |  |
+| halo3d | 1 | AMReX |  | 0.531 | restrict 0.428 |  |
+| halo3d | 1 | patchwork | 49.4 | 1.3 | restrict 1.08 |  |
 | markers2d | 1 | AMReX | 231 | 84.3 | gather 73.8 |  |
 | markers2d | 1 | patchwork | 106 | 634 | gather 606 |  |
 | poisson3d | 2 | AMReX | 5.08 | 853 | err 8.4e-04 |  |
 | poisson3d | 2 | patchwork petsc | 9.12e+03 | 3.16e+03 | err 7.7e-04 |  |
-| halo3d | 2 | AMReX |  | 0.448 | restrict 0.289 |  |
-| halo3d | 2 | patchwork | 169 | 4.65 | restrict 4.65 |  |
+| halo3d | 2 | AMReX |  | 0.343 | restrict 0.239 |  |
+| halo3d | 2 | patchwork | 70.8 | 1.49 | restrict 1.48 |  |
 | markers2d | 2 | AMReX | 124 | 43.1 | gather 36.9 |  |
 | markers2d | 2 | patchwork | 249 | 299 | gather 269 |  |
 | poisson3d | 4 | AMReX | 2.79 | 531 | err 8.4e-04 |  |
 | poisson3d | 4 | patchwork petsc | 8.49e+03 | 2.4e+03 | err 7.7e-04 |  |
-| halo3d | 4 | AMReX |  | 0.284 | restrict 0.171 |  |
-| halo3d | 4 | patchwork | 181 | 2.61 | restrict 3.34 |  |
+| halo3d | 4 | AMReX |  | 0.218 | restrict 0.157 |  |
+| halo3d | 4 | patchwork | 64.8 | 0.623 | restrict 0.565 |  |
 | markers2d | 4 | AMReX | 87.5 | 26.1 | gather 24.3 |  |
 | markers2d | 4 | patchwork | 123 | 139 | gather 125 |  |

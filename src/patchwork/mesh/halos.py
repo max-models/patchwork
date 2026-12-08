@@ -18,8 +18,11 @@ coarse points under a finer patch the fine values: the mean of the fine cells,
 or the coinciding fine node.
 
 Both are schedules, built once (collectively) for a field and executed as often
-as needed. All transport is one ``Alltoallv`` per execution
-(`mpiarray.CopyPlan`) over the hierarchy's communicator.
+as needed. Their geometry comes from the compiled ``mesh_schedules`` kernel (C++)
+as rows of points, and they run on the field's flat array on each rank
+(`patchwork.mesh.schedules`): a few gathers and scatters over all patches at once.
+All transport is one ``Alltoallv`` per execution (`mpiarray.IndexPlan`) over the
+hierarchy's communicator.
 """
 
 from __future__ import annotations
@@ -693,276 +696,17 @@ def _halo_problem() -> ConvergenceProblem:
     ),
     problem=_halo_problem,
 )
-def _key(patch: Patch) -> tuple:
-    """A patch as its level, box and ranks: the same in the hierarchies a regrid makes."""
-    return (patch.level, patch.box, patch.ranks)
-
-
-class _HaloRecord:
-    """The halo geometry of one patch, its fields named by patch keys.
-
-    ``copies`` are ``(source, box, target, box)`` with each array a slot:
-    ``("field", key)``, ``("coarse", key)`` (the field interpolated from) or
-    ``("buffer", shape)``, the patch's buffer of coarse values; ``None`` where
-    this rank does not hold the array. ``interpolation`` is the buffer's shape,
-    the storage index, the buffer points and the weights of the halo points
-    interpolated from the level below, or ``None``.
-    """
-
-    def __init__(self, copies: list[tuple], interpolation: tuple | None) -> None:
-        self.copies = copies
-        self.interpolation = interpolation
-
-
 class HaloExchange:
     """Fill the halo of every patch of field ``name``; see the module docstring.
 
-    Collective over the hierarchy's communicator, as is `execute`.
+    The geometry comes from the compiled ``mesh_schedules`` kernel as rows of
+    points (`patchwork.mesh.schedules`); the exchange works on the flat array of
+    the field on each rank (`patchwork.mesh.schedules.flat_field`): the copies
+    within a level are one gather and one scatter, the values of the level below
+    one more gather, the interpolation one weighted sum. Between ranks the values
+    travel in one ``Alltoallv`` (`mpiarray.IndexPlan`). Collective over the
+    hierarchy's communicator, as is `execute`.
     """
-
-    def _field(self, patch: Patch) -> Any:
-        return patch.field(self._name) if patch.is_local else None
-
-    def _coarse_field(self, patch: Patch) -> Any:
-        return patch.field(self._below) if patch.is_local else None
-
-    def _pair(
-        self, points: _Points, patch: Patch, other: Patch, extended: Box
-    ) -> list[tuple]:
-        """The copies from ``other`` into the halo of ``patch`` (same level), found once.
-
-        ``(source box, target box, covered slices)`` for every part, across periodic
-        faces too. They depend on the two boxes only, so they are kept by the pair
-        on the hierarchy and handed on by `AMRHierarchy.regrid`.
-        """
-        key = (patch.level, patch.box, other.box)
-        found = self._pairs_known.get(key)
-        if found is None:
-            own = points.own(patch)
-            width = self._width
-            origin = tuple(lo for lo, _ in own)
-            other_origin = tuple(lo for lo, _ in points.own(other))
-            found = []
-            for shift in points.shifts(patch.level):
-                if other.box == patch.box and not any(shift):
-                    continue
-                theirs = _shift(points.own(other), shift)
-                for frame in _frame(own, width):
-                    part = _overlap(frame, theirs)
-                    if part is None:
-                        continue
-                    source = _shift(
-                        part,
-                        tuple(-d - o for d, o in zip(shift, other_origin, strict=True)),
-                    )
-                    target = _shift(part, tuple(-o for o in origin))
-                    cover = tuple(
-                        slice(s - e0, t - e0)
-                        for (s, t), (e0, _) in zip(part, extended, strict=True)
-                    )
-                    found.append((source, target, cover))
-        self._pairs_used[key] = found
-        return found
-
-    def _same_level(self, points: _Points, patch: Patch, copies: list) -> np.ndarray:
-        """Copies from the patches of the same level; the halo points they cover."""
-        own = points.own(patch)
-        width = self._width
-        extended = tuple((lo - width, hi + width) for lo, hi in own)
-        covered = np.zeros([hi - lo for lo, hi in extended], dtype=bool)
-        covered[(slice(width, -width),) * len(own)] = True
-        for other in points.near(patch.level, extended):
-            for source, target, cover in self._pair(points, patch, other, extended):
-                copies.append((self._field(other), source, self._field(patch), target))
-                covered[cover] = True
-        return covered
-
-    def _coarse_fine(
-        self,
-        points: _Points,
-        patch: Patch,
-        covered: np.ndarray,
-        dtype: Any,
-        copies: list,
-    ) -> None:
-        """Interpolation of the level below into the halo points no patch covers."""
-        own = points.own(patch)
-        width = self._width
-        index = tuple(
-            values + lo - width
-            for values, (lo, _) in zip(np.nonzero(~covered), own, strict=True)
-        )
-        keep = points.in_domain(patch.level, *index)
-        interpolation = interpolate_from_below(
-            self._hierarchy,
-            points,
-            patch,
-            self._coarse_field,
-            self._field(patch),
-            tuple(values[keep] for values in index),
-            dtype,
-            copies,
-            self._interpolation,
-        )
-        if interpolation is not None:
-            self._interpolations.append(interpolation)
-
-    def _signatures(self, points: _Points) -> dict[int, tuple]:
-        """What every patch's halo geometry depends on: itself and the patches within reach.
-
-        The patches of its level that overlap its halo, and those of the level
-        below that may hold the coarse points of its interpolation (a margin of
-        one coarse cell and the stencil's), each as ``(level, box, ranks)``, in the
-        order of the patches. All patches of a level are tested against all of
-        the level and the one below at once, periodic images included. Keyed by
-        ``id`` of the patch.
-        """
-        hierarchy = self._hierarchy
-        width = self._width
-        ratio = points.ratio
-        result: dict[int, tuple] = {}
-
-        def boxes(patches: Sequence[Patch]) -> np.ndarray:
-            return np.array([points.own(p) for p in patches], dtype=np.int64).reshape(
-                len(patches), hierarchy.ndim, 2
-            )
-
-        def touching(regions: np.ndarray, level: int) -> tuple[list[Patch], np.ndarray]:
-            """The patches of ``level`` and which of them overlap each region."""
-            candidates = list(hierarchy.patches_at_level(level))
-            theirs = boxes(candidates)
-            hit = np.zeros((regions.shape[0], theirs.shape[0]), dtype=bool)
-            for shift in points.shifts(level):
-                moved = theirs + np.asarray(shift, dtype=np.int64)[None, :, None]
-                lower = np.maximum(regions[:, None, :, 0], moved[None, :, :, 0])
-                upper = np.minimum(regions[:, None, :, 1], moved[None, :, :, 1])
-                hit |= np.all(lower < upper, axis=-1)
-            return candidates, hit
-
-        for level in range(hierarchy.max_level + 1):
-            if self._level is not None and level != self._level:
-                continue
-            mine = hierarchy.patches_at_level(level)
-            if not mine:
-                continue
-            own = boxes(mine)
-            extended = own + np.array([-width, width], dtype=np.int64)
-            same, hit = touching(extended, level)
-            below: list[Patch] = []
-            under = np.zeros((len(mine), 0), dtype=bool)
-            if level > 0:
-                # a quadratic stencil is one coarse point wider, and one-sided at walls
-                margin = 2 if self._interpolation == "quadratic" else 1
-                coarse = np.stack(
-                    [
-                        extended[..., 0] // ratio - margin,
-                        -(-extended[..., 1] // ratio) + 1 + margin,
-                    ],
-                    axis=-1,
-                )
-                below, under = touching(coarse, level - 1)
-            for n, patch in enumerate(mine):
-                key = (
-                    _key(patch),
-                    tuple(_key(same[m]) for m in np.flatnonzero(hit[n]).tolist()),
-                )
-                if level > 0:
-                    key += (
-                        tuple(
-                            _key(below[m]) for m in np.flatnonzero(under[n]).tolist()
-                        ),
-                    )
-                result[id(patch)] = key
-        return result
-
-    def _record(self, points: _Points, patch: Patch, dtype: Any) -> _HaloRecord:
-        """The halo geometry of one patch, with its fields as patch keys."""
-        slots: dict[int, tuple] = {}
-        own_field, coarse_field = self._field, self._coarse_field
-
-        def field(other: Patch) -> Any:
-            array = own_field(other)
-            if array is not None:
-                slots[id(array)] = ("field", _key(other))
-            return array
-
-        def coarse(other: Patch) -> Any:
-            array = coarse_field(other)
-            if array is not None:
-                slots[id(array)] = ("coarse", _key(other))
-            return array
-
-        copies: list[tuple] = []
-        self._field, self._coarse_field = field, coarse  # type: ignore[method-assign]
-        try:
-            covered = self._same_level(points, patch, copies)
-            interpolations: list = []
-            if patch.level > 0:
-                before = self._interpolations
-                self._interpolations = interpolations
-                try:
-                    self._coarse_fine(points, patch, covered, dtype, copies)
-                finally:
-                    self._interpolations = before
-        finally:
-            del self._field, self._coarse_field  # back to the methods
-        buffer = None
-        interpolation = None
-        if interpolations:
-            (found,) = interpolations
-            buffer = found.buffer
-            slots[id(buffer)] = ("buffer", tuple(buffer.shape))
-            interpolation = (
-                tuple(buffer.shape),
-                found.index,
-                found.flat,
-                found.weights,
-            )
-        else:
-            for _, _, target, _ in copies:  # a buffer on a rank without points
-                if target is not None and id(target) not in slots:
-                    buffer = target
-                    slots[id(target)] = ("buffer", tuple(target.shape))
-        template = [
-            (
-                None if source is None else slots[id(source)],
-                source_box,
-                None if target is None else slots[id(target)],
-                target_box,
-            )
-            for source, source_box, target, target_box in copies
-        ]
-        return _HaloRecord(template, interpolation)
-
-    def _bind(
-        self, record: _HaloRecord, patch: Patch, patches: dict, dtype: Any
-    ) -> None:
-        """The copies and the interpolation of a record, on this hierarchy's arrays."""
-        buffer = None
-
-        def resolve(slot: tuple | None) -> Any:
-            nonlocal buffer
-            if slot is None:
-                return None
-            kind, key = slot
-            if kind == "buffer":
-                if buffer is None:
-                    buffer = mpa.zeros(key, dtype=dtype, split=None, comm=patch.comm)
-                return buffer
-            other = patches[key]
-            return self._field(other) if kind == "field" else self._coarse_field(other)
-
-        for source, source_box, target, target_box in record.copies:
-            self._copies.append(
-                (resolve(source), source_box, resolve(target), target_box)
-            )
-        if record.interpolation is not None:
-            shape, index, flat, weights = record.interpolation
-            if buffer is None:
-                buffer = mpa.zeros(shape, dtype=dtype, split=None, comm=patch.comm)
-            self._interpolations.append(
-                _Bilinear(self._field(patch), index, buffer, flat, weights)
-            )
 
     def __init__(
         self,
@@ -973,7 +717,7 @@ class HaloExchange:
         below: str | None = None,
         interpolation: str = "bilinear",
     ) -> None:
-        """Find where every halo point comes from (one ``allgather``).
+        """Find where every halo point comes from.
 
         With ``level``, only for the patches of that level; with ``below``,
         interpolating field ``below`` of the level below instead of ``name``.
@@ -982,65 +726,141 @@ class HaloExchange:
         same level covers take it from the level below. The patch's own
         points, those it shares with the level below included, are not
         touched.
-
-        The geometry of each patch's halo (which points come from which patch,
-        and the interpolation weights) is kept on the hierarchy, by centering,
-        width and type, and handed on by `AMRHierarchy.regrid`: a patch with the
-        same box and ranks, and the same patches within reach of its halo, reuses
-        it instead of finding it again.
         """
-        spec = hierarchy._field_specs[name]
-        self._hierarchy = hierarchy
-        self._name = name
-        self._below = name if below is None else below
-        self._level = level
+        from patchwork.mesh.schedules import Placement, flat_field, geometry
+
         if interpolation not in INTERPOLATIONS:
             raise ValueError(
                 f"interpolation must be one of {INTERPOLATIONS}, got {interpolation!r}"
             )
-        self._interpolation = interpolation
+        spec = hierarchy._field_specs[name]
+        below = name if below is None else below
+        self._hierarchy = hierarchy
+        self._name = name
+        self._level = level
         self._width = int(spec["halo"])
-        nodal = staggering(spec["centering"], hierarchy.ndim)
-        points = _Points(hierarchy, nodal)
-        self._copies: list[tuple] = []
-        self._interpolations: list[_Bilinear] = []
-        dtype = spec["dtype"]
-        kind = ("halo", nodal, self._width, np.dtype(dtype).str, repr(spec["split"]))
-        # the copies within a level do not depend on the interpolation
-        self._pairs_known = hierarchy._halo_records.get(("pairs", *kind), {})
-        kind += (interpolation,)
-        known = hierarchy._halo_records.get(kind, {})
-        self._pairs_used: dict[tuple, list] = {}
-        used: dict[tuple, _HaloRecord] = {}
-        patches = {_key(patch): patch for patch in hierarchy.patches}
-        signatures = self._signatures(points) if self._width else {}
-        for patch in hierarchy.patches if self._width else ():
-            if level is not None and patch.level != level:
-                continue
-            signature = signatures[id(patch)]
-            record = known.get(signature)
-            if record is None:
-                record = self._record(points, patch, dtype)
-            used[signature] = record
-            self._bind(record, patch, patches, dtype)
-        # keep the records of this mesh (all of them after a full build)
-        hierarchy._halo_records[kind] = used if level is None else {**known, **used}
-        pairs = self._pairs_used
-        if level is not None:
-            pairs = {**self._pairs_known, **pairs}
-        hierarchy._halo_records[("pairs", *kind[:-1])] = pairs
-        del self._pairs_known, self._pairs_used
-        self._plan = mpa.CopyPlan(self._copies, comm=hierarchy.comm)
-        del self._copies
+        self._field = flat_field(hierarchy, name)
+        self._source = flat_field(hierarchy, below)
+        self._plan: Any = None
+        self._interpolated: tuple | None = None
+        self._scratch: Any = None
+        if not self._width:
+            return
+        source_spec = hierarchy._field_specs[below]
+        rows = geometry(
+            hierarchy,
+            spec["centering"],
+            self._width,
+            source_width=int(source_spec["halo"]),
+            halos=True,
+            quadratic=interpolation == "quadratic",
+            level=level,
+        )
+        places = Placement(hierarchy, name)
+        sources = places if below == name else Placement(hierarchy, below)
+        comm = hierarchy.comm
+        me = comm.Get_rank()
+        # the copies within a level: from the block that has the point to every writer
+        same = rows["same"]
+        row, target_rank, target_flat = places.locate(
+            same[:, 0], same[:, 1], write=True
+        )
+        _, source_rank, source_flat = places.locate(
+            same[row, 2], same[row, 3], write=False
+        )
+        # the rows of the plan: (rank, array, flat index) read and written
+        reads = [(source_rank, np.zeros_like(row), source_flat)]
+        writes = [(target_rank, np.zeros_like(row), target_flat)]
+        # the interpolated points: written on their rank from coarse values
+        target = rows["interp_target"]
+        row, rank, flat = places.locate(target[:, 0], target[:, 1], write=True)
+        stencil = rows["interp_slots"][row]
+        weights = rows["interp_weights"][row]
+        mine = rank == me
+        slots = rows["slots"]
+        _, slot_rank, slot_flat = sources.locate(slots[:, 1], slots[:, 2], write=False)
+        if comm.Get_size() == 1:
+            # everything here: the interpolation reads the field below directly
+            values = slot_flat[stencil[mine]]
+        else:
+            # every coarse value a rank needs, once, into its scratch array
+            # one key per (rank, slot), sorted by rank, then slot
+            count = max(slots.shape[0], 1)
+            needed = np.unique(
+                np.repeat(rank, stencil.shape[1]) * count + stencil.reshape(-1)
+            )
+            needed_rank, needed_slot = np.divmod(needed, count)
+            first = np.searchsorted(needed_rank, needed_rank, side="left")
+            place = np.arange(needed_rank.size) - first
+            reads.append(
+                (
+                    slot_rank[needed_slot],
+                    np.ones_like(needed_slot),
+                    slot_flat[needed_slot],
+                )
+            )
+            writes.append((needed_rank, np.ones_like(needed_slot), place))
+            ours = needed_rank == me
+            values = place[ours][
+                np.searchsorted(needed_slot[ours], stencil[mine].reshape(-1))
+            ].reshape(stencil[mine].shape)
+            self._scratch = xp.zeros(max(int(ours.sum()), 1), dtype=spec["dtype"])
+        self._plan = mpa.IndexPlan(
+            *(np.concatenate(column) for column in zip(*reads, strict=True)),
+            *(np.concatenate(column) for column in zip(*writes, strict=True)),
+            comm=comm,
+        )
+        if mine.any():
+            self._interpolated = (
+                xp.asarray(flat[mine].astype(np.intp)),
+                xp.asarray(values.astype(np.intp)),
+                xp.asarray(weights[mine]),
+            )
+        # the halos between the blocks of a patch on several ranks
+        self._shared = [
+            patch
+            for patch in hierarchy.local_patches
+            if len(patch.ranks) > 1 and (level is None or patch.level == level)
+        ]
 
     def execute(self) -> None:
         """Fill the halos. Collective over the hierarchy's communicator."""
-        self._plan.execute()
-        apply_interpolations(self._interpolations)
-        if self._width:
-            for patch in self._hierarchy.local_patches:
-                if self._level is None or patch.level == self._level:
-                    patch.field(self._name).update_halos()
+        if self._plan is None:
+            return
+        data = self._field.data
+        if self._scratch is None:
+            self._plan.execute([data, self._source.data], [data])
+            source = self._source.data
+        else:
+            self._plan.execute([data, self._source.data], [data, self._scratch])
+            source = self._scratch
+        if self._interpolated is not None:
+            target, stencil, weights = self._interpolated
+            data[target] = (source[stencil] * weights).sum(axis=1)
+        for patch in self._shared:
+            patch.field(self._name).update_halos()
+
+
+def _numbered(ranks: np.ndarray) -> np.ndarray:
+    """The place of every entry among the entries of its rank, in their order."""
+    order = np.argsort(ranks, kind="stable")
+    place = np.empty(ranks.size, dtype=np.int64)
+    first = np.searchsorted(ranks[order], ranks[order], side="left")
+    place[order] = np.arange(ranks.size) - first
+    return place
+
+
+def _gathered(
+    target: np.ndarray, samples: np.ndarray, weights: np.ndarray
+) -> tuple | None:
+    """The targets, sample indices and weights of a weighted gather, on the device; None if empty."""
+    if not target.size:
+        return None
+    return (
+        xp.asarray(target.astype(np.intp)),
+        xp.asarray(samples.astype(np.intp)),
+        xp.asarray(weights),
+    )
 
 
 @method(
@@ -1063,142 +883,130 @@ class Restriction:
     coinciding fine points along the node axes, their mean over the cell axes
     (the mean value over a coarse face, or along a coarse edge). Only the points of each
     rank's block are written; the halos follow with `HaloExchange`.
+    The geometry comes from the ``mesh_schedules`` kernel; each fine level is one
+    weighted gather over the field's flat array. Under MPI a coarse point whose fine
+    values are on one rank is averaged there and the mean sent to the point's rank;
+    the fine values of the others travel to it (one `mpiarray.IndexPlan` for both).
     Collective over the hierarchy's communicator, as is `execute`.
     """
 
-    def _add(
-        self,
-        hierarchy: AMRHierarchy,
-        points: _Points,
-        fine: Patch,
-        copies: list,
-        writes: list,
-    ) -> None:
-        """The copies and writes that restrict one fine patch."""
-        name = self._name
-        nodal = self._nodal
-        ratio = self._ratio
-        spec = hierarchy._field_specs[name]
-        under = tuple(
-            (lo // ratio, hi // ratio + on)
-            for (lo, hi), on in zip(fine.box, nodal, strict=True)
-        )
-        for coarse in points.near(fine.level - 1, under):
-            # across a periodic face too: a node on it is also the one at the start
-            for shift in points.shifts(fine.level - 1):
-                part = _overlap(_shift(under, shift), points.own(coarse))
-                if part is None:
-                    continue
-                back = _shift(part, tuple(-d for d in shift))
-                region = tuple(
-                    (s * ratio, (e - 1) * ratio + 1) if on else (s * ratio, e * ratio)
-                    for (s, e), on in zip(back, nodal, strict=True)
-                )
-                shape = tuple(e - s for s, e in region)
-                buffer = (
-                    mpa.zeros(shape, dtype=spec["dtype"], split=None, comm=coarse.comm)
-                    if coarse.is_local
-                    else None
-                )
-                source = _shift(region, tuple(-lo for lo, _ in fine.box))
-                copies.append(
-                    (
-                        fine.field(name) if fine.is_local else None,
-                        source,
-                        buffer,
-                        tuple((0, n) for n in shape),
-                    )
-                )
-                if coarse.is_local:
-                    target = _shift(part, tuple(-lo for lo, _ in coarse.box))
-                    # the fine level and first fine index weight the r–z mean
-                    rows = (fine.level, region[0][0])
-                    writes.append((coarse.field(name), target, buffer, rows))
-
     def __init__(self, hierarchy: AMRHierarchy, name: str) -> None:
-        """Find where every fine region goes (one ``allgather``)."""
-        spec = hierarchy._field_specs[name]
-        nodal = staggering(spec["centering"], hierarchy.ndim)
-        points = _Points(hierarchy, nodal)
-        ratio = hierarchy.refinement_ratio
-        self._name = name
-        self._nodal = nodal
-        self._ratio = ratio
-        self._hierarchy = hierarchy
-        self._copies = xp.memory.DeviceCopies()
-        # one plan per fine level, finest first: a level gets its finer values
-        # before it gives them to the one below
-        self._steps: list[tuple[int, Any, list[tuple]]] = []
-        for level in range(hierarchy.max_level, 0, -1):
-            copies: list[tuple] = []
-            writes: list[tuple] = []
-            for fine in hierarchy.patches_at_level(level):
-                self._add(hierarchy, points, fine, copies, writes)
-            plan = mpa.CopyPlan(copies, comm=hierarchy.comm)
-            self._steps.append((level, plan, writes))
+        """Find the fine points of every coarse point under a finer patch."""
+        from patchwork.mesh.schedules import Placement, flat_field, geometry
 
-    def _write(self, writes: list[tuple]) -> None:
-        r = self._ratio
-        hierarchy = self._hierarchy
-        for array, target, buffer, (level, first) in writes:
-            fine = buffer.local_with_halos
-            nodal = self._nodal
-            if all(nodal):
-                coarse = fine[(slice(None, None, r),) * fine.ndim]
-            else:
-                # along the node axes the coinciding fine points, over the cell axes
-                # the mean of the fine points within each coarse one
-                fine = fine[
-                    tuple(slice(None, None, r) if on else slice(None) for on in nodal)
-                ]
-                blocks = [
-                    part
-                    for size, on in zip(fine.shape, nodal, strict=True)
-                    for part in ((size, 1) if on else (size // r, r))
-                ]
-                within = tuple(range(1, 2 * fine.ndim, 2))
-                if hierarchy.cylindrical:
-                    n, m = (size // r for size in fine.shape)
-                    # the fine cells of a coarse cell differ only in their radius
-                    weight = hierarchy.cell_volumes(
-                        level, first + np.arange(n * r), np.zeros(1, dtype=np.int64)
-                    )
-                    if xp.is_gpu(fine):
-                        weight = self._copies.get(("volumes", level, first), weight)
-                    weighted = (fine * weight[:, None]).reshape(n, r, m, r)
-                    # each coarse cell: r x r fine cells, r of each radial weight
-                    total = r * weight.reshape(n, r).sum(axis=1)
-                    coarse = weighted.sum(axis=(1, 3)) / total[:, None]
-                else:
-                    coarse = fine.reshape(blocks).mean(axis=within)
-            # this rank's block only: the halo is the exchange's
-            layout = array.layout
-            blocked = tuple(
-                (max(s, b0), min(e, b1))
-                for (s, e), (b0, b1) in zip(target, layout.index_bounds, strict=True)
+        spec = hierarchy._field_specs[name]
+        self._field = flat_field(hierarchy, name)
+        rows = geometry(
+            hierarchy, spec["centering"], int(spec["halo"]), restriction=True
+        )
+        targets, samples = rows["restrict_target"], rows["restrict_samples"]
+        patches = hierarchy.patches
+        levels = np.array([patch.level for patch in patches], dtype=np.int64)
+        # where coarse points are under several fine patches, the last one gives the value
+        key = targets[:, 0] * (int(targets[:, 1].max(initial=0)) + 1) + targets[:, 1]
+        _, last = np.unique(key[::-1], return_index=True)
+        keep = np.sort(key.size - 1 - last)
+        targets, samples = targets[keep], samples[keep]
+        weights = np.full(samples.shape, 1.0 / max(samples.shape[1], 1))
+        nodal = staggering(spec["centering"], hierarchy.ndim)
+        if hierarchy.cylindrical and not nodal[0] and samples.size:
+            # the fine cells of a coarse cell differ in their radius: volume weights
+            fine = targets[:, 2]
+            shapes = rows["storage_shapes"][fine]
+            stride = np.prod(shapes[:, 1:], axis=1)
+            first = np.array([patch.box[0][0] for patch in patches], dtype=np.int64)
+            radial = (
+                samples // stride[:, None] - int(spec["halo"]) + first[fine][:, None]
             )
-            if any(s >= e for s, e in blocked):
-                continue
-            storage = tuple(
-                slice(s - b0 + h, e - b0 + h)
-                for (s, e), (b0, _), h in zip(
-                    blocked, layout.index_bounds, layout.halo, strict=True
+            for level in np.unique(levels[fine]).tolist():
+                chosen = levels[fine] == level
+                volumes = hierarchy.cell_volumes(
+                    level, radial[chosen], np.zeros(1, dtype=np.int64)
+                )
+                weights[chosen] = volumes / volumes.sum(axis=1, keepdims=True)
+        places = Placement(hierarchy, name)
+        comm = hierarchy.comm
+        me = comm.Get_rank()
+        self._steps: list[tuple] = []
+        # one step per fine level, finest first: a level gets its finer values
+        # before it gives them to the one below
+        for level in sorted(np.unique(levels[targets[:, 2]]).tolist(), reverse=True):
+            chosen = np.flatnonzero(levels[targets[:, 2]] == level)
+            row, rank, flat = places.locate(
+                targets[chosen, 0], targets[chosen, 1], write=True
+            )
+            mine = rank == me
+            step_samples = samples[chosen][row]
+            _, sample_rank, sample_flat = places.locate(
+                np.repeat(targets[chosen, 2][row], samples.shape[1]),
+                step_samples.reshape(-1),
+                write=False,
+            )
+            weight = weights[chosen][row]
+            width = samples.shape[1]
+            flats = sample_flat.reshape(-1, width)
+            ranks = sample_rank.reshape(-1, width)
+            # a coarse point whose samples are on one rank is averaged there; the
+            # mean travels to the point's rank unless it is the same
+            whole = np.all(ranks == ranks[:, :1], axis=1)
+            local = whole & (ranks[:, 0] == rank)
+            sent = whole & ~local
+            split = ~whole  # samples on several ranks: they travel, averaged on arrival
+            plan = scratch = means = remote = mean = None
+            if sent.any() or split.any():
+                mean_rank = ranks[sent, 0]
+                mean_place = _numbered(mean_rank)
+                scratch_rank = rank[split]
+                place = (
+                    _numbered(scratch_rank)[:, None] * width + np.arange(width)
+                ).reshape(-1)
+                plan = mpa.IndexPlan(
+                    np.concatenate([mean_rank, ranks[split].reshape(-1)]),
+                    np.concatenate([np.ones_like(mean_rank), np.zeros_like(place)]),
+                    np.concatenate([mean_place, flats[split].reshape(-1)]),
+                    np.concatenate([rank[sent], np.repeat(scratch_rank, width)]),
+                    np.concatenate([np.zeros_like(mean_rank), np.ones_like(place)]),
+                    np.concatenate([flat[sent], place]),
+                    comm=comm,
+                )
+                averaged = mean_rank == me
+                means = xp.zeros(max(int(averaged.sum()), 1), dtype=spec["dtype"])
+                mean = _gathered(
+                    mean_place[averaged], flats[sent][averaged], weight[sent][averaged]
+                )
+                ours = scratch_rank == me
+                scratch = xp.zeros(max(int(ours.sum()) * width, 1), dtype=spec["dtype"])
+                remote = _gathered(
+                    flat[split][ours],
+                    place.reshape(-1, width)[ours],
+                    weight[split][ours],
+                )
+            local &= mine
+            self._steps.append(
+                (
+                    level,
+                    plan,
+                    (means, mean),
+                    _gathered(flat[local], flats[local], weight[local]),
+                    (scratch, remote),
                 )
             )
-            values = coarse[
-                tuple(
-                    slice(s - t0, e - t0)
-                    for (s, e), (t0, _) in zip(blocked, target, strict=True)
-                )
-            ]
-            array.local_with_halos[storage] = values
 
     def execute(self, level: int | None = None) -> None:
         """Restrict onto every level, or onto ``level`` only from the next finer one.
 
         Collective over the hierarchy's communicator.
         """
-        for fine_level, plan, writes in self._steps:
-            if level is None or fine_level == level + 1:
-                plan.execute()
-                self._write(writes)
+        data = self._field.data
+        for fine_level, plan, (means, mean), local, (scratch, remote) in self._steps:
+            if level is not None and fine_level != level + 1:
+                continue
+            for target, source, gathered in ((means, data, mean), (data, data, local)):
+                if gathered is not None:
+                    places, samples, weights = gathered
+                    target[places] = (source[samples] * weights).sum(axis=1)
+            if plan is not None:
+                plan.execute([data, means], [data, scratch])
+            if remote is not None:
+                places, samples, weights = remote
+                data[places] = (scratch[samples] * weights).sum(axis=1)

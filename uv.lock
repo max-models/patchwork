@@ -890,7 +890,7 @@ toml = [
 [[package]]
 name = "cunumpy"
 version = "0.8.0"
-source = { git = "https://github.com/max-models/cunumpy?branch=devel#025a24812e754d78545533092228560f2a601d22" }
+source = { git = "https://github.com/max-models/cunumpy?branch=devel#2f287ab16708cd618e32cac20485eaa23ca718f0" }
 dependencies = [
     { name = "array-api-compat" },
     { name = "maybempi" },
@@ -2301,7 +2301,7 @@ wheels = [
 [[package]]
 name = "mpiarray"
 version = "0.2.1"
-source = { git = "https://github.com/max-models/mpiarray?branch=devel#59884298fd49826a07f0d2321c8c85f93965f388" }
+source = { git = "https://github.com/max-models/mpiarray?branch=devel#ac41dddb94af129d0dab353d1be675dcd51fcf51" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },

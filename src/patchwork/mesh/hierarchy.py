@@ -618,9 +618,8 @@ class AMRHierarchy:
         self._cells_on_rank = [0.0] * self.comm.Get_size()
         # halo exchanges and restrictions, by kind and field; rebuilt after add_patch
         self._schedules: dict[tuple[str, str], Any] = {}
-        # the halo geometry of each patch, kept across add_patch and regrid (halos.py)
-        if not hasattr(self, "_halo_records"):
-            self._halo_records: dict[tuple, dict] = {}
+        # each field's storage on this rank in one flat array (schedules.flat_field)
+        self._flats: dict[str, Any] = {}
         # which patch owns each cell of every level, rebuilt after add_patch (locate)
         self._locators: tuple[Any, ...] | None = None
         # their device copies, and those of the node maps, for points on a GPU
@@ -642,6 +641,9 @@ class AMRHierarchy:
         if len(base_ranks) != len(boxes):
             raise ValueError("base_ranks needs one entry per base box")
         self._patches: list[Patch] = []
+        self._ordered: tuple[Patch, ...] | None = (
+            None  # the patches sorted, see `patches`
+        )
         for box, ranks in zip(boxes, base_ranks, strict=True):
             self._patches.append(self._new_patch(0, box, ranks))
 
@@ -663,7 +665,9 @@ class AMRHierarchy:
     @property
     def patches(self) -> tuple[Patch, ...]:
         """All patches, ordered by level and then lower corner."""
-        return tuple(sorted(self._patches, key=lambda p: (p.level, p.box)))
+        if self._ordered is None or len(self._ordered) != len(self._patches):
+            self._ordered = tuple(sorted(self._patches, key=lambda p: (p.level, p.box)))
+        return self._ordered
 
     @property
     def max_level(self) -> int:
@@ -979,6 +983,7 @@ class AMRHierarchy:
             )
         patch = self._new_patch(level, normalized, ranks)
         self._schedules.clear()
+        self._flats.clear()
         self._locators = None
         if patch.is_local:
             for name, spec in self._field_specs.items():
@@ -1140,7 +1145,6 @@ class AMRHierarchy:
         base = self.patches_at_level(0)
         new = AMRHierarchy.__new__(AMRHierarchy)
         new._communicators = self._communicators
-        new._halo_records = dict(self._halo_records)  # the kept patches reuse theirs
         new.__init__(  # type: ignore[misc]
             self.base_shape,  # type: ignore[arg-type]
             self.bounds,  # type: ignore[arg-type]

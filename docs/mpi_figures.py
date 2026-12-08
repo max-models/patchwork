@@ -26,8 +26,9 @@ from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import FancyBboxPatch, Patch, Rectangle  # noqa: E402
 
 from patchwork import AMRHierarchy  # noqa: E402
-from patchwork.mesh.halos import HaloExchange, _frame, _overlap, _Points, _shift  # noqa: E402
+from patchwork.mesh.halos import _frame, _overlap, _Points, _shift  # noqa: E402
 from patchwork.mesh.regrid import transfer  # noqa: E402
+from patchwork.mesh.schedules import geometry  # noqa: E402
 
 OUTPUT = Path(__file__).parent / "public" / "figures" / "mpi"
 
@@ -716,16 +717,10 @@ def halo_sources(
 
 def check_halo_sources(mesh: AMRHierarchy, patch: Any, name: str, kinds: dict) -> None:
     """The classification agrees with the schedule patchwork builds (serial run)."""
-    exchange = HaloExchange(mesh, name)
-    array = patch.field(name)
-    copied = sum(
-        np.prod([e - s for s, e in target_box])
-        for _, _, target, target_box in exchange._plan._copies
-        if target is array
-    )
-    interpolated = sum(
-        item.index[0].size for item in exchange._interpolations if item.array is array
-    )
+    rows = geometry(mesh, mesh.centering(name), width=1, halos=True)
+    number = mesh.patches.index(patch)
+    copied = int(np.sum(rows["same"][:, 0] == number))
+    interpolated = int(np.sum(rows["interp_target"][:, 0] == number))
     counts = {kind: sum(1 for k in kinds.values() if k == kind) for kind in SOURCE}
     assert copied == counts["same"] + counts["periodic"], (copied, counts)
     assert interpolated == counts["interpolated"], (interpolated, counts)

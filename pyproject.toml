@@ -71,7 +71,7 @@ patchwork = "patchwork"
 where = [ "src" ]
 
 [tool.setuptools.package-data]
-"*" = [ "py.typed", "*.c", "*.h", "*.cu" ]
+"*" = [ "py.typed", "*.c", "*.cpp", "*.h", "*.cu" ]
 
 [tool.ruff]
 target-version = "py310"
