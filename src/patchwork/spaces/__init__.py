@@ -12,6 +12,7 @@ from patchwork.spaces.boundaries import (
     Dirichlet,
     EmbeddedDirichlet,
     EmbeddedFloating,
+    EmbeddedNeumann,
     Neumann,
 )
 from patchwork.spaces.cells import CompositeCells, cell_body
@@ -27,6 +28,7 @@ __all__ = [
     "Dirichlet",
     "EmbeddedDirichlet",
     "EmbeddedFloating",
+    "EmbeddedNeumann",
     "Neumann",
     "cell_body",
 ]
