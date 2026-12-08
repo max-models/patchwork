@@ -8,18 +8,19 @@ middle half of the one below.
 - ``--mode cell``: ``-div(a grad u) + u = f`` on the cells, `CellOperator`, with
   ``a = 1 + 0.5 sin(2 pi x) sin(2 pi y)`` (2D).
 
-Prints one JSON line, with the keys of the AMReX driver.
+Prints one JSON line, with the keys of the AMReX driver. ``--profile-out`` and ``--weak``:
+see ``profiled.py``.
 """
 
 from __future__ import annotations
 
 import argparse
 import itertools
-import json
 import resource
 import time
 
 import numpy as np
+import profiled
 from mpi4py import MPI
 
 from patchwork import AMRHierarchy, CellOperator, CompositeCells, NodalPoisson
@@ -100,6 +101,76 @@ def peak_mb() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
 
+def setup(args: argparse.Namespace, mesh: AMRHierarchy) -> tuple:
+    """The solver of ``--mode``, its points and the right-hand sides of the solves."""
+    if args.mode == "nodal":
+        solver = NodalPoisson(mesh, backend=args.backend, mass=args.mass)
+        points = solver.nodes.coordinates.T
+        sources = [
+            -laplacian(points, centre(r, args.repeats)) for r in range(args.repeats + 1)
+        ]
+        return solver, points, sources
+    cells = CompositeCells(mesh)
+    points = cells.centers.T
+    solver = CellOperator(
+        mesh,
+        diffusion=coefficient(points),
+        reaction=1.0,
+        cells=cells,
+        coarse_fine=args.coarse_fine,
+    )
+    sources = [
+        cell_source(points, centre(r, args.repeats)) for r in range(args.repeats + 1)
+    ]
+    return solver, points, sources
+
+
+def run(args: argparse.Namespace, comm) -> dict:
+    """Build the hierarchy and the solver, solve ``repeats + 1`` times; the JSON line."""
+    baseline = peak_mb()
+    start = time.perf_counter()
+    mesh = hierarchy(args.ndim, args.n, args.nlevels, args.placement)
+    data = time.perf_counter() - start
+
+    work = profiled.cells(mesh)
+    comm.Barrier()
+    start = time.perf_counter()
+    with profiled.region("b2.setup", work, "cell"):
+        solver, points, sources = setup(args, mesh)
+        comm.Barrier()
+    build = time.perf_counter() - start
+
+    times = []
+    for repeat, source in enumerate(sources):
+        start = time.perf_counter()
+        with profiled.region("b2.solve" if repeat else "b2.first_solve", work, "cell"):
+            result = solver.solve(source)
+            comm.Barrier()
+        times.append(time.perf_counter() - start)
+    error = float(np.abs(np.real(result) - gaussian(points)).max())
+
+    peak = comm.allreduce(peak_mb())
+    return {
+        "mode": args.mode,
+        "backend": args.backend,
+        "mass": args.mass,
+        "coarse_fine": args.coarse_fine,
+        "ndim": args.ndim,
+        "n_cell": args.n,
+        "nlevels": args.nlevels,
+        "ranks": comm.size,
+        "placement": args.placement,
+        "points": int(points.shape[1]),
+        "data_s": data,
+        "build_s": build,
+        "first_solve_s": times[0],
+        "solve_s": float(np.median(times[1:])),
+        "error": error,
+        "peak_mb": peak,
+        "baseline_mb": baseline * comm.size,
+    }
+
+
 def main() -> None:
     """Run one case and print its JSON line."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -112,74 +183,15 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--placement", default="all")
     parser.add_argument("--coarse-fine", default="symmetric")
+    profiled.add_arguments(parser)
     args = parser.parse_args()
     comm = MPI.COMM_WORLD
-
-    baseline = peak_mb()
-    start = time.perf_counter()
-    mesh = hierarchy(args.ndim, args.n, args.nlevels, args.placement)
-    data = time.perf_counter() - start
-
-    comm.Barrier()
-    start = time.perf_counter()
-    if args.mode == "nodal":
-        solver = NodalPoisson(mesh, backend=args.backend, mass=args.mass)
-        points = solver.nodes.coordinates.T
-        sources = [
-            -laplacian(points, centre(r, args.repeats)) for r in range(args.repeats + 1)
-        ]
-    else:
-        cells = CompositeCells(mesh)
-        points = cells.centers.T
-        solver = CellOperator(
-            mesh,
-            diffusion=coefficient(points),
-            reaction=1.0,
-            cells=cells,
-            coarse_fine=args.coarse_fine,
-        )
-        sources = [
-            cell_source(points, centre(r, args.repeats))
-            for r in range(args.repeats + 1)
-        ]
-    comm.Barrier()
-    build = time.perf_counter() - start
-
-    times = []
-    for source in sources:
-        start = time.perf_counter()
-        result = solver.solve(source)
-        comm.Barrier()
-        times.append(time.perf_counter() - start)
-    error = float(np.abs(np.real(result) - gaussian(points)).max())
-
-    peak = comm.allreduce(peak_mb())
-    if comm.rank:
-        return
-    print(
-        json.dumps(
-            {
-                "code": "patchwork",
-                "mode": args.mode,
-                "backend": args.backend,
-                "mass": args.mass,
-                "coarse_fine": args.coarse_fine,
-                "ndim": args.ndim,
-                "n_cell": args.n,
-                "nlevels": args.nlevels,
-                "ranks": comm.size,
-                "placement": args.placement,
-                "points": int(points.shape[1]),
-                "data_s": data,
-                "build_s": build,
-                "first_solve_s": times[0],
-                "solve_s": float(np.median(times[1:])),
-                "error": error,
-                "peak_mb": peak,
-                "baseline_mb": baseline * comm.size,
-            }
-        )
-    )
+    # each level covers the middle half of the one below: n stays a multiple of 8
+    if args.weak:
+        args.n = profiled.weak(args.n, args.ndim, 8, comm.size)
+    with profiled.session(args):
+        result = run(args, comm)
+    profiled.report(args, result, comm.rank)
 
 
 if __name__ == "__main__":

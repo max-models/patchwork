@@ -1,0 +1,57 @@
+# B4: halo exchange and restriction on many fine patches, in 2D and 3D, strong and weak scaling
+# (benchmarks/amrex/bench_mesh.py --mode halo): the first fill (which builds the schedules),
+# then repeated fills and restrictions.
+#
+#   scope-profiler jobs run profiling/halos.toml --upload                   # all four variants
+#   scope-profiler jobs run profiling/halos.toml --variant 2d_weak --upload
+#
+# Weak scaling grows the cells per axis by ranks**(1/d) (--weak).
+#
+# Every rank count runs patchwork and AMReX (benchmarks/amrex/cpp, with the same regions), as
+# variants of one run size (np4 · patchwork, np4 · amrex): set AMREX_BENCH_DIR to the
+# directory of the AMReX builds drv2/ and drv3/ (benchmarks/amrex/README.md); without them
+# the AMReX runs are listed as failed.
+
+[case]
+label = "halos"
+name = "Halos and restriction"
+description = "exchange_halos and restrict of a cell field on a base level and a fine level of many patches (placement balanced)."
+command = ["python", "{case_dir}/run_code.py", "--profile-out", "{profile}", "{args}"]
+# the AMReX runs write one trace per rank: merged into the profile after each run
+postprocess = ["python", "{case_dir}/run_code.py", "--merge", "{run_dir}", "{profile}"]
+inputs = ["../benchmarks/amrex/bench_mesh.py", "../benchmarks/amrex/profiled.py", "../benchmarks/amrex/run_code.py"]
+env = { OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" }
+metadata = { benchmark = "B4" }
+
+[variants.2d_strong]
+name = "Halos and restriction in 2D, strong scaling"
+args = ["--ndim", "2", "--n", "512", "--tile", "16"]
+[variants.2d_weak]
+name = "Halos and restriction in 2D, weak scaling"
+args = ["--ndim", "2", "--n", "512", "--tile", "16", "--weak"]
+[variants.3d_strong]
+name = "Halos and restriction in 3D, strong scaling"
+args = ["--ndim", "3", "--n", "64", "--tile", "8"]
+[variants.3d_weak]
+name = "Halos and restriction in 3D, weak scaling"
+args = ["--ndim", "3", "--n", "64", "--tile", "8", "--weak"]
+
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+args = ["--code", "patchwork", "--driver", "bench_mesh",
+        "--mode", "halo", "--placement", "balanced", "--repeats", "20"]
+sbatch = { time = "00:15:00" }
+metadata = { code = "patchwork" }
+
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+args = ["--code", "amrex", "--driver", "bench_mesh",
+        "--mode", "halo", "--placement", "balanced", "--repeats", "20"]
+sbatch = { time = "00:15:00" }
+metadata = { code = "amrex" }
+
+[store]
+url = "https://github.com/max-models/profiling-catalog.git"
+path = "patchwork/{label}"
+public = true
+after_push = ["gh workflow run docs.yml -R max-models/patchwork --ref devel"]

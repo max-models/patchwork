@@ -26,6 +26,8 @@
 #include <cmath>
 #include <vector>
 
+#include "profiled.hpp"
+
 using namespace amrex;
 
 namespace {
@@ -57,6 +59,8 @@ int main(int argc, char* argv[]) {
         pp.query("nlevels", nlevels);
         pp.query("count", count);
         pp.query("repeats", repeats);
+        bench::Profile profile(pp);
+        bench::Phases phases;
 
         RealBox rb({AMREX_D_DECL(0., 0., 0.)}, {AMREX_D_DECL(1., 1., 1.)});
         Array<int, AMREX_SPACEDIM> periodic{AMREX_D_DECL(0, 0, 0)};
@@ -118,9 +122,19 @@ int main(int argc, char* argv[]) {
                     });
                 }
             }
+            // the markers of this rank as the work; the first, untimed repeat left out
+            auto part = [&](const char* name) {
+                if (r) {
+                    phases.next(name, double(pc.TotalNumberOfParticles(true, true)));
+                } else {
+                    phases.stop();
+                }
+            };
             double t0 = now();
+            part("b6.migrate");
             pc.Redistribute();
             double t1 = now();
+            part("b6.deposit");
             for (int lev = 0; lev < nlevels; ++lev) {
                 rho[lev].setVal(0.0);
                 amrex::ParticleToMesh(
@@ -137,6 +151,7 @@ int main(int argc, char* argv[]) {
                 rho[lev].SumBoundary(geom[lev].periodicity());
             }
             double t2 = now();
+            part("b6.gather");
             for (int lev = 0; lev < nlevels; ++lev) {
                 rho[lev].FillBoundary(geom[lev].periodicity());
                 amrex::MeshToParticle(
@@ -153,7 +168,9 @@ int main(int argc, char* argv[]) {
                     });
             }
             double t3 = now();
+            part("b6.sort");
             pc.SortParticlesByCell();
+            phases.stop();
             double t4 = now();
             if (r) {
                 migrate.push_back(t1 - t0);

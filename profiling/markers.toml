@@ -1,0 +1,51 @@
+# B6: markers on a three-level 2D hierarchy, strong and weak scaling
+# (benchmarks/amrex/bench_particles.py): migrate, deposit, gather and sort.
+#
+#   scope-profiler jobs run profiling/markers.toml --upload                 # both variants
+#   scope-profiler jobs run profiling/markers.toml --variant weak --upload
+#
+# Weak scaling grows the cells per axis by sqrt(ranks) and the markers by ranks (--weak).
+# Needs mpiparticles.
+#
+# Every rank count runs patchwork and AMReX (benchmarks/amrex/cpp, with the same regions), as
+# variants of one run size (np4 · patchwork, np4 · amrex): set AMREX_BENCH_DIR to the
+# directory of the AMReX builds drv2/ and drv3/ (benchmarks/amrex/README.md); without them
+# the AMReX runs are listed as failed.
+
+[case]
+label = "markers"
+name = "Markers"
+description = "mpiparticles markers on patchwork: migrate to the patches' ranks, cloud-in-cell deposit and accumulation, gather and a sort by patch and cell."
+command = ["python", "{case_dir}/run_code.py", "--profile-out", "{profile}", "{args}"]
+# the AMReX runs write one trace per rank: merged into the profile after each run
+postprocess = ["python", "{case_dir}/run_code.py", "--merge", "{run_dir}", "{profile}"]
+inputs = ["../benchmarks/amrex/bench_particles.py", "../benchmarks/amrex/profiled.py", "../benchmarks/amrex/run_code.py"]
+env = { OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" }
+metadata = { benchmark = "B6" }
+
+[variants.strong]
+name = "Markers, strong scaling"
+args = []
+[variants.weak]
+name = "Markers, weak scaling"
+args = ["--weak"]
+
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+args = ["--code", "patchwork", "--driver", "bench_particles",
+        "--ndim", "2", "--nlevels", "3", "--n", "128", "--count", "1000000", "--repeats", "5"]
+sbatch = { time = "00:15:00" }
+metadata = { code = "patchwork" }
+
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+args = ["--code", "amrex", "--driver", "bench_particles",
+        "--ndim", "2", "--nlevels", "3", "--n", "128", "--count", "1000000", "--repeats", "5"]
+sbatch = { time = "00:15:00" }
+metadata = { code = "amrex" }
+
+[store]
+url = "https://github.com/max-models/profiling-catalog.git"
+path = "patchwork/{label}"
+public = true
+after_push = ["gh workflow run docs.yml -R max-models/patchwork --ref devel"]

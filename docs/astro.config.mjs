@@ -38,6 +38,7 @@ export default defineDocs({
 		{ label: 'Examples', link: '/examples/' },
 		{ label: 'Numerics', link: '/numerics/' },
 		{ label: 'Guides', link: '/guides/mpi-communication/' },
+		{ label: 'Profiling', link: '/profiling/' },
 		{ label: 'Development', link: '/development/docs/' },
 		{ label: 'API', link: '/api/patchwork/' },
 	],
@@ -56,7 +57,15 @@ export default defineDocs({
 		},
 		{
 			label: 'Guides',
-			items: [{ label: 'MPI communication', slug: 'guides/mpi-communication' }],
+			items: [
+				{ label: 'MPI communication', slug: 'guides/mpi-communication' },
+				{ label: 'Profiling', slug: 'guides/profiling' },
+			],
+		},
+		{
+			label: 'Profiling',
+			// written by `make profiling` (scope-profiler site) from profiling/profiling.yaml
+			items: [{ autogenerate: { directory: 'profiling', collapsed: true } }],
 		},
 		{
 			label: 'Development',

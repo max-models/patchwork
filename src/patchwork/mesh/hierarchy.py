@@ -14,7 +14,7 @@ import scope_profiler as sp
 from maybempi import MPI
 from methodcard import Rule, method
 
-from patchwork._profiling import PROFILE_TAGS
+from patchwork._profiling import PROFILE_TAGS, markers, rank_cells
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -1066,7 +1066,9 @@ class AMRHierarchy:
                 self._schedules[key] = build(self, name)
         return self._schedules[key]
 
-    @sp.profile("patchwork.exchange_halos", tags=PROFILE_TAGS)
+    @sp.profile(
+        "patchwork.exchange_halos", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"
+    )
     def exchange_halos(
         self,
         name: str,
@@ -1116,7 +1118,9 @@ class AMRHierarchy:
 
         self._schedule(f"halo/{level}/{below}/{interpolation}", name, build).execute()
 
-    @sp.profile("patchwork.restrict", tags=PROFILE_TAGS)
+    @sp.profile(
+        "patchwork.restrict", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"
+    )
     def restrict(self, name: str, *, level: int | None = None) -> None:
         """Give the points of field ``name`` under finer patches the fine values.
 
@@ -1201,7 +1205,9 @@ class AMRHierarchy:
                 new.exchange_halos(name)
         return new
 
-    @sp.profile("patchwork.mesh.regrid", tags=PROFILE_TAGS)
+    @sp.profile(
+        "patchwork.mesh.regrid", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"
+    )
     @method(
         equations={
             "grow": r"\tilde T_L = \mathrm{grow}_{b}\Big(T_L \cup \mathrm{coarsen}_r\big(\mathrm{grow}_{m}(\tilde T_{L+1})\big)\Big) \cap \Omega_L, \qquad L = L_\mathrm{max}, \dots, 0",
@@ -1543,7 +1549,7 @@ class AMRHierarchy:
             )
         return tuple(array.reshape(-1) for array in arrays), shape
 
-    @sp.profile("patchwork.locate", tags=PROFILE_TAGS)
+    @sp.profile("patchwork.locate", tags=PROFILE_TAGS, work=markers, work_unit="point")
     def locate(self, *coordinates: Any) -> Any:
         """The finest patch that holds each point: its index in `patches`.
 
@@ -1672,7 +1678,9 @@ class AMRHierarchy:
         found, cell, _ = self._cells(flat)
         return self._owners(found, cell, name).reshape(shape)
 
-    @sp.profile("patchwork.migrate", tags=PROFILE_TAGS)
+    @sp.profile(
+        "patchwork.migrate", tags=PROFILE_TAGS, work=markers, work_unit="marker"
+    )
     def migrate(
         self, *points_and_arrays: Any, name: str, outside: str = "error"
     ) -> tuple[Any, ...]:
@@ -1952,7 +1960,9 @@ class AMRHierarchy:
             )
         return shape
 
-    @sp.profile("patchwork.deposit", tags=PROFILE_TAGS)
+    @sp.profile(
+        "patchwork.deposit", tags=PROFILE_TAGS, work=markers, work_unit="marker"
+    )
     @method(
         equations={
             "cloud_in_cell": r"q_{00} = q(1-\xi)(1-\eta), \quad q_{10} = q\,\xi(1-\eta), \quad q_{01} = q(1-\xi)\,\eta, \quad q_{11} = q\,\xi\eta, \qquad \xi = \frac{x - x_i}{h_x}, \ \eta = \frac{y - y_j}{h_y}",
@@ -2085,7 +2095,9 @@ class AMRHierarchy:
                 key = (patches[number].level, patches[number].box)
                 times[key] = times.get(key, 0.0) + time.perf_counter() - start
 
-    @sp.profile("patchwork.interpolate", tags=PROFILE_TAGS)
+    @sp.profile(
+        "patchwork.interpolate", tags=PROFILE_TAGS, work=markers, work_unit="marker"
+    )
     def interpolate(
         self,
         *arguments: Any,
@@ -2172,7 +2184,12 @@ class AMRHierarchy:
                 times[key] = times.get(key, 0.0) + time.perf_counter() - start
         return values.reshape(shape)
 
-    @sp.profile("patchwork.accumulate_halos", tags=PROFILE_TAGS)
+    @sp.profile(
+        "patchwork.accumulate_halos",
+        tags=PROFILE_TAGS,
+        work=rank_cells,
+        work_unit="cell",
+    )
     def accumulate_halos(self, name: str) -> None:
         """Bring deposited charge to the composite nodes: the scatter-add after `deposit`.
 

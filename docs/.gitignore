@@ -8,3 +8,8 @@ public/examples/
 src/content/docs/examples/*.mdx
 # the wheels the live demo installs, built by starlight-pyodide wheels
 public/pyodide/
+# written by `scope-profiler site` from profiling/profiling.yaml (make profiling), with the
+# components that draw the pages
+src/content/docs/profiling/
+public/profiling/
+src/components/scope-profiler/

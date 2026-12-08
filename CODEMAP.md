@@ -47,7 +47,8 @@ src/patchwork/
 examples/                short scripts, each saves a PNG next to itself
 tutorials/               01..14 Jupyter notebooks, published as the docs' examples
 docs/                    Astro/Starlight site; hand pages in docs/src/content/docs/
-benchmarks/              amrex/ (vs AMReX), quadtree/, scaling/ (cluster campaign)
+benchmarks/              amrex/ (vs AMReX), quadtree/, scaling/ (carafe MHD step)
+profiling/               scope-profiler jobs cases of the Profiling section (docs)
 README.qmd               source of README.md (`make readme`)
 ```
 
@@ -237,8 +238,11 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
   (`HaloExplorer.astro`, figures from `docs/mpi_figures.py`), numerics; the API
   reference is generated from docstrings.
 - `benchmarks/`: comparisons with AMReX (C++ drivers in `benchmarks/amrex/cpp/`),
-  quadtree vs clustered patches, and a scaling campaign; the last numbers are in
-  `benchmarks/amrex/RESULTS.md` and `benchmarks/quadtree/RESULTS.md`.
+  quadtree vs clustered patches, and carafe's MHD step; the last numbers are in
+  `benchmarks/amrex/RESULTS.md` and `benchmarks/quadtree/RESULTS.md`. `--profile-out`
+  profiles a driver (`benchmarks/amrex/profiled.py`).
+- `profiling/`: the `scope-profiler jobs` case files of the Profiling section of the docs
+  (`profiling.yaml`, `make profiling`): the quadtree PIC cycle, B2, B4 and B6, strong and weak.
 
 ## Conventions and gotchas
 

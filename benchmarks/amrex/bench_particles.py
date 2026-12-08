@@ -13,17 +13,20 @@ mpiparticles `ParticleStore`. Times (median):
 - sort: `locate`, a key from the patch and the cell, `ParticleStore.sort_by_key`.
 
 Run under ``mpiexec -n <ranks>`` for several ranks. Prints one JSON line (rank 0).
+``--profile-out`` and ``--weak``: see ``profiled.py``; the first, untimed repeat is left out
+of the profile's ``b6.*`` regions.
 """
 
 from __future__ import annotations
 
 import argparse
 import itertools
-import json
 import time
+from contextlib import nullcontext
 
 import mpiparticles
 import numpy as np
+import profiled
 from mpi4py import MPI
 
 from patchwork import AMRHierarchy
@@ -85,18 +88,16 @@ class PatchOwners:
         return self.owners(positions) == self.rank
 
 
-def main() -> None:
-    """Run the case and print its JSON line."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ndim", type=int, default=2)
-    parser.add_argument("--n", type=int, default=64)
-    parser.add_argument("--nlevels", type=int, default=3)
-    parser.add_argument("--count", type=int, default=100_000)
-    parser.add_argument("--repeats", type=int, default=5)
-    args = parser.parse_args()
-    comm = MPI.COMM_WORLD
-    rank, size = comm.rank, comm.size
+def part(name: str, repeat: int, store) -> object:
+    """The region ``b6.<name>`` with this rank's markers as its work; none in the warm-up."""
+    if not repeat:
+        return nullcontext()
+    return profiled.region(f"b6.{name}", store.num_alive, "marker")
 
+
+def run(args: argparse.Namespace, comm) -> dict:
+    """Migrate, deposit, gather and sort ``repeats + 1`` times; the JSON line."""
+    rank, size = comm.rank, comm.size
     mesh = hierarchy(args.ndim, args.n, args.nlevels, comm)
     mesh.allocate_field("rho", centering="node", halo=1)
     rng = np.random.default_rng(1 + rank)
@@ -117,47 +118,66 @@ def main() -> None:
         store.set_active_positions(np.clip(x, 1e-6, 1 - 1e-6))
         comm.Barrier()
         t0 = time.perf_counter()
-        mpiparticles.migrate(store, owners)
-        store.compact()  # drop the markers that left (sort_by_key keys every slot)
-        comm.Barrier()
+        with part("migrate", repeat, store):
+            mpiparticles.migrate(store, owners)
+            store.compact()  # drop the markers that left (sort_by_key keys every slot)
+            comm.Barrier()
         t1 = time.perf_counter()
         x, w = store.active_positions(), store.active_weights()
-        mesh.deposit(*x, w, name="rho")
-        mesh.accumulate_halos("rho")
-        comm.Barrier()
+        with part("deposit", repeat, store):
+            mesh.deposit(*x, w, name="rho")
+            mesh.accumulate_halos("rho")
+            comm.Barrier()
         t2 = time.perf_counter()
-        mesh.exchange_halos("rho")
-        mesh.interpolate(*x, name="rho")
-        comm.Barrier()
+        with part("gather", repeat, store):
+            mesh.exchange_halos("rho")
+            mesh.interpolate(*x, name="rho")
+            comm.Barrier()
         t3 = time.perf_counter()
-        patch = mesh.locate(*x)
-        index = np.minimum((x / finest[:, None]).astype(np.int64), cells[:, None] - 1)
-        key = patch.astype(np.int64)
-        for axis in range(args.ndim):
-            key = key * cells[axis] + index[axis]
-        store.sort_by_key(key)
-        comm.Barrier()
+        with part("sort", repeat, store):
+            patch = mesh.locate(*x)
+            index = np.minimum(
+                (x / finest[:, None]).astype(np.int64), cells[:, None] - 1
+            )
+            key = patch.astype(np.int64)
+            for axis in range(args.ndim):
+                key = key * cells[axis] + index[axis]
+            store.sort_by_key(key)
+            comm.Barrier()
         t4 = time.perf_counter()
         if repeat:
             for name, value in zip(
                 timings, (t1 - t0, t2 - t1, t3 - t2, t4 - t3), strict=True
             ):
                 timings[name].append(value)
-    markers = comm.allreduce(store.num_alive)
-    if rank == 0:
-        print(
-            json.dumps(
-                {
-                    "code": "patchwork",
-                    "ndim": args.ndim,
-                    "n_cell": args.n,
-                    "nlevels": args.nlevels,
-                    "ranks": size,
-                    "markers": markers,
-                    **{f"{k}_s": float(np.median(v)) for k, v in timings.items()},
-                }
-            )
-        )
+    return {
+        "ndim": args.ndim,
+        "n_cell": args.n,
+        "nlevels": args.nlevels,
+        "ranks": size,
+        "markers": comm.allreduce(store.num_alive),
+        **{f"{k}_s": float(np.median(v)) for k, v in timings.items()},
+    }
+
+
+def main() -> None:
+    """Run the case and print its JSON line."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ndim", type=int, default=2)
+    parser.add_argument("--n", type=int, default=64)
+    parser.add_argument("--nlevels", type=int, default=3)
+    parser.add_argument("--count", type=int, default=100_000)
+    parser.add_argument("--repeats", type=int, default=5)
+    profiled.add_arguments(parser)
+    args = parser.parse_args()
+    comm = MPI.COMM_WORLD
+    # patches of at most 64 cells per axis: n stays a multiple of 16
+    if args.weak:
+        args.n = profiled.weak(args.n, args.ndim, 16, comm.size)
+        args.count *= comm.size
+    with profiled.session(args):
+        result = run(args, comm)
+    profiled.report(args, result, comm.rank)
 
 
 if __name__ == "__main__":

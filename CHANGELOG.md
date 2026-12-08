@@ -5,6 +5,29 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A Profiling section in the docs, written by `scope-profiler site` from the runs that
+  `scope-profiler jobs` uploads to max-models/profiling-catalog (`make profiling`); its first
+  case, `profiling/amr_pic.toml`, is the quadtree PIC cycle of `benchmarks/quadtree` from 1 to
+  64 ranks with three meshes. `bench_quadtree.py --profile-out` profiles itself and writes its
+  mesh beside the profile. Guide "Profiling".
+- The mesh regions report their work (scope-profiler's `work=`): cells of the rank for halos,
+  restriction, deposit accumulation and regridding, markers for migration, deposit and
+  interpolation, points for `locate`, so profiles give a time per cell or marker.
+- B2, B4 (2D and 3D) and B6 as profiling cases, strong and weak scaling up to 512 ranks
+  (`profiling/poisson_3d.toml`, `halos.toml`, `markers.toml`): the drivers of
+  `benchmarks/amrex` profile themselves with `--profile-out`, name their timed parts as the
+  AMReX drivers do (`b4.fill`, ...) and grow with the ranks with `--weak`.
+- The AMReX drivers carry the same scope-profiler regions (C API, `profile_out=`), and the
+  B2, B4 and B6 cases run both codes at every rank count (`benchmarks/amrex/run_code.py`), so
+  a case page of the Profiling section compares patchwork and AMReX region by region.
+
+### Removed
+
+- `benchmarks/scaling/campaign.py`, its job scripts and efficiency tables: the profiling cases
+  and the Profiling section replace them. `bench_mhd.py` stays, for carafe's section.
+
 ### Changed
 
 - The halo exchange and the restriction are index schedules: their geometry comes from a

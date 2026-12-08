@@ -200,6 +200,10 @@ or, without editing the code, `SCOPE_PROFILER_ENABLE_TAGS=patchwork`,
 TOML configuration. Switched off, a region costs less than 0.2 µs per
 call.
 
+The [Profiling](https://max-models.github.io/patchwork/profiling/) section of the docs shows
+profiling runs of patchwork with these regions on, across rank counts and over time; the cases
+are `scope-profiler jobs` case files in `profiling/`.
+
 ## Install
 
 With [uv](https://docs.astral.sh/uv/):

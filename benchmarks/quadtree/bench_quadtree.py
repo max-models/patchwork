@@ -23,12 +23,19 @@ Each part is a scope-profiler region (``quadtree_bench.<part>``); run with
 and read the times with ``scope-profiler inspect prof.h5 --sort total``. Rank 0 also prints
 one JSON line with the mesh: patches, refined cells, the share of patches a regrid keeps,
 and the cells per rank.
+
+With ``--profile-out prof.h5`` the script profiles itself, with patchwork's own regions turned
+on, and writes the JSON line also into ``run_metadata.json`` beside the profile: the case
+``profiling/amr_pic.toml`` runs it so through ``scope-profiler jobs``, which packages that file
+with the run, for the Profiling section of the docs.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
 import scope_profiler as sp
@@ -59,8 +66,8 @@ def refined_cells(mesh) -> int:
     )
 
 
-def main() -> None:
-    """Run the cycle and print the mesh of the run as one JSON line."""
+def parse_args(argv=None) -> argparse.Namespace:
+    """The options of the benchmark."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--method", choices=["cluster", "quadtree"], default="quadtree")
     parser.add_argument("--block-size", type=int, default=16)
@@ -88,8 +95,20 @@ def main() -> None:
         help="move the fields at every regrid (default: none, they are recomputed)",
     )
     parser.add_argument("--seed", type=int, default=0)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--profile-out",
+        default=None,
+        help="profile into this file, with patchwork's regions on (else under scope-profiler run)",
+    )
+    return parser.parse_args(argv)
 
+
+def cycle(args: argparse.Namespace, timed=None) -> dict | None:
+    """The PIC cycle on the adaptive mesh; rank 0 returns the summary of the mesh.
+
+    ``timed`` is a context, the profiling session, entered around the timed steps only:
+    after the levels are built and the warm-up cycle has loaded the compiled kernels.
+    """
     comm = MPI.COMM_WORLD
     rank, size = comm.Get_rank(), comm.Get_size()
     rng = np.random.default_rng(args.seed + rank)
@@ -139,65 +158,78 @@ def main() -> None:
 
     kept, patches, cells, held = [], [], [], []
     previous = {(p.level, p.box) for p in mesh.patches if p.level}
-    for step in range(1, args.steps + 1):
-        x, y, q = markers(step)
-        with sp.region("quadtree_bench.tag"):
-            counts = marker_counts(mesh, x, y, levels=args.levels + 1)
-            tags = {
-                level: counts[level] > args.per_cell for level in range(args.levels)
-            }
-            weigh = {}
-            if args.marker_cost and args.placement == "morton":
-                weigh["cost"] = {
-                    level: args.marker_cost * found for level, found in counts.items()
+    with timed or nullcontext():
+        for step in range(1, args.steps + 1):
+            x, y, q = markers(step)
+            with sp.region("quadtree_bench.tag"):
+                counts = marker_counts(mesh, x, y, levels=args.levels + 1)
+                tags = {
+                    level: counts[level] > args.per_cell for level in range(args.levels)
                 }
-        with sp.region("quadtree_bench.regrid"):
-            mesh = mesh.regrid(tags, **options, **weigh)
-        boxes = {(p.level, p.box) for p in mesh.patches if p.level}
-        kept.append(len(boxes & previous) / max(len(boxes), 1))
-        previous = boxes
-        patches.append(len(boxes))
-        cells.append(refined_cells(mesh))
-        with sp.region("quadtree_bench.migrate"):
-            mx, my, mq = mesh.migrate(x, y, q, name="rho")
-        held.append(comm.allgather(mx.size))
-        with sp.region("quadtree_bench.deposit"):
-            mesh.deposit(mx, my, mq, "rho")
-            mesh.accumulate_halos("rho")
-        field = "rho"
-        if args.solve:
-            with sp.region("quadtree_bench.solver"):
-                solver = NodalPoisson(mesh)
-            with sp.region("quadtree_bench.solve"):
-                density = solver.nodes.from_patches("rho") / solver.nodes.volumes
-                solver.solve(density, potential="phi")
-            field = "phi"
-        with sp.region("quadtree_bench.halos"):
-            mesh.exchange_halos(field)
-        with sp.region("quadtree_bench.gather"):
-            mesh.interpolate(mx, my, field)
+                weigh = {}
+                if args.marker_cost and args.placement == "morton":
+                    weigh["cost"] = {
+                        level: args.marker_cost * found
+                        for level, found in counts.items()
+                    }
+            with sp.region("quadtree_bench.regrid"):
+                mesh = mesh.regrid(tags, **options, **weigh)
+            boxes = {(p.level, p.box) for p in mesh.patches if p.level}
+            kept.append(len(boxes & previous) / max(len(boxes), 1))
+            previous = boxes
+            patches.append(len(boxes))
+            cells.append(refined_cells(mesh))
+            with sp.region("quadtree_bench.migrate"):
+                mx, my, mq = mesh.migrate(x, y, q, name="rho")
+            held.append(comm.allgather(mx.size))
+            with sp.region("quadtree_bench.deposit"):
+                mesh.deposit(mx, my, mq, "rho")
+                mesh.accumulate_halos("rho")
+            field = "rho"
+            if args.solve:
+                with sp.region("quadtree_bench.solver"):
+                    solver = NodalPoisson(mesh)
+                with sp.region("quadtree_bench.solve"):
+                    density = solver.nodes.from_patches("rho") / solver.nodes.volumes
+                    solver.solve(density, potential="phi")
+                field = "phi"
+            with sp.region("quadtree_bench.halos"):
+                mesh.exchange_halos(field)
+            with sp.region("quadtree_bench.gather"):
+                mesh.interpolate(mx, my, field)
 
     load = mesh.cells_on_rank
-    if rank == 0:
-        print(
-            json.dumps(
-                {
-                    "method": args.method,
-                    "block_size": args.block_size
-                    if args.method == "quadtree"
-                    else None,
-                    "placement": args.placement,
-                    "ranks": size,
-                    "patches": float(np.mean(patches)),
-                    "refined_cells": float(np.mean(cells)),
-                    "kept": float(np.mean(kept)),
-                    "load_imbalance": max(load) / (sum(load) / len(load)),
-                    "marker_imbalance": float(
-                        np.mean([max(h) / (sum(h) / len(h)) for h in held])
-                    ),
-                }
+    if rank:
+        return None
+    return {
+        "method": args.method,
+        "block_size": args.block_size if args.method == "quadtree" else None,
+        "placement": args.placement,
+        "ranks": size,
+        "patches": float(np.mean(patches)),
+        "refined_cells": float(np.mean(cells)),
+        "kept": float(np.mean(kept)),
+        "load_imbalance": max(load) / (sum(load) / len(load)),
+        "marker_imbalance": float(np.mean([max(h) / (sum(h) / len(h)) for h in held])),
+    }
+
+
+def main(argv=None) -> None:
+    """Run the cycle and print the mesh of the run as one JSON line."""
+    args = parse_args(argv)
+    session = (
+        sp.session(file_path=args.profile_out, enable_tags=["patchwork"], verbose=False)
+        if args.profile_out
+        else nullcontext()
+    )
+    summary = cycle(args, session)
+    if summary is not None:
+        line = json.dumps(summary)
+        print(line)
+        if args.profile_out:
+            Path(args.profile_out).with_name("run_metadata.json").write_text(
+                line + "\n"
             )
-        )
 
 
 if __name__ == "__main__":

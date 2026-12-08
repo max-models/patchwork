@@ -46,3 +46,14 @@ python report.py results/solve.jsonl results/mesh.jsonl > RESULTS.md
 
 Each run is its own process (peak memory per run) with a time limit; a run over it is
 recorded as failed. The whole set takes about half an hour on four cores.
+
+## Profiles
+
+The drivers of both codes carry the same scope-profiler regions (`b2.setup`, `b2.solve`,
+`b4.fill`, `b4.restrict`, `b6.migrate`, ...), with the work of each call (cells, markers):
+`--profile-out prof.h5` profiles a patchwork driver (`profiled.py`), `profile_out=<prefix>`
+an AMReX driver, one trace per rank, which `scope-profiler import-native` merges. The AMReX
+build compiles scope-profiler's C recorder from the Python environment's scope-profiler
+(`python` on the PATH when `cmake` runs). `run_code.py` starts either code with patchwork's
+options; the profiling cases B2, B4 and B6 in `profiling/` of the repository run both codes
+through it at every rank count, for the Profiling section of the docs.
