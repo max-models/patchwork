@@ -391,7 +391,11 @@ class NodalPoisson:
         for axis in range(ndim):
             lower, upper = arm[axis]
             # 1/r d/dr on the radial axis of a ring
-            kappa = 1.0 / radius if radius is not None and axis == 0 else 0.0
+            kappa = (
+                1.0 / radius
+                if radius is not None and axis == 0
+                else np.zeros(cut_nodes.size)
+            )
             # the row is w_l (phi - phi_l) + w_u (phi - phi_u) - f_l g_l - f_u g_u:
             # -(q'' + kappa q') of the quadratic q through the node and its two
             # arms' values, or a value and a Neumann surface's derivative along
@@ -405,21 +409,21 @@ class NodalPoisson:
             on_lower, on_upper = neumann_arm[axis]
             only = on_upper & ~on_lower
             if only.any():
-                k = kappa if np.isscalar(kappa) else kappa[only]
+                k = kappa[only]
                 d, other, v = upper[only], lower[only], volume[only]
                 w[0][only] = v * 2.0 * (1.0 - k * d) / (other * (other + 2.0 * d))
                 w[1][only] = 0.0
                 f[1][only] = v * (2.0 * (1.0 - k * d) / (other + 2.0 * d) + k)
             only = on_lower & ~on_upper
             if only.any():
-                k = kappa if np.isscalar(kappa) else kappa[only]
+                k = kappa[only]
                 d, other, v = lower[only], upper[only], volume[only]
                 w[1][only] = v * 2.0 * (1.0 + k * d) / (other * (other + 2.0 * d))
                 w[0][only] = 0.0
                 f[0][only] = v * (2.0 * (1.0 + k * d) / (other + 2.0 * d) - k)
             both = on_lower & on_upper
             if both.any():
-                k = kappa if np.isscalar(kappa) else kappa[both]
+                k = kappa[both]
                 d, v = lower[both], volume[both]
                 w[0][both] = w[1][both] = 0.0
                 f[1][both] = v * (1.0 + k * d) / total[both]
