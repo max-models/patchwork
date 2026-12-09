@@ -69,7 +69,10 @@ class CompositeCells:
         finest = hierarchy.max_level
         patches = hierarchy.patches
         patch_numbers, indices, spans = [], [], []
-        owner = np.full(hierarchy.level_shape(finest), -1, dtype=np.int64)
+        # 32-bit cell numbers where they fit: the map covers the finest lattice
+        shape = hierarchy.level_shape(finest)
+        small = int(np.prod(shape)) < np.iinfo(np.int32).max
+        owner = np.full(shape, -1, dtype=np.int32 if small else np.int64)
         count = 0
         for number, patch in enumerate(patches):
             leaf = np.ones(patch.shape, dtype=bool)
@@ -81,7 +84,7 @@ class CompositeCells:
                 if all(a < b for a, b in shared):
                     leaf[tuple(slice(a, b) for a, b in shared)] = False
             where = np.nonzero(leaf)
-            ids = np.full(patch.shape, -2, dtype=np.int64)
+            ids = np.full(patch.shape, -2, dtype=owner.dtype)
             ids[where] = count + np.arange(where[0].size)
             count += where[0].size
             scale = ratio ** (finest - patch.level)
@@ -174,7 +177,7 @@ class CompositeCells:
         n = self.owner.shape[axis]
         own = np.moveaxis(self.owner, axis, 0).reshape(n, -1)
         m = own.shape[1]
-        outside = np.full((1, m), -1, dtype=np.int64)
+        outside = np.full((1, m), -1, dtype=own.dtype)
         # the planes between lattice cells k - 1 and k: inside, then the ends
         lows, highs, planes = [own[:-1]], [own[1:]], [np.arange(1, n)]
         if self.hierarchy.periodic[axis]:
@@ -190,7 +193,9 @@ class CompositeCells:
         plane = np.concatenate([np.repeat(p.astype(np.int64), m) for p in planes])
         tick = np.tile(np.arange(m, dtype=np.int64), plane.size // m)
         keep = (low != high) & ((low >= 0) | (high >= 0))
-        low, high, plane, tick = low[keep], high[keep], plane[keep], tick[keep]
+        # the cell numbers as 64-bit integers again, as the faces give them
+        low, high = low[keep].astype(np.int64), high[keep].astype(np.int64)
+        plane, tick = plane[keep], tick[keep]
         order = np.lexsort((tick, high, low, plane))
         low, high, plane, tick = low[order], high[order], plane[order], tick[order]
         new = np.ones(low.size, dtype=bool)

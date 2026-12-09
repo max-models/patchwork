@@ -56,6 +56,7 @@ from patchwork.spaces.boundaries import (
 from patchwork.spaces.mass import (
     edge_corners,
     edge_mass_blocks,
+    index_type,
     scatter_blocks,
     stiffness_blocks,
 )
@@ -71,11 +72,6 @@ MASSES = ("lumped", "consistent")
 
 #: The metrics of `NodalPoisson`: the plane, or the rings of an r–z hierarchy.
 METRICS = ("cartesian", "cylindrical")
-
-
-def _index_type(n: int) -> type:
-    """The narrowest integer type of scipy's sparse indices for ``n`` rows."""
-    return np.int32 if n < np.iinfo(np.int32).max else np.int64
 
 
 def _summed(
@@ -507,7 +503,7 @@ class NodalPoisson:
         time, so the cells' copies of all couplings never exist at once.
         """
         ndim = size.shape[1]
-        index = _index_type(n)
+        index = index_type(n)
         result = sparse.csr_matrix((n, n))
         for axis in range(ndim):
             blocks = edge_mass_blocks(size, axis, lumped=False)
@@ -573,7 +569,7 @@ class NodalPoisson:
         corners = nodes.cell_corners if cells is None else nodes.cell_corners[cells]
         size = nodes.cell_size if cells is None else nodes.cell_size[cells]
         lumped = self.mass == "lumped"
-        index = _index_type(n)
+        index = index_type(n)
         centre_radius = None
         if self.metric == "cylindrical":
             pick = slice(None) if cells is None else cells

@@ -642,8 +642,10 @@ class CompositeMultigrid:
         fine_unknowns = np.asarray(system.unknowns)
         self.hierarchies = coarser_hierarchies(fine.hierarchy, coarsest_unknowns)
         self.interpolations = []
-        # lattice coordinates of every level's unknowns, for the colours
-        self._coordinates = [np.asarray(fine.lattice)[fine_unknowns]]
+        # lattice coordinates of every level's unknowns, for the colours of the
+        # Gauss-Seidel smoother (none for Chebyshev)
+        colours = smoother == "gauss-seidel"
+        self._coordinates = [np.asarray(fine.lattice)[fine_unknowns]] if colours else []
         for hierarchy in self.hierarchies:
             coarse = CompositeNodes(hierarchy)
             coarse_unknowns = _unknowns(coarse, system)
@@ -652,14 +654,16 @@ class CompositeMultigrid:
             self.interpolations.append(
                 prolongation(coarse, coarse_unknowns, fine, fine_unknowns)
             )
-            self._coordinates.append(np.asarray(coarse.lattice)[coarse_unknowns])
+            if colours:
+                self._coordinates.append(np.asarray(coarse.lattice)[coarse_unknowns])
             fine, fine_unknowns = coarse, coarse_unknowns
         else:
             more, coordinates = self._lattice_levels(
                 fine, fine_unknowns, system, coarsest_unknowns
             )
             self.interpolations += more
-            self._coordinates += coordinates
+            if colours:
+                self._coordinates += coordinates
         self.num_levels = len(self.interpolations) + 1
         # the control volumes of the hanging nodes go to the nodes they hang from:
         # sum_p V_p phi_p over all nodes, phi on the unknowns

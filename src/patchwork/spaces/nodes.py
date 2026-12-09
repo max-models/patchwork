@@ -27,7 +27,7 @@ from methodcard import Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.spaces.boundaries import INNER, faces_of
-from patchwork.spaces.mass import node_mass_blocks, scatter_blocks
+from patchwork.spaces.mass import index_type, node_mass_blocks, scatter_blocks
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
@@ -193,10 +193,11 @@ class CompositeNodes:
             present = np.zeros(size, dtype=bool)
             present[keys.reshape(-1)] = True
             self._keys = np.flatnonzero(present)
-            table = np.full(size, -1, dtype=np.int64)
+            # 32-bit node numbers where they fit: the table covers the lattice
+            table = np.full(size, -1, dtype=index_type(self._keys.size))
             table[self._keys] = np.arange(self._keys.size)
             self._table = table
-            self.cell_corners = table[keys]
+            self.cell_corners = table[keys].astype(np.int64)
         else:
             self._keys, inverse = np.unique(keys, return_inverse=True)
             self.cell_corners = inverse.reshape(keys.shape)
@@ -416,11 +417,22 @@ class CompositeNodes:
         self.cell_patch = np.concatenate(patch_of)
         self.cell_ranks = np.concatenate(owners)
 
+        # the lattice keys of the cells' corners (`_key`), (m, 2**ndim), one axis
+        # at a time
         offsets = _corner_offsets(ndim)
-        corners = (
-            self.cell_lower[:, None, :] + self.cell_span[:, None, None] * offsets
-        )  # (m, 2**ndim, ndim)
-        self._number(self._key(*(corners[..., axis] for axis in range(ndim))))
+        keys = np.zeros((self.cell_lower.shape[0], offsets.shape[0]), dtype=np.int64)
+        for axis in range(ndim):
+            values = (
+                self.cell_lower[:, None, axis]
+                + self.cell_span[:, None] * (offsets[None, :, axis])
+            )
+            if self._periodic[axis]:
+                values %= self._cells[axis]
+            keys *= int(self._cells[axis]) + 1
+            keys += values
+            del values
+        self._number(keys)
+        del keys
         self.lattice = np.column_stack(
             np.unravel_index(self._keys, tuple(int(n) + 1 for n in self._cells))
         )
@@ -770,14 +782,17 @@ class CompositeNodes:
         """
         points = np.asarray(points, dtype=float)
         corners, weights = self.cell_weights(points)
-        rows = np.repeat(np.arange(points.shape[1]), corners.shape[1])
+        # only the corners with a weight: a point on a lattice line or node of its
+        # cell has fewer (one of 2**ndim on a node)
+        keep = weights != 0.0
+        indptr = np.zeros(points.shape[1] + 1, dtype=np.int64)
+        np.cumsum(keep.sum(axis=1), out=indptr[1:])
+        integer = index_type(max(self.num_nodes, int(indptr[-1])))
         matrix = sparse.csr_matrix(
-            sparse.coo_matrix(
-                (weights.reshape(-1), (rows, corners.reshape(-1))),
-                shape=(points.shape[1], self.num_nodes),
-            )
+            (weights[keep], corners[keep].astype(integer), indptr.astype(integer)),
+            shape=(points.shape[1], self.num_nodes),
         )
-        matrix.eliminate_zeros()
+        matrix.sum_duplicates()  # a periodic axis one cell wide: a node twice
         return matrix
 
     def _deposit_maps(self, *, on_device: bool) -> tuple[Any, ...]:
