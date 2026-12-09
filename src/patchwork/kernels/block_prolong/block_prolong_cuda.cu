@@ -15,6 +15,7 @@ extern "C" __global__ void block_prolong(
     Array2D<double> weight,
     Array1D<double> active,
     Array1D<double> coarse,
+    Array1D<long long> ghost,
     long long num_threads,
     Array1D<double> x
 ) {
@@ -41,5 +42,7 @@ extern "C" __global__ void block_prolong(
             }
         }
     }
-    x(row) += active(row) * total;
+    long long e1 = n1 + 2 * ghost(1), e2 = n2 + 2 * ghost(2);
+    long long center = ((i + ghost(0)) * e1 + j + ghost(1)) * e2 + k + ghost(2);
+    x(center) += active(row) * total;
 }

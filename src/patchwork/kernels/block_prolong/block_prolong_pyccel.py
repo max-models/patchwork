@@ -8,9 +8,10 @@ The interpolation is the tensor product of linear interpolations along the three
 axes: fine node ``i`` of axis ``a`` takes ``weight[a, i]`` of coarse box cell
 ``left[a, i]`` and ``1 - weight[a, i]`` of cell ``right[a, i]`` (a missing or
 uncoarsened axis has ``weight`` 1). ``coarse`` is the coarse block's box (C order,
-``cbox`` cells per axis), its ghost cells filled; ``x`` holds the fine block's
-``shape`` nodes in C order and gets ``active * P coarse`` added (``active`` 0 on the
-prescribed nodes, 1 elsewhere).
+``cbox`` cells per axis), its ghost cells filled; ``x`` is the fine block's box
+(``ghost`` layers per axis around its ``shape`` nodes, C order) and its own nodes get
+``active * P coarse`` added (``active`` 0 on the prescribed nodes, 1 elsewhere, over the
+own nodes in C order).
 """
 
 
@@ -22,6 +23,7 @@ def block_prolong(
     weight: "float[:,:]",
     active: "float[:]",
     coarse: "float[:]",
+    ghost: "int[:]",
     num_threads: int,
     x: "float[:]",
 ) -> None:
@@ -31,8 +33,13 @@ def block_prolong(
     n2 = shape[2]
     c1 = cbox[1]
     c2 = cbox[2]
+    g0 = ghost[0]
+    g1 = ghost[1]
+    g2 = ghost[2]
+    e1 = n1 + 2 * g1
+    e2 = n2 + 2 * g2
     # fmt: off
-    #$ omp parallel for num_threads(num_threads) private(j, k, row, l0, r0, w0, l1, r1, w1, ll, lr, rl, rr, total)
+    #$ omp parallel for num_threads(num_threads) private(j, k, row, center, l0, r0, w0, l1, r1, w1, ll, lr, rl, rr, total)
     # fmt: on
     for i in range(n0):
         l0 = left[0, i] * c1
@@ -47,6 +54,7 @@ def block_prolong(
             rl = (r0 + l1) * c2
             rr = (r0 + r1) * c2
             row = (i * n1 + j) * n2
+            center = ((i + g0) * e1 + j + g1) * e2 + g2
             for k in range(n2):
                 total = w0 * (
                     w1
@@ -71,4 +79,4 @@ def block_prolong(
                         + (1.0 - weight[2, k]) * coarse[rr + right[2, k]]
                     )
                 )
-                x[row + k] += active[row + k] * total
+                x[center + k] += active[row + k] * total

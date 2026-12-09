@@ -5,6 +5,6 @@ box), else the Pyccel version, or the NumPy version if Pyccel is unavailable (se
 ``cunumpy.kernels.set_host_kernel_implementation`` to choose).
 """
 
-from patchwork.kernels import KERNEL_PACKAGE, coarse_cells
+from patchwork.kernels import KERNEL_PACKAGE, last_size
 
-kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=coarse_cells)
+kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=last_size)

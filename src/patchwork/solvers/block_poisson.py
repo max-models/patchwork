@@ -300,16 +300,15 @@ class BlockPoisson:
     def _update_values(self) -> None:
         """The prescribed values of this rank's nodes and the constant of its rows."""
         block = self.block
-        self._fixed_values = self._scale * block.values[self._order[~self._equation]]
-        self._constant = block.constant[self._position]
-        self._load = block.volumes[block.free[self._position]]
+        equation = self._equation
+        # per row: the weight of the source and the constant (the prescribed value)
+        load = np.zeros(equation.size)
+        load[equation] = block.volumes[block.free[self._position]]
+        constant = np.empty(equation.size)
+        constant[equation] = block.constant[self._position]
+        constant[~equation] = self._scale * block.values[self._order[~equation]]
         # one tuple per set of values: its device copy is made once
-        self._rhs_arrays = (
-            self._equation,
-            self._load,
-            self._constant,
-            self._fixed_values,
-        )
+        self._rhs_arrays = (load, constant)
 
     def __init__(
         self,
@@ -402,16 +401,10 @@ class BlockPoisson:
             raise ValueError(
                 f"expected a source of the block {self.shape}, got {source.shape}"
             )
-        flat = source.reshape(-1)
-        equation, load, constant, fixed = self._rhs_arrays
+        load, constant = self._rhs_arrays
         if xp.is_gpu(source):
-            equation, load, constant, fixed = self._device.array(
-                "right_hand_side", self._rhs_arrays
-            )
-        rhs = module.empty(flat.size, dtype=float)
-        rhs[equation] = load * flat[equation] + constant
-        rhs[~equation] = fixed
-        return rhs
+            load, constant = self._device.array("right_hand_side", self._rhs_arrays)
+        return load * source.reshape(-1) + constant  # load 0 on a prescribed row
 
     def solve(self, source: Any) -> Any:
         """The potential on this rank's block for ``source`` on it. Collective.

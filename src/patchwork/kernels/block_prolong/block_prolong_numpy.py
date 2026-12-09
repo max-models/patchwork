@@ -4,8 +4,12 @@ import itertools
 
 import numpy as np
 
+from patchwork.kernels.block_stencil.block_stencil_numpy import centers
 
-def block_prolong(shape, cbox, left, right, weight, active, coarse, num_threads, x):
+
+def block_prolong(
+    shape, cbox, left, right, weight, active, coarse, ghost, num_threads, x
+):
     """Add ``active * P coarse`` to ``x``."""
     box = np.asarray(coarse).reshape(tuple(int(c) for c in cbox))
     total = np.zeros(tuple(int(n) for n in shape))
@@ -17,4 +21,4 @@ def block_prolong(shape, cbox, left, right, weight, active, coarse, num_threads,
     for (c0, w0), (c1, w1), (c2, w2) in itertools.product(*sides):
         cells = box[np.ix_(c0, c1, c2)]
         total += w0[:, None, None] * w1[None, :, None] * w2[None, None, :] * cells
-    x += active * total.ravel()
+    x[centers(shape, ghost)] += active * total.ravel()
