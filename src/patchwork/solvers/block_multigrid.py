@@ -15,8 +15,8 @@ on the device. Every level of the multigrid is split as the grid is:
   the linear interpolation from it (tensor product), nothing on a prescribed
   node; its operator is the Galerkin product $A_c = P^\top A P$: every rank
   computes the part of its own rows and sends the rows of other ranks' coarse
-  nodes to them. Restriction adds the parts of the coarse residual of other
-  ranks' nodes into theirs (an ``IndexPlan`` in ``"add"`` mode),
+  nodes to them. Restriction sends the parts of the coarse residual of other
+  ranks' nodes to them (one ``IndexPlan``), where a sparse sum adds them up;
   interpolation fetches the coarse ghosts.
 * **The smoother** is Chebyshev iteration with Jacobi preconditioning on
   $[0.1, 1.1]\,\lambda_{\max}(D^{-1}A)$ (estimated by power iteration), as in
@@ -198,35 +198,46 @@ def _plan(
     target_rank: np.ndarray,
     target_index: np.ndarray,
     comm: Any,
-    mode: str = "set",
-) -> IndexPlan:
-    """An `IndexPlan` of rows that one side of each knows; one ``alltoall`` tells the other."""
+    *,
+    collect: bool = False,
+) -> tuple[IndexPlan, np.ndarray]:
+    """An `IndexPlan` of rows that one side of each knows; one ``alltoall`` tells the other.
+
+    With ``collect`` the rows this rank receives go to places of their own,
+    one after the other (a target may come from several ranks); the second
+    result is the target index of every place. A sum over them replaces the
+    plan's ``"add"`` mode, which needs ``add.at`` (not in cunumpy's CuPy
+    namespace).
+    """
     size, rank = comm.Get_size(), comm.Get_rank()
     other = np.where(source_rank == rank, target_rank, source_rank)
     columns = (source_rank, source_index, target_rank, target_index)
     known = [tuple(c[other == q] for c in columns) for q in range(size)]
     told = comm.alltoall(known) if size > 1 else known
-    rows = []
+    rows: list[tuple] = []
+    received: list[np.ndarray] = []
+    count = 0
     for q in range(size):
         if q == rank:
             rows.append(known[q])
-        else:  # the rows of the lower rank first, on both sides
-            rows.extend((known[q], told[q]) if rank < q else (told[q], known[q]))
+            continue
+        theirs = told[q]
+        if collect:  # the rows from rank q, at the next places
+            received.append(theirs[3])
+            places = count + np.arange(theirs[3].size, dtype=np.int64)
+            count += theirs[3].size
+            theirs = (theirs[0], theirs[1], theirs[2], places)
+        # the rows of the lower rank first, on both sides
+        rows.extend((known[q], theirs) if rank < q else (theirs, known[q]))
     stacked = [
         np.concatenate([np.zeros(0, dtype=np.int64), *(r[k] for r in rows)])
         for k in range(4)
     ]
     zeros = np.zeros(stacked[0].size, dtype=np.int64)
-    return IndexPlan(
-        stacked[0],
-        zeros,
-        stacked[1],
-        stacked[2],
-        zeros,
-        stacked[3],
-        mode=mode,
-        comm=comm,
+    plan = IndexPlan(
+        stacked[0], zeros, stacked[1], stacked[2], zeros, stacked[3], comm=comm
     )
+    return plan, np.concatenate([np.zeros(0, dtype=np.int64), *received])
 
 
 class _Rows:
@@ -256,7 +267,7 @@ class _Rows:
         self.local = local
         self.diagonal = np.asarray(self.matrix[:, :local].diagonal(), dtype=float)
         owner = np.searchsorted(starts, self.ghosts, side="right") - 1
-        self._fill = _plan(
+        self._fill, _ = _plan(
             owner,
             self.ghosts - starts[owner],
             np.full(self.ghosts.size, rank),
@@ -326,15 +337,20 @@ class _Level:
         grid = np.meshgrid(*ranges, indexing="ij")
         return np.stack([g.ravel() for g in grid], axis=1).astype(np.int64)
 
-    def estimate(self, total: Any) -> None:
+    def estimate(self, total: Any, device: bool) -> None:
         """The Chebyshev interval from the largest eigenvalue of $D^{-1}A$ (power iteration)."""
         rng = np.random.default_rng(1 + self.comm.Get_rank())
         vector = rng.standard_normal(self.rows.local)
+        if device:
+            vector = xp.to_cupy(vector)
         largest = 1.0
         for _ in range(POWER_ITERATIONS):
             (norm,) = total(vector @ vector)
             vector = vector / np.sqrt(norm)
-            vector = self.inverse_diagonal * self.rows.product(vector)
+            inverse = self.inverse_diagonal
+            if device:
+                inverse = self._device.array("inverse_diagonal", inverse)
+            vector = inverse * self.rows.product(vector)
             (norm,) = total(vector @ vector)
             largest = float(np.sqrt(norm))
         self.lower, self.upper = 0.1 * largest, 1.1 * largest
@@ -434,20 +450,26 @@ class _Level:
         remote_owner = np.searchsorted(starts, remote, side="right") - 1
         places = local + np.arange(remote.size)
         self._coarse_local = local
-        self._fetch = _plan(
+        self._fetch, _ = _plan(
             remote_owner,
             remote - starts[remote_owner],
             np.full(remote.size, rank),
             places,
             comm,
         )
-        self._add = _plan(
+        # the parts other ranks send of this rank's coarse nodes, then their sum
+        self._send_parts, targets = _plan(
             np.full(remote.size, rank),
             places,
             remote_owner,
             remote - starts[remote_owner],
             comm,
-            mode="add",
+            collect=True,
+        )
+        self._incoming = int(targets.size)
+        self._sum_parts = sparse.csr_matrix(
+            (np.ones(targets.size), (targets, np.arange(targets.size))),
+            shape=(local, targets.size),
         )
         return level
 
@@ -457,9 +479,15 @@ class _Level:
             parts = self._device.product("restriction", self.restriction, residual)
         else:
             parts = self.restriction @ residual
-        coarse = parts[: self._coarse_local].copy()
-        self._add.execute([parts], [coarse])
-        return coarse
+        module = xp.get_array_module(parts)
+        incoming = module.empty(self._incoming, dtype=float)
+        self._send_parts.execute([parts], [incoming])
+        coarse = parts[: self._coarse_local]
+        if not self._incoming:
+            return coarse.copy()
+        if xp.is_gpu(parts):
+            return coarse + self._device.product("sum", self._sum_parts, incoming)
+        return coarse + self._sum_parts @ incoming
 
     def interpolate(self, coarse: Any) -> Any:
         """$P x_c$ on this rank's nodes."""
@@ -551,7 +579,11 @@ class BlockMultigrid:
     others are a multiple of the identity: no correction changes them).
     ``shape``, ``periodic``, ``cuts`` and ``process_grid`` are the layout's.
 
+    It works on the device that is active when it is built (`device`: CuPy
+    with cunumpy's GPU backend, else NumPy).
+
     Attributes:
+        device: Whether the solver works on the GPU.
         levels: The levels, the finest first (the last is the gathered coarsest).
         iterations: The Krylov iterations of the last solve.
         residuals: The relative residual after each iteration of the last solve.
@@ -589,6 +621,9 @@ class BlockMultigrid:
         self.iterations = 0
         self.residuals: list[float] = []
         self._last: Any = None
+        # the exchanges' indices are on the device that is active now (IndexPlan):
+        # the solver works there, a source from the other side is copied
+        self.device = bool(xp.is_gpu(xp.zeros(1)))
         rank = comm.Get_rank()
         coordinate = np.unravel_index(rank, tuple(process_grid))
         level = _Level(
@@ -609,7 +644,7 @@ class BlockMultigrid:
             level = coarser
             self.levels.append(level)
         for level in self.levels[:-1]:
-            level.estimate(self._sum)
+            level.estimate(self._sum, self.device)
         self._coarsest = _Coarsest(self.levels[-1])
 
     def _cycle(self, depth: int, b: Any) -> Any:
@@ -704,9 +739,15 @@ class BlockMultigrid:
     def solve_local(self, right_hand_side: Any) -> Any:
         """This rank's part of the solution for its part of the right-hand side. Collective.
 
-        The iteration starts from the last solution (on the same device), as
-        PETSc's does: the field of the next time step is close to the last one.
+        The iteration starts from the last solution, as PETSc's does: the
+        field of the next time step is close to the last one. It runs on the
+        device the solver was built on (`device`); a right-hand side on the
+        other gets its solution there, through two copies.
         """
+        if xp.is_gpu(right_hand_side) != self.device:
+            copy = xp.to_cupy if self.device else xp.to_numpy
+            back = xp.to_numpy if self.device else xp.to_cupy
+            return back(self.solve_local(copy(right_hand_side)))
         module = xp.get_array_module(right_hand_side)
         b = module.asarray(right_hand_side, dtype=float)
         (bb,) = self._sum(b @ b)
@@ -716,11 +757,7 @@ class BlockMultigrid:
             self._last = None
             return module.zeros_like(b)
         reference = float(np.sqrt(bb))
-        last = self._last
-        if last is None or xp.is_gpu(last) != xp.is_gpu(b):
-            x = module.zeros_like(b)
-        else:
-            x = last.copy()
+        x = module.zeros_like(b) if self._last is None else self._last.copy()
         if self.symmetric:
             x = self._conjugate_gradients(b, x, reference)
         else:

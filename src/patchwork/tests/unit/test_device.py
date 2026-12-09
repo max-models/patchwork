@@ -357,17 +357,29 @@ source = np.exp(-((x - 0.4) ** 2 + (y - 0.6) ** 2) / 0.02)
 backends = [BlockMultigridBackend(rtol=1e-12, coarsest_nodes=20)]
 if has_petsc():
     backends.append(PetscBackend(rtol=1e-12))
-for backend in backends:
-    block = BlockPoisson(
+def build(backend):
+    return BlockPoisson(
         mpa.Layout(shape, comm=MPI.COMM_WORLD), ((0.0, 1.0), (0.0, 1.0)),
         faces=faces, backend=backend,
     )
-    host = block.solve(source)
+
+
+for backend in backends:
+    built_on_host = build(backend)
+    host = built_on_host.solve(source)
     with kernel_testing.fake_cupy_session():
+        # a solver built on the host takes a CuPy source too (through copies)
+        device = built_on_host.solve(xp.asarray(source))
+        assert xp.is_gpu(device)
+        assert np.allclose(xp.to_numpy(device), host, rtol=0, atol=1e-8 * abs(host).max())
+        block = build(backend)
         device = block.solve(xp.asarray(source))
         assert xp.is_gpu(device)
         assert np.allclose(xp.to_numpy(device), host, rtol=0, atol=1e-8 * abs(host).max())
         if isinstance(backend, BlockMultigridBackend):
+            assert block.system.device and not built_on_host.system.device
+            # and one built on the device a NumPy source
+            assert np.allclose(block.solve(source), host, rtol=0, atol=1e-8 * abs(host).max())
             # only the source and the gathered coarsest level's vectors are copied
             coarsest = block.system.levels[-1].num_nodes
             assert len(block.system.levels) > 1
