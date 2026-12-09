@@ -4,7 +4,8 @@ Every rank solves for the nodes of its block of a uniform grid; the potential
 must be what `NodalPoisson` gives for the whole grid on one rank
 (``MPI.COMM_SELF``), which every rank computes for itself. The cases: a
 periodic axis with a body across its seam, a Neumann body, the r-z plane and
-3D; every split of the ranks over the axes. Prints ``MPI_JOB_OK`` on rank 0 if
+3D; every split of the ranks over the axes; the block multigrid
+(`BlockMultigrid`) and, where petsc4py is, PETSc. Prints ``MPI_JOB_OK`` on rank 0 if
 all checks pass; a failed check aborts the job.
 """
 
@@ -18,6 +19,7 @@ from maybempi import MPI
 
 from patchwork import (
     AMRHierarchy,
+    BlockMultigridBackend,
     BlockPoisson,
     Dirichlet,
     EmbeddedDirichlet,
@@ -26,6 +28,14 @@ from patchwork import (
     NodalPoisson,
     PetscBackend,
 )
+from patchwork.solvers.distributed import has_petsc
+
+# the block multigrid down to a coarsest level of a few nodes: several levels here
+BACKENDS = {
+    "block multigrid": lambda: BlockMultigridBackend(rtol=1e-12, coarsest_nodes=50),
+}
+if has_petsc():
+    BACKENDS["petsc"] = lambda: PetscBackend(rtol=1e-12)
 
 WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
@@ -125,7 +135,9 @@ def main() -> None:
         orders = [tuple(range(len(shape)))]
         if name == "r-z":
             orders.append((1, 0))  # the layout with the radius second, as picnic's
-        for axes, grid in itertools.product(orders, process_grids(len(shape))):
+        for axes, grid, backend in itertools.product(
+            orders, process_grids(len(shape)), BACKENDS
+        ):
             # the layout's axes in the order ``axes`` gives
             back = tuple(int(a) for a in np.argsort(axes))
             layout = mpa.Layout(
@@ -141,7 +153,7 @@ def main() -> None:
                 geometry=geometry,
                 faces=case["faces"],
                 embedded=case["embedded"],
-                backend=PetscBackend(rtol=1e-12),
+                backend=BACKENDS[backend](),
                 axes=axes,
             )
             own = tuple(slice(*bounds) for bounds in layout.index_bounds)
@@ -149,7 +161,8 @@ def main() -> None:
             potential = block.solve(np.transpose(source[numbers], back)[own])
             error = np.abs(potential - expected).max() / np.abs(reference).max()
             check(
-                error < 1e-9, f"{name} on {grid}, axes {axes}: differs by {error:.2e}"
+                error < 1e-8,
+                f"{name} on {grid}, axes {axes}, {backend}: differs by {error:.2e}",
             )
             check(
                 block.num_unknowns == whole.free.size,

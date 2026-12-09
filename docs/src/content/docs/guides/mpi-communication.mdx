@@ -292,9 +292,13 @@ preconditioner do the rest; a `Scatter.toAll` brings the solution to every rank 
 large uniform grid split over many ranks cannot afford. `BlockPoisson` takes the grid's nodes
 as an `mpiarray.Layout` splits them: every rank builds a `NodalPoisson` on its own block and one
 layer of its neighbours' nodes (with a zero-flux face between blocks), keeps the rows of its
-block, numbered as the layout numbers the blocks (no message), and PETSc solves them
-(`PetscSystem.solve_local`): the source and the potential stay the rank's block, nothing is
-gathered.
+block, numbered as the layout numbers the blocks (no message): the source and the potential
+stay the rank's block, nothing is gathered. By default `BlockMultigrid` solves them (also on the
+GPU), a geometric multigrid whose every level is split as the grid is; with `PetscBackend`, PETSc
+does (`PetscSystem.solve_local`). A product with a level's rows fetches the ghosts' values
+with one `mpiarray.IndexPlan` exchange; the restriction adds the parts of other ranks' coarse
+nodes into theirs (an `IndexPlan` in `"add"` mode) and the interpolation fetches the coarse
+ghosts. The coarsest level (a few thousand nodes) is gathered on every rank and factorized once.
 
 ## Summary
 
@@ -314,7 +318,8 @@ gathered.
 | `integral`                         | none                                                 | `allreduce`                                                         |
 | `CompositeNodes.from_patches`      | none                                                 | `bcast` per patch                                                   |
 | `NodalPoisson(backend="petsc")`    | `allgather` of the row counts; PETSc's setup         | PETSc's solve; `Scatter.toAll`                                      |
-| `BlockPoisson`                     | `allgather` of the row counts; PETSc's setup         | PETSc's solve                                                       |
+| `BlockPoisson` (PETSc)             | `allgather` of the row counts; PETSc's setup         | PETSc's solve                                                       |
+| `BlockPoisson` (`BlockMultigrid`)  | `alltoall` per level (plans, coarse rows); `allgather` of the coarsest | per V-cycle level: `Alltoallv`s of ghosts and coarse parts; `Allreduce`s of the dot products; `allgather` of the coarsest |
 
 Every row is **collective**: all ranks of the hierarchy's communicator call it, whether they
 hold the patches involved or not.
