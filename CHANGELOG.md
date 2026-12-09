@@ -65,6 +65,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   array of all corners' coordinates and with a 32-bit lattice table, and the multigrid
   keeps the lattice coordinates of its levels only for the Gauss-Seidel smoother. B2 (3D,
   base 64) with `multigrid`: 757 MB instead of 848; B1 (2D, base 512): 514 instead of 562.
+- The Gauss–Seidel smoother's compiled V-cycle: the kernel's concatenated level matrices
+  and transfers are filled in place, one level at a time, instead of from int64 copies of
+  every level; of the renumbered patterns only the (32-bit) positions of their values are
+  kept; and a new operator drops the last kernel arguments before building its own. B1
+  (2D, base 512) with `smoother="gauss-seidel"`: 851 MB instead of 1117, and 664 MB kept
+  instead of 769; 3D (base 48): 526 MB instead of 689. The solutions are the same.
 
 ### Added
 
