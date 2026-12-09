@@ -71,7 +71,8 @@ on every rank, fast transforms on a uniform mesh, or the
 multigrid; the geometric multigrid with Gauss–Seidel smoothing also solves a CuPy right-hand
 side on the GPU. A uniform grid split into blocks over many ranks has the
 [block-split solve](/patchwork/numerics/solvers-block-poisson/), in which no rank holds an array
-of the whole grid. The [legacy cell Poisson](/patchwork/numerics/solvers-poisson/) solve is kept for its users.
+of the whole grid, by a [multigrid split as the grid is](/patchwork/numerics/solvers-block-multigrid/)
+(also on the GPU) or by PETSc. The [legacy cell Poisson](/patchwork/numerics/solvers-poisson/) solve is kept for its users.
 
 ## Units and conventions
 

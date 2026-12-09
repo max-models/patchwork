@@ -337,3 +337,60 @@ for solver in (multigrid, lu):
 def test_a_nodal_solve_stays_on_the_device() -> None:
     """A CuPy source: the multigrid's potential on the device, the LU's through the host."""
     kernel_testing.run_in_fake_cupy_subprocess(POISSON_CHECK, timeout=900)
+
+
+BLOCK_CHECK = """
+import mpiarray as mpa
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+from cunumpy.profiling import count_transfers
+from maybempi import MPI
+
+from patchwork import BlockMultigridBackend, BlockPoisson, Dirichlet, PetscBackend
+from patchwork.solvers.distributed import has_petsc
+
+shape = (17, 13)
+faces = {"x_lower": Dirichlet(1.0), "y_upper": Dirichlet(-0.5)}
+x, y = np.meshgrid(np.linspace(0, 1, shape[0]), np.linspace(0, 1, shape[1]), indexing="ij")
+source = np.exp(-((x - 0.4) ** 2 + (y - 0.6) ** 2) / 0.02)
+backends = [BlockMultigridBackend(rtol=1e-12, coarsest_nodes=20)]
+if has_petsc():
+    backends.append(PetscBackend(rtol=1e-12))
+def build(backend):
+    return BlockPoisson(
+        mpa.Layout(shape, comm=MPI.COMM_WORLD), ((0.0, 1.0), (0.0, 1.0)),
+        faces=faces, backend=backend,
+    )
+
+
+for backend in backends:
+    built_on_host = build(backend)
+    host = built_on_host.solve(source)
+    with kernel_testing.fake_cupy_session():
+        # a solver built on the host takes a CuPy source too (through copies)
+        device = built_on_host.solve(xp.asarray(source))
+        assert xp.is_gpu(device)
+        assert np.allclose(xp.to_numpy(device), host, rtol=0, atol=1e-8 * abs(host).max())
+        block = build(backend)
+        device = block.solve(xp.asarray(source))
+        assert xp.is_gpu(device)
+        assert np.allclose(xp.to_numpy(device), host, rtol=0, atol=1e-8 * abs(host).max())
+        if isinstance(backend, BlockMultigridBackend):
+            assert block.system.device and not built_on_host.system.device
+            # and one built on the device a NumPy source
+            assert np.allclose(block.solve(source), host, rtol=0, atol=1e-8 * abs(host).max())
+            # only the source and the gathered coarsest level's vectors are copied
+            coarsest = block.system.levels[-1].num_nodes
+            assert len(block.system.levels) > 1
+            with count_transfers() as counter:
+                block.solve(xp.asarray(source) * 2.0)
+            sizes = [e.nbytes for e in counter.events if e.kind == "to_device"]
+            assert sizes.count(source.nbytes) <= 1, sizes
+            assert all(s <= 8 * coarsest for s in sizes if s != source.nbytes), sizes
+"""
+
+
+def test_a_block_solve_stays_on_the_device() -> None:
+    """A CuPy source of `BlockPoisson`: the block multigrid on the device, PETSc through the host."""
+    kernel_testing.run_in_fake_cupy_subprocess(BLOCK_CHECK, timeout=900)

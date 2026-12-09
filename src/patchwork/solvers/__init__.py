@@ -4,7 +4,8 @@
 (`CellOperator` on the cell space), `curl_curl` (`CurlCurl` on the edge space,
 with hypre's AMS), `backends` (the linear solvers behind them:
 LU, PETSc, FFT, AMG), `multigrid` (geometric multigrid over the patches), `distributed` (the PETSc system distributed by rows) and
-`block_poisson` (`BlockPoisson`: a uniform grid split into blocks over the ranks) and
+`block_poisson` (`BlockPoisson`: a uniform grid split into blocks over the ranks,
+solved by PETSc or by `block_multigrid`) and
 `poisson` (the legacy cell-centred Poisson solve).
 """
 
@@ -18,6 +19,7 @@ from patchwork.solvers.backends import (
     LUBackend,
     PetscBackend,
 )
+from patchwork.solvers.block_multigrid import BlockMultigrid, BlockMultigridBackend
 from patchwork.solvers.block_poisson import BlockPoisson
 from patchwork.solvers.cell_operator import CellOperator
 from patchwork.solvers.curl_curl import CurlCurl
@@ -31,6 +33,8 @@ __all__ = [
     "AMGSolver",
     "AutoBackend",
     "Backend",
+    "BlockMultigrid",
+    "BlockMultigridBackend",
     "BlockPoisson",
     "CellOperator",
     "CompositeMultigrid",

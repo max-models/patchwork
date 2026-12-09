@@ -31,6 +31,7 @@ export default defineDocs({
 			'patchwork.solvers.backends': 'Solver backends',
 			'patchwork.solvers.distributed': 'Distributed solve',
 			'patchwork.solvers.block_poisson': 'Block-split solve',
+			'patchwork.solvers.block_multigrid': 'Block-split multigrid',
 			'patchwork.solvers.poisson': 'Legacy cell Poisson',
 		},
 	},

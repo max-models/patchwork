@@ -1,4 +1,4 @@
-"""The block-split Poisson solve (`BlockPoisson`), on one rank and under ``mpirun``."""
+"""The block-split Poisson solve (`BlockPoisson`, `BlockMultigrid`), on one rank and under ``mpirun``."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from maybempi import MPI
 
 from patchwork import (
     AMRHierarchy,
+    BlockMultigridBackend,
     BlockPoisson,
     Dirichlet,
     EmbeddedDirichlet,
@@ -23,11 +24,26 @@ from patchwork import (
     NodalPoisson,
     PetscBackend,
 )
-from patchwork.solvers.block_poisson import layout_rows
+from patchwork.solvers.block_multigrid import (
+    BlockMultigrid,
+    coarser_cuts,
+    coarser_shape,
+    interpolation,
+    layout_index,
+    layout_rows,
+)
+from patchwork.solvers.block_poisson import default_backend
 
-pytestmark = pytest.mark.skipif(
+NEEDS_PETSC = pytest.mark.skipif(
     importlib.util.find_spec("petsc4py") is None, reason="needs petsc4py"
 )
+BACKENDS = [
+    pytest.param(lambda: PetscBackend(rtol=1e-12), marks=NEEDS_PETSC, id="petsc"),
+    pytest.param(
+        lambda: BlockMultigridBackend(rtol=1e-12, coarsest_nodes=30),
+        id="block-multigrid",
+    ),
+]
 
 JOB = Path(__file__).with_name("_mpi_block_job.py")
 MPIRUN = shutil.which("mpirun")
@@ -62,9 +78,34 @@ def test_the_rows_are_numbered_as_mpiarray_numbers_the_blocks() -> None:
     )
     rows = layout_rows(index, cuts, (3, 2)).reshape(shape)
     np.testing.assert_array_equal(rows, mpa.block_numbering(shape, cuts))
+    np.testing.assert_array_equal(layout_index(rows.ravel(), cuts, (3, 2)), index)
 
 
-def test_one_block_gives_what_the_whole_grid_gives() -> None:
+def test_the_coarser_lattice() -> None:
+    """Every other node, cut where the blocks hold them; a block left empty stops it."""
+    assert coarser_cuts([[0, 4, 9]], (9,), (5,), (False,)) == [[0, 2, 5]]
+    assert coarser_cuts([[0, 1, 9]], (9,), (5,), (False,)) == [[0, 1, 5]]
+    assert coarser_cuts([[0, 1, 2, 9]], (9,), (5,), (False,)) is None
+    assert coarser_cuts([[0, 4, 8]], (8,), (4,), (True,)) == [[0, 2, 4]]
+    index = np.stack(np.meshgrid(np.arange(9), np.arange(8), indexing="ij"), -1)
+    matrix = interpolation(index.reshape(-1, 2), (9, 8), (5, 4), (False, True))
+    np.testing.assert_allclose(matrix.sum(axis=1), 1.0)
+    # an axis of three nodes is not coarsened
+    assert coarser_shape((3, 9), (False, False)) == (3, 5)
+    assert coarser_cuts([[0, 1, 3], [0, 9]], (3, 9), (3, 5), (False,) * 2) == [
+        [0, 1, 3],
+        [0, 5],
+    ]
+    short = interpolation(np.array([[1, 4], [2, 3]]), (3, 9), (3, 5), (False,) * 2)
+    np.testing.assert_allclose(short.toarray()[0, 7], 1.0)  # node (1, 4) is (1, 2)
+    np.testing.assert_allclose(short.toarray()[1, [11, 12]], 0.5)
+    # the nodes of the coarse lattice are nodes of the fine one
+    on_coarse = (index[..., 0] % 2 == 0) & (index[..., 1] % 2 == 0)
+    assert (matrix[on_coarse.ravel()].getnnz(axis=1) == 1).all()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_one_block_gives_what_the_whole_grid_gives(backend) -> None:
     faces = {
         "x_lower": Dirichlet(lambda x, y: np.sin(3 * y)),
         "y_upper": Neumann(0.4),
@@ -80,7 +121,7 @@ def test_one_block_gives_what_the_whole_grid_gives() -> None:
         BOUNDS,
         faces=faces,
         embedded=[body],
-        backend=PetscBackend(rtol=1e-12),
+        backend=backend(),
     )
     potential = block.solve(source[numbers])
     np.testing.assert_allclose(potential, whole.solve(source)[numbers], atol=1e-9)
@@ -88,11 +129,12 @@ def test_one_block_gives_what_the_whole_grid_gives() -> None:
     assert block.shape == SHAPE
 
 
-def test_new_face_values_need_no_assembly() -> None:
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_new_face_values_need_no_assembly(backend) -> None:
     time = {"t": 0.0}
     faces = {"x_lower": Dirichlet(lambda x, y: time["t"] + 0 * y)}
     whole, numbers = _whole(faces)
-    block = BlockPoisson(_layout(), BOUNDS, faces=faces)
+    block = BlockPoisson(_layout(), BOUNDS, faces=faces, backend=backend())
     source = np.zeros(SHAPE)
     time["t"] = 3.0
     matrix = block.matrix
@@ -111,7 +153,8 @@ def test_new_face_values_need_no_assembly() -> None:
     )  # fmt: skip
 
 
-def test_a_periodic_grid_keeps_its_wrap_on_one_block() -> None:
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_periodic_grid_keeps_its_wrap_on_one_block(backend) -> None:
     periodic = (False, True)
     whole, numbers = _whole({}, periodic=periodic)
     x, y = whole.nodes.coordinates.T
@@ -120,7 +163,7 @@ def test_a_periodic_grid_keeps_its_wrap_on_one_block() -> None:
         _layout(periodic=periodic),
         BOUNDS,
         periodic=periodic,
-        backend=PetscBackend(rtol=1e-12),
+        backend=backend(),
     )
     np.testing.assert_allclose(
         block.solve(source[numbers]), whole.solve(source)[numbers], atol=1e-9
@@ -142,6 +185,54 @@ def test_what_it_refuses() -> None:
         block.solve(np.zeros((3, 3)))
     with pytest.raises(ValueError, match="unknown faces"):
         block.set_conditions(faces={"inner": Dirichlet(0.0)})
+    with pytest.raises(ValueError, match="solves a BlockPoisson"):
+        NodalPoisson(
+            AMRHierarchy(base_shape=(4, 4), bounds=BOUNDS, comm=MPI.COMM_SELF),
+            backend=BlockMultigridBackend(),
+        )
+
+
+def test_the_default_backend() -> None:
+    """The block multigrid, with or without petsc4py."""
+    assert isinstance(default_backend(), BlockMultigridBackend)
+    assert isinstance(BlockPoisson(_layout(), BOUNDS).system, BlockMultigrid)
+
+
+def test_the_block_multigrid_starts_from_the_last_solution() -> None:
+    faces = {"x_lower": Dirichlet(1.0)}
+    block = BlockPoisson(
+        _layout(), BOUNDS, faces=faces, backend=BlockMultigridBackend(coarsest_nodes=30)
+    )
+    system = block.system
+    assert isinstance(system, BlockMultigrid)
+    assert len(system.levels) > 2
+    source = np.ones(SHAPE)
+    first = block.solve(source)
+    assert system.iterations > 2
+    np.testing.assert_allclose(block.solve(source), first)
+    assert system.iterations == 0  # the last solution already solves it
+    assert system.residuals[-1] <= system.rtol
+    # nothing to solve: zero, and the next solve starts from zero
+    np.testing.assert_array_equal(system.solve_local(np.zeros(source.size)), 0.0)
+    assert system.iterations == 0
+
+
+def test_the_block_multigrid_says_when_it_does_not_converge() -> None:
+    body = EmbeddedDirichlet(
+        lambda p: (p[0] - 0.5) ** 2 + (p[1] - 0.4) ** 2 < 0.04, 1.0
+    )
+    for embedded in ([], [body]):  # CG, then BiCGStab
+        block = BlockPoisson(
+            _layout(),
+            BOUNDS,
+            faces={"x_lower": Dirichlet(1.0)},
+            embedded=embedded,
+            backend=BlockMultigridBackend(
+                rtol=1e-14, max_iterations=1, coarsest_nodes=30
+            ),
+        )
+        with pytest.raises(RuntimeError, match="did not converge in 1 iterations"):
+            block.solve(np.ones(SHAPE))
 
 
 @pytest.mark.skipif(
