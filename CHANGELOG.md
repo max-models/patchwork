@@ -51,6 +51,20 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   instead of 1973 with `multigrid`, 812 instead of 1938 with `amg`; B1 (2D, base 512): 563
   instead of 796 MB; the operator is built in 0.6 s instead of 2.8. The matrices are the
   same.
+- `CellOperator` needs less memory to assemble and to factorize again. Its sparsity pattern
+  is summed one pair of stencil columns at a time and the entries are placed in it by a
+  search, with 32-bit positions, instead of two sorts of all entries; it keeps the CSR
+  stiffness instead of the raw entries and takes the CSC free block from it. A new
+  factorization (`set_reaction`, `set_diffusion`) drops the old factors before computing
+  the new ones. `CompositeCells.owner` holds 32-bit cell numbers. On B3 (2D, base 512, LU)
+  the build peaks at 1385 MB instead of 1627 (symmetric) and 1349 instead of 1513
+  (conservative); refactorizing peaks at 1535 MB instead of 2230, and in 3D (base 32) at
+  1565 instead of 2657. The matrices are the same.
+- The multigrid's coarse levels: `CompositeNodes.evaluation` (and so the interpolations)
+  stores only the corners with a weight, `CompositeNodes` numbers its nodes without an
+  array of all corners' coordinates and with a 32-bit lattice table, and the multigrid
+  keeps the lattice coordinates of its levels only for the Gauss-Seidel smoother. B2 (3D,
+  base 64) with `multigrid`: 757 MB instead of 848; B1 (2D, base 512): 514 instead of 562.
 
 ### Added
 

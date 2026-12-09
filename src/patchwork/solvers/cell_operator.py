@@ -92,6 +92,7 @@ from patchwork.spaces.boundaries import (
     faces_of,
 )
 from patchwork.spaces.cells import CellValue, CompositeCells
+from patchwork.spaces.mass import index_type
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
@@ -927,51 +928,82 @@ class CellOperator:
         unsymmetric: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
         n: int,
     ) -> dict[str, Any]:
-        """The entries of the assembly and where each goes in the matrices.
+        """The entries of the assembly and where each goes in the stiffness.
 
         A stencil entry is the product of two of its columns' weights times the
         strength of its face: ``entry_face`` and ``entry_weight`` (only the pairs of
         columns with weights; a face between two cells of one size has two). Then
         the conservative coarse–fine entries and the diagonal. ``bincount`` of the
-        values over ``csr`` (``free_csc``) gives the data of the CSR stiffness (the
-        CSC free block, without bodies).
+        values over ``csr`` gives the data of the CSR stiffness, whose pattern is
+        ``csr_indices`` and ``csr_indptr``; ``csc_diagonal`` is where the diagonal
+        is in its CSC form. The pattern is summed one pair of stencil columns at a
+        time and the entries are placed in it by a search, so the entries are never
+        sorted all at once.
         """
-        rows, cols, faces, weights = [], [], [], []
-        if stencil_cells:
-            index = np.concatenate(stencil_cells)
-            weight = np.concatenate(stencil_weights)
-            numbers = np.arange(index.shape[0])
-            for p in range(index.shape[1]):
-                for q in range(index.shape[1]):
+        integer = index_type(n)
+        chunks: list[tuple[np.ndarray, np.ndarray]] = []
+        faces, weights = [], []
+        # the faces of all axes, numbered as their strengths are, one pair of
+        # stencil columns at a time (the order of the sums)
+        total = sum(index.shape[0] for index in stencil_cells)
+        firsts = np.cumsum([0] + [index.shape[0] for index in stencil_cells])
+        width = stencil_cells[0].shape[1] if stencil_cells else 0
+        for p in range(width):
+            for q in range(width):
+                for first, index, weight in zip(
+                    firsts, stencil_cells, stencil_weights, strict=False
+                ):
                     keep = (weight[:, p] != 0.0) & (weight[:, q] != 0.0)
-                    rows.append(index[keep, p])
-                    cols.append(index[keep, q])
-                    faces.append(numbers[keep])
+                    if not keep.any():
+                        continue
+                    chunks.append((index[keep, p], index[keep, q]))
+                    faces.append(
+                        (first + np.flatnonzero(keep)).astype(index_type(total))
+                    )
                     weights.append((weight[:, p] * weight[:, q])[keep])
         every = np.arange(n)
-        rows += [r for r, _, _ in unsymmetric] + [every]
-        cols += [c for _, c, _ in unsymmetric] + [every]
-        rows_all, cols_all = np.concatenate(rows), np.concatenate(cols)
-        result: dict[str, Any] = {
+        chunks += [(r, c) for r, c, _ in unsymmetric] + [(every, every)]
+        # every (row, column) once, sorted (the sums of ones cannot cancel)
+        pattern = sparse.csr_matrix((n, n), dtype=np.float32)
+        for rows, cols in chunks:
+            pattern = sparse.csr_matrix(
+                pattern
+                + sparse.csr_matrix(
+                    (
+                        np.ones(rows.size, dtype=np.float32),
+                        (rows.astype(integer), cols.astype(integer)),
+                    ),
+                    shape=(n, n),
+                )
+            )
+        pattern.sort_indices()
+        keys = np.repeat(np.arange(n, dtype=np.int64) * n, np.diff(pattern.indptr))
+        keys += pattern.indices
+        position = np.concatenate(
+            [
+                np.searchsorted(keys, rows.astype(np.int64) * n + cols).astype(
+                    index_type(keys.size)
+                )
+                for rows, cols in chunks
+            ]
+        )
+        del keys
+        # the diagonal of the CSC form (`tocsc` of the CSR one, rows sorted)
+        csc = pattern.tocsc()
+        columns = np.repeat(np.arange(n, dtype=csc.indices.dtype), np.diff(csc.indptr))
+        diagonal = np.flatnonzero(csc.indices == columns).astype(index_type(csc.nnz))
+        del csc, columns
+        return {
             "entry_face": np.concatenate(faces) if faces else np.zeros(0, int),
             "entry_weight": np.concatenate(weights) if weights else np.zeros(0),
+            "csr": position,
+            "csr_size": int(pattern.nnz),
+            "csr_indices": pattern.indices,
+            "csr_indptr": pattern.indptr,
+            "csc_diagonal": diagonal,
+            # no bodies: the free block is the whole matrix
+            "whole": not self.solid.any(),
         }
-        for name, major, minor in (
-            ("csr", rows_all, cols_all),
-            ("csc", cols_all, rows_all),
-        ):
-            keys, position = np.unique(major * n + minor, return_inverse=True)
-            result[name if name == "csr" else "free_csc"] = position
-            result[f"{name}_size"] = int(keys.size)
-            result[f"{name}_indices"] = (keys % n).astype(np.int32)
-            result[f"{name}_indptr"] = np.searchsorted(
-                keys // n, np.arange(n + 1)
-            ).astype(np.int32)
-            if name == "csc":
-                result["csc_diagonal"] = np.searchsorted(keys, every * n + every)
-        if self.solid.any():
-            result["free_csc"] = None
-        return result
 
     def _assemble(self) -> None:
         """The face energy (real, symmetric) and the boundary couplings."""
@@ -1017,22 +1049,20 @@ class CellOperator:
                 diagonal,
             ]
         )
-        self._values_assembled = vals
-        self._stiffness = None
-        if pattern["free_csc"] is not None:
+        self._stiffness = sparse.csr_matrix(
+            (
+                np.bincount(pattern["csr"], vals, minlength=pattern["csr_size"]),
+                pattern["csr_indices"],
+                pattern["csr_indptr"],
+            ),
+            shape=(n, n),
+        )
+        del vals
+        if pattern["whole"]:
             # no bodies: the free block is the whole matrix, kept as CSC for the LU
-            self._stiffness_free = sparse.csc_matrix(
-                (
-                    np.bincount(
-                        pattern["free_csc"], vals, minlength=pattern["csc_size"]
-                    ),
-                    pattern["csc_indices"],
-                    pattern["csc_indptr"],
-                ),
-                shape=(n, n),
-            )
+            self._stiffness_free = self._stiffness.tocsc()
         else:
-            self._stiffness_free = self.stiffness[self.free][:, self.free].tocsc()
+            self._stiffness_free = self._stiffness[self.free][:, self.free].tocsc()
         self._volumes_free = cells.volumes[self.free]
         self._position = np.full(n, -1, dtype=np.int64)
         self._position[self.free] = np.arange(self.free.size)
@@ -1117,22 +1147,7 @@ class CellOperator:
     @property
     def stiffness(self) -> sparse.csr_matrix:
         """The face couplings on all leaf cells (CSR), with the walls' and surfaces' diagonal terms."""
-        if self._stiffness is None:
-            pattern = self._pattern
-            assert pattern is not None
-            n = self.cells.num_cells
-            self._stiffness = sparse.csr_matrix(
-                (
-                    np.bincount(
-                        pattern["csr"],
-                        self._values_assembled,
-                        minlength=pattern["csr_size"],
-                    ),
-                    pattern["csr_indices"],
-                    pattern["csr_indptr"],
-                ),
-                shape=(n, n),
-            )
+        assert self._stiffness is not None
         return self._stiffness
 
     # Values ---------------------------------------------------------------------#
@@ -1233,6 +1248,8 @@ class CellOperator:
         )
         self._preconditioner = previous if reuse else None
         self._factorization = None
+        # the old factors go before the new ones are computed: never two at once
+        del previous
         if self._factorize and not reuse:
             self._factorize_matrix()
 
@@ -1247,7 +1264,7 @@ class CellOperator:
             c = np.real(c)
         self.reaction = c
         pattern = self._pattern
-        if pattern is not None and pattern["free_csc"] is not None:
+        if pattern is not None and pattern["whole"]:
             # no bodies: add the reaction on the diagonal of the kept pattern
             stiffness = self._stiffness_free
             data = stiffness.data.astype(np.result_type(stiffness.data, c))
