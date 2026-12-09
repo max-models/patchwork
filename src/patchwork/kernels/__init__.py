@@ -28,3 +28,51 @@ def points_of_charges(args: tuple) -> int:
         The number of charges.
     """
     return int(args[1].shape[0])
+
+
+def nodes_of_stencil(args: tuple) -> int:
+    """The launch size of a block stencil kernel: one thread per own node of the block.
+
+    Parameters
+    ----------
+    args : tuple
+        The kernel's arguments: ``shape``, ``ghost``, ``shifts``, ``coef``, ...
+
+    Returns:
+    -------
+    int
+        The number of own nodes (the columns of ``coef``).
+    """
+    return int(args[3].shape[1])
+
+
+def fine_nodes(args: tuple) -> int:
+    """The launch size of ``block_prolong``: one thread per fine node of the block.
+
+    Parameters
+    ----------
+    args : tuple
+        The kernel's arguments; the sixth is ``active``, one entry per fine node.
+
+    Returns:
+    -------
+    int
+        The number of fine nodes.
+    """
+    return int(args[5].shape[0])
+
+
+def coarse_cells(args: tuple) -> int:
+    """The launch size of ``block_restrict``: one thread per cell of the coarse box.
+
+    Parameters
+    ----------
+    args : tuple
+        The kernel's arguments; the last is ``coarse``, the coarse box.
+
+    Returns:
+    -------
+    int
+        The number of cells of the coarse box.
+    """
+    return int(args[-1].shape[0])
