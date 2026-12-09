@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 #: `CompositeNodes` numbers its nodes with a table over the finest
 #: lattice when the lattice has at most this many points per cell corner, and
 #: by sorting the corners otherwise (a deep hierarchy with small fine patches).
+#: The table is dropped once the space is built.
 _DENSE_TABLE_FACTOR = 16
 
 
@@ -181,11 +182,14 @@ class CompositeNodes:
 
         Sets `num_nodes`, `cell_corners` and the sorted keys. Where
         the finest lattice is not much larger than the corners, a table over the
-        lattice replaces the sort and makes `_lookup` a gather.
+        lattice replaces the sort and makes `_lookup` a gather while the space is
+        built (the hanging nodes); `__init__` drops it at the end.
         """
         size = int(np.prod(self._cells + 1))
         self._table: np.ndarray | None = None
-        if size <= _DENSE_TABLE_FACTOR * keys.size:
+        #: Whether the nodes were numbered with the lattice table (else by sorting).
+        self._by_table = size <= _DENSE_TABLE_FACTOR * keys.size
+        if self._by_table:
             present = np.zeros(size, dtype=bool)
             present[keys.reshape(-1)] = True
             self._keys = np.flatnonzero(present)
@@ -288,27 +292,6 @@ class CompositeNodes:
             raise RuntimeError("the hanging-node constraints do not close")
         self.reduction = reduction
 
-    def _leaf_cells(self) -> np.ndarray:
-        """The leaf cell that covers every cell of the finest lattice."""
-        if self._leaf_map is None:
-            ndim = self.ndim
-            leaf = np.full(tuple(self._cells), -1, dtype=np.int64)
-            for span in np.unique(self.cell_span):
-                cells = np.nonzero(self.cell_span == span)[0]
-                offsets = np.arange(int(span))
-                index = []
-                for axis in range(ndim):
-                    # the cells along the first axis, the span along each axis after
-                    shape = [1] * (ndim + 1)
-                    shape[axis + 1] = int(span)
-                    index.append(
-                        self.cell_lower[cells, axis].reshape(-1, *[1] * ndim)
-                        + offsets.reshape(shape)
-                    )
-                leaf[tuple(index)] = cells.reshape(-1, *[1] * ndim)
-            self._leaf_map = leaf
-        return self._leaf_map
-
     def _physical(self, logical: np.ndarray) -> np.ndarray:
         """Physical coordinates ``(k, ndim)`` of logical ones (the same on uniform axes)."""
         if not self.hierarchy.graded:
@@ -326,7 +309,13 @@ class CompositeNodes:
         ...), or inside the box where the domain does not fill it (``"inner"``).
         In 1D the side is the cell's end node, of measure 1 (per unit area).
         """
-        leaf = self._leaf_cells()
+        # the base cells in the domain: the leaf cells tile them, so a lattice
+        # cell is in a leaf cell where its base cell is in the domain
+        hierarchy = self.hierarchy
+        base_span = hierarchy.refinement_ratio**self._finest
+        domain = np.zeros(hierarchy.level_shape(0), dtype=bool)
+        for patch in hierarchy.patches_at_level(0):
+            domain[tuple(slice(i0, i1) for i0, i1 in patch.box)] = True
         faces = faces_of(self.ndim)
         edges = {face: ([], [], []) for face in (*faces, INNER)}
         offsets = _corner_offsets(self.ndim)
@@ -339,7 +328,7 @@ class CompositeNodes:
                 at_rectangle[:] = False
             where = [self.cell_lower[:, a] for a in range(self.ndim)]
             where[axis] = np.clip(beyond, 0, self._cells[axis] - 1)
-            outside = at_rectangle | (leaf[tuple(where)] < 0)
+            outside = at_rectangle | ~domain[tuple(w // base_span for w in where)]
             midpoint = centre.copy()
             midpoint[:, axis] += (0.5 if side else -0.5) * self.cell_span
             # the corners on that side of a cell, the lowest first: its two ends
@@ -466,6 +455,30 @@ class CompositeNodes:
         self._reads: list | None = None
         self._outside: dict[int, np.ndarray | None] = {}
         self._find_boundary()
+        # the lattice table served the numbering and the hanging nodes; it covers
+        # the whole finest lattice, so `_lookup` searches the sorted keys from now on
+        self._table = None
+
+    def _leaf_cells(self) -> np.ndarray:
+        """The leaf cell that covers every cell of the finest lattice."""
+        if self._leaf_map is None:
+            ndim = self.ndim
+            leaf = np.full(tuple(self._cells), -1, dtype=np.int64)
+            for span in np.unique(self.cell_span):
+                cells = np.nonzero(self.cell_span == span)[0]
+                offsets = np.arange(int(span))
+                index = []
+                for axis in range(ndim):
+                    # the cells along the first axis, the span along each axis after
+                    shape = [1] * (ndim + 1)
+                    shape[axis + 1] = int(span)
+                    index.append(
+                        self.cell_lower[cells, axis].reshape(-1, *[1] * ndim)
+                        + offsets.reshape(shape)
+                    )
+                leaf[tuple(index)] = cells.reshape(-1, *[1] * ndim)
+            self._leaf_map = leaf
+        return self._leaf_map
 
     def _logical(self, points: np.ndarray) -> np.ndarray:
         """Logical coordinates ``(ndim, k)`` of physical points (the same on uniform axes)."""
