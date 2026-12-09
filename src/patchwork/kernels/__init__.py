@@ -62,17 +62,18 @@ def fine_nodes(args: tuple) -> int:
     return int(args[5].shape[0])
 
 
-def coarse_cells(args: tuple) -> int:
-    """The launch size of ``block_restrict``: one thread per cell of the coarse box.
+def last_size(args: tuple) -> int:
+    """The launch size of ``block_restrict`` and ``block_cg``: one thread per element of the last argument.
 
     Parameters
     ----------
     args : tuple
-        The kernel's arguments; the last is ``coarse``, the coarse box.
+        The kernel's arguments; the last is the array written (``block_restrict``:
+        the coarse box; ``block_cg``: the residual).
 
     Returns:
     -------
     int
-        The number of cells of the coarse box.
+        The number of elements of the last argument.
     """
     return int(args[-1].shape[0])

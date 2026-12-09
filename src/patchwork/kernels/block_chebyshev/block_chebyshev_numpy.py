@@ -1,24 +1,24 @@
 """The NumPy version of the ``block_chebyshev`` kernel (see ``block_chebyshev_pyccel.py``)."""
 
+import numpy as np
+
 from patchwork.kernels.block_stencil.block_stencil_numpy import centers
 
 
 def block_chebyshev(
-    shape, ghost, shifts, coef, inverse, a, c, product, zero, num_threads, b, last,
-    residual, x, step,
+    shape, ghost, shifts, coef, a, c, zero, keep, num_threads, b, x, d,
+    out_ghost, out,
 ):  # fmt: skip
-    """One step: ``residual``, ``x`` and ``step`` updated."""
+    """One step from ``x`` into ``out``."""
     center = centers(shape, ghost)
-    if product == 2:
-        residual[...] = b
-    if product:
+    residual = b.copy()
+    if not zero:
         for q in range(shifts.shape[0]):
-            residual -= coef[q] * last[center + shifts[q]]
-    value = c * inverse * residual
+            residual -= coef[q] * x[center + shifts[q]]
+    value = c * residual / coef[int(np.flatnonzero(shifts == 0)[0])]
     if a != 0.0:
-        value = value + a * last[center]
-    step[center] = value
-    if zero and a == 0.0:
-        x[...] = value
-    else:
-        x += value
+        value = value + a * d
+    if keep:
+        d[...] = value
+    place = centers(shape, out_ghost)
+    out[place] = value if zero else x[center] + value

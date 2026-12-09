@@ -26,6 +26,7 @@ from patchwork import (
     PetscBackend,
 )
 from patchwork.kernels import (
+    block_cg,
     block_chebyshev,
     block_prolong,
     block_restrict,
@@ -113,7 +114,7 @@ def block_levels(name: str) -> list:
 
 
 def kernel_arguments(level, seed: int) -> dict:
-    """Arguments of the four block kernels on ``level``, with random vectors."""
+    """Arguments of the five block kernels on ``level``, with random vectors."""
     rng = np.random.default_rng(seed)
     stencil = level.stencil
     local = stencil.coef.shape[1]
@@ -127,12 +128,22 @@ def kernel_arguments(level, seed: int) -> dict:
         )
         for residual in (0, 1)
     }  # fmt: skip
-    for product, zero, a in ((0, 1, 0.0), (1, 0, 0.3), (2, 0, 0.0), (0, 0, 0.0)):
-        cases[f"chebyshev-{product}-{zero}-{a}"] = (
+    own = np.zeros(3, dtype=np.int64)
+    for zero, keep, a, into in ((1, 1, 0.0, box), (0, 1, 0.3, box), (0, 0, 0.0, local),
+                                (0, 0, 0.3, box)):  # fmt: skip
+        cases[f"chebyshev-{zero}-{keep}-{a}-{into}"] = (
             block_chebyshev.kernel,
-            (*geometry, stencil.inverse, a, 0.7, product, zero, 2,
+            (*geometry, a, 0.7, zero, keep, 2,
              rng.standard_normal(local), rng.standard_normal(box),
-             rng.standard_normal(local), rng.standard_normal(local), np.zeros(box)),
+             rng.standard_normal(local), stencil.ghost if into == box else own,
+             np.zeros(into)),
+        )  # fmt: skip
+    for direction in (0, 1):
+        cases[f"cg-{direction}"] = (
+            block_cg.kernel,
+            (stencil.shape, stencil.ghost, 0.4, direction, 2,
+             *(rng.standard_normal(local) for _ in range(3)), np.zeros(box),
+             rng.standard_normal(local)),
         )  # fmt: skip
     transfer = getattr(level, "transfer", None)
     if transfer is not None:
@@ -145,8 +156,9 @@ def kernel_arguments(level, seed: int) -> dict:
                 *tables,
                 *steps,
                 rng.standard_normal(cells),
+                transfer.ghost,
                 2,
-                rng.standard_normal(local),
+                rng.standard_normal(box),
             ),
         )
         cases["restrict"] = (
@@ -179,6 +191,17 @@ def test_the_compiled_block_kernels_give_what_the_numpy_ones_give(name: str) -> 
                 np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12, err_msg=case)
 
 
+def _interpolated(fine, coarse, c: np.ndarray) -> np.ndarray:
+    """``P c`` on the fine level's own nodes, through the levels' boxes."""
+    x = np.zeros(int(np.prod(fine.stencil.box)))
+    coarse_box = np.zeros(int(np.prod(coarse.stencil.box)))
+    coarse.stencil.interior(coarse_box)[...] = c.reshape(
+        coarse.stencil.interior(coarse_box).shape
+    )
+    fine.transfer.correct(x, coarse_box)
+    return fine.stencil.interior(x).ravel()
+
+
 @pytest.mark.parametrize("name", sorted(KERNEL_CASES))
 def test_the_stencil_is_the_rows_and_restriction_the_transposed_interpolation(
     name: str,
@@ -195,14 +218,11 @@ def test_the_stencil_is_the_rows_and_restriction_the_transposed_interpolation(
         )
         r = rng.standard_normal(fine.rows.local)
         c = rng.standard_normal(coarse.rows.local)
-        corrected = np.zeros(fine.rows.local)
-        fine.transfer.correct(corrected, c)
-        np.testing.assert_allclose(
-            fine.transfer.restrict(r) @ c, r @ corrected, rtol=1e-12
-        )
+        corrected = _interpolated(fine, coarse, c)
+        restricted = fine.transfer.restrict(r, np.empty(coarse.rows.local))
+        np.testing.assert_allclose(restricted @ c, r @ corrected, rtol=1e-12)
         # prolongation reproduces a constant away from the fixed nodes
-        constant = np.zeros(fine.rows.local)
-        fine.transfer.correct(constant, np.ones(coarse.rows.local))
+        constant = _interpolated(fine, coarse, np.ones(coarse.rows.local))
         np.testing.assert_allclose(constant, fine.active.astype(float), atol=1e-12)
 
 

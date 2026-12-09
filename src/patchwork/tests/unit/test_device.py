@@ -17,6 +17,7 @@ from cunumpy import kernel_testing
 
 from patchwork import AMRHierarchy
 from patchwork.kernels import (
+    block_cg,
     block_chebyshev,
     block_prolong,
     block_restrict,
@@ -47,6 +48,7 @@ def test_every_kernel_has_a_cuda_version() -> None:
         scatter_blocks,
         multigrid_vcycle,
         block_stencil,
+        block_cg,
         block_chebyshev,
         block_prolong,
         block_restrict,
