@@ -27,15 +27,21 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import numpy as np
 import scipy.sparse as sparse
 import scope_profiler as sp
 from methodcard import ConvergenceProblem, Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
-from patchwork.solvers.backends import Backend, LinearSystem, backend_of
+from patchwork.solvers.backends import (
+    Backend,
+    DeviceOperators,
+    LinearSystem,
+    backend_of,
+)
 from patchwork.spaces.boundaries import (
     INNER,
     Dirichlet,
@@ -927,6 +933,7 @@ class NodalPoisson:
             )
         self.mass = mass
         self.backend = backend_of(backend)
+        self._device = DeviceOperators()  # the maps on the GPU, for CuPy sources
         self.nodes = CompositeNodes(hierarchy) if nodes is None else nodes
         self._embedded = tuple(embedded)
         self._min_fraction = float(min_fraction)
@@ -1070,6 +1077,23 @@ class NodalPoisson:
         """The share of the right-hand side that the prescribed values give."""
         return self._constant
 
+    def _solve_on_device(self, right_hand_side: Any) -> Any:
+        """`solve_reduced` for a CuPy right-hand side: the potential on the device."""
+        device = self._device
+        potential = device.array("values", self._values).copy()
+        if self.solver is not None:
+            if self.backend.device:
+                solution = self.solver.solve(right_hand_side)
+            else:
+                solution = xp.to_cupy(self.solver.solve(xp.to_numpy(right_hand_side)))
+            potential[device.array("unknowns", self._unknowns)] = solution
+        if self.nodes.hanging.any():
+            hanging = device.array("hanging", np.nonzero(self.nodes.hanging)[0])
+            potential[hanging] = device.product(
+                "reduction", self._reduction_rows, potential
+            )
+        return potential
+
     @sp.profile("patchwork.nodal_poisson_solve_reduced", tags=PROFILE_TAGS)
     def solve_reduced(self, right_hand_side: np.ndarray) -> np.ndarray:
         """Solve for a right-hand side of this rank's `rows`; the potential on all nodes.
@@ -1078,8 +1102,14 @@ class NodalPoisson:
         solve repeatedly with a source of fixed structure can precompute as one
         matrix. Hanging nodes are filled by interpolation. Collective with the
         PETSc backend.
+
+        A CuPy ``right_hand_side`` gives a CuPy potential. A device backend
+        (``Backend.device``: the multigrid) solves it on the GPU; the others
+        get it copied to the host and back.
         """
         nodes = self.nodes
+        if xp.is_gpu(right_hand_side):
+            return self._solve_on_device(right_hand_side)
         potential = self._values.copy()
         if self.solver is not None:
             potential[self._unknowns] = self.solver.solve(right_hand_side)
@@ -1107,26 +1137,29 @@ class NodalPoisson:
         is the whole one on every rank (the sum over the ranks' deposits); each
         rank reads the part its rows need. With ``potential`` the result is also
         written to the node-centered field of that name (allocated if needed).
+        A CuPy source or charge gives a CuPy potential (`solve_reduced`).
         """
         nodes = self.nodes
         if (source is None) == (charge is None):
             raise ValueError("give either a source or a charge")
         if charge is not None:
-            charge = np.asarray(charge, dtype=float)
-            if charge.shape != (nodes.num_nodes,):
-                raise ValueError(
-                    f"expected a charge on the {nodes.num_nodes} nodes, got {charge.shape}"
-                )
-            right_hand_side = self._integral_load @ charge + self._constant
+            name, load, values = "integral_load", self._integral_load, charge
         else:
             if isinstance(source, str):
                 source = nodes.from_patches(source)
-            source = np.asarray(source, dtype=float)
-            if source.shape != (nodes.num_nodes,):
-                raise ValueError(
-                    f"expected a source on the {nodes.num_nodes} nodes, got {source.shape}"
-                )
-            right_hand_side = self._load @ source + self._constant
+            name, load, values = "load", self._load, source
+        module = xp.get_array_module(values)
+        values = module.asarray(values, dtype=float)
+        if values.shape != (nodes.num_nodes,):
+            what = "charge" if charge is not None else "source"
+            raise ValueError(
+                f"expected a {what} on the {nodes.num_nodes} nodes, got {values.shape}"
+            )
+        if xp.is_gpu(values):
+            right_hand_side = self._device.product(name, load, values)
+            right_hand_side += self._device.array("constant", self._constant)
+        else:
+            right_hand_side = load @ values + self._constant
         result = self.solve_reduced(right_hand_side)
         if potential is not None:
             hierarchy = nodes.hierarchy

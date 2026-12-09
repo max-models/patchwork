@@ -6,7 +6,8 @@ which each rank's unknowns are contiguous, and hand them to a
 `PetscSystem`: a PETSc ``MPIAIJ`` matrix with exactly those rows and a
 Krylov solver with an algebraic multigrid preconditioner (BoomerAMG from hypre
 when PETSc has it, PETSc's own GAMG otherwise). The solution is then gathered to
-every rank, as the gathered (SuperLU) path returns it.
+every rank, as the gathered (SuperLU) path returns it, or kept where it is
+(`PetscSystem.solve_local`, for `BlockPoisson`).
 
 The solver reads PETSc's options database under its prefix (``patchwork_``
 by default), so ``-patchwork_ksp_type`` and the like on the command line, or
@@ -79,7 +80,7 @@ def _has_package(PETSc: Any, name: str) -> bool:  # noqa: N803
     assumptions=(
         "each rank assembles the rows of the unknowns it owns, contiguous in the global numbering, into an `MPIAIJ` matrix",
         "the previous solution is the initial guess (`reset()` zeroes it); the residual norm is PETSc's default for the method",
-        "options in code override the command line, which overrides the defaults; the solution is scattered to every rank",
+        "options in code override the command line, which overrides the defaults; the solution is scattered to every rank (`solve`) or kept on its rows (`solve_local`)",
     ),
     references=(
         "[S. Balay et al., PETSc/TAO Users Manual, ANL-21/39](https://publications.anl.gov/anlpubs/2023/04/181821.pdf)",
@@ -165,7 +166,7 @@ class PetscSystem:
             self.matrix.setOption(PETSc.Mat.Option.SYMMETRIC, True)
         self._x, self._b = self.matrix.createVecs()
         self._x.set(0.0)
-        self._gather, self._everywhere = PETSc.Scatter.toAll(self._x)
+        self._gather: Any = None  # the scatter to every rank, made on the first `solve`
 
         defaults: dict[str, Any] = {
             "ksp_type": "cg" if symmetric else "gmres",
@@ -187,10 +188,11 @@ class PetscSystem:
         self._x.set(0.0)
 
     @sp.profile("patchwork.petsc_solve", tags=PROFILE_TAGS)
-    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
-        """Solve for this rank's rows of the right-hand side; the solution on every rank.
+    def solve_local(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """Solve for this rank's rows of the right-hand side; this rank's rows of the solution.
 
-        The previous solution is the initial guess. Collective.
+        Nothing is gathered: memory stays proportional to the rows a rank
+        holds. The previous solution is the initial guess. Collective.
         """
         b = self._b.getArray()
         b[...] = np.asarray(right_hand_side, dtype=float)
@@ -210,5 +212,15 @@ class PetscSystem:
             self.iterations = fallback.getIterationNumber()
         else:
             self.iterations = self.ksp.getIterationNumber()
+        return self._x.getArray().copy()
+
+    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """Solve for this rank's rows of the right-hand side; the solution on every rank.
+
+        `solve_local`, then the solution gathered to every rank. Collective.
+        """
+        self.solve_local(right_hand_side)
+        if self._gather is None:
+            self._gather, self._everywhere = petsc().Scatter.toAll(self._x)
         self._gather.scatter(self._x, self._everywhere)
         return self._everywhere.getArray().copy()

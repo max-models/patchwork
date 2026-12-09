@@ -62,7 +62,12 @@ import scope_profiler as sp
 from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
-from patchwork.solvers.backends import BACKENDS, Backend, LinearSystem
+from patchwork.solvers.backends import (
+    BACKENDS,
+    Backend,
+    DeviceOperators,
+    LinearSystem,
+)
 from patchwork.spaces.boundaries import Dirichlet
 from patchwork.spaces.nodes import CompositeNodes
 
@@ -524,16 +529,6 @@ class _Level:
         return x
 
 
-def _coordinate_form(
-    matrix: sparse.spmatrix,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """The rows, columns and values of the stored entries of ``matrix``."""
-    csr = sparse.csr_matrix(matrix)
-    num_rows = csr.indptr.size - 1
-    rows = np.repeat(np.arange(num_rows, dtype=np.int64), np.diff(csr.indptr))
-    return rows, csr.indices.astype(np.int64), np.asarray(csr.data, dtype=float)
-
-
 @method(
     equations={
         "spaces": r"V_0 \subset \dots \subset V_L: \ \text{the composite nodes of the hierarchy without its finest levels, then of its base level coarsened by } 2^k",
@@ -640,8 +635,9 @@ class CompositeMultigrid:
         self._renumbering: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         self._transfer: tuple | None = None
         self._compiled: dict[str, Any] | None = None
+        self._device_host: tuple[dict[str, Any], tuple] | None = None
         # device copies of the kernel's arguments and of the operator, for CuPy vectors
-        self._device_copies = xp.memory.DeviceCopies()
+        self._device = DeviceOperators()
         fine = system.nodes
         fine_unknowns = np.asarray(system.unknowns)
         self.hierarchies = coarser_hierarchies(fine.hierarchy, coarsest_unknowns)
@@ -807,7 +803,12 @@ class CompositeMultigrid:
         self._coarsest_operator = coarsest
         self._coarsest = None  # factorised when the uncompiled cycle needs it
         previous, self._compiled = self._compiled, None
-        if gauss_seidel and np.shape(coarsest)[0] <= DENSE_COARSEST:
+        # one level is the coarsest solve alone: nothing to cycle over
+        if (
+            gauss_seidel
+            and len(operators) > 1
+            and np.shape(coarsest)[0] <= DENSE_COARSEST
+        ):
             self._compiled = self._compiled_arguments(
                 operators, previous if same else None
             )
@@ -975,9 +976,10 @@ class CompositeMultigrid:
         arguments = self._compiled
         assert arguments is not None
         keys = [key for key, value in arguments.items() if not isinstance(value, int)]
-        copies = self._device_copies.get(
-            "vcycle", tuple(arguments[key] for key in keys)
-        )
+        # one host tuple per compiled set, so the copy is made once, not every cycle
+        if self._device_host is None or self._device_host[0] is not arguments:
+            self._device_host = (arguments, tuple(arguments[key] for key in keys))
+        copies = self._device.array("vcycle", self._device_host[1])
         return {**arguments, **dict(zip(keys, copies, strict=True))}
 
     def cycle(self, right_hand_side: np.ndarray) -> np.ndarray:
@@ -1003,7 +1005,7 @@ class CompositeMultigrid:
         launch = {}
         if on_gpu:
             arguments = self._device_arguments()
-            order = self._device_copies.get("order", order)
+            order = self._device.array("order", order)
             launch = {"grid": 1, "block": CUDA_BLOCK}
         renumbered = module.empty_like(b)
         kernel(
@@ -1019,11 +1021,7 @@ class CompositeMultigrid:
 
     def _device_product(self, x: Any) -> Any:
         """``self.matrix @ x`` for a CuPy ``x``: a segment sum over the stored entries."""
-        matrix = self.matrix
-        rows, columns, values = self._device_copies.get(
-            ("matrix", id(matrix)), _coordinate_form(matrix)
-        )
-        return xp.algorithms.segment_sum(values * x[columns], rows, x.shape[0])
+        return self._device.product("matrix", self.matrix, x)
 
     @property
     def preconditioner(self) -> scipy.sparse.linalg.LinearOperator:
@@ -1120,7 +1118,7 @@ class CompositeMultigrid:
         if self.singular:
             volumes = self._volumes
             if on_gpu:
-                volumes = self._device_copies.get("volumes", volumes)
+                volumes = self._device.array("volumes", volumes)
             x -= (volumes @ x) / float(volumes.sum())
         return x
 
@@ -1136,6 +1134,7 @@ class MultigridBackend(Backend):
     """
 
     name = "multigrid"
+    device = True
 
     def __init__(
         self,
