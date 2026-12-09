@@ -657,7 +657,10 @@ class NodalPoisson:
             assembled = np.ones(n, dtype=bool)
             assembled[cut_nodes] = False
             keep_wall = assembled[wall_rows]
-            operator = _rows_of(operator, assembled) + _summed(*replace, n, index)
+            rows, columns, entries = replace
+            operator = _rows_of(operator, assembled) + _summed(
+                rows, columns, entries, n, index
+            )
             wall_rows, wall_columns, wall_entries = (
                 np.concatenate((part[keep_wall], new))
                 for part, new in zip(
