@@ -298,3 +298,42 @@ for degree in (1, 2):
 
 def test_deposit_halos_restriction_and_gather_stay_on_the_device() -> None:
     kernel_testing.run_in_fake_cupy_subprocess(FIELDS_CHECK, timeout=900)
+
+
+POISSON_CHECK = """
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+from cunumpy.profiling import count_transfers
+
+from patchwork import NodalPoisson
+from patchwork.tests.unit.test_device import _gauss_seidel_poisson
+
+multigrid = _gauss_seidel_poisson()
+lu = NodalPoisson(multigrid.nodes.hierarchy)
+x, y = multigrid.nodes.coordinates.T
+source = np.exp(-((x - 0.4) ** 2 + (y - 0.6) ** 2) / 0.02)
+for solver in (multigrid, lu):
+    host = solver.solve(source)
+    with kernel_testing.fake_cupy_session(), \\
+            xp.kernels.use_device_kernel_implementation("cuda"):
+        device = solver.solve(xp.asarray(source))
+        assert xp.is_gpu(device)
+        assert np.allclose(xp.to_numpy(device), host, rtol=0, atol=1e-8 * abs(host).max())
+        charge = xp.asarray(source * solver.volumes)
+        assert np.allclose(
+            xp.to_numpy(solver.solve(charge=charge)), host, rtol=0,
+            atol=1e-8 * abs(host).max(),
+        )
+        if solver is multigrid:
+            # the operators and maps stay on the device: a second solve copies nothing
+            with count_transfers() as counter:
+                solver.solve(xp.asarray(source) * 2.0)
+            copies = [event for event in counter.events if event.kind == "to_device"]
+            assert len(copies) <= 1, copies  # the source itself
+"""
+
+
+def test_a_nodal_solve_stays_on_the_device() -> None:
+    """A CuPy source: the multigrid's potential on the device, the LU's through the host."""
+    kernel_testing.run_in_fake_cupy_subprocess(POISSON_CHECK, timeout=900)

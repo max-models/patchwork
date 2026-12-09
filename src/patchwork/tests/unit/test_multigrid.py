@@ -143,6 +143,17 @@ def test_a_line_and_a_box() -> None:
 
 
 @pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_a_mesh_of_one_level_is_solved_directly(smoother: str) -> None:
+    mesh = AMRHierarchy(base_shape=(8, 6, 5))
+    direct = NodalPoisson(mesh)
+    source = np.sin(np.pi * direct.nodes.coordinates[:, 0])
+    multigrid = NodalPoisson(mesh, backend=MultigridBackend(smoother=smoother))
+    assert multigrid.solver.num_levels == 1
+    exact = direct.solve(source)
+    assert np.allclose(multigrid.solve(source), exact, atol=1e-10 * abs(exact).max())
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
 def test_a_singular_operator_gives_the_solution_of_zero_mean(smoother: str) -> None:
     mesh = _nested(32, 1, periodic=(True, True))
     multigrid = NodalPoisson(mesh, backend=MultigridBackend(smoother=smoother))

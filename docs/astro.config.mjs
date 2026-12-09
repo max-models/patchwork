@@ -30,6 +30,7 @@ export default defineDocs({
 			'patchwork.solvers.curl_curl': 'Curl–curl',
 			'patchwork.solvers.backends': 'Solver backends',
 			'patchwork.solvers.distributed': 'Distributed solve',
+			'patchwork.solvers.block_poisson': 'Block-split solve',
 			'patchwork.solvers.poisson': 'Legacy cell Poisson',
 		},
 	},

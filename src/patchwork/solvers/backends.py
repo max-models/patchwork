@@ -40,6 +40,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
+import cunumpy as xp
 import numpy as np
 import scipy.fft
 import scipy.linalg
@@ -50,6 +51,47 @@ from methodcard import method
 if TYPE_CHECKING:
     from patchwork.spaces.boundaries import Dirichlet, Neumann
     from patchwork.spaces.nodes import CompositeNodes
+
+
+def coordinate_form(
+    matrix: sparse.spmatrix,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The rows, columns and values of the stored entries of ``matrix``."""
+    csr = sparse.csr_matrix(matrix)
+    num_rows = csr.indptr.size - 1
+    rows = np.repeat(np.arange(num_rows, dtype=np.int64), np.diff(csr.indptr))
+    return rows, csr.indices.astype(np.int64), np.asarray(csr.data, dtype=float)
+
+
+class DeviceOperators:
+    """A solver's host arrays and sparse matrices on the device, each copied once.
+
+    ``array(key, host)`` is the device copy of ``host``; ``product(key,
+    matrix, x)`` is ``matrix @ x`` for a CuPy ``x``, a segment sum over the
+    stored entries. A copy is made again only when the host array or matrix
+    under ``key`` is a new object (the owner rebuilt it), as
+    `cunumpy.memory.DeviceCopies` keeps them.
+    """
+
+    def __init__(self) -> None:
+        """No copies yet."""
+        self._copies = xp.memory.DeviceCopies()
+        self._forms: dict[Any, list[Any]] = {}
+
+    def array(self, key: Any, host: Any) -> Any:
+        """The device copy of ``host`` (an array or a tuple of them) kept under ``key``."""
+        return self._copies.get(key, host)
+
+    def product(self, key: Any, matrix: sparse.spmatrix, x: Any) -> Any:
+        """``matrix @ x`` on the device, ``x`` a CuPy vector."""
+        entry = self._forms.get(key)
+        if entry is None or entry[0] is not matrix:
+            entry = [matrix, coordinate_form(matrix), None]
+            self._forms[key] = entry
+        rows, columns, values = self._copies.get(key, entry[1])
+        if entry[2] is None:  # the summation plan of the rows, made on the device once
+            entry[2] = xp.algorithms.SegmentPlan(rows, int(np.shape(matrix)[0]))
+        return entry[2].sum(values * x[columns])
 
 
 class Solver(Protocol):
@@ -98,6 +140,8 @@ class LinearSystem:
 class Backend:
     """A way to solve a `LinearSystem`; subclasses implement `setup`.
 
+    A ``device`` backend's solver solves a CuPy right-hand side on the GPU
+    (`patchwork.solvers.multigrid.MultigridBackend`).
     ``distributed`` backends get only the rows of the unknowns their rank owns
     (`CompositeNodes.node_ranks`), in a numbering in
     which every rank's unknowns are contiguous; the others get all rows on
@@ -107,6 +151,9 @@ class Backend:
 
     name: ClassVar[str] = ""
     distributed: ClassVar[bool] = False
+    #: Whether its solver takes a CuPy right-hand side and solves on the device;
+    #: the others get it copied to the host and back.
+    device: ClassVar[bool] = False
 
     def unsupported(self, system: LinearSystem) -> str | None:
         """Why this backend cannot solve ``system``; ``None`` if it can.
