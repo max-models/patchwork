@@ -41,6 +41,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   fine samples and only the mean travels.
   The halo geometry is no longer kept across `add_patch` and `regrid`: finding it again
   costs less than looking it up did.
+- `NodalPoisson` needs about half the memory to build. Its operator is summed edge by edge,
+  one axis at a time, with int32 indices; without a reaction `stiffness` and `matrix` are one
+  matrix, which the multigrid keeps without a copy (`CompositeMultigrid.update_operator`
+  takes `copy=`); `set_reaction` adds the reaction to the reduced stiffness, so the operator
+  on all nodes is dropped after the build. `CompositeNodes` drops its table over the finest
+  lattice once it is built and finds the domain's boundary without the leaf-cell map, which
+  is now built only for markers. Peak memory on B2 (3D, base 64, 690k unknowns): 837 MB
+  instead of 1973 with `multigrid`, 812 instead of 1938 with `amg`; B1 (2D, base 512): 563
+  instead of 796 MB; the operator is built in 0.6 s instead of 2.8. The matrices are the
+  same.
 
 ### Added
 

@@ -680,7 +680,10 @@ class CompositeMultigrid:
         (`_galerkin_of_diagonal`).
         """
         self.update_operator(
-            system.matrix, symmetric=system.symmetric, singular=system.singular
+            system.matrix,
+            symmetric=system.symmetric,
+            singular=system.singular,
+            copy=False,
         )
         if not system.reaction:
             # the operator without a reaction, which `update_reaction` adds to
@@ -930,14 +933,17 @@ class CompositeMultigrid:
         *,
         symmetric: bool | None = None,
         singular: bool | None = None,
+        copy: bool = True,
     ) -> None:
         """Take a new operator on the same unknowns, as `update` (see there).
 
         For callers that assemble the operator themselves, such as a Newton
         iteration adding a reaction to the diagonal; ``symmetric`` and ``singular``
-        default to those of the last operator.
+        default to those of the last operator. ``copy=False`` keeps ``matrix``'s
+        arrays instead of a copy, for a caller that does not change them
+        afterwards (`update`: a `LinearSystem`'s matrix is replaced, not changed).
         """
-        operator = sparse.csr_matrix(matrix, dtype=float, copy=True)
+        operator = sparse.csr_matrix(matrix, dtype=float, copy=copy)
         operator.sum_duplicates()
         if symmetric is not None:
             self.symmetric = bool(symmetric)
