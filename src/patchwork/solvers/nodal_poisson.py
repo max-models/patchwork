@@ -56,6 +56,7 @@ from patchwork.spaces.boundaries import (
 from patchwork.spaces.mass import (
     edge_corners,
     edge_mass_blocks,
+    index_type,
     scatter_blocks,
     stiffness_blocks,
 )
@@ -71,6 +72,35 @@ MASSES = ("lumped", "consistent")
 
 #: The metrics of `NodalPoisson`: the plane, or the rings of an r–z hierarchy.
 METRICS = ("cartesian", "cylindrical")
+
+
+def _summed(
+    rows: Sequence[np.ndarray] | np.ndarray,
+    columns: Sequence[np.ndarray] | np.ndarray,
+    entries: Sequence[np.ndarray] | np.ndarray,
+    n: int,
+    index: type,
+) -> sparse.csr_matrix:
+    """The ``(n, n)`` matrix of the triplets (arrays or lists of arrays), duplicates summed."""
+    rows, columns, entries = (
+        np.concatenate(part) if isinstance(part, (list, tuple)) else part
+        for part in (rows, columns, entries)
+    )
+    return sparse.csr_matrix(
+        (entries, (np.asarray(rows, dtype=index), np.asarray(columns, dtype=index))),
+        shape=(n, n),
+    )
+
+
+def _rows_of(matrix: sparse.csr_matrix, keep: np.ndarray) -> sparse.csr_matrix:
+    """``matrix`` with the rows where ``keep`` is false emptied (their entries removed)."""
+    counts = np.diff(matrix.indptr)
+    kept = np.repeat(keep, counts)
+    indptr = np.zeros_like(matrix.indptr)
+    np.cumsum(np.where(keep, counts, 0), out=indptr[1:])
+    return sparse.csr_matrix(
+        (matrix.data[kept], matrix.indices[kept], indptr), shape=matrix.shape
+    )
 
 
 def _diagonal(solver: NodalPoisson, lattice: tuple[int, ...]) -> float:
@@ -462,21 +492,24 @@ class NodalPoisson:
 
     @staticmethod
     def _consistent_couplings(
-        corners: np.ndarray, size: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """The off-diagonal entries of the consistent edge mass in ``G^T M1 G``.
+        corners: np.ndarray, size: np.ndarray, n: int
+    ) -> sparse.csr_matrix:
+        """The off-diagonal entries of the consistent edge mass in ``G^T M1 G``, ``(n, n)``.
 
         Two parallel edges ``(a0, a1)`` and ``(b0, b1)`` of a cell with mass
         entry ``m`` add ``m (u_a1 - u_a0)(u_b1 - u_b0)`` to the energy (from
         each of the two orderings): ``+m`` at ``(a1, b1)`` and ``(a0, b0)``,
-        ``-m`` at ``(a1, b0)`` and ``(a0, b1)``.
+        ``-m`` at ``(a1, b0)`` and ``(a0, b1)``. Summed one edge of a cell at a
+        time, so the cells' copies of all couplings never exist at once.
         """
         ndim = size.shape[1]
-        rows, columns, entries = [], [], []
+        index = index_type(n)
+        result = sparse.csr_matrix((n, n))
         for axis in range(ndim):
             blocks = edge_mass_blocks(size, axis, lumped=False)
             pairs = edge_corners(ndim, axis)
             for i, (a0, a1) in enumerate(pairs):
+                rows, columns, entries = [], [], []
                 for j, (b0, b1) in enumerate(pairs):
                     if i == j:
                         continue
@@ -487,13 +520,12 @@ class NodalPoisson:
                         (a1, b0, -1.0),
                         (a0, b1, -1.0),
                     ):
-                        rows.append(corners[:, row])
-                        columns.append(corners[:, column])
+                        rows.append(corners[:, row].astype(index))
+                        columns.append(corners[:, column].astype(index))
                         entries.append(sign * coupling)
-        if not rows:  # 1D: one edge per cell
-            empty = np.zeros(0, dtype=np.int64)
-            return empty, empty, np.zeros(0)
-        return np.concatenate(rows), np.concatenate(columns), np.concatenate(entries)
+                if rows:  # none in 1D: one edge per cell
+                    result = result + _summed(rows, columns, entries, n, index)
+        return result
 
     def _weighted_operator(
         self, cells: np.ndarray | None
@@ -526,75 +558,86 @@ class NodalPoisson:
             return self._weighted_operator(cells)
         solid = self._owner >= 0
 
-        # Every leaf cell's edges (four in 2D, itself in 1D), each with its share
-        # of the stencil's conductance: the diagonal of the edge mass block
-        # (half in 2D, the whole in 1D, lumped). A consistent mass also couples
-        # the parallel edges of a cell (`_consistent_couplings`).
+        # Every leaf cell's edges (four in 2D, twelve in 3D, itself in 1D), each
+        # with its share of the stencil's conductance: the diagonal of the edge
+        # mass block (half in 2D, the whole in 1D, lumped). A consistent mass also
+        # couples the parallel edges of a cell (`_consistent_couplings`). The
+        # shares of an edge's cells (up to four in 3D) are summed into
+        # `couplings` one axis at a time, so the cells' copies of all edges never
+        # exist at once.
         ndim = nodes.ndim
         corners = nodes.cell_corners if cells is None else nodes.cell_corners[cells]
         size = nodes.cell_size if cells is None else nodes.cell_size[cells]
         lumped = self.mass == "lumped"
-        firsts, seconds, conductances, lengths = [], [], [], []
+        index = index_type(n)
         centre_radius = None
         if self.metric == "cylindrical":
             pick = slice(None) if cells is None else cells
             centre_radius = nodes.cell_centers[pick, 0]
+        couplings = sparse.csr_matrix((n, n))
+        # the edges that enter a body, from outside (a) and from inside (b): the
+        # node outside sees the surface, at the body's potential, instead of the
+        # node inside
+        cut_a: list[tuple[np.ndarray, ...]] = []
+        cut_b: list[tuple[np.ndarray, ...]] = []
         for axis in range(ndim):
-            blocks = edge_mass_blocks(size, axis, lumped)
+            # the diagonal of every cell's edge mass block (`edge_mass_blocks`)
+            factor = edge_mass_blocks(np.ones((1, ndim)), axis, lumped)[0]
+            scale = np.prod(np.delete(size, axis, axis=1), axis=1) / size[:, axis]
+            rows, columns, entries = [], [], []
             for k, (start, end) in enumerate(edge_corners(ndim, axis)):
-                firsts.append(corners[:, start])
-                seconds.append(corners[:, end])
-                conductance = blocks[:, k, k]
+                first, second = corners[:, start], corners[:, end]
+                conductance = scale * factor[k, k]
                 if centre_radius is not None:
                     # 2 pi times the mean radius of the half cell next to the edge
                     edge_radius = 0.5 * (
-                        nodes.coordinates[corners[:, start], 0]
-                        + nodes.coordinates[corners[:, end], 0]
+                        nodes.coordinates[first, 0] + nodes.coordinates[second, 0]
                     )
                     conductance = conductance * np.pi * (edge_radius + centre_radius)
-                conductances.append(conductance)
-                lengths.append(size[:, axis])
-        first = np.concatenate(firsts)
-        second = np.concatenate(seconds)
-        conductance = np.concatenate(conductances)
-        length = np.concatenate(lengths)
-        # A periodic axis one cell wide joins a node to itself: no coupling.
-        keep = first != second
-        first, second = first[keep], second[keep]
-        conductance, length = conductance[keep], length[keep]
-
-        # An edge that enters a body: the node outside sees the surface, at the
-        # body's potential, instead of the node inside.
-        cut_a = ~solid[first] & solid[second]
-        cut_b = solid[first] & ~solid[second]
-        outside = np.concatenate((first[cut_a], second[cut_b]))
-        inside = np.concatenate((second[cut_a], first[cut_b]))
-        cut_conductance = np.concatenate((conductance[cut_a], conductance[cut_b]))
-        cut_length = np.concatenate((length[cut_a], length[cut_b]))
+                # A periodic axis one cell wide joins a node to itself: no coupling.
+                keep = first != second
+                solid_first, solid_second = solid[first], solid[second]
+                into = keep & ~solid_first & solid_second
+                out_of = keep & solid_first & ~solid_second
+                length = size[:, axis]
+                cut_a.append(
+                    (first[into], second[into], conductance[into], length[into])
+                )
+                cut_b.append(
+                    (second[out_of], first[out_of], conductance[out_of], length[out_of])
+                )
+                plain = keep & ~(into | out_of)
+                rows.append(first[plain].astype(index))
+                columns.append(second[plain].astype(index))
+                entries.append(conductance[plain])
+            couplings = couplings + _summed(rows, columns, entries, n, index)
+            del rows, columns, entries
+        outside, inside, cut_conductance, cut_length = (
+            np.concatenate([part[i] for part in (*cut_a, *cut_b)]) for i in range(4)
+        )
         fraction = self._fractions(outside, inside)
         cosine = self._neumann_cosines(outside, inside, fraction)
         ghost = ~np.isnan(cosine)
-        plain = ~(cut_a | cut_b)
-        first, second, conductance = first[plain], second[plain], conductance[plain]
 
         # the diagonal summed per node, the couplings once per edge half; an edge
         # into a Neumann body carries the prescribed flux instead: with the
         # ghost value phi + theta h g cos at the surface its coupling cancels
-        diagonal = np.bincount(
-            np.concatenate((first, second, outside)),
-            weights=np.concatenate(
-                (
-                    conductance,
-                    conductance,
-                    np.where(ghost, 0.0, cut_conductance / fraction),
-                )
-            ),
-            minlength=n,
+        diagonal = (
+            np.asarray(couplings.sum(axis=1)).ravel()
+            + np.asarray(couplings.sum(axis=0)).ravel()
+            + np.bincount(
+                outside,
+                weights=np.where(ghost, 0.0, cut_conductance / fraction),
+                minlength=n,
+            )
         )
-        on = np.flatnonzero(diagonal)
-        rows = np.concatenate((first, second, on))
-        columns = np.concatenate((second, first, on))
-        entries = np.concatenate((-conductance, -conductance, diagonal[on]))
+        on = np.flatnonzero(diagonal).astype(index)
+        operator = sparse.csr_matrix(
+            sparse.csr_matrix((diagonal[on], (on, on)), shape=(n, n))
+            - couplings
+            - couplings.T
+        )
+        del couplings
         # the surface values' share of the right-hand side, per body
         wall_rows, wall_columns = outside, self._owner[inside]
         wall_entries = np.where(
@@ -609,10 +652,10 @@ class NodalPoisson:
             cut_nodes, replace, replace_wall = stencils
             assembled = np.ones(n, dtype=bool)
             assembled[cut_nodes] = False
-            keep, keep_wall = assembled[rows], assembled[wall_rows]
-            rows, columns, entries = (
-                np.concatenate((part[keep], new))
-                for part, new in zip((rows, columns, entries), replace, strict=True)
+            keep_wall = assembled[wall_rows]
+            rows, columns, entries = replace
+            operator = _rows_of(operator, assembled) + _summed(
+                rows, columns, entries, n, index
             )
             wall_rows, wall_columns, wall_entries = (
                 np.concatenate((part[keep_wall], new))
@@ -625,52 +668,37 @@ class NodalPoisson:
             (wall_entries, (wall_rows, wall_columns)), shape=(n, max(num_bodies, 1))
         )
         if not lumped:
-            extra = self._consistent_couplings(corners, size)
-            rows, columns, entries = (
-                np.concatenate((part, more))
-                for part, more in zip((rows, columns, entries), extra, strict=True)
-            )
-        operator = sparse.csr_matrix((entries, (rows, columns)), shape=(n, n))
+            operator = operator + self._consistent_couplings(corners, size, n)
         return operator, wall
 
-    def _reduce(self) -> None:
-        """Reduce the assembled operator (with the reaction) to this rank's rows; set up the backend."""
-        nodes = self.nodes
+    def _react(self) -> None:
+        """`matrix` and the lift: `stiffness` plus the reaction, if any; set up the backend."""
         fixed = self._fixed_nodes
-        reduction = nodes.reduction
-        lumped = self.mass == "lumped"
-        operator, wall = self._operator_and_wall
-
-        # rows of T^T A T for the unknowns this rank holds
-        pick = sparse.csr_matrix(reduction[:, self.rows].T)
-        reduced = sparse.csr_matrix(pick @ operator @ reduction)
-        self.stiffness = reduced[:, self._unknowns].tocsr()
-        if self._reaction is not None:
-            reaction = sparse.diags(self.volumes * self._reaction)
-            reduced = sparse.csr_matrix(reduced + pick @ reaction @ reduction)
-        self._wall = sparse.csr_matrix(pick @ wall)
-        mass = (
-            sparse.csr_matrix(sparse.diags(self.volumes))
-            if lumped
-            else nodes.mass(lumped=False)
-        )
-        self._load = sparse.csr_matrix(pick @ mass)
-        # a source already integrated over the control volumes (a deposited charge)
-        self._integral_load = pick
-        self._lift = reduced[:, fixed].tocsr()
-        self._reduction_rows = reduction[np.nonzero(nodes.hanging)[0]].tocsr()
-        self.matrix = reduced[:, self._unknowns].tocsr()
+        if self._reaction is None:
+            # the same matrices: no copy
+            self.matrix = self.stiffness
+            self._lift = self._stiffness_lift
+        else:
+            reaction = sparse.csr_matrix(
+                self._integral_load
+                @ sparse.diags(self.volumes * self._reaction)
+                @ self.nodes.reduction
+            )
+            self.matrix = sparse.csr_matrix(
+                self.stiffness + reaction[:, self._unknowns]
+            )
+            self._lift = sparse.csr_matrix(self._stiffness_lift + reaction[:, fixed])
         self.system = LinearSystem(
             matrix=self.matrix,
             unknowns=self._unknowns,
             rows=self.rows,
-            nodes=nodes,
+            nodes=self.nodes,
             faces=dict(self._faces),
             bodies=len(self._embedded),
             singular=not self._anchored
             and (self._reaction is None or not (self._reaction > 0.0).any()),
             symmetric=not self._embedded,
-            comm=nodes.hierarchy.comm,
+            comm=self.nodes.hierarchy.comm,
             mass=self.mass,
             reaction=self._reaction is not None,
         )
@@ -683,6 +711,38 @@ class NodalPoisson:
             update(self.system)
         else:
             self.solver = self.backend.setup(self.system)
+
+    def _reduce(self) -> None:
+        """Reduce the assembled operator to this rank's rows; add the reaction, set up the backend.
+
+        The operator on all nodes is dropped afterwards: a new reaction
+        (`set_reaction`) is added to the reduced `stiffness` instead.
+        """
+        nodes = self.nodes
+        fixed = self._fixed_nodes
+        reduction = nodes.reduction
+        lumped = self.mass == "lumped"
+        operator, wall = self._operator_and_wall
+        del self._operator_and_wall
+
+        # rows of T^T A T for the unknowns this rank holds
+        pick = sparse.csr_matrix(reduction[:, self.rows].T)
+        reduced = sparse.csr_matrix(pick @ operator @ reduction)
+        del operator
+        self.stiffness = reduced[:, self._unknowns].tocsr()
+        self._stiffness_lift = reduced[:, fixed].tocsr()
+        del reduced
+        self._wall = sparse.csr_matrix(pick @ wall)
+        mass = (
+            sparse.csr_matrix(sparse.diags(self.volumes))
+            if lumped
+            else nodes.mass(lumped=False)
+        )
+        self._load = sparse.csr_matrix(pick @ mass)
+        # a source already integrated over the control volumes (a deposited charge)
+        self._integral_load = pick
+        self._reduction_rows = reduction[np.nonzero(nodes.hanging)[0]].tocsr()
+        self._react()
 
     def _assemble_matrix(self) -> None:
         """This rank's rows of the operator and the right-hand-side maps; set up the backend.
@@ -981,10 +1041,10 @@ class NodalPoisson:
         the Jacobian of a Newton step: solve it with `solve_reduced` (or the
         `solver`) for the residual, `stiffness` being the operator without the
         reaction. ``None`` removes it. The mesh and the conditions are kept, and
-        nothing is assembled again but the reduction.
+        nothing is assembled or reduced again.
         """
         self._reaction = self._reaction_of(reaction)
-        self._reduce()
+        self._react()
         self._update_values()
 
     @property

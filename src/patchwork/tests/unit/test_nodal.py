@@ -662,7 +662,9 @@ def test_numbering_by_a_table_and_by_sorting_agree(monkeypatch) -> None:
     monkeypatch.setattr(nodal, "_DENSE_TABLE_FACTOR", 0)
     sorted_nodes, sorted_solver = build()
 
-    assert table_nodes._table is not None and sorted_nodes._table is None
+    assert table_nodes._by_table and not sorted_nodes._by_table
+    # the table is dropped after the numbering: lookups search the sorted keys
+    assert table_nodes._table is None
     for name in ("cell_corners", "lattice", "hanging", "volumes", "node_ranks"):
         assert np.array_equal(getattr(table_nodes, name), getattr(sorted_nodes, name))
     assert (table_nodes.reduction != sorted_nodes.reduction).nnz == 0

@@ -163,6 +163,11 @@ def face_mass_blocks(size: np.ndarray, axis: int, lumped: bool) -> np.ndarray:
     return scale[:, None, None] * (_LUMPED if lumped else _CONSISTENT)[None]
 
 
+def index_type(n: int) -> type:
+    """The narrowest integer type of scipy's sparse indices for ``n`` rows or entries."""
+    return np.int32 if n < np.iinfo(np.int32).max else np.int64
+
+
 def scatter_blocks(
     blocks: np.ndarray, rows: np.ndarray, columns: np.ndarray, shape: tuple[int, int]
 ):

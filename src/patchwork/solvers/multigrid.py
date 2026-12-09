@@ -69,9 +69,12 @@ from patchwork.solvers.backends import (
     LinearSystem,
 )
 from patchwork.spaces.boundaries import Dirichlet
+from patchwork.spaces.mass import index_type
 from patchwork.spaces.nodes import CompositeNodes
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator, Sequence
+
     from patchwork.mesh.hierarchy import AMRHierarchy
 
 #: Stop coarsening the base level once a level has at most this many unknowns.
@@ -294,29 +297,42 @@ def _lattice_prolongations(
 
 
 def _concatenated(
-    matrices: list[sparse.csr_matrix],
+    structures: Sequence[tuple[np.ndarray, np.ndarray]],
+    values: Iterable[np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """CSR matrices one after the other, for the ``multigrid_vcycle`` kernel.
 
-    Returns the row pointers (absolute positions), the start of each matrix's
-    pointers, the columns and the values.
+    ``structures`` holds each matrix's row pointers and columns, ``values`` its
+    values, one matrix at a time (a generator keeps a single matrix's values
+    besides the result). Returns the row pointers (absolute positions), the
+    start of each matrix's pointers, the columns and the values.
     """
-    pointers, starts, columns, values = [], [], [], []
-    position = start = 0
-    for matrix in matrices:
-        matrix = sparse.csr_matrix(matrix)
-        pointers.append(matrix.indptr.astype(np.int64) + position)
-        starts.append(start)
-        columns.append(matrix.indices.astype(np.int64))
-        values.append(matrix.data.astype(float))
-        position += int(matrix.indptr[-1])
-        start += int(np.shape(matrix)[0]) + 1
-    return (
-        np.concatenate(pointers),
-        np.asarray(starts, dtype=np.int64),
-        np.concatenate(columns),
-        np.concatenate(values),
-    )
+    rows = sum(int(pointer.size) for pointer, _ in structures)
+    entries = sum(int(pointer[-1]) for pointer, _ in structures)
+    pointers = np.empty(rows, dtype=np.int64)
+    starts = np.empty(len(structures), dtype=np.int64)
+    columns = np.empty(entries, dtype=np.int64)
+    data = np.empty(entries)
+    row = position = 0
+    for k, ((pointer, column), value) in enumerate(
+        zip(structures, values, strict=True)
+    ):
+        size = int(pointer[-1])
+        pointers[row : row + pointer.size] = pointer
+        pointers[row : row + pointer.size] += position
+        columns[position : position + size] = column[:size]
+        data[position : position + size] = value[:size]
+        starts[k] = row
+        row += int(pointer.size)
+        position += size
+    return pointers, starts, columns, data
+
+
+def _csr_parts(
+    matrices: Sequence[sparse.csr_matrix],
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], Iterator[np.ndarray]]:
+    """The structures and the values of CSR matrices, as `_concatenated` takes them."""
+    return [(m.indptr, m.indices) for m in matrices], (m.data for m in matrices)
 
 
 def _galerkin_of_diagonal(
@@ -445,10 +461,10 @@ def _renumbered(
     )
     renumbered = sparse.csr_matrix(positions[order][:, order])
     renumbered.sort_indices()
-    source = np.rint(renumbered.data).astype(np.int64) - 1
+    source = np.rint(renumbered.data).astype(index_type(matrix.nnz)) - 1
     return (
-        renumbered.indptr.astype(np.int64),
-        renumbered.indices.astype(np.int64),
+        renumbered.indptr,
+        renumbered.indices,
         source,
     )
 
@@ -632,7 +648,8 @@ class CompositeMultigrid:
         self._patterns: list[tuple[np.ndarray, np.ndarray]] | None = None
         self._groups: list[list[np.ndarray]] = []
         self._orders: list[np.ndarray] = []
-        self._renumbering: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        # where each renumbered level's values are in its operator's data
+        self._renumbering: list[np.ndarray] = []
         self._transfer: tuple | None = None
         self._compiled: dict[str, Any] | None = None
         self._device_host: tuple[dict[str, Any], tuple] | None = None
@@ -642,8 +659,10 @@ class CompositeMultigrid:
         fine_unknowns = np.asarray(system.unknowns)
         self.hierarchies = coarser_hierarchies(fine.hierarchy, coarsest_unknowns)
         self.interpolations = []
-        # lattice coordinates of every level's unknowns, for the colours
-        self._coordinates = [np.asarray(fine.lattice)[fine_unknowns]]
+        # lattice coordinates of every level's unknowns, for the colours of the
+        # Gauss-Seidel smoother (none for Chebyshev)
+        colours = smoother == "gauss-seidel"
+        self._coordinates = [np.asarray(fine.lattice)[fine_unknowns]] if colours else []
         for hierarchy in self.hierarchies:
             coarse = CompositeNodes(hierarchy)
             coarse_unknowns = _unknowns(coarse, system)
@@ -652,14 +671,16 @@ class CompositeMultigrid:
             self.interpolations.append(
                 prolongation(coarse, coarse_unknowns, fine, fine_unknowns)
             )
-            self._coordinates.append(np.asarray(coarse.lattice)[coarse_unknowns])
+            if colours:
+                self._coordinates.append(np.asarray(coarse.lattice)[coarse_unknowns])
             fine, fine_unknowns = coarse, coarse_unknowns
         else:
             more, coordinates = self._lattice_levels(
                 fine, fine_unknowns, system, coarsest_unknowns
             )
             self.interpolations += more
-            self._coordinates += coordinates
+            if colours:
+                self._coordinates += coordinates
         self.num_levels = len(self.interpolations) + 1
         # the control volumes of the hanging nodes go to the nodes they hang from:
         # sum_p V_p phi_p over all nodes, phi on the unknowns
@@ -680,7 +701,10 @@ class CompositeMultigrid:
         (`_galerkin_of_diagonal`).
         """
         self.update_operator(
-            system.matrix, symmetric=system.symmetric, singular=system.singular
+            system.matrix,
+            symmetric=system.symmetric,
+            singular=system.singular,
+            copy=False,
         )
         if not system.reaction:
             # the operator without a reaction, which `update_reaction` adds to
@@ -688,13 +712,19 @@ class CompositeMultigrid:
             self._reaction_maps = None
 
     def _compiled_arguments(
-        self, operators: list[sparse.csr_matrix], previous: dict[str, Any] | None
+        self,
+        operators: list[sparse.csr_matrix],
+        previous: dict[str, Any] | None,
+        structures: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
     ) -> dict[str, Any]:
         """The arguments of the ``multigrid_vcycle`` kernel for these level operators.
 
         The structure of ``previous`` (the last arguments, given when every
-        level's pattern is the same) is kept: then only the values are copied.
+        level's pattern is the same) is kept: then only the values are copied,
+        from `_renumbering`. Otherwise the levels' renumbered patterns are
+        ``structures`` (`_renumbered`), or found again.
         """
+        sources = self._renumbering
         sizes = [int(np.shape(m)[0]) for m in operators]
         offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
         coarsest = operators[-1].toarray()
@@ -707,33 +737,36 @@ class CompositeMultigrid:
             dense[1:, :] -= inverse.sum(axis=1)[:, None] / n
         else:
             dense = np.linalg.inv(coarsest)
-        values = np.concatenate(
-            [
-                m.data[source]
-                for m, (_, _, source) in zip(operators, self._renumbering, strict=True)
-            ]
-        )
         if previous is not None:
+            # the pattern of the last arguments: only the values are new
             pointers, starts, columns, _ = previous["a"]
+            values = np.concatenate(
+                [m.data[source] for m, source in zip(operators, sources, strict=True)]
+            )
             a = (pointers, starts, columns, values)
         else:
-            renumbered = [
-                sparse.csr_matrix((m.data[source], idx, ptr), shape=m.shape)
-                for m, (ptr, idx, source) in zip(
-                    operators, self._renumbering, strict=True
-                )
-            ]
-            a = _concatenated(renumbered)
+            if structures is None:
+                structures = [
+                    _renumbered(m, order)
+                    for m, order in zip(operators, self._orders, strict=True)
+                ]
+            a = _concatenated(
+                [(pointer, column) for pointer, column, _ in structures],
+                (
+                    m.data[source]
+                    for m, (_, _, source) in zip(operators, structures, strict=True)
+                ),
+            )
         if self._transfer is None:
             orders = self._orders
             interpolations = [
                 sparse.csr_matrix(p[orders[k]][:, orders[k + 1]])
                 for k, p in enumerate(self.interpolations)
             ]
-            self._transfer = (
-                _concatenated(interpolations),
-                _concatenated([sparse.csr_matrix(p.T) for p in interpolations]),
-            )
+            prolongations = _concatenated(*_csr_parts(interpolations))
+            interpolations = [sparse.csr_matrix(p.T) for p in interpolations]
+            self._transfer = (prolongations, _concatenated(*_csr_parts(interpolations)))
+            del interpolations
         p, r = self._transfer
         total = int(offsets[-1])
         colours = (
@@ -784,11 +817,16 @@ class CompositeMultigrid:
             # every level numbered colour by colour for the compiled cycle
             self._orders = [np.concatenate(g) for g in self._groups]
             self._orders.append(np.arange(np.shape(operators[-1])[0]))
-            self._renumbering = [
+            structures = [
                 _renumbered(m, order)
                 for m, order in zip(operators, self._orders, strict=True)
             ]
+            # the renumbered patterns go into the kernel's arguments; a new
+            # operator of the same pattern needs only where its values come from
+            self._renumbering = [source for _, _, source in structures]
             self._transfer = None
+        else:
+            structures = None
         self.levels = [
             _Level(
                 matrix,
@@ -802,16 +840,17 @@ class CompositeMultigrid:
         coarsest = operators[-1]
         self._coarsest_operator = coarsest
         self._coarsest = None  # factorised when the uncompiled cycle needs it
-        previous, self._compiled = self._compiled, None
+        # the last arguments only for their pattern: dropped before new ones are built
+        previous = self._compiled if same else None
+        self._compiled = None
+        self._device_host = None
         # one level is the coarsest solve alone: nothing to cycle over
         if (
             gauss_seidel
             and len(operators) > 1
             and np.shape(coarsest)[0] <= DENSE_COARSEST
         ):
-            self._compiled = self._compiled_arguments(
-                operators, previous if same else None
-            )
+            self._compiled = self._compiled_arguments(operators, previous, structures)
 
     def _take(self, operator: sparse.csr_matrix, change: np.ndarray | None) -> None:
         """The levels of ``operator``: the reference's plus a diagonal ``change``, or new."""
@@ -930,14 +969,17 @@ class CompositeMultigrid:
         *,
         symmetric: bool | None = None,
         singular: bool | None = None,
+        copy: bool = True,
     ) -> None:
         """Take a new operator on the same unknowns, as `update` (see there).
 
         For callers that assemble the operator themselves, such as a Newton
         iteration adding a reaction to the diagonal; ``symmetric`` and ``singular``
-        default to those of the last operator.
+        default to those of the last operator. ``copy=False`` keeps ``matrix``'s
+        arrays instead of a copy, for a caller that does not change them
+        afterwards (`update`: a `LinearSystem`'s matrix is replaced, not changed).
         """
-        operator = sparse.csr_matrix(matrix, dtype=float, copy=True)
+        operator = sparse.csr_matrix(matrix, dtype=float, copy=copy)
         operator.sum_duplicates()
         if symmetric is not None:
             self.symmetric = bool(symmetric)
