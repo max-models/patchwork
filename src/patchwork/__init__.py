@@ -52,6 +52,7 @@ from patchwork.spaces import (
     Dirichlet,
     EmbeddedDirichlet,
     EmbeddedFloating,
+    EmbeddedNeumann,
     Neumann,
     cell_body,
 )
@@ -77,6 +78,7 @@ __all__ = [
     "Dirichlet",
     "EmbeddedDirichlet",
     "EmbeddedFloating",
+    "EmbeddedNeumann",
     "FFTBackend",
     "FluxRegister",
     "IndexBox",

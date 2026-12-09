@@ -116,7 +116,7 @@ class Backend:
         if system.singular:
             return (
                 "the Poisson operator is singular: without a Dirichlet face or "
-                "an embedded body the potential is only known up to a constant "
+                "a fixed body the potential is only known up to a constant "
                 f"(the {self.name!r} backend needs a nonsingular operator; "
                 "'fft' solves for the solution of zero mean on a uniform mesh)"
             )

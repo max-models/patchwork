@@ -26,6 +26,7 @@ across it is the exact flux between the two cells.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -39,9 +40,11 @@ from patchwork.spaces.boundaries import (
     INNER,
     Dirichlet,
     EmbeddedDirichlet,
+    EmbeddedNeumann,
     Neumann,
     _evaluate,
     _surface_crossing,
+    _surface_normals,
     faces_of,
 )
 from patchwork.spaces.mass import (
@@ -138,6 +141,7 @@ def _nodal_problem() -> ConvergenceProblem:
         "consistent": r"A = T^\top G^\top M_1 G\, T, \qquad V \to M_0 \quad \text{(consistent mass: the Q1 elements; lumped } M_1 \text{ and } V \text{: the stencil above)}",
         "neumann": r"b_{N,p} \mathrel{+}= \tfrac12 |e|\, g \quad \text{for each end } p \text{ of a boundary edge } e",
         "cut_edge": r"A_{pp} \mathrel{+}= \frac{g}{\theta}, \qquad b_p \mathrel{+}= \frac{g}{\theta}\, U_k, \qquad \theta = \max(\theta_\mathrm{found}, \theta_\mathrm{min})",
+        "neumann_body": r"\partial_a\phi(\mathbf{s}) \approx g_k\,\mathbf{n}\cdot\mathbf{e}_a: \quad A_{pp} = V_p\frac{2}{a_o(a_o + 2d)}, \ A_{p,o} = -A_{pp}, \ b_p \mathrel{+}= V_p\frac{2\,g_k\,\mathbf{n}\cdot\mathbf{e}_a}{a_o + 2d} \text{ (the quadratic through } \phi_o, \phi_p, \partial_a\phi(\mathbf{s})\text{)}",
         "shortley_weller": r"A_{pp} = h_x h_y \sum_\mathrm{axes} \Big(\frac{2}{a_-(a_- + a_+)} + \frac{2}{a_+(a_- + a_+)}\Big), \qquad A_{p,\pm} = -\,h_x h_y\,\frac{2}{a_\pm(a_- + a_+)}",
         "cylindrical": r"g = 2\pi\,\bar r\,\frac{h_\perp}{2 h_a}, \quad \bar r = \tfrac12(r_e + r_K), \qquad V_p = \sum_{K \ni p} 2\pi\,\tfrac12(r_p + r_K)\,\frac{|K|}{4}, \qquad A_{p,r\pm} = -V_p\Big(\frac{2}{a_\pm(a_- + a_+)} \pm \frac{1}{r_p (a_- + a_+)}\Big)",
         "reaction": r"(A + T^\top \mathrm{diag}(V c)\, T)\,\phi = \ldots",
@@ -150,6 +154,7 @@ def _nodal_problem() -> ConvergenceProblem:
         r"a reaction $c\,\phi$ (`set_reaction`) adds the lumped $V_p\, c_p$ to the diagonal, e.g. a Newton Jacobian",
         r"the Shortley-Weller rows at regular cut nodes (four equal cells, not hanging), the diagonal-only cut elsewhere; they make the matrix unsymmetric",
         r"$\theta$ by 48 bisections of `inside`, or the body's `fraction`; $\theta_\mathrm{min}$ = `min_fraction` ($10^{-3}$)",
+        r"a Neumann body (`EmbeddedNeumann`): the derivative along a cut edge is $g\,\mathbf{n}\cdot\mathbf{e}_a$, without the gradient along the surface; the surface normal from the chords between surface points found by bisection; at nodes that are not regular the cut edge carries the flux $c\,h\,g\,\mathbf{n}\cdot\mathbf{e}_a$",
         r"the order is in the volume-weighted $L_2$ norm; in the maximum norm about 1.86 on nested patches (an $O(1)$ truncation error on the interface nodes)",
     ),
     references=(
@@ -176,7 +181,8 @@ class NodalPoisson:
     (``AMRHierarchy(base_boxes=...)``) these are the parts of its boundary on
     the rectangle's faces, and ``"inner"`` is the rest: the edges inside the
     rectangle. ``embedded`` are bodies at fixed potentials
-    (`EmbeddedDirichlet`); where they overlap the last one listed wins.
+    (`EmbeddedDirichlet`) or with a prescribed normal derivative
+    (`EmbeddedNeumann`); where they overlap the last one listed wins.
 
     ``backend`` solves the assembled operator (`patchwork.solvers.backends`): a
     `Backend` or its name. ``"lu"`` (the default)
@@ -229,6 +235,10 @@ class NodalPoisson:
         points = nodes.coordinates.T
         for number, body in enumerate(self._embedded):
             self._owner[np.asarray(body.inside(points), dtype=bool)] = number
+        #: Whether each body prescribes a normal derivative (`EmbeddedNeumann`).
+        self._neumann_body = np.array(
+            [isinstance(body, EmbeddedNeumann) for body in self._embedded] + [False]
+        )
 
     def _fractions(self, outside: np.ndarray, inside: np.ndarray) -> np.ndarray:
         """Fraction of each edge from an outside node at which a surface crosses it."""
@@ -255,14 +265,59 @@ class NodalPoisson:
             result[mine] = np.maximum(fraction, self._min_fraction)
         return result
 
+    def _neumann_cosines(
+        self, outside: np.ndarray, inside: np.ndarray, fraction: np.ndarray
+    ) -> np.ndarray:
+        """The cosine between each cut edge and the normal of a Neumann body's surface.
+
+        The edge runs from the node ``outside`` to the node ``inside``; the normal
+        points out of the body at the crossing. NaN on the edges into other bodies.
+        """
+        nodes = self.nodes
+        hierarchy = nodes.hierarchy
+        result = np.full(outside.size, np.nan)
+        for number, body in enumerate(self._embedded):
+            if not isinstance(body, EmbeddedNeumann):
+                continue
+            mine = self._owner[inside] == number
+            if not mine.any():
+                continue
+            start = nodes.coordinates[outside[mine]].T
+            step = nodes.coordinates[inside[mine]].T - start
+            for axis, (lower, upper) in enumerate(hierarchy.bounds):
+                if hierarchy.periodic[axis]:
+                    period = upper - lower
+                    step[axis] -= period * np.round(step[axis] / period)
+            length = np.linalg.norm(step, axis=0)
+            surface = hierarchy.wrapped(start + fraction[mine] * step)
+            if body.normal is not None:
+                normal = np.asarray(body.normal(surface), dtype=float).reshape(
+                    surface.shape
+                )
+                normal = normal / np.linalg.norm(normal, axis=0)
+            else:
+                normal = _surface_normals(
+                    body.inside, surface, 0.25 * length, hierarchy.wrapped
+                )
+            result[mine] = np.sum(normal * step, axis=0) / length
+        return result
+
     def _shortley_weller(
-        self, outside: np.ndarray, inside: np.ndarray, distance: np.ndarray
+        self,
+        outside: np.ndarray,
+        inside: np.ndarray,
+        distance: np.ndarray,
+        cosine: np.ndarray,
     ) -> tuple[np.ndarray, tuple, tuple] | None:
         """The Shortley-Weller rows of the regular nodes next to a body.
 
         A node is regular if four cells of one size meet at it (two in 1D). Its row is then
         the finite-difference Laplacian with unequal arms, times its control
         volume: second-order accurate up to the surface, as on a uniform grid.
+        An arm that ends on a Neumann body gives the derivative along the axis
+        there, ``gradient`` times its ``cosine`` with the normal: the row is that
+        of the quadratic through the node, the other arm's value and this
+        derivative (second order where the gradient is normal to the surface).
         Returns those nodes and the ``(rows, columns, entries)`` of their rows
         of the operator and of the surface couplings, which replace the rows of
         the cell-by-cell assembly; ``None`` if there are none.
@@ -304,6 +359,7 @@ class NodalPoisson:
         # the control volume: half of each arm, before the surfaces shorten them
         volume = np.prod(0.5 * (arm[:, 0] + arm[:, 1]), axis=0)
         body = np.full((ndim, 2, cut_nodes.size), -1, dtype=np.int64)
+        arm_cosine = np.zeros((ndim, 2, cut_nodes.size))
         neighbour = np.empty((ndim, 2, cut_nodes.size), dtype=np.int64)
         for axis in range(ndim):
             for side, sign in enumerate((-1, 1)):
@@ -321,6 +377,8 @@ class NodalPoisson:
         which = match.argmax(axis=0)
         arm[which // 2, which % 2, position] = distance[mine]
         body[which // 2, which % 2, position] = self._owner[in_node]
+        arm_cosine[which // 2, which % 2, position] = np.nan_to_num(cosine[mine])
+        neumann_arm = (body >= 0) & self._neumann_body[body]
 
         rows, columns, entries = [], [], []
         wall_rows, wall_columns, wall_entries = [], [], []
@@ -331,20 +389,60 @@ class NodalPoisson:
             volume = 2.0 * np.pi * radius * volume
         diagonal = np.zeros(cut_nodes.size)
         for axis in range(ndim):
-            total = arm[axis, 0] + arm[axis, 1]
+            lower, upper = arm[axis]
+            # 1/r d/dr on the radial axis of a ring
+            kappa = (
+                1.0 / radius
+                if radius is not None and axis == 0
+                else np.zeros(cut_nodes.size)
+            )
+            # the row is w_l (phi - phi_l) + w_u (phi - phi_u) - f_l g_l - f_u g_u:
+            # -(q'' + kappa q') of the quadratic q through the node and its two
+            # arms' values, or a value and a Neumann surface's derivative along
+            # the axis (g cos), or both derivatives
+            total = lower + upper
+            w = [
+                volume * (2.0 / (lower * total) - kappa / total),
+                volume * (2.0 / (upper * total) + kappa / total),
+            ]
+            f = [np.zeros(cut_nodes.size), np.zeros(cut_nodes.size)]
+            on_lower, on_upper = neumann_arm[axis]
+            only = on_upper & ~on_lower
+            if only.any():
+                k = kappa[only]
+                d, other, v = upper[only], lower[only], volume[only]
+                w[0][only] = v * 2.0 * (1.0 - k * d) / (other * (other + 2.0 * d))
+                w[1][only] = 0.0
+                f[1][only] = v * (2.0 * (1.0 - k * d) / (other + 2.0 * d) + k)
+            only = on_lower & ~on_upper
+            if only.any():
+                k = kappa[only]
+                d, other, v = lower[only], upper[only], volume[only]
+                w[1][only] = v * 2.0 * (1.0 + k * d) / (other * (other + 2.0 * d))
+                w[0][only] = 0.0
+                f[0][only] = v * (2.0 * (1.0 + k * d) / (other + 2.0 * d) - k)
+            both = on_lower & on_upper
+            if both.any():
+                k = kappa[both]
+                d, v = lower[both], volume[both]
+                w[0][both] = w[1][both] = 0.0
+                f[1][both] = v * (1.0 + k * d) / total[both]
+                f[0][both] = v * ((1.0 + k * d) / total[both] - k)
+            diagonal += w[0] + w[1]
             for side in range(2):
-                second = volume * 2.0 / (arm[axis, side] * total)
-                diagonal += second
-                coefficient = second
-                if radius is not None and axis == 0:
-                    coefficient = second + (2 * side - 1) * volume / (radius * total)
                 to_node = body[axis, side] < 0
                 rows.append(cut_nodes[to_node])
                 columns.append(neighbour[axis, side][to_node])
-                entries.append(-coefficient[to_node])
+                entries.append(-w[side][to_node])
                 wall_rows.append(cut_nodes[~to_node])
                 wall_columns.append(body[axis, side][~to_node])
-                wall_entries.append(coefficient[~to_node])
+                wall_entries.append(
+                    np.where(
+                        neumann_arm[axis, side],
+                        f[side] * arm_cosine[axis, side],
+                        w[side],
+                    )[~to_node]
+                )
         rows.append(cut_nodes)
         columns.append(cut_nodes)
         entries.append(diagonal)
@@ -468,14 +566,22 @@ class NodalPoisson:
         cut_conductance = np.concatenate((conductance[cut_a], conductance[cut_b]))
         cut_length = np.concatenate((length[cut_a], length[cut_b]))
         fraction = self._fractions(outside, inside)
+        cosine = self._neumann_cosines(outside, inside, fraction)
+        ghost = ~np.isnan(cosine)
         plain = ~(cut_a | cut_b)
         first, second, conductance = first[plain], second[plain], conductance[plain]
 
-        # the diagonal summed per node, the couplings once per edge half
+        # the diagonal summed per node, the couplings once per edge half; an edge
+        # into a Neumann body carries the prescribed flux instead: with the
+        # ghost value phi + theta h g cos at the surface its coupling cancels
         diagonal = np.bincount(
             np.concatenate((first, second, outside)),
             weights=np.concatenate(
-                (conductance, conductance, cut_conductance / fraction)
+                (
+                    conductance,
+                    conductance,
+                    np.where(ghost, 0.0, cut_conductance / fraction),
+                )
             ),
             minlength=n,
         )
@@ -485,9 +591,13 @@ class NodalPoisson:
         entries = np.concatenate((-conductance, -conductance, diagonal[on]))
         # the surface values' share of the right-hand side, per body
         wall_rows, wall_columns = outside, self._owner[inside]
-        wall_entries = cut_conductance / fraction
+        wall_entries = np.where(
+            ghost,
+            cut_conductance * cut_length * np.nan_to_num(cosine),
+            cut_conductance / fraction,
+        )
 
-        stencils = self._shortley_weller(outside, inside, fraction * cut_length)
+        stencils = self._shortley_weller(outside, inside, fraction * cut_length, cosine)
         if stencils is not None:
             # the rows of the regular nodes next to a body are theirs
             cut_nodes, replace, replace_wall = stencils
@@ -551,7 +661,7 @@ class NodalPoisson:
             nodes=nodes,
             faces=dict(self._faces),
             bodies=len(self._embedded),
-            singular=not self.fixed.any()
+            singular=not self._anchored
             and (self._reaction is None or not (self._reaction > 0.0).any()),
             symmetric=not self._embedded,
             comm=nodes.hierarchy.comm,
@@ -588,6 +698,12 @@ class NodalPoisson:
         for face, condition in self._faces.items():
             if isinstance(condition, Dirichlet):
                 self.fixed[nodes.face_nodes(face)] = True
+        # a Neumann body's nodes are no unknowns, but they fix no potential
+        self._anchored = bool(
+            (self.fixed | (solid & ~self._neumann_body[self._owner]))[
+                ~nodes.hanging
+            ].any()
+        )
         self.fixed |= solid
         self.fixed &= ~nodes.hanging
         self.free = np.nonzero(~self.fixed & ~nodes.hanging)[0]
@@ -640,11 +756,26 @@ class NodalPoisson:
                     measure = 2.0 * np.pi * midpoint[:, 0] * measure
                 through = measure * _evaluate(condition.gradient, *midpoint.T) / share
                 np.add.at(flux, corners.reshape(-1), np.repeat(through, share))
-        body_values = np.array([body.value for body in self._embedded] or [0.0])
+        # a body's potential, and what its surface couplings multiply: the
+        # potential, or a Neumann body's normal derivative
+        potentials = np.array(
+            [
+                0.0 if isinstance(body, EmbeddedNeumann) else body.value
+                for body in self._embedded
+            ]
+            or [0.0]
+        )
+        terms = np.array(
+            [
+                body.gradient if isinstance(body, EmbeddedNeumann) else body.value
+                for body in self._embedded
+            ]
+            or [0.0]
+        )
         solid = self._owner >= 0
-        values[solid] = body_values[self._owner[solid]]
+        values[solid] = potentials[self._owner[solid]]
         self._values = values
-        constant = self._wall @ body_values
+        constant = self._wall @ terms
         constant += self._integral_load @ flux
         constant -= self._lift @ values[self._fixed_nodes]
         self._constant = constant
@@ -742,7 +873,7 @@ class NodalPoisson:
         hierarchy: AMRHierarchy,
         *,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
-        embedded: Sequence[EmbeddedDirichlet] = (),
+        embedded: Sequence[EmbeddedDirichlet | EmbeddedNeumann] = (),
         min_fraction: float = 1.0e-3,
         nodes: CompositeNodes | None = None,
         backend: str | Backend = "lu",
@@ -898,7 +1029,8 @@ class NodalPoisson:
 
         ``faces`` replaces the values of the listed faces; each must keep its
         kind (Dirichlet or Neumann). ``body_values`` are the new potentials of
-        the embedded bodies, in their order.
+        the embedded bodies, in their order (the normal derivative of an
+        `EmbeddedNeumann` body).
         """
         for face, condition in (faces or {}).items():
             if face not in self._faces:
@@ -910,7 +1042,9 @@ class NodalPoisson:
             if len(body_values) != len(self._embedded):
                 raise ValueError("one potential per embedded body is needed")
             self._embedded = tuple(
-                EmbeddedDirichlet(body.inside, float(value), body.fraction)
+                replace(body, gradient=float(value))
+                if isinstance(body, EmbeddedNeumann)
+                else replace(body, value=float(value))
                 for body, value in zip(self._embedded, body_values, strict=True)
             )
         self._update_values()
@@ -1008,7 +1142,7 @@ def solve_nodal_poisson(
     *,
     potential: str = "potential",
     faces: Mapping[str, Dirichlet | Neumann] | None = None,
-    embedded: Sequence[EmbeddedDirichlet] = (),
+    embedded: Sequence[EmbeddedDirichlet | EmbeddedNeumann] = (),
     backend: str | Backend = "lu",
 ) -> NodalPoisson:
     r"""Solve $-\nabla^2\phi = \mathrm{rhs}$ once on the nodes of ``hierarchy``.

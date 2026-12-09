@@ -2,7 +2,7 @@
 
 The faces of the domain's bounding box (`faces_of`), the conditions on them
 (`Dirichlet`, `Neumann`), and the bodies inside the domain (`EmbeddedDirichlet`,
-`EmbeddedFloating`) with the location of their surfaces on mesh edges
+`EmbeddedNeumann`, `EmbeddedFloating`) with the location of their surfaces on mesh edges
 (`_surface_crossing`). The spaces (`patchwork.spaces.nodes`,
 `patchwork.spaces.cells`) number their unknowns against them; the solvers
 (`patchwork.solvers`) build their equations from them.
@@ -81,10 +81,91 @@ class EmbeddedDirichlet:
     fraction: Callable[[np.ndarray, np.ndarray], Any] | None = None
 
 
-def _evaluate(value: Value, *coordinates: np.ndarray) -> np.ndarray:
-    """A face value at points (one array per axis): a number, or the result of a callable."""
-    result = value(*coordinates) if callable(value) else value
-    return np.broadcast_to(np.asarray(result, dtype=float), coordinates[0].shape).copy()
+@dataclass(frozen=True)
+class EmbeddedNeumann:
+    r"""A body inside the domain with a prescribed normal derivative on its surface.
+
+    ``inside`` and ``fraction`` are those of `EmbeddedDirichlet`. ``gradient``
+    is $\partial_n\phi$ along the surface normal pointing out of the body
+    into the domain (zero: an insulator, no flux through the surface). Nodes
+    inside are no unknowns: their value is zero and nothing couples to them.
+    On a cut edge the derivative along the edge at the surface is taken as
+    ``gradient`` times the cosine between the edge and the normal; the
+    gradient along the surface is left out, which is exact where the
+    potential's gradient is normal to the surface and costs accuracy where it
+    is not. ``normal(points)`` gives the unit normals ``(ndim, k)`` at surface
+    points ``(ndim, k)``; by default they are estimated from ``inside``
+    (`_surface_normals`).
+    """
+
+    inside: Callable[[np.ndarray], Any]
+    gradient: float = 0.0
+    fraction: Callable[[np.ndarray, np.ndarray], Any] | None = None
+    normal: Callable[[np.ndarray], Any] | None = None
+
+
+#: The directions around a surface point that `_surface_normals` probes, per dimension.
+_NORMAL_PROBES = {1: 2, 2: 64, 3: 256}
+
+
+def _probe_directions(ndim: int) -> np.ndarray:
+    """Unit vectors ``(ndim, m)`` spread evenly over the circle or the sphere."""
+    count = _NORMAL_PROBES[ndim]
+    if ndim == 1:
+        return np.array([[-1.0, 1.0]])
+    if ndim == 2:
+        angle = 2.0 * np.pi * (np.arange(count) + 0.5) / count
+        return np.stack((np.cos(angle), np.sin(angle)))
+    # a Fibonacci sphere
+    k = np.arange(count) + 0.5
+    polar = np.arccos(1.0 - 2.0 * k / count)
+    azimuth = np.pi * (1.0 + 5.0**0.5) * k
+    return np.stack(
+        (
+            np.cos(azimuth) * np.sin(polar),
+            np.sin(azimuth) * np.sin(polar),
+            np.cos(polar),
+        )
+    )
+
+
+def _rough_normals(
+    inside: Callable[[np.ndarray], Any],
+    points: np.ndarray,
+    radius: np.ndarray,
+    wrap: Callable[[np.ndarray], np.ndarray],
+) -> np.ndarray:
+    """Unit normals to within a few degrees: the mean direction to the outside probes.
+
+    The probes are a circle (sphere) of ``radius`` around each point.
+    """
+    ndim, count = points.shape
+    directions = _probe_directions(ndim)
+    probes = points[:, :, None] + radius[None, :, None] * directions[:, None, :]
+    hit = np.asarray(inside(wrap(probes.reshape(ndim, -1))), dtype=bool)
+    outside = ~hit.reshape(count, directions.shape[1])
+    normal = (directions[:, None, :] * outside[None]).sum(axis=2)
+    length = np.linalg.norm(normal, axis=0)
+    if np.any(length == 0.0):
+        raise ValueError(
+            "no surface normal found at a point of an embedded Neumann body: "
+            "pass EmbeddedNeumann(normal=...)"
+        )
+    return normal / length
+
+
+def _tangents(normal: np.ndarray) -> list[np.ndarray]:
+    """Unit vectors ``(ndim, k)`` that span the plane normal to each ``normal``."""
+    ndim = normal.shape[0]
+    if ndim == 2:
+        return [np.stack((-normal[1], normal[0]))]
+    # the axis least aligned with the normal, made orthogonal to it
+    axis = np.argmin(np.abs(normal), axis=0)
+    unit = np.zeros_like(normal)
+    unit[axis, np.arange(normal.shape[1])] = 1.0
+    first = np.cross(normal, unit, axis=0)
+    first /= np.linalg.norm(first, axis=0)
+    return [first, np.cross(normal, first, axis=0)]
 
 
 #: The halvings of an edge that locate an embedded surface on it: the fraction
@@ -154,6 +235,56 @@ def _surface_crossing(
             lower = np.where(found, lower, half)
         low, high = low + lower * (width / pieces), low + upper * (width / pieces)
     return high
+
+
+def _surface_normals(
+    inside: Callable[[np.ndarray], Any],
+    points: np.ndarray,
+    radius: np.ndarray,
+    wrap: Callable[[np.ndarray], np.ndarray] = lambda points: points,
+) -> np.ndarray:
+    """Unit normals ``(ndim, k)`` out of a body at its surface ``points`` ``(ndim, k)``.
+
+    A rough normal from the probes of a circle (sphere) of ``radius`` around
+    each point (`_rough_normals`); then, along each tangent of it, the surface
+    is found by bisection a distance ``radius`` to either side, and the normal
+    is that of the chords between those points: exact for a plane, off by
+    about ``(radius / R)**2`` on a surface of curvature radius ``R``. Where a
+    chord's ends are not found (a corner, or a feature smaller than
+    ``radius``) the rough normal stays. ``wrap`` moves points into the domain.
+    In 1D the normal is the rough one, which is exact.
+    """
+    ndim, count = points.shape
+    normal = _rough_normals(inside, points, radius, wrap)
+    if ndim == 1:
+        return normal
+    chords, found = [], np.ones(count, dtype=bool)
+    for tangent in _tangents(normal):
+        ends = []
+        for sign in (-1.0, 1.0):
+            middle = points + sign * radius * tangent
+            # from outside the body to inside it, along the rough normal
+            start = middle + 2.0 * radius * normal
+            step = -4.0 * radius * normal
+            found &= ~np.asarray(inside(wrap(start)), dtype=bool)
+            found &= np.asarray(inside(wrap(start + step)), dtype=bool)
+            fraction = _surface_crossing(inside, start, step, wrap)
+            ends.append(start + fraction * step)
+        chords.append(ends[1] - ends[0])
+    if ndim == 2:
+        refined = np.stack((chords[0][1], -chords[0][0]))
+    else:
+        refined = np.cross(chords[0], chords[1], axis=0)
+    refined /= np.linalg.norm(refined, axis=0)
+    # the side of the rough normal: out of the body
+    refined *= np.sign(np.sum(refined * normal, axis=0))
+    return np.where(found, refined, normal)
+
+
+def _evaluate(value: Value, *coordinates: np.ndarray) -> np.ndarray:
+    """A face value at points (one array per axis): a number, or the result of a callable."""
+    result = value(*coordinates) if callable(value) else value
+    return np.broadcast_to(np.asarray(result, dtype=float), coordinates[0].shape).copy()
 
 
 @method(
