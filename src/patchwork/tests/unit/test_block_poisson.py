@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import cunumpy as xp
 import mpiarray as mpa
 import numpy as np
 import pytest
@@ -23,6 +24,12 @@ from patchwork import (
     Neumann,
     NodalPoisson,
     PetscBackend,
+)
+from patchwork.kernels import (
+    block_chebyshev,
+    block_prolong,
+    block_restrict,
+    block_stencil,
 )
 from patchwork.solvers.block_multigrid import (
     BlockMultigrid,
@@ -67,6 +74,136 @@ def _whole(faces, embedded=(), periodic=(False, False)):
     hierarchy = solver.nodes.hierarchy
     numbers = solver.nodes.patch_nodes(hierarchy.patches[0])
     return solver, numbers[: SHAPE[0], : SHAPE[1]]
+
+
+#: Block multigrids whose levels give the kernels' arguments: a periodic axis, 3D,
+#: and even grids (their coarse rows reach two nodes), with a fixed body.
+KERNEL_CASES = {
+    "periodic": ((25, 21), (False, True), False),
+    "3d": ((9, 8, 7), (False, False, False), False),
+    "even-body": ((24, 20), (False, False), True),
+}
+
+
+def block_levels(name: str) -> list:
+    """The levels of the block multigrid of case ``name`` of `KERNEL_CASES`."""
+    shape, periodic, body = KERNEL_CASES[name]
+    names = ("x_lower", "x_upper", "y_lower", "y_upper", "z_lower", "z_upper")
+    faces = {
+        face: Dirichlet(0.1 * k)
+        for k, face in enumerate(names[: 2 * len(shape)])
+        if not periodic[k // 2]
+    }
+    embedded = []
+    if body:
+        embedded = [
+            EmbeddedDirichlet(
+                lambda p: (p[0] - 0.4) ** 2 + (p[1] - 0.5) ** 2 < 0.04, 1.0
+            )
+        ]
+    block = BlockPoisson(
+        _layout(shape, periodic=periodic),
+        ((0.0, 1.0),) * len(shape),
+        periodic=periodic,
+        faces=faces,
+        embedded=embedded,
+        backend=BlockMultigridBackend(coarsest_nodes=10),
+    )
+    return block.system.levels
+
+
+def kernel_arguments(level, seed: int) -> dict:
+    """Arguments of the four block kernels on ``level``, with random vectors."""
+    rng = np.random.default_rng(seed)
+    stencil = level.stencil
+    local = stencil.coef.shape[1]
+    box = int(np.prod(stencil.box))
+    geometry = (stencil.shape, stencil.ghost, stencil.shifts, stencil.coef)
+    cases = {
+        f"stencil-{residual}": (
+            block_stencil.kernel,
+            (*geometry, rng.standard_normal(box), rng.standard_normal(local),
+             residual, 2, np.zeros(local)),
+        )
+        for residual in (0, 1)
+    }  # fmt: skip
+    for product, zero, a in ((0, 1, 0.0), (1, 0, 0.3), (2, 0, 0.0), (0, 0, 0.0)):
+        cases[f"chebyshev-{product}-{zero}-{a}"] = (
+            block_chebyshev.kernel,
+            (*geometry, stencil.inverse, a, 0.7, product, zero, 2,
+             rng.standard_normal(local), rng.standard_normal(box),
+             rng.standard_normal(local), rng.standard_normal(local), np.zeros(box)),
+        )  # fmt: skip
+    transfer = getattr(level, "transfer", None)
+    if transfer is not None:
+        cells = int(np.prod(transfer.cbox))
+        tables = (transfer.shape, transfer.cbox)
+        steps = (transfer.left, transfer.right, transfer.weight, transfer.active)
+        cases["prolong"] = (
+            block_prolong.kernel,
+            (
+                *tables,
+                *steps,
+                rng.standard_normal(cells),
+                2,
+                rng.standard_normal(local),
+            ),
+        )
+        cases["restrict"] = (
+            block_restrict.kernel,
+            (*tables, transfer.start, transfer.fine, transfer.share, *steps,
+             rng.standard_normal(local), 2, np.zeros(cells)),
+        )  # fmt: skip
+    return cases
+
+
+def _run(kernel, arguments: tuple) -> list:
+    """Run ``kernel`` on copies of ``arguments``; the arrays afterwards."""
+    copies = tuple(a.copy() if isinstance(a, np.ndarray) else a for a in arguments)
+    kernel(*copies)
+    return [a for a in copies if isinstance(a, np.ndarray) and a.dtype == float]
+
+
+@pytest.mark.parametrize("name", sorted(KERNEL_CASES))
+def test_the_compiled_block_kernels_give_what_the_numpy_ones_give(name: str) -> None:
+    """Every kernel on every level, every mode, Pyccel against NumPy."""
+    if importlib.util.find_spec("pyccel") is None:
+        pytest.skip("needs Pyccel")
+    for depth, level in enumerate(block_levels(name)):
+        for case, (kernel, arguments) in kernel_arguments(level, depth).items():
+            results = {}
+            for implementation in ("numpy", "pyccel"):
+                with xp.kernels.use_host_kernel_implementation(implementation):
+                    results[implementation] = _run(kernel, arguments)
+            for a, b in zip(*results.values(), strict=True):
+                np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12, err_msg=case)
+
+
+@pytest.mark.parametrize("name", sorted(KERNEL_CASES))
+def test_the_stencil_is_the_rows_and_restriction_the_transposed_interpolation(
+    name: str,
+) -> None:
+    """The kernels' operator is the assembled one; ``<P^T r, c> = <r, P c>``."""
+    rng = np.random.default_rng(5)
+    levels = block_levels(name)
+    # a coarse level whose rows reach two nodes (two ghost layers)
+    assert any(int(level.stencil.ghost.max()) == 2 for level in levels)
+    for fine, coarse in zip(levels[:-1], levels[1:], strict=True):
+        x = rng.standard_normal(fine.rows.local)
+        np.testing.assert_allclose(
+            fine.product(x), fine.rows.matrix @ x, rtol=1e-12, atol=1e-12
+        )
+        r = rng.standard_normal(fine.rows.local)
+        c = rng.standard_normal(coarse.rows.local)
+        corrected = np.zeros(fine.rows.local)
+        fine.transfer.correct(corrected, c)
+        np.testing.assert_allclose(
+            fine.transfer.restrict(r) @ c, r @ corrected, rtol=1e-12
+        )
+        # prolongation reproduces a constant away from the fixed nodes
+        constant = np.zeros(fine.rows.local)
+        fine.transfer.correct(constant, np.ones(coarse.rows.local))
+        np.testing.assert_allclose(constant, fine.active.astype(float), atol=1e-12)
 
 
 def test_the_rows_are_numbered_as_mpiarray_numbers_the_blocks() -> None:

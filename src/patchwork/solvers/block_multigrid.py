@@ -7,21 +7,28 @@ on the device. Every level of the multigrid is split as the grid is:
 
 * **A level** is a uniform lattice with the process grid of the layout: every
   rank holds the rows of its own nodes over all nodes (the layout's
-  numbering). The product with them needs the values of the neighbours'
-  nodes that the rows reach (the *ghosts*), which come with one
-  `mpiarray.IndexPlan` exchange; the product itself is local.
+  numbering), stored as a stencil on its block: one coefficient per node and
+  offset (the next nodes, up to two on a coarse level whose nodes are not on
+  fine ones). The vectors it reads are the block's *box*, the block with as
+  many ghost layers as the rows reach; the ghost cells come with one
+  `mpiarray.IndexPlan` exchange, and the product is a compiled kernel
+  (``block_stencil``, Pyccel with OpenMP on the host, CUDA on the device).
 * **The coarser level** takes about every other node along each axis
   (`coarser_shape`), owned by the rank whose block holds its position. $P$ is
   the linear interpolation from it (tensor product), nothing on a prescribed
   node; its operator is the Galerkin product $A_c = P^\top A P$: every rank
   computes the part of its own rows and sends the rows of other ranks' coarse
-  nodes to them. Restriction sends the parts of the coarse residual of other
-  ranks' nodes to them (one ``IndexPlan``), where a sparse sum adds them up;
-  interpolation fetches the coarse ghosts.
+  nodes to them. Interpolation and restriction are kernels on the coarse
+  block's box (``block_prolong``, ``block_restrict``, from per-axis tables of
+  the two coarse cells of every fine node); interpolation fetches the box's
+  ghost cells first, restriction sends the parts of other ranks' coarse
+  nodes to them (one ``IndexPlan``), where a sparse sum adds them up.
 * **The smoother** is Chebyshev iteration with Jacobi preconditioning on
   $[0.1, 1.1]\,\lambda_{\max}(D^{-1}A)$ (estimated by power iteration), as in
   `CompositeMultigrid`: it needs only products, so its result does not depend
-  on the split and it reaches across the blocks at every level.
+  on the split and it reaches across the blocks at every level. A step is one
+  pass of the ``block_chebyshev`` kernel (residual, step and iterate
+  together).
 * **The coarsest level** (at most `COARSEST_NODES` nodes, or when a coarser
   one would leave a rank without nodes) is gathered on every rank and solved
   by LU.
@@ -47,9 +54,13 @@ from mpiarray import IndexPlan
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import Backend, DeviceOperators, LinearSystem
+from patchwork.solvers.multigrid import _num_threads
 
 #: The coarsest level of the V-cycle has at most this many nodes (gathered, LU).
 COARSEST_NODES = 4096
+
+#: The farthest a level's row reaches along an axis (the ghost layers of a block's box).
+MAX_REACH = 2
 
 #: Power iterations for the largest eigenvalue of the Jacobi-preconditioned operator.
 POWER_ITERATIONS = 15
@@ -241,10 +252,10 @@ def _plan(
 
 
 class _Rows:
-    """A rank's rows over all nodes (global columns): the product with ghosts.
+    """A rank's rows over all nodes (global columns), compressed.
 
-    The vector of the rows' columns holds the rank's own nodes first, then the
-    ghosts (sorted by row number).
+    The columns of `matrix` are the rank's own nodes first, then the ghosts
+    (`ghosts`, the other nodes the rows reach, sorted by row number).
     """
 
     def __init__(
@@ -266,30 +277,362 @@ class _Rows:
         )
         self.local = local
         self.diagonal = np.asarray(self.matrix[:, :local].diagonal(), dtype=float)
-        owner = np.searchsorted(starts, self.ghosts, side="right") - 1
-        self._fill, _ = _plan(
-            owner,
-            self.ghosts - starts[owner],
-            np.full(self.ghosts.size, rank),
-            local + np.arange(self.ghosts.size),
-            comm,
+
+
+def _block_box(
+    extents: Sequence[int], width: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``shape``, ``ghost`` and the box's size per axis of a block, on three axes.
+
+    A missing axis has one node and no ghost layer; the others ``width`` ghost
+    layers on each side.
+    """
+    ndim = len(extents)
+    shape = np.array([*extents, *([1] * (3 - ndim))], dtype=np.int64)
+    ghost = np.array([width] * ndim + [0] * (3 - ndim), dtype=np.int64)
+    return shape, ghost, shape + 2 * ghost
+
+
+def _box_place(local: np.ndarray, box: np.ndarray, ghost: np.ndarray) -> np.ndarray:
+    """The flat place in a box of the local lattice positions ``local`` ``(k, ndim)``."""
+    padded = np.zeros((local.shape[0], 3), dtype=np.int64)
+    padded[:, : local.shape[1]] = local
+    padded += ghost
+    return (padded[:, 0] * box[1] + padded[:, 1]) * box[2] + padded[:, 2]
+
+
+class _Stencil:
+    """A level's rows as a stencil on the rank's block, with the compiled kernels.
+
+    A row reaches the nodes within ``MAX_REACH`` along every axis (across a
+    periodic seam too): the next nodes on the grid, up to two on a coarse
+    level whose nodes are not on fine ones. The vectors the stencil reads are
+    the block's *box*: the block with as many ghost layers as the level's
+    rows reach, whose cells the rows reach come from their owners (one
+    `IndexPlan`, a rank's own nodes across a periodic seam included).
+    """
+
+    def __init__(self, level: _Level) -> None:
+        rows = level.rows
+        ndim = len(level.shape)
+        low = np.array(
+            [level.cuts[a][c] for a, c in enumerate(level.coordinate)], dtype=np.int64
         )
+        extents = [
+            level.cuts[a][c + 1] - level.cuts[a][c]
+            for a, c in enumerate(level.coordinate)
+        ]
+        coo = rows.matrix.tocoo()
+        own = level.own_index()
+        lattice = np.concatenate(
+            (own, layout_index(rows.ghosts, level.cuts, level.process_grid))
+        )
+        node = own[coo.row]
+        delta = lattice[coo.col] - node
+        for axis, (n, periodic) in enumerate(
+            zip(level.shape, level.periodic, strict=True)
+        ):
+            if periodic:
+                step = delta[:, axis] % n
+                delta[:, axis] = np.where(step > n // 2, step - n, step)
+        reach = int(np.abs(delta).max()) if delta.size else 0
+        width = max(1, int(level.comm.allreduce(reach, op=MPI.MAX)))
+        if width > MAX_REACH:
+            raise ValueError(
+                f"a row of the block multigrid reaches {width} nodes (at most {MAX_REACH})"
+            )
+        self.shape, self.ghost, self.box = _block_box(extents, width)
+        # the offsets as one integer each: found and summed without a sort
+        base = 2 * MAX_REACH + 1
+        code = np.zeros(delta.shape[0], dtype=np.int64)
+        for axis in range(ndim):
+            code = code * base + delta[:, axis] + MAX_REACH
+        present = np.flatnonzero(np.bincount(code, minlength=base**ndim))
+        lookup = np.zeros(base**ndim, dtype=np.int64)
+        lookup[present] = np.arange(present.size)
+        codes, which = present, lookup[code]
+        offsets = np.empty((codes.size, ndim), dtype=np.int64)
+        rest = codes.copy()
+        for axis in range(ndim - 1, -1, -1):
+            offsets[:, axis] = rest % base - MAX_REACH
+            rest //= base
+        self.coef = np.bincount(
+            which * rows.local + coo.row,
+            weights=coo.data,
+            minlength=codes.size * rows.local,
+        ).reshape(codes.size, rows.local)
+        padded = np.zeros((codes.size, 3), dtype=np.int64)
+        padded[:, :ndim] = offsets
+        self.shifts = (padded[:, 0] * self.box[1] + padded[:, 1]) * self.box[
+            2
+        ] + padded[:, 2]
+        # the cells of the box the rows reach outside the block, and their nodes
+        reached = node + delta - low
+        outside = np.any((reached < 0) | (reached >= np.asarray(extents)), axis=1)
+        places, first = np.unique(
+            _box_place(reached[outside], self.box, self.ghost), return_index=True
+        )
+        nodes = lattice[coo.col[outside][first]]
+        owner_rows = layout_rows(nodes, level.cuts, level.process_grid)
+        owner = np.searchsorted(level.starts, owner_rows, side="right") - 1
+        grid = np.unravel_index(owner, tuple(level.process_grid))
+        owner_low = np.stack(
+            [np.asarray(level.cuts[a])[grid[a]] for a in range(ndim)], axis=1
+        ).reshape(-1, ndim)
+        owner_box = np.ones((owner.size, 3), dtype=np.int64)
+        for a in range(ndim):
+            cuts = np.asarray(level.cuts[a], dtype=np.int64)
+            owner_box[:, a] = cuts[grid[a] + 1] - cuts[grid[a]] + 2 * width
+        local = np.zeros((owner.size, 3), dtype=np.int64)
+        local[:, :ndim] = nodes - owner_low + width
+        source = (local[:, 0] * owner_box[:, 1] + local[:, 1]) * owner_box[
+            :, 2
+        ] + local[:, 2]
+        rank = level.comm.Get_rank()
+        self._fill, _ = _plan(
+            owner, source, np.full(owner.size, rank), places, level.comm
+        )
+        self.inverse = 1.0 / rows.diagonal
+        self._interior = tuple(
+            slice(int(g), int(g + n))
+            for g, n in zip(self.ghost, self.shape, strict=True)
+        )
+        self._host = (self.shape, self.ghost, self.shifts, self.coef)
+        self._boxes: dict[bool, list[Any]] = {}
         self._device = DeviceOperators()
+        self.num_threads = _num_threads()
 
-    def extended(self, x: Any) -> Any:
-        """``x`` (the own nodes) followed by the ghosts' values."""
+    def _arguments(self, device: bool) -> tuple:
+        """``shape``, ``ghost``, ``shifts`` and ``coef`` on the host or the device."""
+        # the same tuple every time: copied to the device once
+        return self._device.array("stencil", self._host) if device else self._host
+
+    def _inverse(self, device: bool) -> Any:
+        return self._device.array("inverse", self.inverse) if device else self.inverse
+
+    def boxes(self, device: bool) -> list[Any]:
+        """The box buffers on the host or the device: one for a vector, two for steps."""
+        if device not in self._boxes:
+            module = xp.get_array_module(self._arguments(device)[3])
+            size = int(np.prod(self.box))
+            self._boxes[device] = [module.zeros(size) for _ in range(3)]
+        return self._boxes[device]
+
+    def fill(self, box: Any) -> None:
+        """The ghost cells of ``box`` the rows reach, from their owners."""
+        self._fill.execute([box], [box])
+
+    def load(self, x: Any) -> Any:
+        """``x`` (the block's nodes) in the vector box, its ghost cells filled."""
+        box = self.boxes(bool(xp.is_gpu(x)))[0]
+        box.reshape(tuple(int(e) for e in self.box))[self._interior] = x.reshape(
+            tuple(int(n) for n in self.shape)
+        )
+        self.fill(box)
+        return box
+
+    def apply(self, x: Any, b: Any = None) -> Any:
+        """$A x$, or $b - A x$ with ``b``, on the block's nodes."""
+        from patchwork.kernels.block_stencil import kernel
+
+        device = bool(xp.is_gpu(x))
         module = xp.get_array_module(x)
-        result = module.empty(int(np.shape(self.matrix)[1]), dtype=float)
-        result[: self.local] = x
-        self._fill.execute([result], [result])
-        return result
+        out = module.empty(self.coef.shape[1])
+        box = self.load(x)
+        kernel(
+            *self._arguments(device), box, out if b is None else b,
+            0 if b is None else 1, self.num_threads, out,
+        )  # fmt: skip
+        return out
 
-    def product(self, x: Any) -> Any:
-        """$A x$ on the rank's rows."""
-        extended = self.extended(x)
-        if xp.is_gpu(x):
-            return self._device.product("matrix", self.matrix, extended)
-        return self.matrix @ extended
+    def step(
+        self, b: Any, residual: Any, x: Any, last: Any, step: Any, a: float, c: float,
+        *, product: int, zero: bool,
+    ) -> None:  # fmt: skip
+        """One smoothing step (the ``block_chebyshev`` kernel, see there)."""
+        from patchwork.kernels.block_chebyshev import kernel
+
+        device = bool(xp.is_gpu(residual))
+        kernel(
+            *self._arguments(device), self._inverse(device), float(a), float(c),
+            int(product), int(zero), self.num_threads, b, last, residual, x, step,
+        )  # fmt: skip
+
+
+class _Transfer:
+    r"""The interpolation $P$ from a coarse level to a fine one and $P^\top$, on blocks.
+
+    $P$ is the tensor product of the linear interpolations along the axes
+    (`interpolation`), nothing on the fine level's prescribed nodes. Along
+    every axis a fine node of the block takes two cells of the coarse block's
+    *box* (the coarse block with one ghost layer): the tables of the
+    ``block_prolong`` and ``block_restrict`` kernels. Interpolation fills the
+    box's ghost cells from their owners first; restriction sums the box's
+    cells and sends the ghost cells' parts to their owners, who add them.
+    """
+
+    def __init__(self, fine: _Level, coarse: _Level) -> None:
+        ndim = len(fine.shape)
+        extents = []
+        low = []
+        cells = []
+        for axis, c in enumerate(fine.coordinate):
+            extents.append(fine.cuts[axis][c + 1] - fine.cuts[axis][c])
+            low.append(coarse.cuts[axis][c])
+            cells.append(coarse.cuts[axis][c + 1] - coarse.cuts[axis][c])
+        self.shape, _, _ = _block_box(extents, 0)
+        _, _, self.cbox = _block_box(cells, 1)
+        size = int(max(self.shape))
+        self.left = np.zeros((3, size), dtype=np.int64)
+        self.right = np.zeros((3, size), dtype=np.int64)
+        self.weight = np.ones((3, size))
+        for axis in range(ndim):
+            n, m, p = fine.shape[axis], coarse.shape[axis], fine.periodic[axis]
+            index = fine.cuts[axis][fine.coordinate[axis]] + np.arange(extents[axis])
+            if m == n:
+                left = right = index
+                weight = np.ones(index.size)
+            else:
+                position = _position(index, n, m, p)
+                left = np.floor(position + 1e-12).astype(np.int64)
+                if not p:
+                    left = np.minimum(left, m - 2)
+                weight = 1.0 - (position - left)
+                right = left + 1  # unwrapped: the ghost cell past a periodic seam
+                # a side of weight 0 reads the other's cell (it may lie past the box)
+                right = np.where(weight >= 1.0, left, right)
+                left = np.where(weight <= 0.0, right, left)
+            self.left[axis, : index.size] = left - low[axis] + 1
+            self.right[axis, : index.size] = right - low[axis] + 1
+            self.weight[axis, : index.size] = weight
+            if (
+                min(self.left[axis].min(), self.right[axis].min()) < 0
+                or max(self.left[axis].max(), self.right[axis].max()) >= self.cbox[axis]
+            ):
+                raise ValueError(
+                    "an interpolation reaches beyond the coarse block's box"
+                )
+        # the gather tables of the transpose: per axis and cell, its fine nodes
+        self.start = np.zeros((3, int(max(self.cbox)) + 1), dtype=np.int64)
+        self.fine = np.zeros((3, 2 * size), dtype=np.int64)
+        self.share = np.zeros((3, 2 * size))
+        reached: list[np.ndarray] = []
+        for axis in range(3):
+            n = int(self.shape[axis])
+            nodes = np.concatenate((np.arange(n), np.arange(n)))
+            cell = np.concatenate((self.left[axis, :n], self.right[axis, :n]))
+            share = np.concatenate((self.weight[axis, :n], 1.0 - self.weight[axis, :n]))
+            order = np.argsort(cell, kind="stable")
+            self.fine[axis, : 2 * n] = nodes[order]
+            self.share[axis, : 2 * n] = share[order]
+            counts = np.bincount(cell, minlength=int(self.cbox[axis]))
+            self.start[axis, 1 : counts.size + 1] = np.cumsum(counts)
+            self.start[axis, counts.size + 1 :] = 2 * n
+            reached.append(np.unique(cell[share > 0.0]))
+        self.active = np.asarray(fine.active, dtype=float)
+        # the ghost cells of the coarse box that the interpolation reaches
+        grid = np.meshgrid(*reached, indexing="ij")
+        cell_index = np.stack([g.ravel() for g in grid], axis=1)
+        inside = np.all(
+            (cell_index[:, :ndim] >= 1) & (cell_index[:, :ndim] <= np.asarray(cells)),
+            axis=1,
+        )
+        ghosts = cell_index[~inside]
+        places = (ghosts[:, 0] * self.cbox[1] + ghosts[:, 1]) * self.cbox[2] + ghosts[
+            :, 2
+        ]
+        nodes = ghosts[:, :ndim] - 1 + np.asarray(low)
+        for axis in range(ndim):
+            if coarse.periodic[axis]:
+                nodes[:, axis] %= coarse.shape[axis]
+        rows = layout_rows(nodes, coarse.cuts, coarse.process_grid)
+        owner = np.searchsorted(coarse.starts, rows, side="right") - 1
+        index = rows - coarse.starts[owner]
+        rank = fine.comm.Get_rank()
+        remote = owner != rank
+        mine = np.full(owner.size, rank)
+        self._fill, _ = _plan(owner, index, mine, places, fine.comm)
+        # the ghost cells' parts: sent to their owners (or kept, past a seam)
+        self._send, targets = _plan(
+            mine[remote], places[remote], owner[remote], index[remote], fine.comm,
+            collect=True,
+        )  # fmt: skip
+        local = coarse.rows.local
+        self._incoming = int(targets.size)
+        box_size = int(np.prod(self.cbox))
+        # own = interior + (own cells past a seam) + (the other ranks' parts)
+        self._sum = sparse.csr_matrix(
+            (
+                np.ones(int((~remote).sum()) + targets.size),
+                (
+                    np.concatenate((index[~remote], targets)),
+                    np.concatenate(
+                        (places[~remote], box_size + np.arange(targets.size))
+                    ),
+                ),
+            ),
+            shape=(local, box_size + targets.size),
+        )
+        self._has_sum = bool(self._sum.nnz)
+        self._interior = tuple(slice(1, 1 + int(c)) for c in cells) + (0,) * (3 - ndim)
+        self._cell_shape = tuple(int(c) for c in cells)
+        self._boxes: dict[bool, Any] = {}
+        self._host: dict[tuple, tuple] = {}
+        self._device = DeviceOperators()
+        self.num_threads = _num_threads()
+
+    def _arguments(self, device: bool, names: Sequence[str]) -> tuple:
+        key = tuple(names)
+        if key not in self._host:  # one tuple per set: copied to the device once
+            self._host[key] = tuple(getattr(self, name) for name in names)
+        return self._device.array(key, self._host[key]) if device else self._host[key]
+
+    def _box(self, device: bool) -> Any:
+        if device not in self._boxes:
+            module = xp.get_array_module(self._arguments(device, ("active",))[0])
+            self._boxes[device] = module.zeros(int(np.prod(self.cbox)))
+        return self._boxes[device]
+
+    def _view(self, box: Any) -> Any:
+        """The coarse block's own cells of ``box``, shaped as the block."""
+        return box.reshape(tuple(int(c) for c in self.cbox))[self._interior]
+
+    def restrict(self, residual: Any) -> Any:
+        r"""$P^\top r$ on the coarse level's own nodes (the other ranks' parts added)."""
+        from patchwork.kernels.block_restrict import kernel
+
+        device = bool(xp.is_gpu(residual))
+        module = xp.get_array_module(residual)
+        box = self._box(device)
+        names = ("shape", "cbox", "start", "fine", "share", "left", "right", "weight")
+        kernel(
+            *self._arguments(device, (*names, "active")),
+            residual,
+            self.num_threads,
+            box,
+        )
+        own = self._view(box).reshape(-1).copy()
+        incoming = module.empty(self._incoming, dtype=float)
+        self._send.execute([box], [incoming])  # collective: on every rank
+        if not self._has_sum:
+            return own
+        joined = module.concatenate((box, incoming))
+        if device:
+            return own + self._device.product("sum", self._sum, joined)
+        return own + self._sum @ joined
+
+    def correct(self, x: Any, coarse: Any) -> None:
+        """Add $P x_c$ to ``x`` (this rank's fine nodes)."""
+        from patchwork.kernels.block_prolong import kernel
+
+        device = bool(xp.is_gpu(coarse))
+        box = self._box(device)
+        self._view(box)[...] = coarse.reshape(self._cell_shape)
+        self._fill.execute([coarse], [box])
+        shape, cbox, left, right, weight, active = self._arguments(
+            device, ("shape", "cbox", "left", "right", "weight", "active")
+        )
+        kernel(shape, cbox, left, right, weight, active, box, self.num_threads, x)
 
 
 class _Level:
@@ -319,9 +662,8 @@ class _Level:
         self.offset = int(self.starts[rank])
         # nodes a coarse correction may change (not the prescribed ones)
         self.active = np.ones(self.rows.local, dtype=bool) if active is None else active
-        self.inverse_diagonal = 1.0 / self.rows.diagonal
         self.lower = self.upper = 0.0
-        self._device = DeviceOperators()
+        self.stencil = _Stencil(self)
 
     @property
     def num_nodes(self) -> int:
@@ -347,10 +689,8 @@ class _Level:
         for _ in range(POWER_ITERATIONS):
             (norm,) = total(vector @ vector)
             vector = vector / np.sqrt(norm)
-            inverse = self.inverse_diagonal
-            if device:
-                inverse = self._device.array("inverse_diagonal", inverse)
-            vector = inverse * self.rows.product(vector)
+            inverse = self.stencil._inverse(device)
+            vector = inverse * self.stencil.apply(vector)
             (norm,) = total(vector @ vector)
             largest = float(np.sqrt(norm))
         self.lower, self.upper = 0.1 * largest, 1.1 * largest
@@ -434,91 +774,54 @@ class _Level:
             comm=comm,
             active=~empty,
         )
-        # P on this rank's fine nodes, its columns the coarse level's own nodes
-        # and the coarse nodes of other ranks next to them
-        columns = np.unique(own.indices)
-        mine = (columns >= offset) & (columns < offset + local)
-        remote = columns[~mine]
-        position = np.empty(columns.size, dtype=np.int64)
-        position[mine] = columns[mine] - offset
-        position[~mine] = local + np.arange(remote.size)
-        self.prolongation = sparse.csr_matrix(
-            (own.data, position[np.searchsorted(columns, own.indices)], own.indptr),
-            shape=(self.rows.local, local + remote.size),
-        )
-        self.restriction = sparse.csr_matrix(self.prolongation.T)
-        remote_owner = np.searchsorted(starts, remote, side="right") - 1
-        places = local + np.arange(remote.size)
-        self._coarse_local = local
-        self._fetch, _ = _plan(
-            remote_owner,
-            remote - starts[remote_owner],
-            np.full(remote.size, rank),
-            places,
-            comm,
-        )
-        # the parts other ranks send of this rank's coarse nodes, then their sum
-        self._send_parts, targets = _plan(
-            np.full(remote.size, rank),
-            places,
-            remote_owner,
-            remote - starts[remote_owner],
-            comm,
-            collect=True,
-        )
-        self._incoming = int(targets.size)
-        self._sum_parts = sparse.csr_matrix(
-            (np.ones(targets.size), (targets, np.arange(targets.size))),
-            shape=(local, targets.size),
-        )
+        self.transfer = _Transfer(self, level)
         return level
 
-    def restrict(self, residual: Any) -> Any:
-        r"""$P^\top r$ on the coarse level's own nodes (the other ranks' parts added)."""
-        if xp.is_gpu(residual):
-            parts = self._device.product("restriction", self.restriction, residual)
-        else:
-            parts = self.restriction @ residual
-        module = xp.get_array_module(parts)
-        incoming = module.empty(self._incoming, dtype=float)
-        self._send_parts.execute([parts], [incoming])
-        coarse = parts[: self._coarse_local]
-        if not self._incoming:
-            return coarse.copy()
-        if xp.is_gpu(parts):
-            return coarse + self._device.product("sum", self._sum_parts, incoming)
-        return coarse + self._sum_parts @ incoming
-
-    def interpolate(self, coarse: Any) -> Any:
-        """$P x_c$ on this rank's nodes."""
-        module = xp.get_array_module(coarse)
-        extended = module.empty(int(np.shape(self.prolongation)[1]), dtype=float)
-        extended[: self._coarse_local] = coarse
-        self._fetch.execute([extended], [extended])
-        if xp.is_gpu(coarse):
-            return self._device.product("prolongation", self.prolongation, extended)
-        return self.prolongation @ extended
-
     def smooth(self, x: Any, b: Any, steps: int, zero: bool = False) -> Any:
-        """``steps`` Chebyshev iterations on $A x = b$ from ``x`` (from zero if ``zero``)."""
-        inverse = self.inverse_diagonal
-        if xp.is_gpu(b):
-            inverse = self._device.array("inverse_diagonal", inverse)
+        """``steps`` Chebyshev iterations on $A x = b$ from ``x`` (from zero if ``zero``).
+
+        Each step is one pass of the ``block_chebyshev`` kernel over the block
+        (the residual, the step and ``x`` updated together; from ``x`` the
+        first pass also forms the residual), the step's ghost cells exchanged
+        before the next.
+        """
+        stencil = self.stencil
+        module = xp.get_array_module(b)
+        _, last, step = stencil.boxes(bool(xp.is_gpu(b)))
         theta = 0.5 * (self.upper + self.lower)
         delta = 0.5 * (self.upper - self.lower)
         sigma = theta / delta
         rho = 1.0 / sigma
-        residual = b if zero else b - self.rows.product(x)
-        step = inverse * residual / theta
-        for k in range(steps):
-            x = step.copy() if zero and k == 0 else x + step
-            if k == steps - 1:
-                break
-            residual = residual - self.rows.product(step)
+        if zero:  # the residual is b; a later step changes it, so a copy then
+            residual = b.copy() if steps > 1 else b
+            x = module.empty_like(b)
+            stencil.step(
+                b, residual, x, last, step, 0.0, 1.0 / theta, product=0, zero=True
+            )
+        else:
+            residual = module.empty_like(b)
+            iterate = stencil.load(x)
+            stencil.step(
+                b, residual, x, iterate, step, 0.0, 1.0 / theta, product=2, zero=False
+            )
+        for _ in range(steps - 1):
+            stencil.fill(step)
+            last, step = step, last
             rho_next = 1.0 / (2.0 * sigma - rho)
-            step = rho_next * rho * step + 2.0 * rho_next / delta * inverse * residual
+            stencil.step(
+                b, residual, x, last, step, rho_next * rho, 2.0 * rho_next / delta,
+                product=1, zero=False,
+            )  # fmt: skip
             rho = rho_next
         return x
+
+    def product(self, x: Any) -> Any:
+        """$A x$ on this rank's nodes."""
+        return self.stencil.apply(x)
+
+    def residual(self, x: Any, b: Any) -> Any:
+        """$b - A x$ on this rank's nodes."""
+        return self.stencil.apply(x, b)
 
 
 class _Coarsest:
@@ -561,7 +864,7 @@ class _Coarsest:
         "iteration": r"\text{CG (BiCGStab if } A \ne A^\top\text{) from the last solution, } \|r\| \le \texttt{rtol}\,\|b\|",
     },
     assumptions=(
-        "a uniform grid split into blocks (an mpiarray layout); the rows reach the next nodes only",
+        "a uniform grid split into blocks (an mpiarray layout); the rows reach the next nodes only (a coarse level's up to two)",
         "a level is coarsened while every block keeps a node along every axis and it has more than COARSEST_NODES nodes",
         "every vector the size of a block; on the device with CuPy (the coarsest solve on the host)",
         "point (Jacobi) smoothing: strong anisotropy slows it down",
@@ -654,8 +957,10 @@ class BlockMultigrid:
         level = self.levels[depth]
         steps = self.smoothing_steps
         x = level.smooth(None, b, steps, zero=True)
-        residual = b - level.rows.product(x)
-        x = x + level.interpolate(self._cycle(depth + 1, level.restrict(residual)))
+        residual = level.residual(x, b)
+        level.transfer.correct(
+            x, self._cycle(depth + 1, level.transfer.restrict(residual))
+        )
         return level.smooth(x, b, steps)
 
     def precondition(self, residual: Any) -> Any:
@@ -664,7 +969,7 @@ class BlockMultigrid:
 
     def product(self, x: Any) -> Any:
         """$A x$ on this rank's rows."""
-        return self.levels[0].rows.product(x)
+        return self.levels[0].product(x)
 
     def _converged(self, iteration: int, norm: float, reference: float) -> bool:
         """Note the relative residual; whether it is below ``rtol``."""

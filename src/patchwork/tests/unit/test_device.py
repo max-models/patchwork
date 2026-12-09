@@ -17,6 +17,10 @@ from cunumpy import kernel_testing
 
 from patchwork import AMRHierarchy
 from patchwork.kernels import (
+    block_chebyshev,
+    block_prolong,
+    block_restrict,
+    block_stencil,
     deposit_nodes,
     deposit_nodes_1d,
     deposit_nodes_3d,
@@ -42,6 +46,10 @@ def test_every_kernel_has_a_cuda_version() -> None:
         gather_blocks,
         scatter_blocks,
         multigrid_vcycle,
+        block_stencil,
+        block_chebyshev,
+        block_prolong,
+        block_restrict,
     ):
         assert module.kernel.has_cuda, module.__name__
 
@@ -184,6 +192,30 @@ def test_the_cuda_block_scatter_and_gather_give_what_the_host_ones_give(
         n_threads=rel.shape[1],
     )  # fmt: skip
     assert np.allclose(result, result_d, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("name", ["periodic", "3d", "even-body"])
+def test_the_cuda_block_kernels_give_what_the_host_ones_give(name: str) -> None:
+    """Every block kernel on every level, every mode: one thread per node or cell."""
+    from patchwork.tests.unit.test_block_poisson import (
+        _run,
+        block_levels,
+        kernel_arguments,
+    )
+
+    for depth, level in enumerate(block_levels(name)):
+        for case, (kernel, arguments) in kernel_arguments(level, depth).items():
+            host = _run(kernel, arguments)
+            device = _run(
+                lambda *a, kernel=kernel: kernel_testing.emulate_cuda_kernel(
+                    kernel.cuda_kernel,
+                    *a,
+                    n_threads=kernel.cuda_kernel.n_threads_from(a),
+                ),
+                arguments,
+            )
+            for a, b in zip(host, device, strict=True):
+                np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12, err_msg=case)
 
 
 def _gauss_seidel_poisson(singular: bool = False):
