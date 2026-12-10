@@ -71,6 +71,21 @@ def _c_order(array: np.ndarray) -> np.ndarray:
     return xp.get_array_module(array).array(array, order="C")
 
 
+def _metal_takes(points: int, nodes: int) -> bool:
+    """Whether the Metal deposit takes ``points`` on ``nodes``.
+
+    From ``MIN_POINTS`` points on (a launch costs more than the CPU deposit of fewer), on
+    at most ``SHARED_NODES`` nodes (more take atomics on the device, slow for crowded
+    points).
+    """
+    from patchwork.kernels.deposit_nodes import deposit_nodes_metal
+
+    return (
+        points >= deposit_nodes_metal.MIN_POINTS
+        and nodes <= deposit_nodes_metal.SHARED_NODES
+    )
+
+
 def _deposit_kernel(ndim: int) -> Any:
     """The compiled deposit kernel of a mesh of ``ndim`` axes."""
     if ndim == 1:
@@ -813,6 +828,35 @@ class CompositeNodes:
             return self.hierarchy._device_copies.get(("deposit", id(self)), self._maps)
         return self._maps
 
+    def _deposit_metal(
+        self, points: np.ndarray, charges: np.ndarray, patches: np.ndarray | None
+    ) -> np.ndarray:
+        """`deposit` of float32 ``points`` on a 2D mesh by the Metal ``deposit_nodes``."""
+        from patchwork.kernels.deposit_nodes.deposit_nodes_metal import deposit_nodes
+
+        charges = charges.reshape(-1)
+        count = charges.shape[0]
+        if count > points.shape[1]:
+            raise ValueError(f"{points.shape[1]} points but {count} charges")
+        if patches is None:
+            patches = np.empty(count, dtype=np.int64)
+        elif patches.shape != (count,) or patches.dtype != np.int64:
+            raise ValueError(
+                f"patches must be an int64 array of {count}, got "
+                f"{patches.dtype} {patches.shape}"
+            )
+        charge = np.zeros(self.num_nodes)
+        # the maps are a tuple of the kernel's mesh arguments, as for the C kernels
+        kernel: Any = deposit_nodes
+        kernel(
+            _c_order(points),
+            charges,
+            *self._deposit_maps(on_device=False),
+            patches,
+            charge,
+        )
+        return charge
+
     @method(
         equations={
             "bilinear": r"Q_c = \sum_k q_k\, w_c(\mathbf{x}_k), \qquad w_{00} = (1-\xi)(1-\eta),\ w_{10} = \xi(1-\eta),\ w_{01} = (1-\xi)\eta,\ w_{11} = \xi\eta",
@@ -855,8 +899,21 @@ class CompositeNodes:
 
         CuPy ``points`` and ``charges`` are deposited on the GPU by the kernel's CUDA
         version (atomic additions), and the charge and ``patches`` are CuPy arrays:
-        the maps of the mesh are copied to the device once.
+        the maps of the mesh are copied to the device once. After
+        ``cunumpy.kernels.use_metal()``, float32 NumPy ``points`` of a 2D mesh with
+        uniform axes go to the Metal version as they are (float32, atomic additions in
+        threadgroup memory), from ``MIN_POINTS`` points on and on meshes of at most
+        ``SHARED_NODES`` nodes (others cost less on the CPU).
         """
+        if (
+            self.ndim == 2
+            and type(points) is np.ndarray
+            and points.dtype == np.float32
+            and not self.hierarchy.graded
+            and xp.kernels.metal_in_use()
+            and _metal_takes(np.size(charges), self.num_nodes)
+        ):
+            return self._deposit_metal(points, np.asarray(charges), patches)
         module = xp.get_array_module(points, charges)
         on_gpu = any(
             map(
