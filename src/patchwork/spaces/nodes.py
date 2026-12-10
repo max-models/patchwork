@@ -71,6 +71,13 @@ def _c_order(array: np.ndarray) -> np.ndarray:
     return xp.get_array_module(array).array(array, order="C")
 
 
+def _metal_min_points() -> int:
+    """The fewest points the Metal deposit takes (``deposit_nodes_metal.MIN_POINTS``)."""
+    from patchwork.kernels.deposit_nodes import deposit_nodes_metal
+
+    return deposit_nodes_metal.MIN_POINTS
+
+
 def _deposit_kernel(ndim: int) -> Any:
     """The compiled deposit kernel of a mesh of ``ndim`` axes."""
     if ndim == 1:
@@ -885,7 +892,7 @@ class CompositeNodes:
         the maps of the mesh are copied to the device once. After
         ``cunumpy.kernels.use_metal()``, float32 NumPy ``points`` of a 2D mesh with
         uniform axes go to the Metal version as they are (float32, atomic additions in
-        threadgroup memory).
+        threadgroup memory), from ``MIN_POINTS`` points on (fewer cost less on the CPU).
         """
         if (
             self.ndim == 2
@@ -893,6 +900,7 @@ class CompositeNodes:
             and points.dtype == np.float32
             and not self.hierarchy.graded
             and xp.kernels.metal_in_use()
+            and np.size(charges) >= _metal_min_points()
         ):
             return self._deposit_metal(points, np.asarray(charges), patches)
         module = xp.get_array_module(points, charges)

@@ -98,7 +98,10 @@ def test_no_points_deposit_nothing():
     assert not charge.any()
 
 
-def test_composite_nodes_take_the_gpu_for_float32_points():
+def test_composite_nodes_take_the_gpu_for_float32_points(monkeypatch):
+    from patchwork.kernels.deposit_nodes import deposit_nodes_metal
+
+    monkeypatch.setattr(deposit_nodes_metal, "MIN_POINTS", 10)
     mesh = _meshes()["nested"]
     nodes = CompositeNodes(mesh)
     points = _float32_points(mesh, True)
@@ -125,3 +128,26 @@ def test_composite_nodes_take_the_gpu_for_float32_points():
             nodes.deposit(points[:, :3], charges.astype(np.float32))
         finally:
             xp.kernels.use_metal(False)
+
+
+def test_few_points_stay_on_the_cpu(monkeypatch):
+    from patchwork.kernels.deposit_nodes import deposit_nodes_metal
+
+    monkeypatch.setattr(
+        deposit_nodes_metal,
+        "deposit_nodes",
+        lambda *args: pytest.fail("a launch for fewer than MIN_POINTS points"),
+    )
+    mesh = _meshes()["nested"]
+    nodes = CompositeNodes(mesh)
+    points = _float32_points(mesh, True)
+    charges = np.random.default_rng(2).normal(size=points.shape[1])
+    expected = nodes.deposit(points.astype(float), charges)
+    try:
+        xp.kernels.use_metal()
+        got = nodes.deposit(points, charges.astype(np.float32))
+    finally:
+        xp.kernels.use_metal(False)
+    np.testing.assert_allclose(
+        got, expected, rtol=0, atol=1e-6 * np.abs(expected).max()
+    )
