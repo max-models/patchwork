@@ -71,11 +71,19 @@ def _c_order(array: np.ndarray) -> np.ndarray:
     return xp.get_array_module(array).array(array, order="C")
 
 
-def _metal_min_points() -> int:
-    """The fewest points the Metal deposit takes (``deposit_nodes_metal.MIN_POINTS``)."""
+def _metal_takes(points: int, nodes: int) -> bool:
+    """Whether the Metal deposit takes ``points`` on ``nodes``.
+
+    From ``MIN_POINTS`` points on (a launch costs more than the CPU deposit of fewer), on
+    at most ``SHARED_NODES`` nodes (more take atomics on the device, slow for crowded
+    points).
+    """
     from patchwork.kernels.deposit_nodes import deposit_nodes_metal
 
-    return deposit_nodes_metal.MIN_POINTS
+    return (
+        points >= deposit_nodes_metal.MIN_POINTS
+        and nodes <= deposit_nodes_metal.SHARED_NODES
+    )
 
 
 def _deposit_kernel(ndim: int) -> Any:
@@ -892,7 +900,8 @@ class CompositeNodes:
         the maps of the mesh are copied to the device once. After
         ``cunumpy.kernels.use_metal()``, float32 NumPy ``points`` of a 2D mesh with
         uniform axes go to the Metal version as they are (float32, atomic additions in
-        threadgroup memory), from ``MIN_POINTS`` points on (fewer cost less on the CPU).
+        threadgroup memory), from ``MIN_POINTS`` points on and on meshes of at most
+        ``SHARED_NODES`` nodes (others cost less on the CPU).
         """
         if (
             self.ndim == 2
@@ -900,7 +909,7 @@ class CompositeNodes:
             and points.dtype == np.float32
             and not self.hierarchy.graded
             and xp.kernels.metal_in_use()
-            and np.size(charges) >= _metal_min_points()
+            and _metal_takes(np.size(charges), self.num_nodes)
         ):
             return self._deposit_metal(points, np.asarray(charges), patches)
         module = xp.get_array_module(points, charges)

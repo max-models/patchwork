@@ -5,8 +5,9 @@
 follows in float32: made for float32 points, which go to the GPU as they are. Each
 threadgroup of 256 threads deposits a share of the points into its own copy of the
 charge in threadgroup memory and adds it to the device's once, so the atomic additions
-of many points onto few nodes do not queue on the same addresses, and the 32 lanes of
-a SIMD group take points far apart, so points sorted by cell do not either; a mesh of more than
+of many points onto few nodes do not queue on the same addresses: up to `REPLICAS`
+copies of it, the lanes spread over them, for points crowded into few cells, and the 32
+lanes of a SIMD group take points far apart, for points sorted by cell; a mesh of more than
 `SHARED_NODES` nodes is deposited with atomics on the device's charge directly. The
 float32 sum is added to ``charge`` in float64, its summation order (hence the last bits)
 differing from the CPU's. ``found`` is the CPU's but for points within float32 rounding
@@ -34,11 +35,16 @@ MIN_POINTS = 100_000
 #: Threads per threadgroup, points per threadgroup at least, and the most threadgroups
 #: (each adds its whole copy of the charge to the device's once).
 THREADS = 256
-POINTS_PER_GROUP = 8192
-MAX_GROUPS = 32
+POINTS_PER_GROUP = 4096
+MAX_GROUPS = 64
+
+#: The most copies of the charge a threadgroup adds into (as many as fit in
+#: `SHARED_NODES`), for points crowded into few cells (2026-12-10: four took a deposit of
+#: 196k markers in 32 cells from 3.0 to 0.61 ms in mpifield's scatter_rows_2d).
+REPLICAS = 4
 
 _SOURCE = """
-    threadgroup atomic<float> local_charge[SHARED ? CAPACITY : 1];
+    threadgroup atomic<float> local_charge[SHARED ? SHARED_NODES : 1];
     uint lid = thread_position_in_threadgroup.x;
     uint stride = threadgroups_per_grid.x * threads_per_threadgroup.x;
     uint num_points = charges_shape[0];
@@ -47,12 +53,16 @@ _SOURCE = """
     int num_x = (int)cells[0], num_y = (int)cells[1];
     int map_y = (int)leaf_map_shape[1];
     float origin_x = box[0], origin_y = box[1], inverse_x = box[2], inverse_y = box[3];
+    // copies of the charge in threadgroup memory, each lane adding into one: points
+    // crowded into few cells share their additions out over them
+    uint copies = SHARED ? metal::min((uint)REPLICAS, (uint)SHARED_NODES / nodes) : 1;
     if (SHARED) {
-        for (uint k = lid; k < nodes; k += threads_per_threadgroup.x) {
+        for (uint k = lid; k < copies * nodes; k += threads_per_threadgroup.x) {
             atomic_store_explicit(&local_charge[k], 0.0f, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    uint offset = (lid % copies) * nodes;
     // the 32 lanes of a SIMD group take points stride / 32 apart: points sorted by
     // cell would otherwise put a SIMD group's additions on the same nodes
     uint index = thread_position_in_grid.x;
@@ -110,7 +120,7 @@ _SOURCE = """
                             (1.0f - fraction_x) * upper_y, fraction_x * upper_y};
         for (int c = 0; c < 4; ++c) {
             if (SHARED) {
-                atomic_fetch_add_explicit(&local_charge[corners[c]], weights[c],
+                atomic_fetch_add_explicit(&local_charge[offset + corners[c]], weights[c],
                                           memory_order_relaxed);
             } else {
                 atomic_fetch_add_explicit(&delta[corners[c]], weights[c],
@@ -121,7 +131,11 @@ _SOURCE = """
     if (SHARED) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint k = lid; k < nodes; k += threads_per_threadgroup.x) {
-            float sum = atomic_load_explicit(&local_charge[k], memory_order_relaxed);
+            float sum = 0.0f;
+            for (uint c = 0; c < copies; ++c) {
+                sum += atomic_load_explicit(&local_charge[c * nodes + k],
+                                            memory_order_relaxed);
+            }
             if (sum != 0.0f) atomic_fetch_add_explicit(&delta[k], sum, memory_order_relaxed);
         }
     }
@@ -153,15 +167,6 @@ _DEPOSIT = KERNEL_PACKAGE.metal_kernel(
 
 #: The int32 copies of the last mesh's maps, with the int64 arrays they were made from.
 _LAST_MAPS: list[tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]] = []
-
-
-def _capacity(nodes: int) -> int:
-    """The threadgroup charge's size for ``nodes``: a power of two from 1024 to `SHARED_NODES`.
-
-    A compile-time constant: a few sizes keep a regridded mesh from compiling a new
-    kernel for every node count.
-    """
-    return max(1024, 1 << (nodes - 1).bit_length())
 
 
 def _int32_maps(maps: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...]:
@@ -220,7 +225,7 @@ def deposit_nodes(
         np.array([nodes], dtype=np.int32),
         out=(delta, patches),
         n_threads=groups * THREADS,
-        template={"SHARED": shared, "CAPACITY": _capacity(nodes) if shared else 1},
+        template={"SHARED": shared, "SHARED_NODES": SHARED_NODES, "REPLICAS": REPLICAS},
     )
     charge += delta
     found[:] = patches

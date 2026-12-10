@@ -151,3 +151,41 @@ def test_few_points_stay_on_the_cpu(monkeypatch):
     np.testing.assert_allclose(
         got, expected, rtol=0, atol=1e-6 * np.abs(expected).max()
     )
+
+
+def test_points_crowded_into_few_cells():
+    """Many points in a few cells: the copies of the charge in threadgroup memory."""
+    mesh = _meshes()["nested"]
+    rng = np.random.default_rng(4)
+    low, high = (
+        np.array([b[0] for b in mesh.bounds]),
+        np.array([b[1] for b in mesh.bounds]),
+    )
+    centres = low + (high - low) * rng.random((3, 2))
+    points = centres[rng.integers(0, 3, 80_000)] + 1e-3 * rng.random((80_000, 2))
+    (cpu, gpu), _ = _both(mesh, np.ascontiguousarray(points.T, dtype=np.float32))
+    np.testing.assert_array_equal(gpu[1], cpu[1])
+    scale = np.abs(cpu[0]).max()
+    np.testing.assert_allclose(gpu[0] / scale, cpu[0] / scale, rtol=0, atol=1e-5)
+
+
+def test_a_mesh_beyond_the_threadgroup_memory_stays_on_the_cpu(monkeypatch):
+    from patchwork.kernels.deposit_nodes import deposit_nodes_metal
+
+    monkeypatch.setattr(deposit_nodes_metal, "MIN_POINTS", 1)
+    monkeypatch.setattr(
+        deposit_nodes_metal,
+        "deposit_nodes",
+        lambda *args: pytest.fail("a launch for a mesh beyond SHARED_NODES"),
+    )
+    mesh = AMRHierarchy(base_shape=(64, 64), bounds=((0.0, 1.0), (0.0, 1.0)))
+    mesh.add_patch(level=1, box=((16, 112), (16, 112)))
+    nodes = CompositeNodes(mesh)
+    assert nodes.num_nodes > SHARED_NODES
+    points = np.random.default_rng(1).random((2, 1000)).astype(np.float32)
+    try:
+        xp.kernels.use_metal()
+        charge = nodes.deposit(points, np.ones(1000, dtype=np.float32))
+    finally:
+        xp.kernels.use_metal(False)
+    assert np.isclose(charge.sum(), 1000.0)
