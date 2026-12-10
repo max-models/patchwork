@@ -846,7 +846,9 @@ class CompositeNodes:
                 f"{patches.dtype} {patches.shape}"
             )
         charge = np.zeros(self.num_nodes)
-        deposit_nodes(
+        # the maps are a tuple of the kernel's mesh arguments, as for the C kernels
+        kernel: Any = deposit_nodes
+        kernel(
             _c_order(points),
             charges,
             *self._deposit_maps(on_device=False),
