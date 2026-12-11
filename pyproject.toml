@@ -66,6 +66,9 @@ test = [ "methodcard[symbolic]", "pytest", "pytest-cov", "patchwork-amr[pyccel,a
 [project.urls]
 Source = "https://github.com/max-models/patchwork"
 
+[project.entry-points."cunumpy.kernels"]
+patchwork = "patchwork.kernels"
+
 [project.entry-points."scope_profiler.opt_in_tags"]
 patchwork = "patchwork"
 
