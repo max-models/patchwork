@@ -1177,6 +1177,47 @@ class NodalPoisson:
             potential[nodes.hanging] = self._reduction_rows @ potential
         return potential
 
+    @sp.profile("patchwork.nodal_poisson_solve_owned", tags=PROFILE_TAGS)
+    def solve_owned(self, charge: Any) -> np.ndarray:
+        """Solve for the charge on this rank's owned nodes; the potential there.
+
+        ``charge`` is given on `CompositeNodes.owned`, in its order, as
+        `CompositeNodes.deposit_owned` gives it: integrated over the control
+        volumes, the hanging nodes' share already with the nodes they hang from,
+        and summed over the ranks. Returns the potential on the same nodes: the
+        solution on the unknowns among them and the prescribed values on the
+        fixed ones. Nothing is gathered: `CompositeNodes.fetch` hands any rank
+        the values it needs from their owners. Collective with a distributed
+        backend; on more than one rank only a distributed backend (``"petsc"``)
+        can solve it, the others need the whole right-hand side on every rank.
+        """
+        nodes = self.nodes
+        comm = nodes.hierarchy.comm
+        if comm.Get_size() > 1 and not self.backend.distributed:
+            raise ValueError(
+                f"solve_owned on {comm.Get_size()} ranks needs a distributed backend "
+                f"('petsc'), not {self.backend.name!r}: the others solve the whole "
+                "system on every rank (use solve)"
+            )
+        owned = nodes.owned
+        charge = np.asarray(xp.to_numpy(charge), dtype=float).reshape(-1)
+        if charge.size != owned.size:
+            raise ValueError(
+                f"expected a charge on the {owned.size} owned nodes, got {charge.size}"
+            )
+        index = nodes.owned_index
+        potential = self._values[owned]
+        if self.solver is not None:
+            # the rows of this rank are its owned unknowns, in node order
+            places = index[self.rows]
+            right_hand_side = charge[places] + self._constant
+            if self.backend.distributed:
+                solution = self.solver.solve_local(right_hand_side)
+            else:
+                solution = self.solver.solve(right_hand_side)
+            potential[places] = solution
+        return potential
+
     @sp.profile("patchwork.nodal_poisson_solve", tags=PROFILE_TAGS)
     def solve(
         self,

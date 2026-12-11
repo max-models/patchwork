@@ -31,6 +31,7 @@ from patchwork.spaces.mass import index_type, node_mass_blocks, scatter_blocks
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
+    from patchwork.spaces.owned import NodeFetch, OwnedDeposit
 
 #: `CompositeNodes` numbers its nodes with a table over the finest
 #: lattice when the lattice has at most this many points per cell corner, and
@@ -485,6 +486,10 @@ class CompositeNodes:
         # the lattice table served the numbering and the hanging nodes; it covers
         # the whole finest lattice, so `_lookup` searches the sorted keys from now on
         self._table = None
+        # the distributed transports (`owned`, `deposit_owned`), made when first used
+        self._owned: np.ndarray | None = None
+        self._owned_index: np.ndarray | None = None
+        self._owned_deposit: OwnedDeposit | None = None
 
     def _leaf_cells(self) -> np.ndarray:
         """The leaf cell that covers every cell of the finest lattice."""
@@ -952,6 +957,60 @@ class CompositeNodes:
                 charge,
             )
         return charge
+
+    @property
+    def owned(self) -> np.ndarray:
+        """The nodes this rank owns in a distributed solve: not hanging, `node_ranks` the rank.
+
+        In node order. The rows of `NodalPoisson.solve_owned`, and what
+        `fetch` and `deposit_owned` move values to and from.
+        """
+        if self._owned is None:
+            rank = self.hierarchy.comm.Get_rank()
+            owned = (self.node_ranks == rank) & ~self.hanging
+            self._owned = np.nonzero(owned)[0]
+        return self._owned
+
+    @property
+    def owned_index(self) -> np.ndarray:
+        """Every node's place in its owner's `owned` (-1 for a hanging node)."""
+        if self._owned_index is None:
+            index = np.full(self.num_nodes, -1, dtype=np.int64)
+            free = np.nonzero(~self.hanging)[0]
+            owner = self.node_ranks[free]
+            order = np.argsort(owner, kind="stable")
+            starts = np.searchsorted(owner[order], owner[order])
+            index[free[order]] = np.arange(free.size) - starts
+            self._owned_index = index
+        return self._owned_index
+
+    def fetch(self, wanted: Any) -> NodeFetch:
+        """The `NodeFetch` of the nodes ``wanted`` from their owners; collective.
+
+        ``fetch(wanted)(values)`` gives the values at ``wanted`` from every
+        rank's ``values`` on its `owned` nodes, hanging nodes interpolated.
+        Build it once per mesh: the ranks exchange their requests here.
+        """
+        from patchwork.spaces.owned import NodeFetch
+
+        return NodeFetch(self, wanted)
+
+    def deposit_owned(
+        self, points: Any, charges: Any, *, patches: Any = None
+    ) -> np.ndarray:
+        """The charge of every rank's points on this rank's `owned` nodes; collective.
+
+        Each rank deposits its own points (`deposit`; ``patches`` as there),
+        the charge on hanging nodes goes to the nodes they hang from, and every
+        node's charge is added on its owner (`OwnedDeposit`, built on the
+        first call): what `NodalPoisson.solve_owned` takes as ``charge``. No
+        vector of all nodes is reduced over the ranks.
+        """
+        if self._owned_deposit is None:
+            from patchwork.spaces.owned import OwnedDeposit
+
+            self._owned_deposit = OwnedDeposit(self)
+        return self._owned_deposit(points, charges, patches=patches)
 
     def point_cells(
         self, points: np.ndarray
