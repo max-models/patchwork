@@ -244,3 +244,12 @@ def test_the_cylindrical_metric_needs_an_rz_hierarchy() -> None:
         project(edges, potential_gradient, metric="cylindrical")
     with pytest.raises(ValueError, match="metric must be one of"):
         edges.mass(metric="spherical")
+
+
+def test_the_lumped_ring_projection_is_refused_on_the_axis() -> None:
+    _, nodes, edges, faces = spaces(2, geometry="cylindrical")
+    for space, field in ((nodes, potential), (edges, potential_gradient)):
+        with pytest.raises(ValueError, match="axis"):
+            project(space, field, lumped=True, metric="cylindrical")
+    with pytest.raises(ValueError, match="axis"):
+        project(faces, potential_gradient, lumped=True, metric="cylindrical")

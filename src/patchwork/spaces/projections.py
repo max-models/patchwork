@@ -251,11 +251,27 @@ def project(
 
     ``function`` as for `interpolate`. Solves the mass system of the space
     (``lumped`` or consistent, ``metric`` ``"cartesian"`` or ``"cylindrical"``)
-    on the entities that do not hang and fills the hanging ones (``T``). On
-    cells, the mean of the field over every leaf cell times its (Cartesian)
+    on the entities that do not hang and fills the hanging ones (``T``). The
+    lumped ring mass is refused on a mesh that touches the axis, where the
+    vertex quadrature of ``2 pi r`` vanishes. On cells, the mean of the field over every leaf cell times its (Cartesian)
     volume, in the metric's measure.
     """
     _space_kind(space)
+    hierarchy = (
+        space.hierarchy
+        if isinstance(space, CompositeNodes | CompositeCells)
+        else space.nodes.hierarchy
+    )
+    if (
+        lumped
+        and not isinstance(space, CompositeCells)
+        and cylindrical(hierarchy, metric)
+        and hierarchy.on_axis
+    ):
+        raise ValueError(
+            "the lumped ring mass gives the entities on the axis no mass (2 pi r = 0 "
+            "there): project with lumped=False on a mesh that touches the axis"
+        )
     centers, sizes = _cells_of(space)
     points, cells, weights = _cell_points(centers, sizes, order)
     weights = _ring_weights(space, points, weights, metric)
