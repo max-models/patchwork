@@ -27,11 +27,16 @@ from methodcard import Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.spaces.boundaries import INNER, faces_of
-from patchwork.spaces.mass import index_type, node_mass_blocks, scatter_blocks
+from patchwork.spaces.mass import (
+    index_type,
+    metric_radius,
+    node_mass_blocks,
+    scatter_blocks,
+)
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
-    from patchwork.spaces.owned import NodeFetch, NodeSum, OwnedDeposit
+    from patchwork.spaces.owned import Fetch, OwnedDeposit, RankSum
 
 #: `CompositeNodes` numbers its nodes with a table over the finest
 #: lattice when the lattice has at most this many points per cell corner, and
@@ -487,8 +492,6 @@ class CompositeNodes:
         # the whole finest lattice, so `_lookup` searches the sorted keys from now on
         self._table = None
         # the distributed transports (`owned`, `deposit_owned`), made when first used
-        self._owned: np.ndarray | None = None
-        self._owned_index: np.ndarray | None = None
         self._owned_deposit: OwnedDeposit | None = None
 
     def _leaf_cells(self) -> np.ndarray:
@@ -698,7 +701,10 @@ class CompositeNodes:
         components=("patchwork.spaces.mass.node_mass_blocks",),
     )
     def mass(
-        self, lumped: bool = True, weight: np.ndarray | float | None = None
+        self,
+        lumped: bool = True,
+        weight: np.ndarray | float | None = None,
+        metric: str = "cartesian",
     ) -> sparse.csr_matrix:
         """The node mass matrix ``M0``: ``u^T M0 u`` is the integral of ``u_h**2``.
 
@@ -707,10 +713,14 @@ class CompositeNodes:
         control volumes of the finite-difference scheme; otherwise the exact
         (consistent) Q1 mass. For values on the free nodes, use ``T^T M0 T``.
         ``weight`` is a coefficient per leaf cell (a number or an array).
+        ``metric="cylindrical"`` integrates over the rings of an r–z hierarchy
+        (``2 pi r dr dz``, the radius the first axis); lumped, the vertex
+        quadrature of that integral.
         """
-        if lumped and weight is None:
+        radius = metric_radius(self, metric)
+        if lumped and weight is None and radius is None:
             return sparse.csr_matrix(sparse.diags(self.volumes))
-        blocks = node_mass_blocks(self.cell_size, lumped=lumped)
+        blocks = node_mass_blocks(self.cell_size, lumped=lumped, radius=radius)
         if weight is not None:
             weight = np.broadcast_to(np.asarray(weight), blocks.shape[:1])
             blocks = blocks * weight[:, None, None]
@@ -965,38 +975,30 @@ class CompositeNodes:
         In node order. The rows of `NodalPoisson.solve_owned`, and what
         `fetch` and `deposit_owned` move values to and from.
         """
-        if self._owned is None:
-            rank = self.hierarchy.comm.Get_rank()
-            owned = (self.node_ranks == rank) & ~self.hanging
-            self._owned = np.nonzero(owned)[0]
-        return self._owned
+        from patchwork.spaces.owned import owned
+
+        return owned(self)
 
     @property
     def owned_index(self) -> np.ndarray:
         """Every node's place in its owner's `owned` (-1 for a hanging node)."""
-        if self._owned_index is None:
-            index = np.full(self.num_nodes, -1, dtype=np.int64)
-            free = np.nonzero(~self.hanging)[0]
-            owner = self.node_ranks[free]
-            order = np.argsort(owner, kind="stable")
-            starts = np.searchsorted(owner[order], owner[order])
-            index[free[order]] = np.arange(free.size) - starts
-            self._owned_index = index
-        return self._owned_index
+        from patchwork.spaces.owned import owned_index
 
-    def fetch(self, wanted: Any) -> NodeFetch:
-        """The `NodeFetch` of the nodes ``wanted`` from their owners; collective.
+        return owned_index(self)
+
+    def fetch(self, wanted: Any) -> Fetch:
+        """The `Fetch` of the nodes ``wanted`` from their owners; collective.
 
         ``fetch(wanted)(values)`` gives the values at ``wanted`` from every
         rank's ``values`` on its `owned` nodes, hanging nodes interpolated.
         Build it once per mesh: the ranks exchange their requests here.
         """
-        from patchwork.spaces.owned import NodeFetch
+        from patchwork.spaces.owned import Fetch
 
-        return NodeFetch(self, wanted)
+        return Fetch(self, wanted)
 
-    def node_sum(self, support: Any) -> NodeSum:
-        """The `NodeSum` of this rank's values on the nodes ``support``; collective.
+    def node_sum(self, support: Any) -> RankSum:
+        """The `RankSum` of this rank's values on the nodes ``support``; collective.
 
         ``node_sum(support)(values)`` adds every rank's values of a node (any
         node, hanging ones included) and gives each rank the sums on its
@@ -1004,9 +1006,9 @@ class CompositeNodes:
         rank's `owned` nodes. Build it once per mesh: the ranks exchange their
         requests here.
         """
-        from patchwork.spaces.owned import NodeSum
+        from patchwork.spaces.owned import RankSum
 
-        return NodeSum(self, support)
+        return RankSum(self, support)
 
     def deposit_owned(
         self, points: Any, charges: Any, *, patches: Any = None

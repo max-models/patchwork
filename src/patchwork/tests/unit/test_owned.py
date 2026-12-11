@@ -288,3 +288,46 @@ def test_pinned_nodes_must_be_integers_of_nodes_that_do_not_hang() -> None:
         NodalPoisson(mesh, nodes=nodes, pinned=[hanging])
     repeated = NodalPoisson(mesh, nodes=nodes, pinned=np.array([5, 5], dtype=np.int32))
     assert repeated.fixed[5] and 5 not in repeated.free
+
+
+# Edges and faces -------------------------------------------------------------------#
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_one_rank_owns_every_free_edge_and_face(ndim) -> None:
+    from patchwork import CompositeEdges, CompositeFaces
+
+    nodes = CompositeNodes(_mesh(ndim))
+    edges = CompositeEdges(nodes)
+    faces = CompositeFaces(edges)
+    for space, count in ((edges, edges.num_edges), (faces, faces.num_faces)):
+        assert np.array_equal(space.owned, np.flatnonzero(~space.hanging))
+        index = space.owned_index
+        assert np.array_equal(index[space.owned], np.arange(space.owned.size))
+        assert np.all(index[space.hanging] == -1)
+        values = space.reduction @ np.sin(np.arange(count, dtype=float))
+        every = np.arange(count)
+        assert np.allclose(space.fetch(every)(values[space.owned]), values)
+    rng = np.random.default_rng(7)
+    local = rng.random(edges.num_edges)
+    summed = edges.edge_sum(np.arange(edges.num_edges))
+    assert np.allclose(summed(local), local)
+    assert np.allclose(summed.to_owned(local), (edges.reduction.T @ local)[edges.owned])
+    support = np.arange(faces.num_faces)
+    assert np.allclose(faces.face_sum(support)(np.ones(faces.num_faces)), 1.0)
+
+
+def test_edge_and_face_transports_check_their_inputs() -> None:
+    from patchwork import CompositeEdges, CompositeFaces
+    from patchwork.spaces.owned import view
+
+    edges = CompositeEdges(CompositeNodes(_mesh(2)))
+    faces = CompositeFaces(edges)
+    with pytest.raises(IndexError, match="edge"):
+        edges.fetch([edges.num_edges])
+    with pytest.raises(ValueError, match="twice"):
+        faces.face_sum([0, 0])
+    with pytest.raises(ValueError, match="owned faces"):
+        faces.fetch([0])(np.zeros(1))
+    with pytest.raises(ValueError, match="support edges"):
+        edges.edge_sum([0, 1])(np.zeros(3))
+    with pytest.raises(TypeError, match="CompositeNodes"):
+        view(edges.nodes.hierarchy)

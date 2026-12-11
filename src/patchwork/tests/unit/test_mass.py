@@ -176,3 +176,136 @@ def test_auto_takes_the_lu_for_the_consistent_scheme() -> None:
     exact = np.sin(np.pi * x) * np.sin(np.pi * y)
     error = consistent.solve(2.0 * np.pi**2 * exact) - exact
     assert np.abs(error).max() < 1e-2
+
+
+# The rings of an r-z mesh ------------------------------------------------------#
+def _ring_integral(functions_a, functions_b, size, r0, points: int = 6):
+    """``int f_a f_b 2 pi r dA`` over a cell by Gauss quadrature, as a block."""
+    from numpy.polynomial.legendre import leggauss
+
+    x, w = leggauss(points)
+    x, w = (x + 1) / 2, w / 2
+    xi, eta = np.meshgrid(x, x, indexing="ij")
+    weight = np.outer(w, w) * 2 * np.pi * (r0 + size[0] * xi) * size[0] * size[1]
+    return np.array(
+        [
+            [np.sum(weight * a(xi, eta) * b(xi, eta)) for b in functions_b]
+            for a in functions_a
+        ]
+    )
+
+
+def test_ring_blocks_are_the_exact_weighted_integrals() -> None:
+    from patchwork.spaces.mass import edge_cross_blocks, face_mass_blocks
+
+    rng = np.random.default_rng(4)
+    size, r0 = rng.random((4, 2)) + 0.2, rng.random(4)
+    hx, hy = size[0]
+    nodes = [
+        lambda x, y: (1 - x) * (1 - y),
+        lambda x, y: x * (1 - y),
+        lambda x, y: (1 - x) * y,
+        lambda x, y: x * y,
+    ]
+    x_edges = [lambda x, y: (1 - y) / hx, lambda x, y: y / hx]
+    y_edges = [lambda x, y: (1 - x) / hy, lambda x, y: x / hy]
+    x_faces = [lambda x, y: (1 - x) / hy, lambda x, y: x / hy]
+    y_faces = [lambda x, y: (1 - y) / hx, lambda x, y: y / hx]
+    cases = [
+        (node_mass_blocks(size, False, r0), nodes, nodes),
+        (edge_mass_blocks(size, 0, False, r0), x_edges, x_edges),
+        (edge_mass_blocks(size, 1, False, r0), y_edges, y_edges),
+        (face_mass_blocks(size, 0, False, r0), x_faces, x_faces),
+        (face_mass_blocks(size, 1, False, r0), y_faces, y_faces),
+        (edge_cross_blocks(size, 0, 1, False, r0), x_edges, y_edges),
+        (edge_cross_blocks(size, 1, 0, False, r0), y_edges, x_edges),
+    ]
+    for blocks, a, b in cases:
+        assert np.abs(blocks[0] - _ring_integral(a, b, size[0], r0[0])).max() < 1e-13
+
+
+def test_lumped_ring_blocks_are_diagonal_vertex_quadratures() -> None:
+    size, r0 = np.array([[0.5, 0.25]]), np.array([1.0])
+    nodes = node_mass_blocks(size, True, r0)[0]
+    # the vertex quadrature of 2 pi r: each corner a quarter of the cell at its radius
+    expected = 2 * np.pi * np.array([1.0, 1.5, 1.0, 1.5]) * 0.5 * 0.25 / 4
+    assert np.allclose(nodes, np.diag(expected))
+    edges = edge_mass_blocks(size, 1, True, r0)[0]  # z-edges at r = 1 and 1.5
+    assert np.allclose(
+        edges, np.diag(2 * np.pi * np.array([1.0, 1.5]) * 0.5 / 0.25 / 2)
+    )
+
+
+@pytest.mark.parametrize("lumped", [True, False])
+def test_the_ring_mass_of_a_uniform_field_is_its_energy_in_the_rings(lumped) -> None:
+    mesh = AMRHierarchy(
+        base_shape=(8, 8), bounds=((0.0, 1.0), (0.0, 2.0)), geometry="cylindrical"
+    )
+    mesh.add_patch(level=1, box=((4, 12), (4, 12)))
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    volume = np.pi * 1.0**2 * 2.0
+    ones = np.ones(nodes.num_nodes)
+    mass = nodes.mass(lumped, metric="cylindrical")
+    assert ones @ mass @ ones == pytest.approx(volume, rel=1e-12)
+    field = np.where(edges.direction == 1, edges.length, 0.0)  # E = e_z
+    energy = field @ edges.mass(lumped, metric="cylindrical") @ field
+    assert energy == pytest.approx(volume, rel=1e-12)
+
+
+def _vertex_ring_quadrature(functions_a, functions_b, size, r0):
+    """The vertex (trapezoidal) quadrature of ``int f_a f_b 2 pi r dA``, as a block.
+
+    The edge and face profiles jump across a cell, so each corner takes their
+    values on the cell's own side (fractions 0 and 1 of the cell).
+    """
+    weight = size[0] * size[1] / 4
+    corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+    return np.array(
+        [
+            [
+                sum(
+                    weight * 2 * np.pi * (r0 + size[0] * x) * a(x, y) * b(x, y)
+                    for x, y in corners
+                )
+                for b in functions_b
+            ]
+            for a in functions_a
+        ]
+    )
+
+
+def _profiles(hx: float, hy: float) -> tuple[list, ...]:
+    """The basis profiles of a cell of ``hx`` by ``hy`` on its unit square."""
+    nodes = [
+        lambda x, y: (1 - x) * (1 - y),
+        lambda x, y: x * (1 - y),
+        lambda x, y: (1 - x) * y,
+        lambda x, y: x * y,
+    ]
+    x_edges = [lambda x, y: (1 - y) / hx, lambda x, y: y / hx]
+    y_edges = [lambda x, y: (1 - x) / hy, lambda x, y: x / hy]
+    x_faces = [lambda x, y: (1 - x) / hy, lambda x, y: x / hy]
+    y_faces = [lambda x, y: (1 - y) / hx, lambda x, y: y / hx]
+    return nodes, x_edges, y_edges, x_faces, y_faces
+
+
+def test_every_lumped_ring_block_is_the_vertex_quadrature() -> None:
+    from patchwork.spaces.mass import edge_cross_blocks, face_mass_blocks
+
+    rng = np.random.default_rng(8)
+    size, r0 = rng.random((3, 2)) + 0.2, rng.random(3)
+    for cell in range(3):
+        nodes, x_edges, y_edges, x_faces, y_faces = _profiles(*size[cell])
+        cases = [
+            (node_mass_blocks(size, True, r0), nodes, nodes),
+            (edge_mass_blocks(size, 0, True, r0), x_edges, x_edges),
+            (edge_mass_blocks(size, 1, True, r0), y_edges, y_edges),
+            (face_mass_blocks(size, 0, True, r0), x_faces, x_faces),
+            (face_mass_blocks(size, 1, True, r0), y_faces, y_faces),
+            (edge_cross_blocks(size, 0, 1, True, r0), x_edges, y_edges),
+            (edge_cross_blocks(size, 1, 0, True, r0), y_edges, x_edges),
+        ]
+        for blocks, a, b in cases:
+            expected = _vertex_ring_quadrature(a, b, size[cell], r0[cell])
+            assert np.abs(blocks[cell] - expected).max() < 1e-13

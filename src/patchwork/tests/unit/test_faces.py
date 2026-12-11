@@ -163,3 +163,66 @@ def test_faces_in_2d_are_the_rotated_edges() -> None:
     _, _, faces_3d = spaces()
     with pytest.raises(ValueError, match="in 3D use curl"):
         faces_3d.cell_curl()
+
+
+# Markers ------------------------------------------------------------------------#
+def _plane_spaces(periodic=None):
+    mesh = AMRHierarchy(
+        base_shape=(8, 8), bounds=((0.0, 1.0), (0.0, 2.0)), periodic=periodic
+    )
+    mesh.add_patch(level=1, box=((4, 12), (0, 10)))
+    mesh.add_patch(level=2, box=((12, 18), (8, 16)))
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    return edges, CompositeFaces(edges)
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("periodic", [False, True])
+def test_the_compiled_face_gather_is_the_evaluation(ndim, periodic) -> None:
+    if ndim == 2:
+        _, faces = _plane_spaces((False, True) if periodic else None)
+        bounds = ((0.0, 1.0), (0.0, 2.0))
+    else:
+        _, _, faces = spaces((False, True, False) if periodic else None)
+        bounds = BOUNDS
+    rng = np.random.default_rng(5)
+    flux = faces.reduction @ rng.random(faces.num_faces)
+    points = np.vstack([rng.random(2000) * (hi - lo) + lo for lo, hi in bounds])
+    expected = np.array([matrix @ flux for matrix in faces.evaluation(points)])
+    assert (
+        np.abs(faces.gather(points, flux) - expected).max()
+        < 1e-12 * np.abs(expected).max()
+    )
+
+
+def test_a_point_outside_gets_no_face_field() -> None:
+    _, _, faces = spaces()
+    flux = np.ones(faces.num_faces)
+    outside = np.array([[2.0], [0.5], [0.5]])
+    assert np.all(faces.gather(outside, flux) == 0.0)
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_the_face_deposit_is_the_transpose_of_the_gather(ndim) -> None:
+    if ndim == 2:
+        _, faces = _plane_spaces()
+        bounds = ((0.0, 1.0), (0.0, 2.0))
+    else:
+        _, _, faces = spaces()
+        bounds = BOUNDS
+    rng = np.random.default_rng(6)
+    points = np.vstack([rng.random(300) * (hi - lo) + lo for lo, hi in bounds])
+    moments = rng.standard_normal(points.shape)
+    flux = faces.reduction @ rng.random(faces.num_faces)
+    energy = np.sum(moments * faces.gather(points, flux))
+    assert faces.deposit(points, moments) @ flux == pytest.approx(energy, rel=1e-12)
+
+
+def test_face_markers_check_their_inputs() -> None:
+    _, _, faces = spaces()
+    points = np.zeros((3, 4))
+    with pytest.raises(ValueError, match="values of the"):
+        faces.gather(points, np.zeros(3))
+    with pytest.raises(ValueError, match="shape of the points"):
+        faces.deposit(points, np.zeros((2, 4)))

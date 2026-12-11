@@ -47,6 +47,7 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.spaces.boundaries import faces_of
 from patchwork.spaces.edges import CompositeEdges
 from patchwork.spaces.faces import CompositeFaces
+from patchwork.spaces.mass import METRICS, metric_radius
 from patchwork.spaces.nodes import CompositeNodes
 
 if TYPE_CHECKING:
@@ -77,7 +78,8 @@ class AmsSolver:
     """A real symmetric edge system solved with conjugate gradients and hypre's AMS.
 
     ``matrix`` is the whole system on every rank; the rows are split evenly
-    over the ranks of ``comm`` for PETSc. ``gradient`` maps the interior nodes
+    over the ranks of ``comm`` for PETSc, or this rank takes ``rows`` (start,
+    end; the ranks' ranges in rank order). ``gradient`` maps the interior nodes
     to the unknown edges (AMS's discrete gradient) and ``constants`` are the
     edge values of the uniform fields along each axis. With ``singular`` (no
     ``beta`` term) AMS solves the curl–curl alone, for a right-hand side
@@ -98,6 +100,7 @@ class AmsSolver:
         singular: bool,
         rtol: float = 1.0e-10,
         options: Mapping[str, Any] | None = None,
+        rows: tuple[int, int] | None = None,
     ) -> None:
         """Build the PETSc matrices, the AMS preconditioner and the Krylov solver."""
         from maybempi import petsc_comm
@@ -113,7 +116,7 @@ class AmsSolver:
             bounds = np.linspace(0, count, size + 1).astype(int)
             return int(bounds[rank]), int(bounds[rank + 1])
 
-        self._rows = split(n)
+        self._rows = split(n) if rows is None else (int(rows[0]), int(rows[1]))
         node_rows = split(nodes)
         integer, scalar = PETSc.IntType, PETSc.ScalarType
 
@@ -172,6 +175,17 @@ class AmsSolver:
         # keep the PETSc objects the preconditioner refers to alive
         self._keep = (discrete_gradient, vectors)
 
+    def solve_local(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """Solve for this rank's rows of the right-hand side; this rank's rows of the solution. Collective."""
+        self._b.getArray()[...] = np.asarray(right_hand_side, dtype=float)
+        self._x.set(0.0)
+        self.ksp.solve(self._b, self._x)
+        reason = self.ksp.getConvergedReason()
+        if reason < 0:
+            raise RuntimeError(f"AMS did not converge (reason {reason})")
+        self.iterations = self.ksp.getIterationNumber()
+        return self._x.getArray().copy()
+
     @sp.profile("patchwork.ams_solve", tags=PROFILE_TAGS)
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
         """Solve; the solution on every rank. Collective."""
@@ -214,6 +228,7 @@ def _square(value: Operator, size: int, name: str) -> sparse.csr_matrix:
         r"$\epsilon$ = `gauge`: a weak Coulomb gauge, needed by the LU when $\beta = 0$",
         r"AMS (hypre) for real coefficients; the LU also for complex $\beta = i\omega\sigma$",
         r"`face_mass` and `edge_mass` on all faces and edges (hanging ones included), e.g. cut cells or surface impedances; real for AMS",
+        r"`metric='cylindrical'` (2D r–z): the meridional field $(A_r, A_z)$ and its azimuthal curl, every integral over the rings ($2\pi r\,dr\,dz$); the axis (`x_lower` at $r = 0$) takes the natural condition",
     ),
     references=(
         "[Hiptmair and Xu, SIAM J. Numer. Anal. 45, 2483 (2007)](https://doi.org/10.1137/060660588): the auxiliary space preconditioner",
@@ -249,6 +264,11 @@ class CurlCurl:
     ``fixed`` marks more edges to hold at zero, e.g. those inside a
     perfect or a surface-impedance conductor. ``face_mass`` and
     ``edge_mass`` may be complex (with the LU).
+
+    ``metric="cylindrical"`` solves on an r–z hierarchy for the meridional
+    field ``(A_r, A_z)``, whose curl is azimuthal: every mass integrates over
+    the rings (``2 pi r dr dz``). On the axis (``x_lower`` at ``r = 0``) the
+    natural condition holds; an electric condition there is refused.
 
     Attributes:
         edges: The `CompositeEdges`.
@@ -300,6 +320,7 @@ class CurlCurl:
         face_mass: Operator | None = None,
         edge_mass: Operator | None = None,
         fixed: np.ndarray | None = None,
+        metric: str = "cartesian",
     ) -> None:
         """Assemble the operator and set up its solver."""
         if hierarchy.ndim not in (2, 3):
@@ -319,7 +340,27 @@ class CurlCurl:
                 )
             if hierarchy.periodic[known[face][0]]:
                 raise ValueError(f"{face} is on a periodic axis: it takes no condition")
-        self.conditions = {face: (faces or {}).get(face, "electric") for face in known}
+        if metric not in METRICS:
+            raise ValueError(f"metric must be one of {METRICS}, got {metric!r}")
+        axis = metric == "cylindrical" and hierarchy.on_axis
+        if metric == "cylindrical":
+            if hierarchy.ndim != 2 or not hierarchy.cylindrical:
+                raise ValueError(
+                    "metric='cylindrical' needs a 2D r-z hierarchy "
+                    "(AMRHierarchy(geometry='cylindrical'))"
+                )
+            if axis and (faces or {}).get("x_lower") == "electric":
+                raise ValueError(
+                    "x_lower is the axis of the cylindrical domain: it takes no "
+                    "electric condition"
+                )
+        self.metric = metric
+        self.conditions = {
+            face: (faces or {}).get(
+                face, "magnetic" if axis and face == "x_lower" else "electric"
+            )
+            for face in known
+        }
         self.edges = (
             CompositeEdges(CompositeNodes(hierarchy)) if edges is None else edges
         )
@@ -342,11 +383,14 @@ class CurlCurl:
         elif nodes.ndim == 3:
             curl_mass = self.faces.mass(lumped, weight=nu)
         else:
+            # the out-of-plane field is constant on a cell: nu |K|_metric / |K|^2
             area = np.prod(nodes.cell_size, axis=1)
-            curl_mass = sparse.diags(nu / area)
+            radius = metric_radius(nodes, metric)
+            ring = 1.0 if radius is None else 2 * np.pi * nodes.cell_centers[:, 0]
+            curl_mass = sparse.diags(nu * ring / area)
         self.curl = curl
         operator = curl.T @ curl_mass @ curl
-        self._edge_mass = edges.mass(lumped)
+        self._edge_mass = edges.mass(lumped, metric=metric)
         extra = (
             None
             if edge_mass is None
@@ -354,12 +398,14 @@ class CurlCurl:
         )
         self._beta_zero = not np.any(beta_cells) and (extra is None or not extra.nnz)
         if np.any(beta_cells):
-            operator = operator + edges.mass(lumped, weight=beta_cells)
+            operator = operator + edges.mass(lumped, weight=beta_cells, metric=metric)
         if extra is not None:
             operator = operator + extra
         if gauge:
             size = np.prod(nodes.cell_size, axis=1) ** (1.0 / nodes.ndim)
-            operator = operator + edges.mass(lumped, weight=gauge * nu / size**2)
+            operator = operator + edges.mass(
+                lumped, weight=gauge * nu / size**2, metric=metric
+            )
         reduction = edges.reduction
         self.fixed = self._fixed_edges()
         if fixed is not None:
@@ -367,7 +413,16 @@ class CurlCurl:
             if fixed.shape != (edges.num_edges,):
                 raise ValueError(f"fixed must be a mask of the {edges.num_edges} edges")
             self.fixed = self.fixed | fixed
-        self.free = np.nonzero(~self.fixed & ~edges.hanging)[0]
+        free = np.nonzero(~self.fixed & ~edges.hanging)[0]
+        # the unknowns by owner: every rank's rows are the free edges it owns
+        owner = edges.edge_ranks[free]
+        self.free = free[np.argsort(owner, kind="stable")]
+        bounds = np.searchsorted(
+            np.sort(owner), np.arange(hierarchy.comm.Get_size() + 1)
+        )
+        rank = hierarchy.comm.Get_rank()
+        self._rows = (int(bounds[rank]), int(bounds[rank + 1]))
+        self._comm = hierarchy.comm
         full = sparse.csr_matrix(reduction.T @ operator @ reduction)
         self.matrix = full[self.free][:, self.free].tocsr()
         real = not (np.iscomplexobj(self.matrix) and np.any(self.matrix.data.imag))
@@ -408,6 +463,7 @@ class CurlCurl:
                 singular=self._beta_zero and not gauge,
                 rtol=rtol,
                 options=options,
+                rows=self._rows,
             )
 
     # Solving -------------------------------------------------------------------#
@@ -437,6 +493,40 @@ class CurlCurl:
         potential = np.zeros(edges.num_edges, dtype=values.dtype)
         potential[self.free] = values
         return edges.reduction @ potential
+
+    @sp.profile("patchwork.curl_curl_solve_owned", tags=PROFILE_TAGS)
+    def solve_owned(self, load: np.ndarray) -> np.ndarray:
+        """The potential on this rank's owned edges for its load on them. Collective.
+
+        ``load`` holds ``T1^T`` of the load on this rank's
+        `CompositeEdges.owned` edges, summed over the ranks: what
+        ``edges.edge_sum(support).to_owned(...)`` gives for every rank's
+        deposit on its cells. Returns the potential on the same edges (zero on
+        the electric ones); `CompositeEdges.fetch` gives it at any edges,
+        hanging ones filled. With AMS no rank holds the whole vector; the LU
+        gathers the right-hand side and solves it on every rank.
+        """
+        edges = self.edges
+        owned = edges.owned
+        load = np.asarray(load)
+        if load.shape != (owned.size,):
+            raise ValueError(
+                f"expected the load on the {owned.size} owned edges, got {load.shape}"
+            )
+        lo, hi = self._rows
+        mine = self.free[lo:hi]
+        place = np.searchsorted(owned, mine)
+        local = load[place]
+        if self.solver == "lu":
+            pieces = self._comm.allgather(local)
+            right_hand_side = np.concatenate(pieces)
+            values = self._lu.solve(right_hand_side.astype(self._lu.U.dtype))[lo:hi]
+        else:
+            values = self._ams.solve_local(local)
+            self.iterations = self._ams.iterations
+        result = np.zeros(owned.size, dtype=values.dtype)
+        result[place] = values
+        return result
 
     def flux(self, potential: np.ndarray) -> np.ndarray:
         """The curl of an edge field: fluxes through the faces (3D) or per leaf cell (2D)."""

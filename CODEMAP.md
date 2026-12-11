@@ -30,6 +30,9 @@ src/patchwork/
     edges.py             CompositeEdges (H(curl), Whitney edges), gradient, mass
     faces.py             CompositeFaces (H(div), Raviart-Thomas), curl, divergence
     cells.py             CompositeCells (L2, Q0), cell_body
+    projections.py       interpolate (de Rham interpolants), project (L2 projection)
+    transfer.py          StaggeredTransfer: edge and face values to and from patch fields
+    owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
   solvers/               operators on the spaces and their linear solves
@@ -85,12 +88,19 @@ the leaf cells (cells not covered by a finer patch):
 
 - `CompositeNodes` (`spaces/nodes.py`): nodes on the finest lattice, `hanging`,
   `reduction` (the matrix `T` that fills hanging nodes), `volumes`, `node_ranks`,
-  `deposit`, `evaluation`, `mass`, `from_patches`, `to_patches`, `from_level`,
-  `to_level`, `face_nodes`.
-- `CompositeEdges` (`spaces/edges.py`): `gradient`, `reduction`, `mass`,
-  `evaluation`, `deposit`, `deposit_paths`, `gather`.
+  `deposit`, `evaluation`, `mass` (Cartesian or `metric="cylindrical"`),
+  `from_patches`, `to_patches`, `from_level`, `to_level`, `face_nodes`; distributed:
+  `owned`, `owned_index`, `fetch`, `node_sum`, `deposit_owned`.
+- `CompositeEdges` (`spaces/edges.py`): `gradient`, `reduction`, `mass` (with
+  `metric`), `evaluation`, `deposit`, `deposit_paths`, `gather`, `to_patches` /
+  `from_patches` (`x-edge`... fields, means), `edge_ranks`, `owned`, `fetch`,
+  `edge_sum`.
 - `CompositeFaces` (`spaces/faces.py`): `divergence`, `curl` (3D), `cell_curl` (2D),
-  `reduction`, `mass`, `evaluation`.
+  `reduction`, `mass` (with `metric`), `evaluation`, `gather` (compiled), `deposit`,
+  `to_patches` / `from_patches` (`x-face`... fields), `face_ranks`, `owned`,
+  `fetch`, `face_sum`.
+- `interpolate(space, f)`, `project(space, f, lumped=, metric=)`
+  (`spaces/projections.py`): given fields onto any of the four spaces.
 - `CompositeCells` (`spaces/cells.py`): leaf cells, volumes, `faces(axis)`,
   `boundary(axis)`, `face_metric`, `locate`, `evaluate`, `from_patches`,
   `to_patches`; `cell_body` makes a body out of leaf cells.
@@ -111,7 +121,8 @@ Solvers (`src/patchwork/solvers/`):
   `set_diffusion`, `set_reaction`, `set_conditions`, `floating_values`,
   `face_gradients`, `gradient`, `curl`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
-  `CompositeEdges`; `solver` `lu`/`ams`/`auto`; methods `load`, `solve`, `flux`.
+  `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
+  (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.
 - `Backend` subclasses (`solvers/backends.py`): `LUBackend`, `PetscBackend`,
   `FFTBackend`, `AMGBackend` (`AMGSolver`), `AutoBackend`; each has
   `unsupported(system)` and `setup(system)` returning an object with `solve(rhs)`.

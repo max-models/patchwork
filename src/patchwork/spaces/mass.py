@@ -22,6 +22,8 @@ finite-element version of an operator differ only in ``lumped``.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from methodcard import method
 
@@ -33,6 +35,86 @@ _LUMPED = np.array([[0.5, 0.0], [0.0, 0.5]])
 def _hats(lumped: bool, bits_a: np.ndarray, bits_b: np.ndarray) -> np.ndarray:
     """The 1D block's entries between the ends ``bits_a`` and ``bits_b`` (0 or 1)."""
     return (_LUMPED if lumped else _CONSISTENT)[bits_a, bits_b]
+
+
+def _ring_hats(lumped: bool, radius: np.ndarray, size: np.ndarray) -> np.ndarray:
+    """The 1D blocks of two hats on ``[r0, r0 + h]`` with the weight ``2 pi r``, ``(m, 2, 2)``.
+
+    Per unit length, as `_hats` is: ``int_0^1 phi_i phi_j 2 pi (r0 + h xi) dxi``,
+    or its vertex quadrature (lumped).
+    """
+    r0, h = np.asarray(radius, dtype=float), np.asarray(size, dtype=float)
+    blocks = np.zeros((r0.size, 2, 2))
+    if lumped:
+        blocks[:, 0, 0] = r0 / 2
+        blocks[:, 1, 1] = (r0 + h) / 2
+    else:
+        blocks[:, 0, 0] = r0 / 3 + h / 12
+        blocks[:, 0, 1] = blocks[:, 1, 0] = r0 / 6 + h / 12
+        blocks[:, 1, 1] = r0 / 3 + h / 4
+    return 2 * np.pi * blocks
+
+
+def _ring_hat(lumped: bool, radius: np.ndarray, size: np.ndarray) -> np.ndarray:
+    """One hat against a constant with the weight ``2 pi r``, per unit length, ``(m, 2)``.
+
+    ``int_0^1 phi_i 2 pi (r0 + h xi) dxi`` for the lower and the upper hat, or
+    its vertex quadrature (lumped).
+    """
+    r0, h = np.asarray(radius, dtype=float), np.asarray(size, dtype=float)
+    if lumped:
+        moments = np.stack((r0 / 2, (r0 + h) / 2), axis=1)
+    else:
+        moments = np.stack((r0 / 2 + h / 6, r0 / 2 + h / 3), axis=1)
+    return 2 * np.pi * moments
+
+
+def _ring(radius: np.ndarray, size: np.ndarray) -> np.ndarray:
+    """A constant against a constant with the weight ``2 pi r``, per unit length: ``2 pi r_mid``."""
+    return 2 * np.pi * (np.asarray(radius, dtype=float) + np.asarray(size) / 2)
+
+
+def _factor(
+    lumped: bool,
+    bits_a: np.ndarray,
+    bits_b: np.ndarray,
+    axis: int,
+    radius: np.ndarray | None,
+    size: np.ndarray,
+) -> np.ndarray:
+    """The 1D factor of two hats along ``axis``: per cell ``(m, ...)`` on the radius axis."""
+    if radius is None or axis != 0:
+        return _hats(lumped, bits_a, bits_b)[None]
+    return _ring_hats(lumped, radius, size[:, 0])[:, bits_a, bits_b]
+
+
+#: The metrics of the mass matrices: the plane, or the rings of an r–z hierarchy.
+METRICS = ("cartesian", "cylindrical")
+
+
+def cylindrical(hierarchy: Any, metric: str) -> bool:
+    """Whether ``metric`` is the rings', checked against the hierarchy.
+
+    The cylindrical metric needs an r–z hierarchy (``geometry="cylindrical"``,
+    the radius the first axis).
+    """
+    if metric not in METRICS:
+        raise ValueError(f"metric must be one of {METRICS}, got {metric!r}")
+    if metric == "cartesian":
+        return False
+    if not hierarchy.cylindrical:
+        raise ValueError(
+            "metric='cylindrical' needs an r-z hierarchy "
+            "(AMRHierarchy(geometry='cylindrical'))"
+        )
+    return True
+
+
+def metric_radius(nodes: Any, metric: str) -> np.ndarray | None:
+    """The lowest radius of every leaf cell of ``nodes`` for the cylindrical metric, else ``None``."""
+    if not cylindrical(nodes.hierarchy, metric):
+        return None
+    return nodes.cell_centers[:, 0] - nodes.cell_size[:, 0] / 2
 
 
 def corner_bits(ndim: int) -> np.ndarray:
@@ -55,18 +137,24 @@ def edge_corners(ndim: int, axis: int) -> list[tuple[int, int]]:
     },
     assumptions=("a tensor-product (box) cell; Cartesian measure",),
 )
-def node_mass_blocks(size: np.ndarray, lumped: bool) -> np.ndarray:
+def node_mass_blocks(
+    size: np.ndarray, lumped: bool, radius: np.ndarray | None = None
+) -> np.ndarray:
     """The node mass block of every cell, ``(m, 2**d, 2**d)``, in corner order.
 
     ``size`` holds the cells' edge lengths, ``(m, d)``. ``u^T M u`` over a cell
     is the integral of the square of the (bi-, tri-)linear interpolant of its
-    corner values ``u``; lumped, ``|K| / 2**d`` on the diagonal.
+    corner values ``u``; lumped, ``|K| / 2**d`` on the diagonal. ``radius``
+    (the cells' lowest r, ``(m,)``) weights the measure by ``2 pi r``, the
+    first axis the radius: the rings of an r–z mesh.
     """
     size = np.asarray(size, dtype=float)
     bits = corner_bits(size.shape[1])
-    factor = np.ones((bits.shape[0], bits.shape[0]))
+    factor = np.ones((1, bits.shape[0], bits.shape[0]))
     for axis in range(size.shape[1]):
-        factor = factor * _hats(lumped, bits[:, None, axis], bits[None, :, axis])
+        factor = factor * _factor(
+            lumped, bits[:, None, axis], bits[None, :, axis], axis, radius, size
+        )
     return np.prod(size, axis=1)[:, None, None] * factor
 
 
@@ -80,22 +168,29 @@ def node_mass_blocks(size: np.ndarray, lumped: bool) -> np.ndarray:
         "a tensor-product (box) cell; Cartesian measure",
     ),
 )
-def edge_mass_blocks(size: np.ndarray, axis: int, lumped: bool) -> np.ndarray:
+def edge_mass_blocks(
+    size: np.ndarray, axis: int, lumped: bool, radius: np.ndarray | None = None
+) -> np.ndarray:
     """The mass block of every cell's edges along ``axis``, ``(m, 2**(d-1), 2**(d-1))``.
 
     The edges are in the order of `edge_corners`. ``e^T M e`` over a cell is
     the integral of the square of the edge interpolant's component along
     ``axis``; lumped, ``prod(h_perp) / (2**(d-1) h_axis)`` on the diagonal, the
-    conductance of the finite-difference stencil.
+    conductance of the finite-difference stencil. ``radius`` weights the
+    measure by ``2 pi r`` (see `node_mass_blocks`).
     """
     size = np.asarray(size, dtype=float)
     ndim = size.shape[1]
     starts = np.array([start for start, _ in edge_corners(ndim, axis)])
     bits = corner_bits(ndim)[starts]
-    factor = np.ones((starts.size, starts.size))
+    factor = np.ones((1, starts.size, starts.size))
     for other in range(ndim):
         if other != axis:
-            factor = factor * _hats(lumped, bits[:, None, other], bits[None, :, other])
+            factor = factor * _factor(
+                lumped, bits[:, None, other], bits[None, :, other], other, radius, size
+            )
+    if radius is not None and axis == 0:  # constant along the radius
+        factor = factor * _ring(radius, size[:, 0])[:, None, None]
     scale = np.prod(np.delete(size, axis, axis=1), axis=1) / size[:, axis]
     return scale[:, None, None] * factor
 
@@ -111,7 +206,11 @@ def edge_mass_blocks(size: np.ndarray, axis: int, lumped: bool) -> np.ndarray:
     ),
 )
 def edge_cross_blocks(
-    size: np.ndarray, axis_a: int, axis_b: int, lumped: bool
+    size: np.ndarray,
+    axis_a: int,
+    axis_b: int,
+    lumped: bool,
+    radius: np.ndarray | None = None,
 ) -> np.ndarray:
     """The coupling of every cell's edges along two different axes, ``(m, 2**(d-1), 2**(d-1))``.
 
@@ -122,7 +221,9 @@ def edge_cross_blocks(
     ``int E . K E``. The edge along ``a`` is a hat across ``b`` and constant
     along ``a``, the edge along ``b`` the reverse, so each of the two axes
     gives a factor ``1/2``; a third axis gives the 1D block ``m`` (lumped or
-    consistent).
+    consistent). ``radius`` weights the measure by ``2 pi r`` (see
+    `node_mass_blocks`); along the radius the hat's moment then depends on the
+    end it sits on, and differs between the lumped and the consistent mass.
     """
     if axis_a == axis_b:
         raise ValueError("the cross block couples two different axes")
@@ -131,12 +232,22 @@ def edge_cross_blocks(
     bits = corner_bits(ndim)
     bits_a = bits[[start for start, _ in edge_corners(ndim, axis_a)]]
     bits_b = bits[[start for start, _ in edge_corners(ndim, axis_b)]]
-    factor = np.full((bits_a.shape[0], bits_b.shape[0]), 0.25)
+    factor = np.full((1, bits_a.shape[0], bits_b.shape[0]), 0.25)
     for other in range(ndim):
         if other not in (axis_a, axis_b):
-            factor = factor * _hats(
-                lumped, bits_a[:, None, other], bits_b[None, :, other]
+            factor = factor * _factor(
+                lumped,
+                bits_a[:, None, other],
+                bits_b[None, :, other],
+                other,
+                radius,
+                size,
             )
+    if radius is not None and 0 in (axis_a, axis_b):
+        moments = _ring_hat(lumped, radius, size[:, 0])
+        # the edge across the radius is a hat in r, the one along it constant
+        hat = bits_b[None, :, 0] if axis_a == 0 else bits_a[:, None, 0]
+        factor = factor * 2 * moments[:, hat]
     scale = np.prod(size, axis=1) / (size[:, axis_a] * size[:, axis_b])
     return scale[:, None, None] * factor
 
@@ -151,16 +262,23 @@ def edge_cross_blocks(
         "a tensor-product (box) cell; Cartesian measure",
     ),
 )
-def face_mass_blocks(size: np.ndarray, axis: int, lumped: bool) -> np.ndarray:
+def face_mass_blocks(
+    size: np.ndarray, axis: int, lumped: bool, radius: np.ndarray | None = None
+) -> np.ndarray:
     """The mass block of every cell's two faces normal to ``axis``, ``(m, 2, 2)``.
 
     Lower face first. ``f^T M f`` over a cell is the integral of the square of
     the face interpolant's component along ``axis``; lumped,
-    ``h_axis / (2 prod(h_perp))`` on the diagonal.
+    ``h_axis / (2 prod(h_perp))`` on the diagonal. ``radius`` weights the
+    measure by ``2 pi r`` (see `node_mass_blocks`).
     """
     size = np.asarray(size, dtype=float)
     scale = size[:, axis] / np.prod(np.delete(size, axis, axis=1), axis=1)
-    return scale[:, None, None] * (_LUMPED if lumped else _CONSISTENT)[None]
+    bits = np.array([0, 1])
+    factor = _factor(lumped, bits[:, None], bits[None, :], axis, radius, size)
+    if radius is not None and axis != 0:  # constant across the faces, along r
+        factor = factor * _ring(radius, size[:, 0])[:, None, None]
+    return scale[:, None, None] * factor
 
 
 def index_type(n: int) -> type:

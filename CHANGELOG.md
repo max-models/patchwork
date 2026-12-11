@@ -7,6 +7,23 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Edge and face fields on the patches: `CompositeEdges.to_patches` / `from_patches` and the
+  same for `CompositeFaces` move composite values (line integrals, fluxes) to and from the
+  `x-edge` ... `z-face` patch fields (means, the staggered Yee field), restricting where
+  finer cells cover a patch (`spaces/transfer.py`).
+- `interpolate(space, f)`, the de Rham interpolants of the four spaces (node values, line
+  integrals, fluxes, cell integrals; they commute with the gradient, curl and divergence),
+  and `project(space, f)`, the L² projection, lumped or consistent, Cartesian or on the rings
+  (`spaces/projections.py`).
+- The face space's marker side: `CompositeFaces.gather` (compiled: the rotated edge gather in
+  2D, mpifield's face weighting in 3D) and `CompositeFaces.deposit`, its transpose.
+- `metric="cylindrical"` for `CompositeNodes.mass`, `CompositeEdges.mass`,
+  `CompositeFaces.mass` and `CurlCurl` (the meridional field on an r–z hierarchy, the axis
+  natural); the mass blocks take `radius`.
+- Distributed edges and faces: `edge_ranks` / `face_ranks`, `owned`, `owned_index`,
+  `fetch`, `edge_sum` / `face_sum`, and `CurlCurl.solve_owned`, whose rows (also AMS's) are
+  the edges each rank owns.
+
 - A Profiling section in the docs, written by `scope-profiler site` from the runs that
   `scope-profiler jobs` uploads to max-models/profiling-catalog (`make profiling`); its first
   case, `profiling/amr_pic.toml`, is the quadtree PIC cycle of `benchmarks/quadtree` from 1 to
@@ -30,6 +47,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `NodeFetch` and `NodeSum` are `Fetch` and `RankSum`, shared by the nodes, edges and faces.
 - The halo exchange and the restriction are index schedules: their geometry comes from a
   compiled kernel (`mesh_schedules`, C++ with a Pyccel version), as rows of points, and they
   run on one flat array per field and rank, which the patch arrays now live in

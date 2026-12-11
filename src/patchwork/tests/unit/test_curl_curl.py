@@ -238,10 +238,12 @@ def test_auto_takes_ams_for_real_and_the_lu_for_complex_coefficients() -> None:
         CurlCurl(cube(4), beta=1.0j, solver="ams")
 
 
-@needs_ams
 @pytest.mark.skipif(shutil.which("mpirun") is None, reason="needs mpirun")
 @pytest.mark.parametrize("ranks", [2, 3])
-def test_ams_under_mpi_gives_what_one_rank_gives(ranks: int) -> None:
+def test_split_solves_and_owned_transports_give_what_one_rank_gives(
+    ranks: int,
+) -> None:
+    """AMS (where built) and the owned solve, sum and fetch of edges and faces."""
     env = os.environ.copy()
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
@@ -262,3 +264,62 @@ def test_ams_under_mpi_gives_what_one_rank_gives(ranks: int) -> None:
     )
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
     assert "MPI_JOB_OK" in result.stdout
+
+
+# The rings of an r-z mesh ----------------------------------------------------------#
+def _ring_problem(n: int, mass: str) -> float:
+    """``A_z = cos(pi r / 2)`` on r in [0, 1], periodic in z: the relative max error."""
+    from patchwork import interpolate
+
+    k, beta = np.pi / 2, 1.0
+    mesh = AMRHierarchy(
+        base_shape=(n, 4),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        periodic=(False, True),
+        geometry="cylindrical",
+    )
+    mesh.add_patch(level=1, box=((n // 2, n), (0, 8)))
+    solver = CurlCurl(mesh, beta=beta, mass=mass, metric="cylindrical")
+    edges = solver.edges
+
+    def current(r, z):
+        # -(1/r) d/dr (r dA_z/dr) + beta A_z, with sin(kr)/r = k sinc(kr/pi)
+        return (0 * r, k * k * np.sinc(k * r / np.pi) + (k * k + beta) * np.cos(k * r))
+
+    potential = solver.solve(solver.load(interpolate(edges, current)))
+    exact = interpolate(edges, lambda r, z: (0 * r, np.cos(k * r)))
+    return float(np.abs(potential - exact).max() / np.abs(exact).max())
+
+
+@pytest.mark.parametrize("mass", ["lumped", "consistent"])
+def test_the_ring_curl_curl_converges_on_refined_patches(mass) -> None:
+    errors = [_ring_problem(n, mass) for n in (8, 16, 32)]
+    assert errors[-1] < 3e-3
+    assert errors[0] / errors[1] > 2.8 and errors[1] / errors[2] > 2.8
+
+
+def test_the_axis_takes_the_natural_condition() -> None:
+    mesh = AMRHierarchy(
+        base_shape=(4, 4), bounds=((0.0, 1.0), (0.0, 1.0)), geometry="cylindrical"
+    )
+    solver = CurlCurl(mesh, beta=1.0, metric="cylindrical")
+    assert solver.conditions["x_lower"] == "magnetic"
+    with pytest.raises(ValueError, match="axis"):
+        CurlCurl(mesh, beta=1.0, metric="cylindrical", faces={"x_lower": "electric"})
+    with pytest.raises(ValueError, match="r-z hierarchy"):
+        CurlCurl(cube(4), beta=1.0, metric="cylindrical")
+    with pytest.raises(ValueError, match="metric must be one of"):
+        CurlCurl(mesh, beta=1.0, metric="polar")
+
+
+def test_the_owned_solve_on_one_rank_is_the_solve() -> None:
+    solver = CurlCurl(cube(4), beta=1.0)
+    edges = solver.edges
+    load = solver.load(np.cos(np.arange(edges.num_edges, dtype=float)))
+    owned = edges.owned
+    reduced = edges.reduction.T @ load
+    assert np.allclose(
+        solver.solve_owned(reduced[owned]), solver.solve(load)[owned], atol=1e-12
+    )
+    with pytest.raises(ValueError, match="owned edges"):
+        solver.solve_owned(np.zeros(3))

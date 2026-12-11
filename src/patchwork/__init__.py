@@ -1,7 +1,7 @@
 """Patchwork: block-structured adaptive meshes backed by mpiarray.
 
 Three layers: `patchwork.mesh` (the hierarchy, halos, regridding, refluxing),
-`patchwork.spaces` (the lowest-order de Rham complex on it: nodes, edges, cells)
+`patchwork.spaces` (the lowest-order de Rham complex on it: nodes, edges, faces, cells)
 and `patchwork.solvers` (operators on the spaces and their backends). The
 public names of all three are also exported here.
 """
@@ -58,6 +58,8 @@ from patchwork.spaces import (
     EmbeddedNeumann,
     Neumann,
     cell_body,
+    interpolate,
+    project,
 )
 
 # patchwork's profiling regions are off unless an application enables the tag
@@ -104,10 +106,12 @@ __all__ = [
     "function_tags",
     "graded_nodes",
     "gradient_tags",
+    "interpolate",
     "knapsack_ranks",
     "marker_counts",
     "marker_tags",
     "plot_patches",
+    "project",
     "quadtree_boxes",
     "solve_nodal_poisson",
     "solve_poisson",
