@@ -2,7 +2,8 @@
 
 Refined hierarchies in 1D, 2D and 3D with the base level split over the ranks and
 the patches placed on different ranks; the markers split over the ranks. Every rank
-deposits its own markers with `CompositeNodes.deposit_owned`, PETSc solves the
+deposits its own markers (random ones and one on every node, so on the
+coarse–fine edges and the hanging nodes) with `CompositeNodes.deposit_owned`, PETSc solves the
 owned rows (`NodalPoisson.solve_owned`) and `CompositeNodes.fetch` hands every
 rank the values it names. Checked against SuperLU on one rank (``MPI.COMM_SELF``)
 with the charge of all markers, which every rank computes for itself:
@@ -11,10 +12,13 @@ with the charge of all markers, which every rank computes for itself:
   owned charges of all ranks add up to the charge of the markers in the domain;
 - the fetched potential of every node, and of a random subset (hanging nodes among
   them, some twice), is SuperLU's to 1e-8;
-- nothing is gathered: no ``Scatter.toAll`` in the solve, and no collective of a
-  per-node array but the plans' ``Alltoallv`` (a recording communicator);
+- nothing is gathered: no ``Scatter.toAll`` in the solve; a call of a built fetch makes
+  one ``Alltoallv`` and nothing else, a deposit of markers on their own rank's cells
+  that and one ``allreduce`` of a count (a communicator that records every call);
 - PETSc's gathered solve (`solve`, BoomerAMG) and the multigrid backend (every rank
   the whole system) on the same placed hierarchies give SuperLU's potential to 1e-8;
+- 1D and 2D with a periodic axis, and meshes whose hanging nodes hang from hanging
+  nodes (a level-2 patch on its parent's edge);
 - a hierarchy placed on two ranks only: the other ranks own nothing, their
   markers sit on other ranks' cells, and the results are the same.
 
@@ -45,33 +49,22 @@ def check(condition: bool, message: str) -> None:
 
 
 class Recorder:
-    """A communicator that records the collectives whose buffers grow with the nodes.
+    """A communicator that records every call that communicates, by name."""
 
-    A call is recorded when an argument holds an array of more than ``LIMIT``
-    entries; the plans' ``Alltoallv`` (of the entries that cross ranks) is not.
-    """
-
-    LIMIT = 64
+    #: The calls that only ask about the communicator.
+    QUIET = ("Get_rank", "Get_size")
 
     def __init__(self, comm: Any) -> None:
         self._comm = comm
         self.calls: list[str] = []
 
-    def _large(self, value: Any) -> bool:
-        if isinstance(value, np.ndarray):
-            return value.size > self.LIMIT
-        if isinstance(value, (list, tuple)):
-            return any(self._large(item) for item in value)
-        return False
-
     def __getattr__(self, name: str) -> Any:
         attribute = getattr(self._comm, name)
-        if not callable(attribute):
+        if not callable(attribute) or name in self.QUIET:
             return attribute
 
         def recorded(*args: Any, **kwargs: Any) -> Any:
-            if name != "Alltoallv" and self._large((args, tuple(kwargs.values()))):
-                self.calls.append(name)
+            self.calls.append(name)
             return attribute(*args, **kwargs)
 
         return recorded
@@ -89,36 +82,46 @@ def _boxes(shape: tuple[int, ...], parts: int) -> list[tuple]:
     return [((int(a), int(b)), *rest) for a, b in zip(cuts[:-1], cuts[1:], strict=True)]
 
 
-#: The patches of each dimension: (level, box, the rank as a fraction of the ranks).
-PATCHES = {
-    1: [(1, ((6, 20),), 1.0), (2, ((14, 30),), 0.0), (1, ((24, 30),), 0.5)],
-    2: [
-        (
-            1,
-            ((0, 12), (8, 24)),
-            1.0,
-        ),  # on the x_lower face: hanging nodes by fixed ones
-        (1, ((16, 28), (4, 14)), 0.5),
-        (2, ((36, 52), (10, 26)), 0.0),
-    ],
-    3: [(1, ((4, 14), (6, 16), (2, 12)), 1.0), (2, ((10, 22), (14, 26), (6, 18)), 0.0)],
+#: The layouts: the base shape and the patches as (level, box, the rank as a fraction
+#: of the ranks). "2c" and "3c" have a level-2 patch on the edge of its level-1 parent,
+#: so some hanging nodes hang from hanging nodes.
+LAYOUTS = {
+    "1": ((16,), [(1, ((6, 20),), 1.0), (2, ((14, 30),), 0.0), (1, ((24, 30),), 0.5)]),
+    "2": (
+        (16, 16),
+        [
+            (1, ((0, 12), (8, 24)), 1.0),  # on the x_lower face: fixed parents
+            (1, ((16, 28), (4, 14)), 0.5),
+            (2, ((36, 52), (10, 26)), 0.0),
+        ],
+    ),
+    "3": (
+        (8, 8, 8),
+        [
+            (1, ((4, 14), (6, 16), (2, 12)), 1.0),
+            (2, ((10, 22), (14, 26), (6, 18)), 0.0),
+        ],
+    ),
+    "2c": ((8, 8), [(1, ((4, 12), (4, 12)), 0.0), (2, ((8, 14), (10, 16)), 1.0)]),
+    "3c": (
+        (8, 8, 8),
+        [(1, ((4, 12),) * 3, 0.0), (2, ((8, 14), (10, 16), (10, 16)), 1.0)],
+    ),
 }
-BASE = {1: (16,), 2: (16, 16), 3: (8, 8, 8)}
 
 
-def _mesh(ndim: int, comm: Any, ranks: int, periodic: bool = False) -> AMRHierarchy:
-    """The hierarchy of ``ndim`` with its base and patches on the first ``ranks`` ranks."""
-    shape = BASE[ndim]
+def _mesh(layout: str, comm: Any, ranks: int, periodic: bool = False) -> AMRHierarchy:
+    """The hierarchy of ``layout`` with its base and patches on the first ``ranks`` ranks."""
+    shape, patches = LAYOUTS[layout]
     serial = comm.Get_size() == 1
-    boxes = _boxes(shape, ranks)
     mesh = AMRHierarchy(
         base_shape=shape,
-        base_boxes=boxes,
+        base_boxes=_boxes(shape, ranks),
         base_ranks=None if serial else list(range(ranks)),
-        periodic=(periodic,) + (False,) * (ndim - 1),
+        periodic=(periodic,) + (False,) * (len(shape) - 1),
         comm=comm,
     )
-    for level, box, where in PATCHES[ndim]:
+    for level, box, where in patches:
         mesh.add_patch(
             level=level,
             box=box,
@@ -138,28 +141,39 @@ def _conditions(ndim: int, periodic: bool) -> dict:
     return {"faces": faces, "embedded": [body]}
 
 
-def _markers(ndim: int) -> tuple[np.ndarray, np.ndarray]:
-    """The global markers (some outside the domain): positions ``(ndim, k)``, charges."""
-    rng = np.random.default_rng(11 + ndim)
+def _markers(nodes: Any) -> tuple[np.ndarray, np.ndarray]:
+    """The global markers: random ones (some outside the domain) and one on every node.
+
+    The markers on the nodes sit on the coarse–fine edges and on the hanging nodes.
+    Positions ``(ndim, k)`` and charges of both signs.
+    """
+    rng = np.random.default_rng(11 + nodes.ndim)
     count = 3000
-    points = rng.uniform(-0.05, 1.05, (ndim, count))
-    charges = rng.normal(0.5, 1.0, count)  # both signs
+    random = rng.uniform(-0.05, 1.05, (nodes.ndim, count))
+    points = np.hstack((random, nodes.coordinates.T))
+    charges = rng.normal(0.5, 1.0, points.shape[1])
     return points, charges
 
 
-def _case(ndim: int, ranks: int, periodic: bool = False) -> None:
-    what = f"{ndim}D on {ranks} of {SIZE} ranks{' periodic' if periodic else ''}"
+def _case(layout: str, ranks: int, periodic: bool = False) -> None:
+    what = f"{layout} on {ranks} of {SIZE} ranks{' periodic' if periodic else ''}"
+    ndim = len(LAYOUTS[layout][0])
     conditions = _conditions(ndim, periodic)
-    reference = NodalPoisson(_mesh(ndim, MPI.COMM_SELF, 1, periodic), **conditions)
+    reference = NodalPoisson(_mesh(layout, MPI.COMM_SELF, 1, periodic), **conditions)
     serial = reference.nodes
-    points, charges = _markers(ndim)
+    points, charges = _markers(serial)
+    if layout.endswith("c"):
+        parents = np.diff(serial.reduction[serial.hanging].tocsr().indptr).max()
+        check(
+            parents > 2 ** (ndim - 1), f"{what}: a hanging node hangs from hanging ones"
+        )
     summed = serial.deposit(points, charges)
     expected = reference.solve(charge=summed)
 
     recorder = Recorder(WORLD)
-    mesh = _mesh(ndim, recorder, ranks, periodic)
+    mesh = _mesh(layout, recorder, ranks, periodic)
     solver = NodalPoisson(
-        _mesh(ndim, WORLD, ranks, periodic),
+        _mesh(layout, WORLD, ranks, periodic),
         backend=PetscBackend(rtol=1e-12),
         **conditions,
     )
@@ -189,7 +203,7 @@ def _case(ndim: int, ranks: int, periodic: bool = False) -> None:
     check(abs(total - inside) <= 1e-12 * np.abs(charges).sum(), f"{what}: charge kept")
 
     boomeramg = NodalPoisson(
-        _mesh(ndim, WORLD, ranks, periodic),
+        _mesh(layout, WORLD, ranks, periodic),
         backend=PetscBackend(rtol=1e-12),
         **conditions,
     )
@@ -199,7 +213,7 @@ def _case(ndim: int, ranks: int, periodic: bool = False) -> None:
     iterations = boomeramg.solver.iterations
     check(iterations < 40, f"{what}: {iterations} BoomerAMG iterations")
     multigrid = NodalPoisson(
-        _mesh(ndim, WORLD, ranks, periodic),
+        _mesh(layout, WORLD, ranks, periodic),
         backend=MultigridBackend(rtol=1e-12),
         **conditions,
     )
@@ -221,7 +235,7 @@ def _case(ndim: int, ranks: int, periodic: bool = False) -> None:
     rng = np.random.default_rng(RANK)
     hanging = np.nonzero(nodes.hanging)[0]
     wanted = rng.integers(0, nodes.num_nodes, 40 + 10 * RANK)
-    wanted = np.concatenate((wanted, hanging[: 5 * RANK], wanted[:3]))
+    wanted = np.concatenate((wanted, hanging[: 5 * (RANK + 1)], wanted[:3]))
     subset = mesh_nodes.fetch(wanted)
     # the plans are built (their requests exchanged): a call moves only entries
     # the markers on this rank's own cells (as after a migration; those outside the
@@ -231,10 +245,16 @@ def _case(ndim: int, ranks: int, periodic: bool = False) -> None:
         inside, mesh_nodes.cell_ranks[cells], np.arange(charges.size) % SIZE
     )
     own = holder == RANK
+    exchange = ["Alltoallv"] if SIZE > 1 else []
     recorder.calls.clear()
     again = mesh_nodes.deposit_owned(points[:, own], charges[own])
+    check(
+        recorder.calls == [*exchange, "allreduce"],
+        f"{what}: a deposit on the own cells communicates {recorder.calls}",
+    )
+    recorder.calls.clear()
     values = subset(potential)
-    check(not recorder.calls, f"{what}: collectives of node arrays: {recorder.calls}")
+    check(recorder.calls == exchange, f"{what}: a fetch communicates {recorder.calls}")
     check(
         _worst(again - charge) <= 1e-12 * scale,
         f"{what}: the same charge from the markers on their own cells",
@@ -245,7 +265,7 @@ def _case(ndim: int, ranks: int, periodic: bool = False) -> None:
     )
     check(mesh_nodes.fetch([])(potential).size == 0, f"{what}: an empty fetch")
     if SIZE > 1:
-        direct = NodalPoisson(_mesh(ndim, WORLD, ranks, periodic), **conditions)
+        direct = NodalPoisson(_mesh(layout, WORLD, ranks, periodic), **conditions)
         try:
             direct.solve_owned(charge)
         except ValueError as error:
@@ -255,10 +275,11 @@ def _case(ndim: int, ranks: int, periodic: bool = False) -> None:
 
 
 def main() -> None:
-    for ndim in (1, 2, 3):
-        _case(ndim, SIZE)
-    _case(1, SIZE, periodic=True)
-    _case(2, min(SIZE, 2))  # the other ranks own nothing
+    for layout in LAYOUTS:
+        _case(layout, SIZE)
+    _case("1", SIZE, periodic=True)
+    _case("2", SIZE, periodic=True)
+    _case("2", min(SIZE, 2))  # the other ranks own nothing
     WORLD.Barrier()
     if RANK == 0:
         print("MPI_JOB_OK", flush=True)

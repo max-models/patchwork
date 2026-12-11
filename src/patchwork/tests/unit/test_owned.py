@@ -8,7 +8,15 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from patchwork import AMRHierarchy, CompositeNodes, Dirichlet, Neumann, NodalPoisson
+from patchwork import (
+    AMGBackend,
+    AMRHierarchy,
+    CompositeNodes,
+    Dirichlet,
+    Neumann,
+    NodalPoisson,
+    PetscBackend,
+)
 
 PATCHES = {
     1: [(1, ((6, 20),)), (2, ((14, 30),))],
@@ -124,6 +132,73 @@ def test_the_owned_solve_gives_the_solve(ndim: int) -> None:
     assert np.allclose(found, expected, rtol=1e-12, atol=1e-12)
     with pytest.raises(ValueError, match="owned nodes"):
         solver.solve_owned(np.zeros(nodes.owned.size + 1))
+
+
+BACKENDS = ["lu", "auto", "amg", "multigrid", "petsc"]
+
+
+def _backend(name: str):
+    module = {"amg": "pyamg", "petsc": "petsc4py"}.get(name)
+    if module is not None:
+        pytest.importorskip(module)
+    if name == "multigrid":
+        from patchwork.solvers.multigrid import MultigridBackend
+
+        return MultigridBackend(rtol=1e-13)
+    return {"amg": AMGBackend(rtol=1e-13), "petsc": PetscBackend(rtol=1e-13)}.get(
+        name, name
+    )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_every_backend_solves_the_owned_rows_on_one_rank(
+    ndim: int, backend: str
+) -> None:
+    """On maybempi's serial communicator every backend takes the owned solve."""
+    mesh = _mesh(ndim)
+    reference = NodalPoisson(mesh, faces=_faces(ndim))
+    nodes = reference.nodes
+    points, charges = _markers(ndim)
+    expected = reference.solve(charge=nodes.deposit(points, charges))
+    solver = NodalPoisson(
+        mesh, faces=_faces(ndim), nodes=nodes, backend=_backend(backend)
+    )
+
+    potential = solver.solve_owned(nodes.deposit_owned(points, charges))
+
+    found = nodes.fetch(np.arange(nodes.num_nodes))(potential)
+    assert np.abs(found - expected).max() <= 1e-8 * np.abs(expected).max()
+
+
+@pytest.mark.parametrize("ndim", [1, 2])
+def test_the_fft_solves_the_owned_rows_of_a_periodic_box(ndim: int) -> None:
+    """The singular operator too: the solution of zero mean, as `solve` gives it."""
+    mesh = AMRHierarchy(base_shape=(16,) * ndim, periodic=(True,) * ndim)
+    solver = NodalPoisson(mesh, backend="fft")
+    nodes = solver.nodes
+    points, charges = _markers(ndim)
+    charges = charges - charges.mean()  # a neutral box
+    expected = solver.solve(charge=nodes.deposit(points, charges))
+
+    potential = solver.solve_owned(nodes.deposit_owned(points, charges))
+
+    assert np.allclose(potential, expected[nodes.owned], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_deposit_owned_of_markers_on_the_nodes_keeps_their_charge(ndim: int) -> None:
+    """Markers on every node: on the coarse–fine edges and on the hanging nodes."""
+    nodes = CompositeNodes(_mesh(ndim))
+    points = nodes.coordinates.T
+    charges = np.random.default_rng(ndim).normal(size=nodes.num_nodes)
+
+    owned = nodes.deposit_owned(points, charges)
+
+    reduced = nodes.reduction.T @ nodes.deposit(points, charges)
+    assert np.allclose(owned, reduced[nodes.owned], rtol=1e-13, atol=1e-13)
+    assert owned.sum() == pytest.approx(charges.sum(), rel=1e-12)
+    assert (ndim == 1) or nodes.hanging.any()
 
 
 def test_the_owned_solve_of_a_mesh_without_unknowns_gives_the_prescribed_values() -> (
