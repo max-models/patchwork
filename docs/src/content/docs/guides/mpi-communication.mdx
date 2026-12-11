@@ -288,6 +288,25 @@ are contiguous (an `allgather` of the row counts gives the offsets), into a PETS
 matrix over the hierarchy's communicator, and PETSc's Krylov solve and multigrid
 preconditioner do the rest; a `Scatter.toAll` brings the solution to every rank at the end.
 
+**Refined patches with nothing gathered.** The PETSc solve above still brings the whole
+solution to every rank, and a right-hand side from `deposit` is a vector of all nodes on every
+rank. Three calls keep every per-node value on the rank that needs it. `CompositeNodes.owned`
+are the nodes a rank owns (not hanging, `node_ranks` the rank). `deposit_owned` deposits this
+rank's markers, hands the charge of the hanging nodes to the nodes they hang from and adds the
+result on the owners with one `mpiarray.IndexPlan`. `NodalPoisson.solve_owned` solves the owned
+rows (`PetscSystem.solve_local`) and returns the potential there. `fetch(wanted)` hands any rank
+the values at the nodes it names from their owners, hanging nodes interpolated, so the field of
+a rank's own patches needs only its nodes and their neighbours:
+
+```python
+solver = NodalPoisson(hierarchy, backend="petsc", faces=faces)
+nodes = solver.nodes
+ghosts = nodes.fetch(nodes_of_my_patches)  # built once per mesh: the requests exchanged
+charge = nodes.deposit_owned(points, charges)  # this rank's markers, summed on the owners
+potential = solver.solve_owned(charge)  # on nodes.owned
+values = ghosts(potential)  # at nodes_of_my_patches
+```
+
 **A uniform grid split into blocks.** `CompositeNodes` numbers every node on every rank, which a
 large uniform grid split over many ranks cannot afford. `BlockPoisson` takes the grid's nodes
 as an `mpiarray.Layout` splits them: every rank builds a `NodalPoisson` on its own block and one
@@ -318,6 +337,8 @@ ghosts. The coarsest level (a few thousand nodes) is gathered on every rank and 
 | `integral`                         | none                                                 | `allreduce`                                                         |
 | `CompositeNodes.from_patches`      | none                                                 | `bcast` per patch                                                   |
 | `NodalPoisson(backend="petsc")`    | `allgather` of the row counts; PETSc's setup         | PETSc's solve; `Scatter.toAll`                                      |
+| `CompositeNodes.fetch`, `deposit_owned` | `alltoall` of the requested nodes (the plan)      | one `Alltoallv`; `deposit_owned` also an `allreduce` of a count     |
+| `NodalPoisson.solve_owned` (PETSc) | as `NodalPoisson(backend="petsc")`                   | PETSc's solve                                                       |
 | `BlockPoisson` (PETSc)             | `allgather` of the row counts; PETSc's setup         | PETSc's solve                                                       |
 | `BlockPoisson` (`BlockMultigrid`)  | `alltoall` per level (plans, coarse rows); `allgather` of the coarsest | per V-cycle level: `Alltoallv`s of ghosts and coarse parts; `Allreduce`s of the dot products; `allgather` of the coarsest |
 

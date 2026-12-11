@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import cunumpy as xp
 import numpy as np
@@ -64,6 +64,7 @@ from patchwork.spaces.nodes import CompositeNodes
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
+    from patchwork.solvers.distributed import PetscSystem
     from patchwork.spaces.edges import CompositeEdges
 
 #: The mass matrices `NodalPoisson` assembles with: the finite-difference
@@ -1212,7 +1213,9 @@ class NodalPoisson:
             places = index[self.rows]
             right_hand_side = charge[places] + self._constant
             if self.backend.distributed:
-                solution = self.solver.solve_local(right_hand_side)
+                # a distributed solver keeps the solution on the rows (`PetscSystem`)
+                solve_local = cast("PetscSystem", self.solver).solve_local
+                solution = solve_local(right_hand_side)
             else:
                 solution = self.solver.solve(right_hand_side)
             potential[places] = solution

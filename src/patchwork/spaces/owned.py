@@ -58,11 +58,11 @@ def _owner_rows(nodes: CompositeNodes, needed: np.ndarray) -> tuple[np.ndarray, 
         ]
         asked = comm.alltoall(requests)
     else:
-        asked = [np.stack((needed, place))]
+        requests = asked = [np.stack((needed, place))]
     index = nodes.owned_index
     # as receiver from every other owner, in the order of the request; the rows
     # within the rank are listed once, as a sender's
-    receive = list(enumerate(requests)) if size > 1 else []
+    receive = list(enumerate(requests))
     send = list(enumerate(asked))
     columns: list[list[np.ndarray]] = [[] for _ in range(6)]
     for other, part in receive:
