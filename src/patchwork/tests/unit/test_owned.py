@@ -211,3 +211,80 @@ def test_the_owned_solve_of_a_mesh_without_unknowns_gives_the_prescribed_values(
 
     assert solver.solver is None
     assert np.array_equal(solver.solve_owned(np.zeros(2)), [2.0, 3.0])
+
+
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_a_node_sum_on_one_rank_keeps_the_values_and_reduces_them_to_the_owners(
+    ndim: int,
+) -> None:
+    """Every node, hanging ones included: the raw sum, and ``T^T`` on the owned nodes."""
+    nodes = CompositeNodes(_mesh(ndim))
+    points, charges = _markers(ndim)
+    raw = nodes.deposit(points, charges)
+    support = np.nonzero(raw)[0][::-1]  # any order
+
+    plan = nodes.node_sum(support)
+
+    assert np.array_equal(plan(raw[support]), raw[support])
+    reduced = nodes.reduction.T @ raw
+    assert np.allclose(
+        plan.to_owned(raw[support]), reduced[nodes.owned], rtol=1e-13, atol=1e-13
+    )
+    assert nodes.hanging[support].any() == (ndim > 1)
+    assert nodes.node_sum([])(np.zeros(0)).shape == (0,)
+    assert not nodes.node_sum([]).to_owned(np.zeros(0)).any()
+
+
+def test_a_node_sum_refuses_a_repeated_node_and_values_of_another_length() -> None:
+    nodes = CompositeNodes(_mesh(2))
+
+    with pytest.raises(ValueError, match="twice"):
+        nodes.node_sum([3, 4, 3])
+    with pytest.raises(IndexError, match=str(nodes.num_nodes)):
+        nodes.node_sum([nodes.num_nodes])
+    plan = nodes.node_sum([1, 2])
+    with pytest.raises(ValueError, match="2 support nodes"):
+        plan(np.zeros(3))
+    with pytest.raises(ValueError, match="2 support nodes"):
+        plan.to_owned(np.zeros(1))
+
+
+@pytest.mark.parametrize("backend", ["lu", "petsc"])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_a_pinned_node_anchors_a_doubly_periodic_box(ndim: int, backend: str) -> None:
+    """Node 0 held at zero: the stiffness solved on the other free nodes."""
+    mesh = AMRHierarchy(base_shape=BASE[ndim], periodic=(True,) * ndim)
+    for level, box in PATCHES[ndim]:
+        mesh.add_patch(level=level, box=box)
+    nodes = CompositeNodes(mesh)
+    solver = NodalPoisson(mesh, nodes=nodes, pinned=[0], backend=_backend(backend))
+    points, charges = _markers(ndim)
+    charge = nodes.reduction.T @ nodes.deposit(points, charges - charges.mean())
+    free = np.nonzero(~nodes.hanging)[0][1:]
+
+    potential = solver.solve_owned(charge[nodes.owned])
+
+    assert solver.fixed[0] and np.array_equal(solver.free, free)
+    matrix = solver.matrix.toarray()
+    expected = np.linalg.solve(matrix, charge[free])
+    assert potential[0] == 0.0
+    scale = np.abs(expected).max()
+    assert np.abs(potential[1:] - expected).max() <= 1e-9 * scale
+    assert nodes.hanging.any() == (ndim > 1)
+
+
+def test_pinned_nodes_must_be_integers_of_nodes_that_do_not_hang() -> None:
+    mesh = _mesh(2)
+    nodes = CompositeNodes(mesh)
+    hanging = int(np.nonzero(nodes.hanging)[0][0])
+
+    with pytest.raises(TypeError, match="bool"):
+        NodalPoisson(mesh, nodes=nodes, pinned=np.ones(nodes.num_nodes, dtype=bool))
+    with pytest.raises(TypeError, match="float"):
+        NodalPoisson(mesh, nodes=nodes, pinned=[1.5])
+    with pytest.raises(IndexError, match="-1"):
+        NodalPoisson(mesh, nodes=nodes, pinned=[-1])
+    with pytest.raises(ValueError, match="hangs"):
+        NodalPoisson(mesh, nodes=nodes, pinned=[hanging])
+    repeated = NodalPoisson(mesh, nodes=nodes, pinned=np.array([5, 5], dtype=np.int32))
+    assert repeated.fixed[5] and 5 not in repeated.free

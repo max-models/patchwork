@@ -75,6 +75,28 @@ MASSES = ("lumped", "consistent")
 METRICS = ("cartesian", "cylindrical")
 
 
+def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
+    """``pinned`` as int64 node numbers of nodes that do not hang; raises otherwise."""
+    pinned = np.asarray(pinned)
+    if pinned.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    if not np.issubdtype(pinned.dtype, np.integer):
+        raise TypeError(f"pinned must be integer node numbers, got {pinned.dtype}")
+    pinned = pinned.astype(np.int64).reshape(-1)
+    bad = (pinned < 0) | (pinned >= nodes.num_nodes)
+    if bad.any():
+        raise IndexError(
+            f"pinned node {int(pinned[bad][0])} is not one of the "
+            f"{nodes.num_nodes} nodes"
+        )
+    if nodes.hanging[pinned].any():
+        raise ValueError(
+            f"pinned node {int(pinned[nodes.hanging[pinned]][0])} hangs: it is "
+            "interpolated, not an unknown"
+        )
+    return np.unique(pinned)
+
+
 def _summed(
     rows: Sequence[np.ndarray] | np.ndarray,
     columns: Sequence[np.ndarray] | np.ndarray,
@@ -765,6 +787,7 @@ class NodalPoisson:
         for face, condition in self._faces.items():
             if isinstance(condition, Dirichlet):
                 self.fixed[nodes.face_nodes(face)] = True
+        self.fixed[self._pinned] = True
         # a Neumann body's nodes are no unknowns, but they fix no potential
         self._anchored = bool(
             (self.fixed | (solid & ~self._neumann_body[self._owner]))[
@@ -950,6 +973,7 @@ class NodalPoisson:
         edges: CompositeEdges | None = None,
         metric: str = "cartesian",
         reaction: np.ndarray | float | None = None,
+        pinned: Any = (),
     ) -> None:
         r"""Assemble the operator and set up its backend.
 
@@ -971,6 +995,13 @@ class NodalPoisson:
         Lumped mass only, no coefficient; on the axis (``r = 0``) there is no
         condition, the radial flux vanishing there. ``reaction`` adds
         $c\,\phi$ to the operator (see `set_reaction`).
+
+        ``pinned`` are node numbers held at zero besides the faces and bodies:
+        an anchor for an operator that nothing else fixes (every axis periodic
+        or Neumann), so that a backend which refuses a singular operator (the
+        LU, PETSc) solves it, for the potential that is zero there. Integers
+        of nodes that do not hang; a boolean mask, a float or a hanging node
+        raises.
         """
         if mass not in MASSES:
             raise ValueError(f"mass must be one of {MASSES}, got {mass!r}")
@@ -996,6 +1027,7 @@ class NodalPoisson:
         self.backend = backend_of(backend)
         self._device = DeviceOperators()  # the maps on the GPU, for CuPy sources
         self.nodes = CompositeNodes(hierarchy) if nodes is None else nodes
+        self._pinned = _pinned_nodes(self.nodes, pinned)
         self._embedded = tuple(embedded)
         self._min_fraction = float(min_fraction)
         self._edges = edges
