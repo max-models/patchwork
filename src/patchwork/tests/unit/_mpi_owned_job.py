@@ -13,6 +13,8 @@ with the charge of all markers, which every rank computes for itself:
   them, some twice), is SuperLU's to 1e-8;
 - nothing is gathered: no ``Scatter.toAll`` in the solve, and no collective of a
   per-node array but the plans' ``Alltoallv`` (a recording communicator);
+- PETSc's gathered solve (`solve`, BoomerAMG) and the multigrid backend (every rank
+  the whole system) on the same placed hierarchies give SuperLU's potential to 1e-8;
 - a hierarchy placed on two ranks only: the other ranks own nothing, their
   markers sit on other ranks' cells, and the results are the same.
 
@@ -28,6 +30,7 @@ from maybempi import MPI
 
 from patchwork import AMRHierarchy, Dirichlet, EmbeddedDirichlet, Neumann, NodalPoisson
 from patchwork.solvers.backends import PetscBackend
+from patchwork.solvers.multigrid import MultigridBackend
 
 WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
@@ -184,6 +187,25 @@ def _case(ndim: int, ranks: int, periodic: bool = False) -> None:
     total = WORLD.allreduce(float(charge.sum()))
     inside = float(summed.sum())
     check(abs(total - inside) <= 1e-12 * np.abs(charges).sum(), f"{what}: charge kept")
+
+    boomeramg = NodalPoisson(
+        _mesh(ndim, WORLD, ranks, periodic),
+        backend=PetscBackend(rtol=1e-12),
+        **conditions,
+    )
+    gathered = boomeramg.solve(charge=summed)
+    error = np.abs(gathered - expected).max() / np.abs(expected).max()
+    check(error <= TOLERANCE, f"{what}: PETSc's gathered solve off by {error:.1e}")
+    iterations = boomeramg.solver.iterations
+    check(iterations < 40, f"{what}: {iterations} BoomerAMG iterations")
+    multigrid = NodalPoisson(
+        _mesh(ndim, WORLD, ranks, periodic),
+        backend=MultigridBackend(rtol=1e-12),
+        **conditions,
+    )
+    error = np.abs(multigrid.solve(charge=summed) - expected).max()
+    error /= np.abs(expected).max()
+    check(error <= TOLERANCE, f"{what}: the multigrid backend off by {error:.1e}")
 
     potential = solver.solve_owned(charge)
     check(solver.solver._gather is None, f"{what}: nothing gathered in the solve")
