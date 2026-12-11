@@ -284,6 +284,36 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
         f"{what}: a subset of the nodes, hanging and repeated ones among them",
     )
     check(mesh_nodes.fetch([])(potential).size == 0, f"{what}: an empty fetch")
+
+    # the node sum of every rank's raw deposit on the corners of its cells and a
+    # few other nodes (a halo), hanging nodes among them
+    raw = serial.deposit(points, charges)
+    corners = mesh_nodes.cell_corners[mesh_nodes.cell_ranks == RANK].reshape(-1)
+    support = np.unique(np.concatenate((corners, wanted)))
+    own_raw = mesh_nodes.deposit(points[:, own], charges[own])
+    check(
+        not np.delete(own_raw, support).any(),
+        f"{what}: the markers on the own cells deposit on the support only",
+    )
+    plan = mesh_nodes.node_sum(support[::-1])
+    recorder.clear()
+    summed = plan(own_raw[support[::-1]])
+    check(
+        recorder.calls == exchange * 2,
+        f"{what}: a node sum communicates {recorder.calls}",
+    )
+    scale = np.abs(raw).max()
+    check(
+        _worst(summed - raw[support[::-1]]) <= 1e-12 * scale,
+        f"{what}: the node sum is the summed raw deposit, hanging nodes too",
+    )
+    recorder.clear()
+    to_owned = plan.to_owned(own_raw[support[::-1]])
+    check(recorder.calls == exchange, f"{what}: to_owned communicates {recorder.calls}")
+    check(
+        _worst(to_owned - reduced[owned]) <= 1e-12 * scale,
+        f"{what}: the node sum to the owners is T^T of the summed deposit",
+    )
     if SIZE > 1:
         direct = NodalPoisson(_mesh(layout, WORLD, ranks, periodic), **conditions)
         try:
@@ -294,7 +324,48 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
             check(False, f"{what}: the LU refuses an owned solve on several ranks")
 
 
+def _pinned_case(layout: str) -> None:
+    """A doubly periodic box anchored at node 0: PETSc's owned solve is the LU's."""
+    what = f"{layout} doubly periodic, node 0 pinned"
+    shape, patches = LAYOUTS[layout]
+    ndim = len(shape)
+
+    def mesh(comm: Any, ranks: int) -> AMRHierarchy:
+        serial = comm.Get_size() == 1
+        hierarchy = AMRHierarchy(
+            base_shape=shape,
+            base_boxes=_boxes(shape, ranks),
+            base_ranks=None if serial else list(range(ranks)),
+            periodic=(True,) * ndim,
+            comm=comm,
+        )
+        for level, box, where in patches:
+            hierarchy.add_patch(
+                level=level,
+                box=box,
+                ranks=None if serial else int(round(where * (ranks - 1))),
+            )
+        return hierarchy
+
+    reference = NodalPoisson(mesh(MPI.COMM_SELF, 1), pinned=[0])
+    serial = reference.nodes
+    points, charges = _markers(serial)
+    charges = charges - charges.mean()
+    expected = reference.solve(charge=serial.deposit(points, charges))
+    check(expected[0] == 0.0, f"{what}: the LU holds node 0 at zero")
+    solver = NodalPoisson(
+        mesh(WORLD, SIZE), pinned=[0], backend=PetscBackend(rtol=1e-12)
+    )
+    nodes = solver.nodes
+    mine = np.arange(RANK, charges.size, SIZE)
+    potential = solver.solve_owned(nodes.deposit_owned(points[:, mine], charges[mine]))
+    error = _worst(potential - expected[nodes.owned]) / np.abs(expected).max()
+    check(error <= TOLERANCE, f"{what}: the owned potential off by {error:.1e}")
+
+
 def main() -> None:
+    _pinned_case("2")
+    _pinned_case("3c")
     for layout in LAYOUTS:
         _case(layout, SIZE)
     _case("1", SIZE, periodic=True)

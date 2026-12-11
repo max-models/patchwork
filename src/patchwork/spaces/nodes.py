@@ -31,7 +31,7 @@ from patchwork.spaces.mass import index_type, node_mass_blocks, scatter_blocks
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
-    from patchwork.spaces.owned import NodeFetch, OwnedDeposit
+    from patchwork.spaces.owned import NodeFetch, NodeSum, OwnedDeposit
 
 #: `CompositeNodes` numbers its nodes with a table over the finest
 #: lattice when the lattice has at most this many points per cell corner, and
@@ -994,6 +994,19 @@ class CompositeNodes:
         from patchwork.spaces.owned import NodeFetch
 
         return NodeFetch(self, wanted)
+
+    def node_sum(self, support: Any) -> NodeSum:
+        """The `NodeSum` of this rank's values on the nodes ``support``; collective.
+
+        ``node_sum(support)(values)`` adds every rank's values of a node (any
+        node, hanging ones included) and gives each rank the sums on its
+        ``support``; ``.to_owned(values)`` the sums of ``T^T values`` on this
+        rank's `owned` nodes. Build it once per mesh: the ranks exchange their
+        requests here.
+        """
+        from patchwork.spaces.owned import NodeSum
+
+        return NodeSum(self, support)
 
     def deposit_owned(
         self, points: Any, charges: Any, *, patches: Any = None

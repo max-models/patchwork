@@ -307,6 +307,15 @@ potential = solver.solve_owned(charge)  # on nodes.owned
 values = ghosts(potential)  # at nodes_of_my_patches
 ```
 
+`node_sum(support)` adds values that several ranks hold on the same nodes, hanging ones
+included: each rank names the nodes it has values on (the corners of its cells, a halo), the
+values of a node meet on its `node_ranks` rank and go back to every rank that named it (two
+`Alltoallv`s), or, with `to_owned`, go with the hanging nodes' share to their parents (`T^T`)
+and stay on the owners (one). A deposit that is not a point charge (a current's divergence, a
+density that keeps its hanging nodes' own values) is summed this way. A doubly periodic box
+takes `NodalPoisson(pinned=[0])`: node 0 is held at zero, which makes the operator nonsingular
+for PETSc (and the LU).
+
 **A uniform grid split into blocks.** `CompositeNodes` numbers every node on every rank, which a
 large uniform grid split over many ranks cannot afford. `BlockPoisson` takes the grid's nodes
 as an `mpiarray.Layout` splits them: every rank builds a `NodalPoisson` on its own block and one
@@ -338,6 +347,7 @@ ghosts. The coarsest level (a few thousand nodes) is gathered on every rank and 
 | `CompositeNodes.from_patches`      | none                                                 | `bcast` per patch                                                   |
 | `NodalPoisson(backend="petsc")`    | `allgather` of the row counts; PETSc's setup         | PETSc's solve; `Scatter.toAll`                                      |
 | `CompositeNodes.fetch`, `deposit_owned` | `alltoall` of the requested nodes (the plan)      | one `Alltoallv`; `deposit_owned` also an `allreduce` of a count     |
+| `CompositeNodes.node_sum`          | `alltoall` of the requested nodes (the plans)        | `Alltoallv` to the owners and back; `to_owned` one                  |
 | `NodalPoisson.solve_owned` (PETSc) | as `NodalPoisson(backend="petsc")`                   | PETSc's solve                                                       |
 | `BlockPoisson` (PETSc)             | `allgather` of the row counts; PETSc's setup         | PETSc's solve                                                       |
 | `BlockPoisson` (`BlockMultigrid`)  | `alltoall` per level (plans, coarse rows); `allgather` of the coarsest | per V-cycle level: `Alltoallv`s of ghosts and coarse parts; `Allreduce`s of the dot products; `allgather` of the coarsest |

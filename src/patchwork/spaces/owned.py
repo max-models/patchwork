@@ -15,8 +15,13 @@ rank:
   from (``T^T``) and sends what it put on every node to the node's owner,
   where the ranks' parts are added: the charge of all ranks on the owned
   nodes, which is what the owner's rows of the solve need.
+- `NodeSum`: values a rank has on any nodes it names, hanging ones included
+  (the deposits of its own markers or currents on the nodes of its cells),
+  summed over every rank that names the node and handed back to each of them;
+  or, with the hanging nodes' share given to their parents (``T^T``), summed
+  on the owners of `CompositeNodes.owned`.
 
-Both are mpiarray `IndexPlan` objects built once per mesh. The requests of the
+All are mpiarray `IndexPlan` objects built once per mesh. The requests of the
 ranks are exchanged once when a plan is built; afterwards every call is one
 ``Alltoallv`` of the entries that cross ranks. The hierarchy's boxes and
 `CompositeNodes` stay on every rank (the numbering is replicated).
@@ -36,14 +41,19 @@ if TYPE_CHECKING:
     from patchwork.spaces.nodes import CompositeNodes
 
 
-def _owner_rows(nodes: CompositeNodes, needed: np.ndarray) -> tuple[np.ndarray, ...]:
+def _owner_rows(
+    nodes: CompositeNodes,
+    needed: np.ndarray,
+    index: np.ndarray | None = None,
+) -> tuple[np.ndarray, ...]:
     """The rows of a plan that moves the values of ``needed`` from their owners here.
 
-    ``needed`` are non-hanging node numbers this rank wants, one target entry
-    each in that order. Returns the six columns of the `IndexPlan` rows this rank
-    takes part in (as receiver and as sender), the owner's source being the
-    node's place in its ``owned``. Collective: the ranks tell the owners what
-    they need.
+    ``needed`` are node numbers this rank wants, one target entry each in that
+    order; their owner is `CompositeNodes.node_ranks`. Returns the six columns
+    of the `IndexPlan` rows this rank takes part in (as receiver and as
+    sender), the owner's source being the node's place in ``index`` (its
+    ``owned``, `CompositeNodes.owned_index`, by default: non-hanging nodes
+    only). Collective: the ranks tell the owners what they need.
     """
     comm = nodes.hierarchy.comm
     rank, size = comm.Get_rank(), comm.Get_size()
@@ -59,7 +69,8 @@ def _owner_rows(nodes: CompositeNodes, needed: np.ndarray) -> tuple[np.ndarray, 
         asked = comm.alltoall(requests)
     else:
         requests = asked = [np.stack((needed, place))]
-    index = nodes.owned_index
+    if index is None:
+        index = nodes.owned_index
     # as receiver from every other owner, in the order of the request; the rows
     # within the rank are listed once, as a sender's
     receive = list(enumerate(requests))
@@ -234,3 +245,112 @@ class OwnedDeposit:
             extra = self._sum_plan(stray)
             extra.execute([np.ascontiguousarray(reduced[stray])], [result])
         return result
+
+
+def _holders(nodes: CompositeNodes) -> tuple[np.ndarray, np.ndarray]:
+    """The nodes whose `node_ranks` is this rank (hanging ones included), and every node's place among its owner's."""
+    owner = nodes.node_ranks
+    order = np.argsort(owner, kind="stable")
+    starts = np.searchsorted(owner[order], owner[order])
+    index = np.empty(nodes.num_nodes, dtype=np.int64)
+    index[order] = np.arange(nodes.num_nodes) - starts
+    rank = nodes.hierarchy.comm.Get_rank()
+    return np.nonzero(owner == rank)[0], index
+
+
+@method(
+    equations={
+        "sum": r"u_k \leftarrow \sum_{r \ni k} u^{(r)}_k \ \text{on every rank } r \text{ that names } k",
+        "owned": r"Q_j = \sum_{\text{ranks}} \big(T^\top u^{(r)}\big)_j, \qquad j \text{ owned here}",
+    },
+    assumptions=(
+        "a node's values meet on its `node_ranks` rank (hanging nodes too), are added there and sent back",
+        "the requests are exchanged once, when the sum is built; a call is one Alltoallv each way",
+    ),
+)
+class NodeSum:
+    """Values on the nodes ``support`` of every rank, summed over the ranks.
+
+    Built once per mesh by `CompositeNodes.node_sum` (collective). Each rank
+    names the nodes it holds values on (any nodes, hanging ones included: those
+    of its own leaf cells, a halo around them). A call ``node_sum(values)``
+    adds every rank's ``values`` of a node on the node's `node_ranks` rank and
+    hands the sum back to every rank that named the node, in the order of its
+    ``support``: a deposit of each rank's own markers on the nodes, completed
+    where the cells of several ranks meet. `to_owned` instead gives the
+    hanging nodes' values to the nodes they hang from (``T^T``) and returns the
+    sum on this rank's `CompositeNodes.owned`, as `OwnedDeposit` does for
+    points. Collective.
+
+    Attributes:
+        support: The node numbers, as given (int64).
+    """
+
+    def __init__(self, nodes: CompositeNodes, support: Any) -> None:
+        """Exchange the requests of the ranks with the nodes' owners."""
+        self.support = _wanted(nodes, support)
+        if np.unique(self.support).size != self.support.size:
+            raise ValueError("the support of a node sum names a node twice")
+        comm = nodes.hierarchy.comm
+        self._comm = comm
+        held, index = _holders(nodes)
+        self._held = held.size
+        columns = _owner_rows(nodes, self.support, index=index)
+        # gathered on the owners (added), then sent back (set)
+        source_rank, source_array, source_index, target_rank, target_array, place = (
+            columns
+        )
+        self._gather = IndexPlan(
+            target_rank,
+            target_array,
+            place,
+            source_rank,
+            source_array,
+            source_index,
+            mode="add",
+            comm=comm,
+        )
+        self._scatter = IndexPlan(*columns, mode="set", comm=comm)
+        # the hanging nodes' share to their parents, then summed on the owners
+        rows = sparse.csr_matrix(nodes.reduction[self.support])
+        self._reduced = np.unique(rows.indices).astype(np.int64)
+        self._transposed = sparse.csr_matrix(rows[:, self._reduced].T)
+        self._owned = nodes.owned.size
+        source_rank, source_array, source_index, target_rank, target_array, place = (
+            _owner_rows(nodes, self._reduced)
+        )
+        self._to_owned = IndexPlan(
+            target_rank,
+            target_array,
+            place,
+            source_rank,
+            source_array,
+            source_index,
+            mode="add",
+            comm=comm,
+        )
+
+    def _values(self, values: Any) -> np.ndarray:
+        values = np.ascontiguousarray(xp.to_numpy(values), dtype=float).reshape(-1)
+        if values.size != self.support.size:
+            raise ValueError(
+                f"expected the values of the {self.support.size} support nodes, "
+                f"got {values.size}"
+            )
+        return values
+
+    def to_owned(self, values: Any) -> np.ndarray:
+        """The sum over the ranks of ``T^T values`` on this rank's owned nodes."""
+        reduced = self._transposed @ self._values(values)
+        result = np.zeros(self._owned)
+        self._to_owned.execute([np.ascontiguousarray(reduced)], [result])
+        return result
+
+    def __call__(self, values: Any) -> np.ndarray:
+        """The sum over the ranks of every support node's ``values``, on ``support``."""
+        values = self._values(values)
+        held = np.zeros(self._held)
+        self._gather.execute([values], [held])
+        summed = np.empty(self.support.size)
+        self._scatter.execute([held], [summed])
+        return summed
