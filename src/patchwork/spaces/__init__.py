@@ -4,7 +4,10 @@
 `CompositeEdges`), `faces` (H(div), Raviart–Thomas faces: `CompositeFaces`)
 and `cells` (L², Q0: `CompositeCells`), each numbering its
 unknowns on the leaf cells with the constraints across coarse–fine edges, and
-`boundaries`, the conditions on the domain's faces and the bodies inside it.
+`boundaries`, the conditions on the domain's faces and the bodies inside it;
+`projections` puts given fields on them (`interpolate`, the de Rham
+interpolants, and `project`, the L² projection), `transfer` moves edge and
+face values to and from the patch fields.
 The spaces build on `patchwork.mesh`; the solvers (`patchwork.solvers`) on them.
 """
 
@@ -19,6 +22,7 @@ from patchwork.spaces.cells import CompositeCells, cell_body
 from patchwork.spaces.edges import CompositeEdges
 from patchwork.spaces.faces import CompositeFaces
 from patchwork.spaces.nodes import CompositeNodes
+from patchwork.spaces.projections import interpolate, project
 
 __all__ = [
     "CompositeCells",
@@ -31,4 +35,6 @@ __all__ = [
     "EmbeddedNeumann",
     "Neumann",
     "cell_body",
+    "interpolate",
+    "project",
 ]

@@ -35,6 +35,7 @@ deposit, its transpose (`CompositeEdges.deposit`, along paths
 from __future__ import annotations
 
 import itertools
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -48,11 +49,14 @@ from patchwork.spaces.mass import (
     corner_bits,
     edge_corners,
     edge_mass_blocks,
+    metric_radius,
     scatter_blocks,
 )
+from patchwork.spaces.transfer import StaggeredTransfer
 
 if TYPE_CHECKING:
     from patchwork.spaces.nodes import CompositeNodes
+    from patchwork.spaces.owned import Fetch, RankSum
 
 
 def _weighted(blocks: np.ndarray, weight: np.ndarray | float | None) -> np.ndarray:
@@ -496,7 +500,10 @@ class CompositeEdges:
         components=("patchwork.spaces.mass.edge_mass_blocks",),
     )
     def mass(
-        self, lumped: bool = True, weight: np.ndarray | float | None = None
+        self,
+        lumped: bool = True,
+        weight: np.ndarray | float | None = None,
+        metric: str = "cartesian",
     ) -> sparse.csr_matrix:
         """The edge mass matrix ``M1``: ``e^T M1 e`` is the integral of ``|E|^2``.
 
@@ -509,7 +516,11 @@ class CompositeEdges:
         free edges. For a field on hanging edges, use ``T1^T M1 T1``.
         ``weight`` is a coefficient per leaf cell (a number, or an array in the
         order of the leaf cells), e.g. a permittivity or a conductivity.
+        ``metric="cylindrical"`` integrates over the rings of an r–z hierarchy
+        (the measure ``2 pi r dr dz``, the radius the first axis), with the
+        same quadratures.
         """
+        radius = metric_radius(self.nodes, metric)
         size = self.nodes.cell_size  # (m, ndim)
         ndim = self.nodes.ndim
         shape = (self.num_edges, self.num_edges)
@@ -518,7 +529,7 @@ class CompositeEdges:
             # the cell's edges along the axis, in the order of `edge_corners`
             edges = self.cell_edges[:, _axis_columns(ndim, axis)]
             mass = mass + scatter_blocks(
-                _weighted(edge_mass_blocks(size, axis, lumped), weight),
+                _weighted(edge_mass_blocks(size, axis, lumped, radius), weight),
                 edges,
                 edges,
                 shape,
@@ -1051,3 +1062,94 @@ class CompositeEdges:
             )
             field[:, mine] = result / sizes[:, mine]
         return field
+
+    # Ranks -------------------------------------------------------------------------#
+    @property
+    def edge_ranks(self) -> np.ndarray:
+        """The rank that owns every edge in a distributed solve.
+
+        The lowest of the ranks (`CompositeNodes.cell_ranks`) of the leaf cells
+        it belongs to, as `CompositeNodes.node_ranks` for the nodes.
+        """
+        ranks = self.__dict__.get("_ranks")
+        if ranks is None:
+            from patchwork.spaces.owned import entity_ranks
+
+            ranks = entity_ranks(self.nodes, self.cell_edges, self.num_edges)
+            self._ranks = ranks
+        return ranks
+
+    @property
+    def owned(self) -> np.ndarray:
+        """The edges this rank owns: not hanging, `edge_ranks` the rank; in edge order."""
+        from patchwork.spaces.owned import owned
+
+        return owned(self)
+
+    @property
+    def owned_index(self) -> np.ndarray:
+        """Every edge's place in its owner's `owned` (-1 for a hanging edge)."""
+        from patchwork.spaces.owned import owned_index
+
+        return owned_index(self)
+
+    def fetch(self, wanted: Any) -> Fetch:
+        """The `Fetch` of the edges ``wanted`` from their owners; collective.
+
+        ``fetch(wanted)(values)`` gives the values at ``wanted`` from every
+        rank's ``values`` on its `owned` edges, hanging ones combined from
+        those they hang from (``T``). Build it once per mesh: the ranks
+        exchange their requests here.
+        """
+        from patchwork.spaces.owned import Fetch
+
+        return Fetch(self, wanted)
+
+    def edge_sum(self, support: Any) -> RankSum:
+        """The `RankSum` of this rank's values on the edges ``support``; collective.
+
+        ``edge_sum(support)(values)`` adds every rank's values of a edge
+        (hanging ones included) and gives each rank the sums on its ``support``;
+        ``.to_owned(values)`` the sums of ``T^T values`` on this rank's `owned`
+        edges: a current or flux deposited by every rank on its own cells,
+        gathered on the rows of a distributed solve. Build it once per mesh.
+        """
+        from patchwork.spaces.owned import RankSum
+
+        return RankSum(self, support)
+
+    # Patch fields ----------------------------------------------------------------#
+    def _transfer(self) -> StaggeredTransfer:
+        """The `StaggeredTransfer` of this space, built at the first use."""
+        transfer = self.__dict__.get("_staggered")
+        if transfer is None:
+            transfer = StaggeredTransfer(
+                self.nodes.hierarchy,
+                "edge",
+                self.num_edges,
+                self._find,
+                self.length,
+                self.reduction,
+            )
+            self._staggered = transfer
+        return transfer
+
+    def to_patches(self, values: Any, names: Sequence[str]) -> None:
+        """Write the edge values ``values`` into the patch fields ``names``, one per axis.
+
+        A patch field of centering ``x-edge`` (``y-edge``, ...) holds the mean
+        tangential component on every edge of its level: the composite
+        value divided by its length, or, where finer edges tile the patch's, the
+        sum of theirs (hanging ones filled, ``T``) over their total length. Writes
+        this rank's blocks of the patches.
+        """
+        self._transfer().to_patches(values, names)
+
+    def from_patches(self, names: Sequence[str]) -> np.ndarray:
+        """The edge values from the patch fields ``names``, one per axis.
+
+        Every edge reads the mean of a patch of its level times its length,
+        the last such patch in the order of the hierarchy's patches. Collective:
+        every patch array is gathered (on one rank, read in place).
+        """
+        return self._transfer().from_patches(names)

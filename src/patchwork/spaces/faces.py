@@ -26,7 +26,8 @@ cell (`CompositeFaces.curl` needs 3D; see `cell_curl`).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import scipy.sparse as sparse
@@ -39,11 +40,19 @@ from patchwork.spaces.mass import (
     corner_bits,
     edge_corners,
     face_mass_blocks,
+    metric_radius,
     scatter_blocks,
 )
+from patchwork.spaces.transfer import StaggeredTransfer
 
 if TYPE_CHECKING:
     from patchwork.spaces.edges import CompositeEdges
+    from patchwork.spaces.owned import Fetch, RankSum
+
+
+def _block_span(block: Any) -> int:
+    """The cell size of a patch block of the edges, in finest-lattice units."""
+    return int(round((block.upper[0] - block.lower[0]) / (block.edge_map.shape[0] - 1)))
 
 
 def _cyclic(axis: int) -> tuple[int, int]:
@@ -186,6 +195,8 @@ class CompositeFaces:
         nodes = edges.nodes
         self.edges = edges
         self.nodes = nodes
+        self._as_edges: np.ndarray | None = None
+        self._maps: list[np.ndarray] | None = None
         ndim = nodes.ndim
         self._max_span = int(nodes.cell_span.max()) + 1
         normals, lowers, spans = [], [], []
@@ -325,21 +336,27 @@ class CompositeFaces:
         components=("patchwork.spaces.mass.face_mass_blocks",),
     )
     def mass(
-        self, lumped: bool = True, weight: np.ndarray | float | None = None
+        self,
+        lumped: bool = True,
+        weight: np.ndarray | float | None = None,
+        metric: str = "cartesian",
     ) -> sparse.csr_matrix:
         """The face mass matrix ``M2``: ``f^T M2 f`` is the integral of ``|B|^2``.
 
         Summed over the leaf cells, each with the face interpolant of its own
         faces. For a field on hanging faces, use ``T2^T M2 T2``. ``weight`` is
         a coefficient per leaf cell (a number or an array), e.g. a reluctivity.
+        ``metric="cylindrical"`` integrates over the rings of an r–z hierarchy
+        (``2 pi r dr dz``, the radius the first axis).
         """
+        radius = metric_radius(self.nodes, metric)
         size = self.nodes.cell_size
         shape = (self.num_faces, self.num_faces)
         mass = sparse.csr_matrix(shape)
         for axis in range(self.nodes.ndim):
             faces = self.cell_faces[:, [2 * axis, 2 * axis + 1]]
             mass = mass + scatter_blocks(
-                _weighted(face_mass_blocks(size, axis, lumped), weight),
+                _weighted(face_mass_blocks(size, axis, lumped, radius), weight),
                 faces,
                 faces,
                 shape,
@@ -374,3 +391,216 @@ class CompositeFaces:
             matrix.eliminate_zeros()
             matrices.append(matrix)
         return tuple(matrices)
+
+    # Markers -------------------------------------------------------------------#
+    def deposit(self, points: np.ndarray, vectors: np.ndarray) -> np.ndarray:
+        """Vectors ``(ndim, k)`` at ``points`` ``(ndim, k)`` on the faces: ``(n2,)``.
+
+        The transpose of `evaluation`: ``deposit(points, v) @ f`` is the sum of
+        ``v . B(points)`` for the field ``B`` of ``f``; with the magnetic moments
+        of markers, their energy ``-sum m . B`` up to the sign. Hanging faces
+        receive their share like any other; ``T2^T`` hands it to the faces they
+        lie in.
+        """
+        vectors = np.asarray(vectors, dtype=float)
+        points = np.asarray(points, dtype=float)
+        if vectors.shape != points.shape:
+            raise ValueError(
+                f"expected vectors of the shape of the points {points.shape}, "
+                f"got {vectors.shape}"
+            )
+        return sum(
+            (
+                matrix.T @ vectors[axis]
+                for axis, matrix in enumerate(self.evaluation(points))
+            ),
+            np.zeros(self.num_faces),
+        )
+
+    def _rotated_edges(self) -> np.ndarray:
+        """In 2D, the edge with the geometry of every face (a face normal to x is a y-edge)."""
+        if self._as_edges is None:
+            edge = self.edges._find(1 - self.normal, self.lattice, self.span)
+            if (edge < 0).any():
+                raise RuntimeError("a 2D face is not an edge of the composite mesh")
+            self._as_edges = edge
+        return self._as_edges
+
+    def _face_maps(self) -> list[np.ndarray]:
+        """In 3D, the composite face of every face of every patch block of the edges.
+
+        One array per block, ``node_shape + (3,)``: the face normal to an axis
+        whose lower corner is the node; -1 where there is none.
+        """
+        if self._maps is None:
+            edges, nodes = self.edges, self.nodes
+            blocks, cell_block = edges._patch_blocks()
+            maps = []
+            for number, block in enumerate(blocks):
+                face_map = np.full(block.edge_map.shape, -1, dtype=np.int64)
+                cells = np.flatnonzero(cell_block == number)
+                span = _block_span(block)
+                local = (nodes.cell_lower[cells] - block.lower.astype(np.int64)) // span
+                for axis in range(3):
+                    for side in (0, 1):
+                        index = local.copy()
+                        index[:, axis] += side
+                        face_map[(*index.T, axis)] = self.cell_faces[
+                            cells, 2 * axis + side
+                        ]
+                maps.append(face_map)
+            self._maps = maps
+        return self._maps
+
+    @method(
+        equations={
+            "gather": r"B_a(\mathbf{x}) = \frac{\sum_{\mathbf{k}} w_{a,\mathbf{k}}(\mathbf{x})\, f_{a,\mathbf{k}}}{\prod_{b \ne a} h_b}, \qquad w_{a,\mathbf{k}} = B_1(r_a - k_a) \prod_{b \ne a} B_0\big(r_b - k_b - \tfrac12\big)",
+            "rotation": r"\text{2D: } (B_x, B_y) = (E_y, E_x) \text{ of the edge field with the face values on the edges of the same geometry}",
+        },
+        assumptions=(
+            "the lowest-order Raviart–Thomas interpolant of each point's leaf cell, as `evaluation`",
+            "3D: mpifield's linear face weighting on the block of each point's patch; 2D: the compiled edge gather (`CompositeEdges.gather`) on the rotated field",
+            "apply to face values with their hanging faces filled (``T2 f``); a point outside the domain gets zero",
+        ),
+    )
+    def gather(self, points: np.ndarray, values: np.ndarray) -> np.ndarray:
+        """The field of the face values ``values`` at ``points`` ``(ndim, k)``: ``(ndim, k)``.
+
+        `evaluation` applied to ``values``, compiled: in 2D the edge gather of
+        the field rotated by a quarter turn (a face is an edge, its flux the
+        line integral of the rotated field), in 3D mpifield's face weighting
+        on the block of each point's patch. Apply it to values with their
+        hanging faces filled (``T2 @ f``).
+        """
+        points = np.asarray(points, dtype=float)
+        values = np.asarray(values, dtype=float)
+        if values.shape != (self.num_faces,):
+            raise ValueError(
+                f"expected the values of the {self.num_faces} faces, got {values.shape}"
+            )
+        edges, nodes = self.edges, self.nodes
+        if nodes.ndim == 2:
+            rotated = np.zeros(edges.num_edges)
+            rotated[self._rotated_edges()] = values
+            field = edges.gather(points, rotated)
+            return field[::-1].copy()
+        from mpifield.splines import SPLINES
+
+        faces = SPLINES[1].faces
+        blocks, cell_block = edges._patch_blocks()
+        maps = self._face_maps()
+        leaf, _, inside = nodes.point_cells(points)
+        lattice = edges._lattice(points)
+        for axis in range(3):
+            if nodes._periodic[axis]:
+                lattice[axis] %= nodes._cells[axis]
+        sizes = edges._lattice_sizes(lattice)
+        field = np.zeros_like(points)
+        owner = np.where(inside, cell_block[leaf], -1)
+        for number in np.unique(owner[owner >= 0]):
+            block, face_map = blocks[number], maps[number]
+            mine = np.flatnonzero(owner == number)
+            known = face_map >= 0
+            block_values = np.zeros(face_map.shape)
+            block_values[known] = values[face_map[known]]
+            result = np.zeros((3, mine.size))
+            faces.gather_block(
+                np.ascontiguousarray(lattice[:, mine]), block_values, result, block.grid
+            )
+            span = _block_span(block)
+            for axis in range(3):
+                b, c = _cyclic(axis)
+                area = span**2 * sizes[b, mine] * sizes[c, mine]
+                field[axis, mine] = result[axis] / area
+        return field
+
+    # Ranks -------------------------------------------------------------------------#
+    @property
+    def face_ranks(self) -> np.ndarray:
+        """The rank that owns every face in a distributed solve.
+
+        The lowest of the ranks (`CompositeNodes.cell_ranks`) of the leaf cells
+        it belongs to, as `CompositeNodes.node_ranks` for the nodes.
+        """
+        ranks = self.__dict__.get("_ranks")
+        if ranks is None:
+            from patchwork.spaces.owned import entity_ranks
+
+            ranks = entity_ranks(self.nodes, self.cell_faces, self.num_faces)
+            self._ranks = ranks
+        return ranks
+
+    @property
+    def owned(self) -> np.ndarray:
+        """The faces this rank owns: not hanging, `face_ranks` the rank; in face order."""
+        from patchwork.spaces.owned import owned
+
+        return owned(self)
+
+    @property
+    def owned_index(self) -> np.ndarray:
+        """Every face's place in its owner's `owned` (-1 for a hanging face)."""
+        from patchwork.spaces.owned import owned_index
+
+        return owned_index(self)
+
+    def fetch(self, wanted: Any) -> Fetch:
+        """The `Fetch` of the faces ``wanted`` from their owners; collective.
+
+        ``fetch(wanted)(values)`` gives the values at ``wanted`` from every
+        rank's ``values`` on its `owned` faces, hanging ones combined from
+        those they hang from (``T``). Build it once per mesh: the ranks
+        exchange their requests here.
+        """
+        from patchwork.spaces.owned import Fetch
+
+        return Fetch(self, wanted)
+
+    def face_sum(self, support: Any) -> RankSum:
+        """The `RankSum` of this rank's values on the faces ``support``; collective.
+
+        ``face_sum(support)(values)`` adds every rank's values of a face
+        (hanging ones included) and gives each rank the sums on its ``support``;
+        ``.to_owned(values)`` the sums of ``T^T values`` on this rank's `owned`
+        faces: a current or flux deposited by every rank on its own cells,
+        gathered on the rows of a distributed solve. Build it once per mesh.
+        """
+        from patchwork.spaces.owned import RankSum
+
+        return RankSum(self, support)
+
+    # Patch fields ----------------------------------------------------------------#
+    def _transfer(self) -> StaggeredTransfer:
+        """The `StaggeredTransfer` of this space, built at the first use."""
+        transfer = self.__dict__.get("_staggered")
+        if transfer is None:
+            transfer = StaggeredTransfer(
+                self.nodes.hierarchy,
+                "face",
+                self.num_faces,
+                self._find,
+                self.area,
+                self.reduction,
+            )
+            self._staggered = transfer
+        return transfer
+
+    def to_patches(self, values: Any, names: Sequence[str]) -> None:
+        """Write the face values ``values`` into the patch fields ``names``, one per axis.
+
+        A patch field of centering ``x-face`` (``y-face``, ...) holds the mean
+        normal component on every face of its level: the composite
+        value divided by its area, or, where finer faces tile the patch's, the
+        sum of theirs (hanging ones filled, ``T``) over their total area. Writes
+        this rank's blocks of the patches.
+        """
+        self._transfer().to_patches(values, names)
+
+    def from_patches(self, names: Sequence[str]) -> np.ndarray:
+        """The face values from the patch fields ``names``, one per axis.
+
+        Every face reads the mean of a patch of its level times its area,
+        the last such patch in the order of the hierarchy's patches. Collective:
+        every patch array is gathered (on one rank, read in place).
+        """
+        return self._transfer().from_patches(names)

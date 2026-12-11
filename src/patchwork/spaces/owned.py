@@ -1,34 +1,36 @@
-r"""Node values between the ranks that own them and the ranks that need them.
+r"""Values of a space between the ranks that own them and the ranks that need them.
 
-In a distributed solve (`NodalPoisson` with a distributed backend) every rank
-holds the rows of the nodes it owns, ``CompositeNodes.owned``: the nodes that
-do not hang, whose `CompositeNodes.node_ranks` is the rank. Two transports
-work on values of those nodes without gathering a vector of all nodes on any
-rank:
+In a distributed solve every rank holds the rows of the entities it owns,
+``owned``: the nodes (edges, faces) that do not hang whose owner rank
+(`CompositeNodes.node_ranks`, `CompositeEdges.edge_ranks`,
+`CompositeFaces.face_ranks`: the lowest of the ranks of the leaf cells around
+it) is the rank. The transports work on values of those entities without
+gathering a vector of all of them on any rank:
 
-- `NodeFetch`: the values at any nodes a rank names, from their owners. A
-  hanging node is the interpolant of the nodes it hangs from (the rows of the
-  interpolation ``T``), so a fetch reproduces the composite potential
-  exactly, also next to a coarse–fine edge.
-- `OwnedDeposit`: the transpose. Each rank deposits its own point charges on
-  the nodes, hands the charge of the hanging nodes to the nodes they hang
-  from (``T^T``) and sends what it put on every node to the node's owner,
+- `Fetch`: the values at any entities a rank names, from their owners. A
+  hanging entity is the combination of the entities it hangs from (the rows of
+  the constraint ``T``), so a fetch reproduces the composite field exactly,
+  also next to a coarse–fine edge.
+- `OwnedDeposit` (nodes): the transpose. Each rank deposits its own point
+  charges on the nodes, hands the charge of the hanging nodes to the nodes they
+  hang from (``T^T``) and sends what it put on every node to the node's owner,
   where the ranks' parts are added: the charge of all ranks on the owned
   nodes, which is what the owner's rows of the solve need.
-- `NodeSum`: values a rank has on any nodes it names, hanging ones included
-  (the deposits of its own markers or currents on the nodes of its cells),
-  summed over every rank that names the node and handed back to each of them;
-  or, with the hanging nodes' share given to their parents (``T^T``), summed
-  on the owners of `CompositeNodes.owned`.
+- `RankSum`: values a rank has on any entities it names, hanging ones included
+  (the deposits of its own markers or currents on the entities of its cells),
+  summed over every rank that names the entity and handed back to each of
+  them; or, with the hanging entities' share given to their parents
+  (``T^T``), summed on the owners of ``owned``.
 
 All are mpiarray `IndexPlan` objects built once per mesh. The requests of the
 ranks are exchanged once when a plan is built; afterwards every call is one
-``Alltoallv`` of the entries that cross ranks. The hierarchy's boxes and
-`CompositeNodes` stay on every rank (the numbering is replicated).
+``Alltoallv`` of the entries that cross ranks. The hierarchy's boxes and the
+spaces stay on every rank (the numbering is replicated).
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
@@ -41,23 +43,101 @@ if TYPE_CHECKING:
     from patchwork.spaces.nodes import CompositeNodes
 
 
+@dataclass(frozen=True)
+class _View:
+    """What the transports need of a space: its entities, owners and constraints."""
+
+    kind: str
+    count: int
+    ranks: np.ndarray
+    hanging: np.ndarray
+    reduction: sparse.csr_matrix
+    comm: Any
+    space: Any
+
+
+def view(space: Any) -> _View:
+    """The `_View` of a `CompositeNodes`, `CompositeEdges` or `CompositeFaces`."""
+    from patchwork.spaces.edges import CompositeEdges
+    from patchwork.spaces.faces import CompositeFaces
+    from patchwork.spaces.nodes import CompositeNodes
+
+    if isinstance(space, CompositeNodes):
+        kind, count, ranks = "node", space.num_nodes, space.node_ranks
+        comm = space.hierarchy.comm
+    elif isinstance(space, CompositeEdges):
+        kind, count, ranks = "edge", space.num_edges, space.edge_ranks
+        comm = space.nodes.hierarchy.comm
+    elif isinstance(space, CompositeFaces):
+        kind, count, ranks = "face", space.num_faces, space.face_ranks
+        comm = space.nodes.hierarchy.comm
+    else:
+        raise TypeError(
+            "expected a CompositeNodes, CompositeEdges or CompositeFaces, "
+            f"got {type(space).__name__}"
+        )
+    return _View(kind, count, ranks, space.hanging, space.reduction, comm, space)
+
+
+def entity_ranks(
+    nodes: CompositeNodes, cell_entities: np.ndarray, count: int
+) -> np.ndarray:
+    """The owner of every entity: the lowest rank of the leaf cells it belongs to.
+
+    ``cell_entities`` holds the entities of every leaf cell, ``(m, k)``.
+    """
+    ranks = np.full(count, np.iinfo(np.int64).max)
+    np.minimum.at(
+        ranks,
+        cell_entities.reshape(-1),
+        np.repeat(nodes.cell_ranks, cell_entities.shape[1]),
+    )
+    return ranks
+
+
+def owned(space: Any) -> np.ndarray:
+    """The entities this rank owns: not hanging, their owner the rank; in entity order."""
+    cached = space.__dict__.get("_owned_entities")
+    if cached is None:
+        parts = view(space)
+        mine = (parts.ranks == parts.comm.Get_rank()) & ~np.asarray(parts.hanging)
+        cached = np.nonzero(mine)[0]
+        space._owned_entities = cached
+    return cached
+
+
+def owned_index(space: Any) -> np.ndarray:
+    """Every entity's place in its owner's ``owned`` (-1 for a hanging one)."""
+    cached = space.__dict__.get("_owned_places")
+    if cached is None:
+        parts = view(space)
+        cached = np.full(parts.count, -1, dtype=np.int64)
+        free = np.nonzero(~np.asarray(parts.hanging))[0]
+        owner = parts.ranks[free]
+        order = np.argsort(owner, kind="stable")
+        starts = np.searchsorted(owner[order], owner[order])
+        cached[free[order]] = np.arange(free.size) - starts
+        space._owned_places = cached
+    return cached
+
+
 def _owner_rows(
-    nodes: CompositeNodes,
+    parts: _View,
     needed: np.ndarray,
     index: np.ndarray | None = None,
 ) -> tuple[np.ndarray, ...]:
     """The rows of a plan that moves the values of ``needed`` from their owners here.
 
-    ``needed`` are node numbers this rank wants, one target entry each in that
-    order; their owner is `CompositeNodes.node_ranks`. Returns the six columns
+    ``needed`` are entity numbers this rank wants, one target entry each in
+    that order; their owner is the space's owner rank. Returns the six columns
     of the `IndexPlan` rows this rank takes part in (as receiver and as
-    sender), the owner's source being the node's place in ``index`` (its
-    ``owned``, `CompositeNodes.owned_index`, by default: non-hanging nodes
-    only). Collective: the ranks tell the owners what they need.
+    sender), the owner's source being the entity's place in ``index`` (its
+    ``owned``, `owned_index`, by default: entities that do not hang only).
+    Collective: the ranks tell the owners what they need.
     """
-    comm = nodes.hierarchy.comm
+    comm = parts.comm
     rank, size = comm.Get_rank(), comm.Get_size()
-    owner = nodes.node_ranks[needed]
+    owner = parts.ranks[needed]
     place = np.arange(needed.size, dtype=np.int64)
     if size > 1:
         order = np.argsort(owner, kind="stable")
@@ -70,7 +150,7 @@ def _owner_rows(
     else:
         requests = asked = [np.stack((needed, place))]
     if index is None:
-        index = nodes.owned_index
+        index = owned_index(parts.space)
     # as receiver from every other owner, in the order of the request; the rows
     # within the rank are listed once, as a sender's
     receive = list(enumerate(requests))
@@ -116,13 +196,14 @@ def _owner_rows(
     )
 
 
-def _wanted(nodes: CompositeNodes, wanted: Any) -> np.ndarray:
-    """``wanted`` as int64 node numbers; an IndexError for a number out of range."""
+def _wanted(parts: _View, wanted: Any) -> np.ndarray:
+    """``wanted`` as int64 entity numbers; an IndexError for a number out of range."""
     wanted = np.asarray(xp.to_numpy(wanted)).astype(np.int64, copy=False).reshape(-1)
-    bad = (wanted < 0) | (wanted >= nodes.num_nodes)
+    bad = (wanted < 0) | (wanted >= parts.count)
     if bad.any():
         raise IndexError(
-            f"node {int(wanted[bad][0])} is not one of the {nodes.num_nodes} nodes"
+            f"{parts.kind} {int(wanted[bad][0])} is not one of the "
+            f"{parts.count} {parts.kind}s"
         )
     return wanted
 
@@ -132,42 +213,45 @@ def _wanted(nodes: CompositeNodes, wanted: Any) -> np.ndarray:
         "fetch": r"u_w = \sum_j T_{wj}\, u_j, \qquad u_j \text{ from the owner of } j \ (j \text{ not hanging})",
     },
     assumptions=(
-        "the values are given on every rank's `owned` nodes (free and fixed)",
+        "the values are given on every rank's `owned` entities (free and fixed)",
         "the requests are exchanged once, when the fetch is built; a call is one Alltoallv",
     ),
 )
-class NodeFetch:
-    """The values at the nodes ``wanted`` from the ranks that own them.
+class Fetch:
+    """The values at the entities ``wanted`` of a space from the ranks that own them.
 
-    Built once per mesh by `CompositeNodes.fetch` (collective). A call
-    ``fetch(values)`` takes this rank's values on ``CompositeNodes.owned`` (the
-    potential of `NodalPoisson.solve_owned`) and returns the values at
-    ``wanted``, in its order: a node that does not hang from its owner, a
-    hanging node interpolated from the nodes it hangs from with the rows of
-    the interpolation ``T``. Collective.
+    Built once per mesh by the ``fetch`` of `CompositeNodes`, `CompositeEdges`
+    or `CompositeFaces` (collective). A call ``fetch(values)`` takes this
+    rank's values on the space's ``owned`` entities (the potential of
+    `NodalPoisson.solve_owned`) and returns the values at ``wanted``, in its
+    order: an entity that does not hang from its owner, a hanging one combined
+    from those it hangs from with the rows of the constraint ``T``.
+    Collective.
 
     Attributes:
-        wanted: The node numbers, as given.
-        needed: The nodes that do not hang whose values are fetched.
+        wanted: The entity numbers, as given.
+        needed: The entities that do not hang whose values are fetched.
     """
 
-    def __init__(self, nodes: CompositeNodes, wanted: Any) -> None:
-        """Find the nodes the values depend on and exchange the requests."""
-        self.wanted = _wanted(nodes, wanted)
-        rows = sparse.csr_matrix(nodes.reduction[self.wanted])
+    def __init__(self, space: Any, wanted: Any) -> None:
+        """Find the entities the values depend on and exchange the requests."""
+        parts = view(space)
+        self._kind = parts.kind
+        self.wanted = _wanted(parts, wanted)
+        rows = sparse.csr_matrix(parts.reduction[self.wanted])
         self.needed = np.unique(rows.indices).astype(np.int64)
         self._map = sparse.csr_matrix(rows[:, self.needed])
-        self._owned = nodes.owned.size
+        self._owned = owned(space).size
         self._plan = IndexPlan(
-            *_owner_rows(nodes, self.needed), mode="set", comm=nodes.hierarchy.comm
+            *_owner_rows(parts, self.needed), mode="set", comm=parts.comm
         )
 
     def __call__(self, values: Any) -> np.ndarray:
-        """The values at ``wanted`` from this rank's ``values`` on its owned nodes."""
+        """The values at ``wanted`` from this rank's ``values`` on its owned entities."""
         values = np.ascontiguousarray(xp.to_numpy(values), dtype=float).reshape(-1)
         if values.size != self._owned:
             raise ValueError(
-                f"expected the values of the {self._owned} owned nodes, "
+                f"expected the values of the {self._owned} owned {self._kind}s, "
                 f"got {values.size}"
             )
         needed = np.empty(self.needed.size)
@@ -205,7 +289,7 @@ class OwnedDeposit:
     def _sum_plan(self, support: np.ndarray) -> IndexPlan:
         """The plan that adds this rank's charge on ``support`` to the owners."""
         source_rank, source_array, source_index, target_rank, target_array, place = (
-            _owner_rows(self._nodes, support)
+            _owner_rows(view(self._nodes), support)
         )
         # the fetch reversed: from here to the owner, added there
         return IndexPlan(
@@ -247,15 +331,14 @@ class OwnedDeposit:
         return result
 
 
-def _holders(nodes: CompositeNodes) -> tuple[np.ndarray, np.ndarray]:
-    """The nodes whose `node_ranks` is this rank (hanging ones included), and every node's place among its owner's."""
-    owner = nodes.node_ranks
+def _holders(parts: _View) -> tuple[np.ndarray, np.ndarray]:
+    """The entities whose owner is this rank (hanging ones included), and every entity's place among its owner's."""
+    owner = parts.ranks
     order = np.argsort(owner, kind="stable")
     starts = np.searchsorted(owner[order], owner[order])
-    index = np.empty(nodes.num_nodes, dtype=np.int64)
-    index[order] = np.arange(nodes.num_nodes) - starts
-    rank = nodes.hierarchy.comm.Get_rank()
-    return np.nonzero(owner == rank)[0], index
+    index = np.empty(parts.count, dtype=np.int64)
+    index[order] = np.arange(parts.count) - starts
+    return np.nonzero(owner == parts.comm.Get_rank())[0], index
 
 
 @method(
@@ -268,34 +351,36 @@ def _holders(nodes: CompositeNodes) -> tuple[np.ndarray, np.ndarray]:
         "the requests are exchanged once, when the sum is built; a call is one Alltoallv each way",
     ),
 )
-class NodeSum:
-    """Values on the nodes ``support`` of every rank, summed over the ranks.
+class RankSum:
+    """Values on the entities ``support`` of a space on every rank, summed over the ranks.
 
-    Built once per mesh by `CompositeNodes.node_sum` (collective). Each rank
-    names the nodes it holds values on (any nodes, hanging ones included: those
-    of its own leaf cells, a halo around them). A call ``node_sum(values)``
-    adds every rank's ``values`` of a node on the node's `node_ranks` rank and
-    hands the sum back to every rank that named the node, in the order of its
-    ``support``: a deposit of each rank's own markers on the nodes, completed
-    where the cells of several ranks meet. `to_owned` instead gives the
-    hanging nodes' values to the nodes they hang from (``T^T``) and returns the
-    sum on this rank's `CompositeNodes.owned`, as `OwnedDeposit` does for
-    points. Collective.
+    Built once per mesh by `CompositeNodes.node_sum`, `CompositeEdges.edge_sum`
+    or `CompositeFaces.face_sum` (collective). Each rank names the entities it
+    holds values on (any, hanging ones included: those of its own leaf cells, a
+    halo around them). A call ``rank_sum(values)`` adds every rank's
+    ``values`` of an entity on the entity's owner rank and hands the sum back
+    to every rank that named it, in the order of its ``support``: a deposit of
+    each rank's own markers, completed where the cells of several ranks meet.
+    `to_owned` instead gives the hanging entities' values to those they hang
+    from (``T^T``) and returns the sum on this rank's ``owned`` entities, as
+    `OwnedDeposit` does for points on the nodes. Collective.
 
     Attributes:
-        support: The node numbers, as given (int64).
+        support: The entity numbers, as given (int64).
     """
 
-    def __init__(self, nodes: CompositeNodes, support: Any) -> None:
-        """Exchange the requests of the ranks with the nodes' owners."""
-        self.support = _wanted(nodes, support)
+    def __init__(self, space: Any, support: Any) -> None:
+        """Exchange the requests of the ranks with the entities' owners."""
+        parts = view(space)
+        self._kind = parts.kind
+        self.support = _wanted(parts, support)
         if np.unique(self.support).size != self.support.size:
-            raise ValueError("the support of a node sum names a node twice")
-        comm = nodes.hierarchy.comm
+            raise ValueError(f"the support of a sum names a {parts.kind} twice")
+        comm = parts.comm
         self._comm = comm
-        held, index = _holders(nodes)
+        held, index = _holders(parts)
         self._held = held.size
-        columns = _owner_rows(nodes, self.support, index=index)
+        columns = _owner_rows(parts, self.support, index=index)
         # gathered on the owners (added), then sent back (set)
         source_rank, source_array, source_index, target_rank, target_array, place = (
             columns
@@ -312,12 +397,12 @@ class NodeSum:
         )
         self._scatter = IndexPlan(*columns, mode="set", comm=comm)
         # the hanging nodes' share to their parents, then summed on the owners
-        rows = sparse.csr_matrix(nodes.reduction[self.support])
+        rows = sparse.csr_matrix(parts.reduction[self.support])
         self._reduced = np.unique(rows.indices).astype(np.int64)
         self._transposed = sparse.csr_matrix(rows[:, self._reduced].T)
-        self._owned = nodes.owned.size
+        self._owned = owned(space).size
         source_rank, source_array, source_index, target_rank, target_array, place = (
-            _owner_rows(nodes, self._reduced)
+            _owner_rows(parts, self._reduced)
         )
         self._to_owned = IndexPlan(
             target_rank,
@@ -334,7 +419,8 @@ class NodeSum:
         values = np.ascontiguousarray(xp.to_numpy(values), dtype=float).reshape(-1)
         if values.size != self.support.size:
             raise ValueError(
-                f"expected the values of the {self.support.size} support nodes, "
+                f"expected the values of the {self.support.size} support "
+                f"{self._kind}s, "
                 f"got {values.size}"
             )
         return values
