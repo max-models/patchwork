@@ -487,6 +487,8 @@ class CompositeFaces:
         from mpifield.splines import SPLINES
 
         faces = SPLINES[1].faces
+        if faces is None:  # pragma: no cover - mpifield's degree 1 has faces
+            raise RuntimeError("mpifield's linear splines have no face weighting")
         blocks, cell_block = edges._patch_blocks()
         maps = self._face_maps()
         leaf, _, inside = nodes.point_cells(points)

@@ -201,14 +201,14 @@ def interpolate(space: Space, function: Field, *, order: int = 4) -> np.ndarray:
     their axis), on cells the integrals over the leaf cells, in the order of
     the space's entities.
     """
-    kind = _space_kind(space)
-    if kind == "nodes":
+    _space_kind(space)
+    if isinstance(space, CompositeNodes):
         return _scalar(function, space.coordinates).copy()
-    if kind == "edges":
+    if isinstance(space, CompositeEdges):
         return _edge_integrals(space, function, order)
-    if kind == "faces":
+    if isinstance(space, CompositeFaces):
         return _face_integrals(space, function, order)
-    points, cells, weights = _cell_points(*_cells_of(space), order)
+    points, cells, weights = _cell_points(space.centers, space.sizes, order)
     return np.bincount(
         cells, weights * _scalar(function, points), minlength=space.num_cells
     )
@@ -255,17 +255,17 @@ def project(
     cells, the mean of the field over every leaf cell times its (Cartesian)
     volume, in the metric's measure.
     """
-    kind = _space_kind(space)
+    _space_kind(space)
     centers, sizes = _cells_of(space)
     points, cells, weights = _cell_points(centers, sizes, order)
     weights = _ring_weights(space, points, weights, metric)
-    if kind == "cells":
+    if isinstance(space, CompositeCells):
         measure = np.bincount(cells, weights, minlength=space.num_cells)
         integral = np.bincount(
             cells, weights * _scalar(function, points), minlength=measure.size
         )
         return integral / measure * np.prod(sizes, axis=1)
-    if kind == "nodes":
+    if isinstance(space, CompositeNodes):
         load = space.evaluation(points.T).T @ (weights * _scalar(function, points))
     else:
         components = _vector(function, points)
