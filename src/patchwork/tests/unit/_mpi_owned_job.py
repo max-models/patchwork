@@ -14,7 +14,8 @@ with the charge of all markers, which every rank computes for itself:
   them, some twice), is SuperLU's to 1e-8;
 - nothing is gathered: no ``Scatter.toAll`` in the solve; a call of a built fetch makes
   one ``Alltoallv`` and nothing else, a deposit of markers on their own rank's cells
-  that and one ``allreduce`` of a count (a communicator that records every call);
+  that and one ``allreduce`` of a count (a communicator that records every call and
+  the entries it carries);
 - PETSc's gathered solve (`solve`, BoomerAMG) and the multigrid backend (every rank
   the whole system) on the same placed hierarchies give SuperLU's potential to 1e-8;
 - 1D and 2D with a periodic axis, and meshes whose hanging nodes hang from hanging
@@ -49,7 +50,11 @@ def check(condition: bool, message: str) -> None:
 
 
 class Recorder:
-    """A communicator that records every call that communicates, by name."""
+    """A communicator that records every call that communicates: its name and payload.
+
+    The payload is the number of entries of the arrays among the arguments (a
+    scalar or another object counts one): a reduction of a per-node array shows.
+    """
 
     #: The calls that only ask about the communicator.
     QUIET = ("Get_rank", "Get_size")
@@ -57,6 +62,19 @@ class Recorder:
     def __init__(self, comm: Any) -> None:
         self._comm = comm
         self.calls: list[str] = []
+        self.payloads: list[int] = []
+
+    @staticmethod
+    def _entries(value: Any) -> int:
+        if isinstance(value, np.ndarray):
+            return int(value.size)
+        if isinstance(value, (list, tuple)):
+            return sum(Recorder._entries(item) for item in value)
+        return 1
+
+    def clear(self) -> None:
+        self.calls.clear()
+        self.payloads.clear()
 
     def __getattr__(self, name: str) -> Any:
         attribute = getattr(self._comm, name)
@@ -65,6 +83,7 @@ class Recorder:
 
         def recorded(*args: Any, **kwargs: Any) -> Any:
             self.calls.append(name)
+            self.payloads.append(self._entries(args[:1]))
             return attribute(*args, **kwargs)
 
         return recorded
@@ -246,13 +265,14 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
     )
     own = holder == RANK
     exchange = ["Alltoallv"] if SIZE > 1 else []
-    recorder.calls.clear()
+    recorder.clear()
     again = mesh_nodes.deposit_owned(points[:, own], charges[own])
     check(
-        recorder.calls == [*exchange, "allreduce"],
-        f"{what}: a deposit on the own cells communicates {recorder.calls}",
+        recorder.calls == [*exchange, "allreduce"] and recorder.payloads[-1] == 1,
+        f"{what}: a deposit on the own cells communicates {recorder.calls} "
+        f"({recorder.payloads} entries)",
     )
-    recorder.calls.clear()
+    recorder.clear()
     values = subset(potential)
     check(recorder.calls == exchange, f"{what}: a fetch communicates {recorder.calls}")
     check(
