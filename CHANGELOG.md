@@ -7,6 +7,14 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `verification/`: Dafny proofs of the index-box helpers (`verification/index_box.dfy`):
+  refining then coarsening a box gives it back, the reverse holds exactly for aligned boxes,
+  coarsening rounds down by less than a cell, refinement keeps boxes valid and multiplies
+  cells and shared cells by rᵈ, and `_overlap` agrees with `_shared_cells`. `make verify`
+  checks them, and so does CI (`verify_dafny.yml`). `test_index_box_properties.py` asserts
+  the same lemmas on the Python functions with Hypothesis, now in the `test` extra. The
+  boxes are refined and coarsened by the new `_refine_box` and `_coarsen_box` in
+  `mesh/hierarchy.py` (used by `add_patch`, the leaf masks and both regrid methods).
 - Edge and face fields on the patches: `CompositeEdges.to_patches` / `from_patches` and the
   same for `CompositeFaces` move composite values (line integrals, fluxes) to and from the
   `x-edge` ... `z-face` patch fields (means, the staggered Yee field), restricting where
