@@ -818,6 +818,17 @@ class NodalPoisson:
             self.rows = self.free
             cells = None
         self._cells = cells
+        self._has_hanging = bool(nodes.hanging.any())
+        unknowns = self._unknowns
+        # contiguous unknowns (a box with fixed end planes): a slice, not a fancy index
+        self._unknown_slice = (
+            slice(int(unknowns[0]), int(unknowns[-1]) + 1)
+            if unknowns.size
+            and np.array_equal(
+                unknowns, np.arange(unknowns[0], unknowns[0] + unknowns.size)
+            )
+            else None
+        )
         self.solver = None
         self._assemble_matrix()
 
@@ -1180,7 +1191,7 @@ class NodalPoisson:
             else:
                 solution = xp.to_cupy(self.solver.solve(xp.to_numpy(right_hand_side)))
             potential[device.array("unknowns", self._unknowns)] = solution
-        if self.nodes.hanging.any():
+        if self._has_hanging:
             hanging = device.array("hanging", np.nonzero(self.nodes.hanging)[0])
             potential[hanging] = device.product(
                 "reduction", self._reduction_rows, potential
@@ -1205,8 +1216,11 @@ class NodalPoisson:
             return self._solve_on_device(right_hand_side)
         potential = self._values.copy()
         if self.solver is not None:
-            potential[self._unknowns] = self.solver.solve(right_hand_side)
-        if nodes.hanging.any():
+            where = (
+                self._unknowns if self._unknown_slice is None else self._unknown_slice
+            )
+            potential[where] = self.solver.solve(right_hand_side)
+        if self._has_hanging:
             potential[nodes.hanging] = self._reduction_rows @ potential
         return potential
 
