@@ -49,7 +49,7 @@ from patchwork.mesh.halos import (
     conservative_from_below,
     interpolate_from_below,
 )
-from patchwork.mesh.hierarchy import staggering
+from patchwork.mesh.hierarchy import _refine_box, staggering
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -598,9 +598,7 @@ def new_boxes(
         max_size = None if max_patch_size is None else max_patch_size // ratio
         min_size = -(-min_patch_size // ratio)
         coarse = cluster(grown[level], efficiency, max_size, allowed, min_size)
-        boxes[level + 1] = [
-            tuple((lo * ratio, hi * ratio) for lo, hi in box) for box in coarse
-        ]
+        boxes[level + 1] = [_refine_box(box, ratio) for box in coarse]
         covered = np.zeros(hierarchy.level_shape(level + 1), dtype=bool)
         for box in boxes[level + 1]:
             covered[tuple(slice(lo, hi) for lo, hi in box)] = True
@@ -735,9 +733,7 @@ def quadtree_boxes(
             found.extend(parts)
         if not found:
             break
-        boxes[level + 1] = [
-            tuple((lo * ratio, hi * ratio) for lo, hi in box) for box in sorted(found)
-        ]
+        boxes[level + 1] = [_refine_box(box, ratio) for box in sorted(found)]
         covered = np.zeros(hierarchy.level_shape(level + 1), dtype=bool)
         for box in boxes[level + 1]:
             covered[tuple(slice(lo, hi) for lo, hi in box)] = True

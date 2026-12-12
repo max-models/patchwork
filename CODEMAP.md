@@ -52,6 +52,7 @@ tutorials/               01..14 Jupyter notebooks, published as the docs' exampl
 docs/                    Astro/Starlight site; hand pages in docs/src/content/docs/
 benchmarks/              amrex/ (vs AMReX), quadtree/, scaling/ (carafe MHD step)
 profiling/               scope-profiler jobs cases of the Profiling section (docs)
+verification/            Dafny proofs of the box helpers (`make verify`)
 README.qmd               source of README.md (`make readme`)
 ```
 
@@ -224,6 +225,9 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
   `solvers/multigrid.py`.
 - PETSc options and fallback -> `solvers/distributed.py` (`FALLBACK`, prefix `patchwork_`).
 - Conservation with subcycling -> `mesh/reflux.py`.
+- Refining or coarsening a box, and what is proven about it -> `_refine_box`,
+  `_coarsen_box` in `mesh/hierarchy.py`; `verification/index_box.dfy` and
+  `tests/unit/test_index_box_properties.py`.
 - Graded (non-uniform) axes -> `mesh/grading.py`, `AMRHierarchy(axis_nodes=...)`,
   `to_physical` / `to_logical`.
 - Profiling regions -> `_profiling.py`; regions are named `patchwork.<operation>`.
