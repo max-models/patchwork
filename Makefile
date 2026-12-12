@@ -5,7 +5,7 @@ NOTEBOOKS = cd docs && $(DOCS_ENV) npx starlight-notebooks
 DOCS_ENV = DOCS_PYTHON=$(shell $(PYTHON) -c "import sys; print(sys.executable)")
 FORCE ?=
 
-.PHONY: help install test lint readme readme-check docs-install docs-notebooks docs-hero docs-figures profiling docs-dev docs-build docs-preview docs-clean
+.PHONY: help install test verify lint readme readme-check docs-install docs-notebooks docs-hero docs-figures profiling docs-dev docs-build docs-preview docs-clean
 
 help:  ## list the targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -16,6 +16,9 @@ install:  ## uv sync with the dev extra, and the pre-commit hooks
 
 test:  ## pytest with coverage
 	uv run pytest --cov .
+
+verify:  ## check the Dafny proofs in verification/ (needs dafny on the PATH)
+	dafny verify verification/*.dfy
 
 lint:  ## ruff, ssort and pyright
 	uv run ruff check .

@@ -1,0 +1,35 @@
+name: Verify Dafny proofs
+
+on:
+  push:
+    branches:
+      - main
+      - devel
+    paths:
+      - "verification/**"
+      - ".github/workflows/verify_dafny.yml"
+  pull_request:
+    branches:
+      - main
+      - devel
+    paths:
+      - "verification/**"
+      - ".github/workflows/verify_dafny.yml"
+
+jobs:
+  dafny:
+    runs-on: ubuntu-latest
+    env:
+      DAFNY_VERSION: "4.11.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      # The release zip bundles .NET and Z3, so nothing else is needed.
+      - name: Install Dafny
+        run: |
+          curl -sSL -o dafny.zip "https://github.com/dafny-lang/dafny/releases/download/v${DAFNY_VERSION}/dafny-${DAFNY_VERSION}-x64-ubuntu-22.04.zip"
+          unzip -q dafny.zip -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/dafny" >> "$GITHUB_PATH"
+
+      - name: Verify
+        run: make verify

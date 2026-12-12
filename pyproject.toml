@@ -61,7 +61,7 @@ docs = [
   # the Profiling section (make profiling)
   "scope-profiler[pproc,site]",
 ]
-test = [ "methodcard[symbolic]", "pytest", "pytest-cov", "patchwork-amr[pyccel,amg]" ]
+test = [ "hypothesis", "methodcard[symbolic]", "pytest", "pytest-cov", "patchwork-amr[pyccel,amg]" ]
 
 [project.urls]
 Source = "https://github.com/max-models/patchwork"

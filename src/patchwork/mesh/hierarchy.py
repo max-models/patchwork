@@ -103,6 +103,25 @@ def _overlap(a: IndexBox, b: IndexBox) -> bool:
     )
 
 
+def _refine_box(box: IndexBox, ratio: int) -> IndexBox:
+    """The cells of ``box`` on the level above, ``ratio`` times finer per axis.
+
+    Proved in ``verification/index_box.dfy`` (``Refine``): coarsening the result gives
+    ``box`` back, it is aligned to the level below, and it has ``ratio**ndim`` times
+    the cells.
+    """
+    return tuple((lo * ratio, hi * ratio) for lo, hi in box)
+
+
+def _coarsen_box(box: IndexBox, ratio: int) -> IndexBox:
+    """The cells of the level below under ``box``, by floor division of its bounds.
+
+    Exact for a box aligned to the level below, as every fine patch is: refining the
+    result then gives ``box`` back (``Coarsen`` in ``verification/index_box.dfy``).
+    """
+    return tuple((lo // ratio, hi // ratio) for lo, hi in box)
+
+
 def _gather_blocks(
     hierarchy: AMRHierarchy, name: str
 ) -> dict[int, tuple[list[tuple[int, IndexBox]], bool]]:
@@ -972,7 +991,7 @@ class AMRHierarchy:
                 f"patch {normalized} overlaps an existing level-{level} patch"
             )
         # every cell of the level below that the patch refines is in a patch there
-        coarse: IndexBox = tuple((lo // ratio, hi // ratio) for lo, hi in normalized)
+        coarse = _coarsen_box(normalized, ratio)
         covered = sum(
             _shared_cells(coarse, parent.box)
             for parent in self.patches_at_level(level - 1)
@@ -1418,7 +1437,7 @@ class AMRHierarchy:
             )
             leaf = np.ones([hi - lo for lo, hi in block], dtype=bool)
             for finer in self.patches_at_level(patch.level + 1):
-                under = tuple((lo // ratio, hi // ratio) for lo, hi in finer.box)
+                under = _coarsen_box(finer.box, ratio)
                 lo = [max(a[0], b[0]) for a, b in zip(under, block, strict=True)]
                 hi = [min(a[1], b[1]) for a, b in zip(under, block, strict=True)]
                 if all(a < b for a, b in zip(lo, hi, strict=True)):
