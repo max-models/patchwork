@@ -18,6 +18,7 @@ from patchwork import (
     NodalPoisson,
     PetscBackend,
 )
+from patchwork.solvers import backends
 from patchwork.solvers.backends import FFTSolver, TridiagonalLU, backend_of
 
 
@@ -61,11 +62,31 @@ CASES = {
         (False, False),
         {"x_lower": Neumann(0.5), "x_upper": Neumann(0.0)},
     ),
+    "3d dirichlet x, periodic y, neumann z": (
+        (9, 8, 7),
+        (False, True, False),
+        {
+            "x_lower": Dirichlet(1.0),
+            "x_upper": Dirichlet(lambda x, y, z: z),
+            "z_lower": Neumann(0.5),
+            "z_upper": Neumann(0.0),
+        },
+    ),
 }
 
 
+@pytest.fixture(params=["dense", "transforms"])
+def fft_path(request, monkeypatch) -> str:
+    """Both paths of `FFTSolver`: the dense matrices and the transforms."""
+    if request.param == "transforms":
+        monkeypatch.setattr(FFTSolver, "DENSE_AXIS_LIMIT", 0)
+    else:
+        monkeypatch.setattr(backends, "_kernel_threads", lambda: 2)
+    return request.param
+
+
 @pytest.mark.parametrize("case", CASES)
-def test_the_fft_gives_the_lu_solution_to_round_off(case: str) -> None:
+def test_the_fft_gives_the_lu_solution_to_round_off(case: str, fft_path: str) -> None:
     shape, periodic, faces = CASES[case]
     mesh = _mesh(shape, periodic)
     direct = NodalPoisson(mesh, faces=faces)
@@ -76,6 +97,8 @@ def test_the_fft_gives_the_lu_solution_to_round_off(case: str) -> None:
     found = fast.solve(source)
 
     assert isinstance(fast.solver, FFTSolver)
+    dense = fast.solver._dense is not None
+    assert dense == (fft_path == "dense" and len(shape) > 1)
     assert np.abs(found - expected).max() < 1e-13 * np.abs(expected).max()
     charge = direct.nodes.volumes * source
     assert (
@@ -92,21 +115,28 @@ def test_the_fft_gives_the_lu_solution_to_round_off(case: str) -> None:
         ((15,), (False,), True),
         ((12, 10), (False, False), True),
         ((12, 10), (True, False), True),
+        ((6, 5, 4), (True, False, False), True),
+        ((6, 5, 4), (True, True, True), False),
     ],
 )
 def test_the_fft_solves_a_singular_operator_for_the_zero_mean_solution(
-    shape, periodic, neumann
+    shape, periodic, neumann, fft_path
 ) -> None:
     mesh = _mesh(shape, periodic)
     faces = (
-        {face: Neumann(0.0) for face in ("x_lower", "x_upper", "y_lower", "y_upper")}
+        {
+            face: Neumann(0.0)
+            for face in (
+                f"{axis}_{side}" for axis in "xyz" for side in ("lower", "upper")
+            )
+        }
         if neumann
         else {}
     )
     faces = {
         face: condition
         for face, condition in faces.items()
-        if face[0] in "xy"[: len(shape)] and not periodic["xy".index(face[0])]
+        if face[0] in "xyz"[: len(shape)] and not periodic["xyz".index(face[0])]
     }
     with pytest.raises(ValueError, match="singular"):
         NodalPoisson(mesh, faces=faces)
@@ -140,7 +170,8 @@ def test_the_fft_runs_in_threads() -> None:
     one = NodalPoisson(mesh, faces=faces, backend="fft")
     two = NodalPoisson(mesh, faces=faces, backend=FFTBackend(workers=2))
     source = np.random.default_rng(2).standard_normal(one.nodes.num_nodes)
-    assert np.abs(one.solve(source) - two.solve(source)).max() < 1e-14
+    expected = one.solve(source)
+    assert np.abs(expected - two.solve(source)).max() < 1e-13 * np.abs(expected).max()
 
 
 def _disc(points: np.ndarray) -> np.ndarray:
@@ -342,3 +373,25 @@ def test_amg_refuses_a_singular_operator_and_reports_a_failed_solve() -> None:
         hard.solve(np.ones(30))
     np.testing.assert_array_equal(hard.solve(np.zeros(30)), 0.0)
     assert hard.iterations == 0
+
+
+def test_the_fft_keeps_the_transforms_on_one_thread(monkeypatch) -> None:
+    shape, periodic, faces = CASES["2d dirichlet x, periodic y"]
+    monkeypatch.setattr(backends, "_kernel_threads", lambda: 1)
+    solver = NodalPoisson(_mesh(shape, periodic), faces=faces, backend="fft").solver
+    assert isinstance(solver, FFTSolver)
+    assert solver._dense is None
+
+
+@pytest.mark.parametrize(
+    ("loaded", "setting", "threads"), [(6, "3", 6), (None, "3,2", 3), (None, "", 5)]
+)
+def test_kernel_threads_reads_the_runtime_then_the_environment(
+    monkeypatch, loaded, setting, threads
+) -> None:
+    import cunumpy.threads  # noqa: PLC0415
+
+    monkeypatch.setattr(cunumpy.threads, "openmp_threads", lambda: loaded)
+    monkeypatch.setenv("OMP_NUM_THREADS", setting)
+    monkeypatch.setattr(backends.os, "cpu_count", lambda: 5)
+    assert backends._kernel_threads() == threads

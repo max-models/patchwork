@@ -36,6 +36,7 @@ solve refuses such a system with that reason. A new backend subclasses
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
@@ -415,6 +416,79 @@ def _uniform_kinds(system: LinearSystem) -> tuple[str, ...]:
     return tuple(kinds)
 
 
+def _kernel_threads() -> int:
+    """The OpenMP threads of a kernel: the loaded runtime's, else ``OMP_NUM_THREADS``."""
+    from cunumpy.threads import openmp_threads  # noqa: PLC0415
+
+    threads = openmp_threads()
+    if threads is None:
+        setting = os.environ.get("OMP_NUM_THREADS", "").split(",")[0]
+        threads = int(setting) if setting.isdigit() else (os.cpu_count() or 1)
+    return threads
+
+
+def _axis_eigenvectors(
+    kind: str, unknowns: int, h: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The eigenvalues and the forward and backward matrices of one axis.
+
+    The second difference over ``h**2`` on the unknowns of the axis: between
+    Dirichlet faces, around a periodic axis, or between Neumann faces with the
+    half volumes ``w`` of the end nodes (rows ``2, -2`` at the ends). With
+    ``W = diag(w)``, ``W^(1/2) K W^(-1/2)`` is symmetric, ``Q diag(l) Q^T``;
+    then ``K = B diag(l) F`` with ``F = Q^T W^(1/2)`` and ``B = W^(-1/2) Q``.
+    """
+    stencil = 2.0 * np.eye(unknowns) - np.eye(unknowns, k=1) - np.eye(unknowns, k=-1)
+    weights = np.ones(unknowns)
+    if kind == "periodic":
+        stencil[0, -1] -= 1.0
+        stencil[-1, 0] -= 1.0
+    elif kind == "neumann":
+        stencil[0, 1] = stencil[-1, -2] = -2.0
+        weights[0] = weights[-1] = 0.5
+    root = np.sqrt(weights)
+    symmetric = root[:, None] * stencil / root[None, :] / h**2
+    values, vectors = np.linalg.eigh(0.5 * (symmetric + symmetric.T))
+    return values, vectors.T * root[None, :], vectors / root[:, None]
+
+
+def _dense_diagonalization(
+    shape: tuple[int, ...],
+    kinds: tuple[str, ...],
+    spacing: tuple[float, ...],
+    volumes: np.ndarray,
+) -> tuple:
+    """The arguments of the ``diagonal_solve`` kernel after ``data``: 2D as ``(1, n0, n1)``."""
+    axes = [
+        _axis_eigenvectors(*axis) for axis in zip(kinds, shape, spacing, strict=True)
+    ]
+    if len(axes) == 2:
+        axes.insert(0, (np.zeros(1), np.ones((1, 1)), np.ones((1, 1))))
+    sizes = tuple(values.size for values, _, _ in axes)
+    total = (
+        axes[0][0][:, None, None]
+        + axes[1][0][None, :, None]
+        + axes[2][0][None, None, :]
+    )
+    # the constants (a zero eigenvalue on every axis) to round-off: dropped
+    inverse = np.zeros(total.shape)
+    np.divide(1.0, total, out=inverse, where=total > 1e-9 * total.max())
+    (_, f0, b0), (_, f1, b1), (_, f2, b2) = axes
+    contiguous = np.ascontiguousarray
+    return (
+        np.empty(int(np.prod(sizes))),
+        contiguous(1.0 / volumes, dtype=float).reshape(-1),
+        contiguous(f0).reshape(-1),
+        contiguous(f1).reshape(-1),
+        contiguous(f2.T).reshape(-1),
+        inverse.reshape(-1),
+        contiguous(b2.T).reshape(-1),
+        contiguous(b1).reshape(-1),
+        contiguous(b0).reshape(-1),
+        np.array(sizes, dtype=np.int64),
+    )
+
+
 @method(
     equations={
         "scaled": r"V^{-1} A\,\phi = V^{-1} b, \qquad V^{-1} A = -\sum_a \delta^2_a \ \text{(the difference Laplacian)}",
@@ -427,6 +501,7 @@ def _uniform_kinds(system: LinearSystem) -> tuple[str, ...]:
         "one level that fills its rectangle, Cartesian, no bodies; both faces of a non-periodic axis of one kind",
         "a singular operator gives the solution of zero volume-weighted mean; `spectral=True` is not the assembled operator",
         r"$O(N \log N)$ per solve, no factorization",
+        r"at most 64 unknowns per axis in 2D or 3D, on more than one thread: dense eigenvectors per axis instead of the transforms, $O(N n)$ on all threads",
     ),
 )
 class FFTSolver:
@@ -442,7 +517,20 @@ class FFTSolver:
     constants, when nothing fixes the potential) is dropped: the solution of
     zero mean, weighted by the volumes, for the right-hand side without its
     mean.
+
+    On a small 2D or 3D box (at most `DENSE_AXIS_LIMIT` unknowns along every
+    axis, not spectral, no ``workers``) with more than one OpenMP thread, the
+    transforms are dense matrices instead: each axis's eigenvectors, from its
+    symmetrized second difference, applied by the ``diagonal_solve`` kernel
+    in one parallel region (the fast diagonalization method). It costs
+    ``O(N n)`` against the transforms' ``O(N log n)``, but runs on all
+    threads, where the transforms of a few points per axis stay on one: on
+    31 x 32 x 32 unknowns 72 us on 20 threads against 280 for the
+    transforms, and 400 against 270 on one thread.
     """
+
+    #: The most unknowns along an axis for the dense matrices.
+    DENSE_AXIS_LIMIT: ClassVar[int] = 64
 
     def __init__(
         self,
@@ -483,9 +571,24 @@ class FFTSolver:
         np.divide(1.0, eigenvalues, out=inverse, where=eigenvalues > 0.0)
         self._inverse = inverse
         self._inverse_volumes = (1.0 / volumes).reshape(shape)
+        self._dense = None
+        if (
+            len(shape) in (2, 3)
+            and not spectral
+            and workers is None
+            and max(shape) <= self.DENSE_AXIS_LIMIT
+            and _kernel_threads() > 1
+        ):
+            self._dense = _dense_diagonalization(shape, kinds, spacing, volumes)
 
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
         """The unknowns for the right-hand side (of all rows)."""
+        if self._dense is not None:
+            from patchwork.kernels.diagonal_solve import kernel  # noqa: PLC0415
+
+            data = np.array(right_hand_side, dtype=float).reshape(-1)
+            kernel(data, *self._dense)
+            return data
         workers = self.workers
         data: Any = np.asarray(right_hand_side, dtype=float).reshape(self.shape)
         data = data * self._inverse_volumes

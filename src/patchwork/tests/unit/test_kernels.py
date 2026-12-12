@@ -370,3 +370,44 @@ def test_the_c_deposit_is_the_pyccel_one(name: str) -> None:
         results[implementation] = charge, patches
     assert np.allclose(results["c"][0], results["pyccel"][0], rtol=1e-13, atol=1e-13)
     assert np.array_equal(results["c"][1], results["pyccel"][1])
+
+
+@pytest.mark.parametrize("implementation", [*IMPLEMENTATIONS, "c"])
+def test_the_diagonal_solve_inverts_its_three_axes(implementation: str) -> None:
+    """Every version: the solution of a sum of three 1D operators, from its right side."""
+    from patchwork.kernels.diagonal_solve import kernel  # noqa: PLC0415
+    from patchwork.solvers.backends import _dense_diagonalization  # noqa: PLC0415
+
+    host = kernel.host_kernel.kernel
+    if implementation == "c" and not host.available("c"):
+        pytest.skip(f"no c version: {host.errors.get('c')}")
+
+    shape = (5, 6, 7)
+    kinds = ("dirichlet", "periodic", "neumann")
+    spacing = (0.5, 0.25, 1.0)
+    volumes = np.random.default_rng(3).uniform(0.5, 2.0, int(np.prod(shape)))
+    arguments = _dense_diagonalization(shape, kinds, spacing, volumes)
+    operators = []
+    for kind, n, h in zip(kinds, shape, spacing, strict=True):
+        stencil = 2.0 * np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)
+        if kind == "periodic":
+            stencil[0, -1] = stencil[-1, 0] = -1.0
+        if kind == "neumann":
+            stencil[0, 1] = stencil[-1, -2] = -2.0
+        operators.append(stencil / h**2)
+    eye = [np.eye(n) for n in shape]
+    laplacian = (
+        np.kron(np.kron(operators[0], eye[1]), eye[2])
+        + np.kron(np.kron(eye[0], operators[1]), eye[2])
+        + np.kron(np.kron(eye[0], eye[1]), operators[2])
+    )
+    solution = np.random.default_rng(4).standard_normal(volumes.size)
+    data = volumes * (laplacian @ solution)
+
+    if implementation == "c":
+        host.get("c")(data, *arguments)
+    else:
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            kernel(data, *arguments)
+
+    assert np.abs(data - solution).max() < 1e-12 * np.abs(solution).max()
