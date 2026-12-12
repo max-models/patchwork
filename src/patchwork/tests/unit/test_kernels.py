@@ -156,7 +156,41 @@ def test_locate_uses_the_compiled_kernel_when_pyccel_is_installed() -> None:
     if not _pyccel_available():
         pytest.skip("needs Pyccel")
     _meshes()["nested"].locate([0.5], [0.0])
-    assert locate_points.selected() == "pyccel"
+    assert locate_points.selected() in ("c", "pyccel")
+
+
+@pytest.mark.parametrize("name", ["nested", "periodic", "ell", "line"])
+def test_the_c_locate_is_the_pyccel_one(name: str) -> None:
+    """The C version of locate_points: the patches, cells and wrapped points bit for bit."""
+    host = locate_points.host_kernel.kernel
+    for implementation in ("c", "pyccel"):
+        if not host.available(implementation):
+            pytest.skip(
+                f"no {implementation} version: {host.errors.get(implementation)}"
+            )
+    mesh = _meshes()[name]
+    rng = np.random.default_rng(7)
+    points = np.zeros((3, 2000))
+    for axis, (lower, upper) in enumerate(mesh.bounds):
+        # inside, outside on both sides (wrapped on a periodic axis) and on the faces
+        length = upper - lower
+        points[axis] = rng.uniform(lower - 1.5 * length, upper + 1.5 * length, 2000)
+        points[axis, :100] = rng.uniform(lower, upper, 100)
+        points[axis, 100:110] = upper
+        points[axis, 110:120] = lower
+    points[:, 120:130] = np.nan
+    results = {}
+    for implementation in ("c", "pyccel"):
+        outputs = (
+            np.empty(2000, dtype=np.int64),
+            np.empty((3, 2000), dtype=np.int64),
+            np.empty((3, 2000)),
+        )
+        host.get(implementation)(points.copy(), *mesh._locator(), *outputs)
+        results[implementation] = outputs
+    assert (results["c"][0] >= 0).any() and (results["c"][0] < 0).any()
+    for c_version, pyccel_version in zip(results["c"], results["pyccel"], strict=True):
+        assert np.array_equal(c_version, pyccel_version, equal_nan=True)
 
 
 @pytest.mark.parametrize("name", ["nested", "periodic", "ell", "line"])

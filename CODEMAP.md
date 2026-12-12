@@ -177,8 +177,8 @@ the `multigrid_vcycle` kernel.
 
 Kernels (`src/patchwork/kernels/`): each folder has `__init__.py` defining
 `kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=...)`, plus
-`<name>_pyccel.py`, `<name>_numpy.py` and `<name>_cuda.cu` (`deposit_nodes` also has a
-C file, `deposit_nodes_c.c`, used for C-contiguous arrays). cunumpy picks CUDA for CuPy
+`<name>_pyccel.py`, `<name>_numpy.py` and `<name>_cuda.cu` (`deposit_nodes` and
+`locate_points` also have a C file, `<name>_c.c`, used for C-contiguous arrays). cunumpy picks CUDA for CuPy
 arrays, else the Pyccel build (compiled on first call, cached under
 `PATCHWORK_KERNEL_CACHE`, default `~/.cache/patchwork/kernels`), else NumPy. Callers
 import the kernel lazily inside the method: `AMRHierarchy.locate`, `.deposit`,
