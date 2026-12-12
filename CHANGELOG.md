@@ -47,6 +47,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `locate_points` has a C version (`locate_points_c.c`), bit for bit the Pyccel one and 1.7
+  times faster per point (12 ns against 20 on a 2D two-level spoke case): `locate` and the
+  owner of a marker on split patches, once per marker and step in a migration.
+
+
 - `NodeFetch` and `NodeSum` are `Fetch` and `RankSum`, shared by the nodes, edges and faces.
 - The halo exchange and the restriction are index schedules: their geometry comes from a
   compiled kernel (`mesh_schedules`, C++ with a Pyccel version), as rows of points, and they
