@@ -106,8 +106,48 @@ def _space_kind(space: Any) -> str:
 
 
 # The interpolants ---------------------------------------------------------------#
+def _mapped_edge_integrals(
+    edges: CompositeEdges, function: Field, order: int
+) -> np.ndarray:
+    r"""The line integral of the tangential component along every mapped edge.
+
+    Each edge is the image of the logical segment: ``F`` along the axis, the
+    tangent ``DF e_a`` at every Gauss point, so the integral carries the map.
+    """
+    nodes = edges.nodes
+    hierarchy = nodes.hierarchy
+    ndim = nodes.ndim
+    start = np.asarray(hierarchy.lower_bound, dtype=float) + np.asarray(
+        edges.lattice, dtype=float
+    ) * np.asarray(nodes._spacing, dtype=float)
+    length = (
+        np.asarray(edges.span, dtype=float)
+        * np.asarray(nodes._spacing)[edges.direction]
+    )
+    x, w = _gauss(order)
+    total = np.zeros(edges.num_edges)
+    for axis in range(ndim):
+        mine = np.nonzero(edges.direction == axis)[0]
+        if not mine.size:
+            continue
+        base = start[mine]
+        extent = length[mine]
+        for point, weight in zip(x, w, strict=True):
+            logical = base.copy()
+            logical[:, axis] += point * extent
+            coordinates = tuple(logical[:, a] for a in range(ndim))
+            where = np.column_stack(hierarchy.physical_points(coordinates))
+            jacobian = hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
+            tangent = jacobian[:, axis, :] * extent[None, :]
+            components = _vector(function, where)
+            total[mine] += weight * sum(components[a] * tangent[a] for a in range(ndim))
+    return total
+
+
 def _edge_integrals(edges: CompositeEdges, function: Field, order: int) -> np.ndarray:
     """The line integral of the tangential component along every edge."""
+    if edges.nodes.mapped:
+        return _mapped_edge_integrals(edges, function, order)
     nodes = edges.nodes
     start = nodes.coordinates[edges.ends[:, 0]]
     x, w = _gauss(order)
@@ -122,8 +162,56 @@ def _edge_integrals(edges: CompositeEdges, function: Field, order: int) -> np.nd
     return total * edges.length
 
 
+def _mapped_face_integrals(
+    faces: CompositeFaces, function: Field, order: int
+) -> np.ndarray:
+    r"""The flux of the normal component through every mapped face.
+
+    The face is the image of a logical rectangle; its area vector is the
+    cofactor column of $\partial F/\partial\xi_a$, so the flux is
+    ``B . cof_a`` integrated over the rectangle.
+    """
+    nodes = faces.nodes
+    hierarchy = nodes.hierarchy
+    ndim = nodes.ndim
+    lower = np.asarray(hierarchy.lower_bound, dtype=float) + np.asarray(
+        faces.lattice, dtype=float
+    ) * np.asarray(nodes._spacing, dtype=float)
+    extents = (
+        np.asarray(faces.span, dtype=float)[:, None]
+        * np.asarray(nodes._spacing, dtype=float)[None, :]
+    )
+    x, w = _gauss(order)
+    total = np.zeros(faces.num_faces)
+    for normal in range(ndim):
+        mine = np.nonzero(faces.normal == normal)[0]
+        if not mine.size:
+            continue
+        tangential = [a for a in range(ndim) if a != normal]
+        base = lower[mine]
+        size = extents[mine]
+        area = np.prod(size[:, tangential], axis=1)
+        for corner in np.ndindex(*(x.size,) * len(tangential)):
+            logical = base.copy()
+            weight = float(np.prod([w[i] for i in corner]))
+            for k, axis in enumerate(tangential):
+                logical[:, axis] += x[corner[k]] * size[:, axis]
+            coordinates = tuple(logical[:, a] for a in range(ndim))
+            where = np.column_stack(hierarchy.physical_points(coordinates))
+            cofactor = hierarchy.map.cofactor(coordinates)  # type: ignore[union-attr]
+            components = _vector(function, where)
+            total[mine] += (
+                weight
+                * area
+                * sum(components[a] * cofactor[a, normal] for a in range(ndim))
+            )
+    return total
+
+
 def _face_integrals(faces: CompositeFaces, function: Field, order: int) -> np.ndarray:
     """The flux of the normal component through every face."""
+    if faces.nodes.mapped:
+        return _mapped_face_integrals(faces, function, order)
     nodes = faces.nodes
     ndim = nodes.ndim
     corner = nodes._lookup(*(faces.lattice[:, axis] for axis in range(ndim)))
@@ -208,10 +296,35 @@ def interpolate(space: Space, function: Field, *, order: int = 4) -> np.ndarray:
         return _edge_integrals(space, function, order)
     if isinstance(space, CompositeFaces):
         return _face_integrals(space, function, order)
+    if isinstance(space, CompositeCells) and space.mapped:
+        return _mapped_cell_integrals(space, function, order)
     points, cells, weights = _cell_points(space.centers, space.sizes, order)
     return np.bincount(
         cells, weights * _scalar(function, points), minlength=space.num_cells
     )
+
+
+def _mapped_cell_integrals(
+    cells: CompositeCells, function: Field, order: int
+) -> np.ndarray:
+    r"""The integral of a scalar over every mapped leaf cell: ``f det DF``."""
+    hierarchy = cells.hierarchy
+    unit, weights = _tensor(order, hierarchy.ndim)
+    lower = cells.logical_lower
+    span = cells.logical_span
+    logical = lower[:, None, :] + span[:, None, :] * unit[None, :, :]
+    count, points, ndim = logical.shape
+    flat = logical.reshape(-1, ndim)
+    coordinates = tuple(flat[:, a] for a in range(ndim))
+    where = np.column_stack(hierarchy.physical_points(coordinates))
+    determinant = hierarchy.map.det(coordinates)  # type: ignore[union-attr]
+    measure = (
+        determinant.reshape(count, points)
+        * np.prod(span, axis=1)[:, None]
+        * weights[None, :]
+    )
+    values = _scalar(function, where).reshape(count, points)
+    return np.sum(measure * values, axis=1)
 
 
 # The L2 projection ----------------------------------------------------------------#
@@ -257,6 +370,9 @@ def project(
     volume, in the metric's measure.
     """
     _space_kind(space)
+    from patchwork.spaces.mass import require_unmapped
+
+    require_unmapped(space, "the L2 projection")
     hierarchy = (
         space.hierarchy
         if isinstance(space, CompositeNodes | CompositeCells)

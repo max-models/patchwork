@@ -524,6 +524,27 @@ class CompositeEdges:
         size = self.nodes.cell_size  # (m, ndim)
         ndim = self.nodes.ndim
         shape = (self.num_edges, self.num_edges)
+        if self.nodes.mapped:
+            from patchwork.spaces.mapped import edge_mass_blocks as mapped_blocks
+            from patchwork.spaces.mass import cylindrical
+
+            cylindrical(self.nodes.hierarchy, metric)
+            mapping = self.nodes.hierarchy.map
+            assert mapping is not None
+            blocks = mapped_blocks(
+                mapping,
+                self.nodes.logical_lower,
+                self.nodes.logical_span,
+                lumped,
+            )
+            if weight is not None:
+                weight = np.broadcast_to(np.asarray(weight), blocks.shape[:1])
+                blocks = blocks * weight[:, None, None]
+            columns = np.concatenate(
+                [self.cell_edges[:, _axis_columns(ndim, axis)] for axis in range(ndim)],
+                axis=1,
+            )
+            return scatter_blocks(blocks, columns, columns, shape)
         mass = sparse.csr_matrix(shape)
         for axis in range(ndim):
             # the cell's edges along the axis, in the order of `edge_corners`
@@ -579,10 +600,15 @@ class CompositeEdges:
     def evaluation(self, points: np.ndarray) -> tuple[sparse.csr_matrix, ...]:
         """The field of an edge field at ``points`` ``(ndim, k)``: one ``(k, n1)`` matrix per axis.
 
+        A mapped hierarchy refuses it until the gather carries the map's Jacobian.
+
         Each point takes the edge interpolant of the leaf cell it is in. Apply
         them to edge values with their hanging edges filled (``T1 @ e``). A point
         outside the domain gets empty rows: the field zero.
         """
+        from patchwork.spaces.mass import require_unmapped
+
+        require_unmapped(self, "the edge gather")
         nodes = self.nodes
         leaf, fraction, inside = nodes.point_cells(points)
         weights = self._weights(leaf, fraction)
@@ -606,6 +632,8 @@ class CompositeEdges:
     def deposit(self, points: np.ndarray, vectors: np.ndarray) -> np.ndarray:
         """Vectors ``(ndim, k)`` at ``points`` ``(ndim, k)`` on the edges: ``(n1,)``.
 
+        A mapped hierarchy refuses it until the deposit carries the map's Jacobian.
+
         The transpose of `evaluation`: ``deposit(points, v) @ e`` is the
         sum of ``v . E(points)`` for the field ``E`` of ``e``. With the
         velocities times the charges of markers, it is their current at those
@@ -614,6 +642,9 @@ class CompositeEdges:
         the edges they hang from.
         """
         vectors = np.asarray(vectors, dtype=float)
+        from patchwork.spaces.mass import require_unmapped
+
+        require_unmapped(self, "the edge deposit")
         return sum(
             (
                 matrix.T @ vectors[axis]
@@ -982,7 +1013,8 @@ class CompositeEdges:
         against the edge functions of its leaf cell: ``q * integral of w . dl``.
         Then the charge is conserved exactly: ``(G T)^T j`` is the change of the
         charge on the nodes, ``T^T`` of `CompositeNodes.deposit` at the ends minus at the
-        starts, and ``j @ e`` is the work of the field ``e`` on the charges. The
+        starts, and ``j @ e`` is the work of the field ``e`` on the charges. A
+        mapped hierarchy refuses it until the paths carry the map's Jacobian. The
         current density times the time step, summed over a step's paths, is
         ``j``. Pieces outside the domain deposit nothing. The paths are clipped to
         the leaf cells of every patch (its box without its children's, shifted by
@@ -990,6 +1022,9 @@ class CompositeEdges:
         (`mpifield.WHITNEY`) integrates each part on the patch's block, whose edges
         are those of its leaf cells; `_deposit_pieces` is the NumPy reference.
         """
+        from patchwork.spaces.mass import require_unmapped
+
+        require_unmapped(self, "the path deposit")
         from mpifield import WHITNEY
 
         start = np.asarray(start, dtype=float)
@@ -1033,9 +1068,13 @@ class CompositeEdges:
         `evaluation` applied to ``values``, with mpifield's compiled edge gather
         (`mpifield.WHITNEY`) on the block of each point's patch. Apply it to values
         with their hanging edges filled (``T1 @ e``); a point outside the domain gets
-        zero.
+        zero. A mapped hierarchy refuses it until the gather carries the map's Jacobian.
         """
         from mpifield import WHITNEY
+
+        from patchwork.spaces.mass import require_unmapped
+
+        require_unmapped(self, "the edge gather")
 
         points = np.asarray(points, dtype=float)
         values = np.asarray(values, dtype=float)

@@ -384,9 +384,13 @@ class CurlCurl:
             curl_mass = self.faces.mass(lumped, weight=nu)
         else:
             # the out-of-plane field is constant on a cell: nu |K|_metric / |K|^2
-            area = np.prod(nodes.cell_size, axis=1)
-            radius = metric_radius(nodes, metric)
-            ring = 1.0 if radius is None else 2 * np.pi * nodes.cell_centers[:, 0]
+            if hierarchy.mapped:
+                area = nodes.volumes
+                ring = 1.0
+            else:
+                area = np.prod(nodes.cell_size, axis=1)
+                radius = metric_radius(nodes, metric)
+                ring = 1.0 if radius is None else 2 * np.pi * nodes.cell_centers[:, 0]
             curl_mass = sparse.diags(nu * ring / area)
         self.curl = curl
         operator = curl.T @ curl_mass @ curl
@@ -402,7 +406,10 @@ class CurlCurl:
         if extra is not None:
             operator = operator + extra
         if gauge:
-            size = np.prod(nodes.cell_size, axis=1) ** (1.0 / nodes.ndim)
+            if hierarchy.mapped:
+                size = nodes.volumes ** (1.0 / nodes.ndim)
+            else:
+                size = np.prod(nodes.cell_size, axis=1) ** (1.0 / nodes.ndim)
             operator = operator + edges.mass(
                 lumped, weight=gauge * nu / size**2, metric=metric
             )

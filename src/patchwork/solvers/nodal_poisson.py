@@ -54,6 +54,7 @@ from patchwork.spaces.boundaries import (
     _surface_normals,
     faces_of,
 )
+from patchwork.spaces.mapped import stiffness_blocks as mapped_stiffness_blocks
 from patchwork.spaces.mass import (
     edge_corners,
     edge_mass_blocks,
@@ -568,6 +569,43 @@ class NodalPoisson:
         operator = scatter_blocks(blocks, corners, corners, (n, n))
         return operator, sparse.csr_matrix((n, 1))
 
+    def _mapped_operator(
+        self, cells: np.ndarray | None
+    ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+        """The operator of a mapped patch, cell by cell (`mapped.stiffness_blocks`).
+
+        The nodal stiffness ``G^T M1 G`` with the mapped edge mass: the metric
+        enters every cell's block. Bodies and the per-edge coefficient are not
+        supported on a map yet.
+        """
+        nodes = self.nodes
+        if self._embedded or self._edge_scale is not None:
+            raise NotImplementedError(
+                "a mapped hierarchy takes no embedded bodies or per-edge coefficient"
+            )
+        pick = slice(None) if cells is None else cells
+        blocks = mapped_stiffness_blocks(
+            nodes.hierarchy.map,  # type: ignore[arg-type]
+            nodes.logical_lower[pick],
+            nodes.logical_span[pick],
+            self.mass == "lumped",
+        )
+        if self._tensor is not None:
+            ndim = nodes.ndim
+            tensor = self._tensor[pick]
+            if not np.allclose(tensor, tensor[:, :1, :1] * np.eye(ndim)):
+                raise NotImplementedError(
+                    "a mapped hierarchy takes a scalar (isotropic) coefficient"
+                )
+            blocks = blocks * tensor[:, 0, 0][:, None, None]
+        operator = scatter_blocks(
+            blocks,
+            nodes.cell_corners[pick],
+            nodes.cell_corners[pick],
+            (nodes.num_nodes, nodes.num_nodes),
+        )
+        return operator, sparse.csr_matrix((nodes.num_nodes, 1))
+
     def _operator(
         self, cells: np.ndarray | None
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
@@ -577,6 +615,8 @@ class NodalPoisson:
         ``None``) are complete; the others are not, and are left out by the caller.
         """
         nodes = self.nodes
+        if nodes.mapped:
+            return self._mapped_operator(cells)
         n = nodes.num_nodes
         if self._tensor is not None or self._edge_scale is not None:
             return self._weighted_operator(cells)

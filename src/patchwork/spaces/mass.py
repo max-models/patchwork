@@ -117,6 +117,23 @@ def metric_radius(nodes: Any, metric: str) -> np.ndarray | None:
     return nodes.cell_centers[:, 0] - nodes.cell_size[:, 0] / 2
 
 
+def require_unmapped(space: Any, what: str) -> None:
+    """Refuse a marker operation that does not carry the map's Jacobian yet.
+
+    The degrees of freedom and the mass matrices of a mapped hierarchy are
+    physical; the gather and the deposit of markers need the Jacobian at the
+    point (and its gradient for a charge-conserving deposit), which is the
+    mapped marker cycle and is not built yet. ``space`` is a `CompositeNodes`,
+    `CompositeEdges`, `CompositeFaces` or `CompositeCells`.
+    """
+    nodes = space if hasattr(space, "hierarchy") else space.nodes
+    if getattr(nodes, "mapped", False):
+        raise NotImplementedError(
+            f"{what} on a mapped hierarchy is not built yet: the map's Jacobian "
+            "has to enter the marker weights"
+        )
+
+
 def corner_bits(ndim: int) -> np.ndarray:
     """The corners of a cell as bits, ``(2**ndim, ndim)``, the first axis fastest."""
     return np.array(

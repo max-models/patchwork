@@ -45,8 +45,8 @@ Step by step, from a first hierarchy to stencils on patches:
     and the L² projection of given fields, edge and face fields on the staggered patch fields,
     the compiled face gather at markers, and the curl–curl equation on the rings of an r–z mesh.
 16. [Mapped domains](/patchwork/examples/16-mapped-domains/): the annulus as a coordinate map,
-    its grid drawn in the plane, its cell volumes and the identity map that keeps the Cartesian
-    path bit for bit.
+    its grid drawn in the plane, cell volumes, the mass weights of the metric, a vacuum
+    potential solved on it, and the identity map that keeps the Cartesian path bit for bit.
 
 Every notebook in `tutorials/` is executed when the site is built and published here with its
 outputs. Download a notebook from its page to run the steps yourself.

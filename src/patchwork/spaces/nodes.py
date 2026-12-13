@@ -27,6 +27,12 @@ from methodcard import Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.spaces.boundaries import INNER, faces_of
+from patchwork.spaces.mapped import (
+    cell_volumes as mapped_cell_volumes,
+)
+from patchwork.spaces.mapped import (
+    logical_cells,
+)
 from patchwork.spaces.mass import (
     index_type,
     metric_radius,
@@ -314,9 +320,24 @@ class CompositeNodes:
             raise RuntimeError("the hanging-node constraints do not close")
         self.reduction = reduction
 
+    def _mapped_geometry(self) -> tuple[np.ndarray, np.ndarray]:
+        r"""The physical edge lengths and centres of the mapped leaf cells.
+
+        The lengths are those of the logical edges at the cell's centre,
+        ``|\partial F/\partial\xi_a| h_a``; the centre is ``F`` of the logical
+        centre. A mapped cell is curved, so these are the lengths of its axes
+        through the centre, not a box's.
+        """
+        centers = self.logical_lower + 0.5 * self.logical_span
+        coordinates = tuple(centers[:, axis] for axis in range(self.ndim))
+        physical = np.column_stack(self.hierarchy.physical_points(coordinates))
+        jacobian = self.hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
+        lengths = self.logical_span * np.sqrt(np.sum(jacobian**2, axis=0)).T
+        return lengths, physical
+
     def _physical(self, logical: np.ndarray) -> np.ndarray:
         """Physical coordinates ``(k, ndim)`` of logical ones (the same on uniform axes)."""
-        if not self.hierarchy.graded:
+        if not (self.hierarchy.graded or self.hierarchy.mapped):
             return logical
         return np.column_stack(
             self.hierarchy.physical_points(tuple(logical.T))
@@ -437,6 +458,9 @@ class CompositeNodes:
         #: The patch of every leaf cell: its index in ``hierarchy.patches``.
         self.cell_patch = np.concatenate(patch_of)
         self.cell_ranks = np.concatenate(owners)
+        #: Whether a coordinate map takes the logical cells to the physical domain.
+        self.mapped = bool(hierarchy.mapped)
+        self.logical_lower, self.logical_span = logical_cells(self)
 
         # the lattice keys of the cells' corners (`_key`), (m, 2**ndim), one axis
         # at a time
@@ -459,18 +483,28 @@ class CompositeNodes:
         )
         self.coordinates = self._physical(self._origin + self.lattice * self._spacing)
 
-        lower = self._physical(self._origin + self.cell_lower * self._spacing)
-        upper = self._physical(
-            self._origin + (self.cell_lower + self.cell_span[:, None]) * self._spacing
-        )
-        size = upper - lower  # (m, ndim) physical edge lengths
-        # the uniform axes exactly as span times spacing (no round-off of a difference)
-        for axis in range(ndim):
-            if hierarchy.axis_nodes[axis] is None:
-                size[:, axis] = self.cell_span * self._spacing[axis]
-        self.cell_size = size
-        # the map is linear in every base cell, so a leaf cell is a physical box
-        self.cell_centers = lower + size / 2
+        if self.mapped:
+            mapping = hierarchy.map
+            assert mapping is not None
+            self.cell_size, self.cell_centers = self._mapped_geometry()
+            volumes = mapped_cell_volumes(
+                mapping, self.logical_lower, self.logical_span
+            )
+        else:
+            lower = self._physical(self._origin + self.cell_lower * self._spacing)
+            upper = self._physical(
+                self._origin
+                + (self.cell_lower + self.cell_span[:, None]) * self._spacing
+            )
+            size = upper - lower  # (m, ndim) physical edge lengths
+            # the uniform axes exactly as span times spacing (no round-off of a difference)
+            for axis in range(ndim):
+                if hierarchy.axis_nodes[axis] is None:
+                    size[:, axis] = self.cell_span * self._spacing[axis]
+            self.cell_size = size
+            # the map is linear in every base cell, so a leaf cell is a physical box
+            self.cell_centers = lower + size / 2
+            volumes = np.prod(size, axis=1)
         self.node_ranks = np.full(self.num_nodes, np.iinfo(np.int64).max)
         np.minimum.at(
             self.node_ranks,
@@ -479,7 +513,7 @@ class CompositeNodes:
         )
         self.volumes = np.bincount(
             self.cell_corners.reshape(-1),
-            weights=np.repeat(np.prod(size, axis=1) / 2**ndim, 2**ndim),
+            weights=np.repeat(volumes / 2**ndim, 2**ndim),
             minlength=self.num_nodes,
         )
         self._find_hanging_nodes()
@@ -517,7 +551,7 @@ class CompositeNodes:
 
     def _logical(self, points: np.ndarray) -> np.ndarray:
         """Logical coordinates ``(ndim, k)`` of physical points (the same on uniform axes)."""
-        if not self.hierarchy.graded:
+        if not (self.hierarchy.graded or self.hierarchy.mapped):
             return points
         module = xp.get_array_module(points)
         return module.stack(
@@ -532,9 +566,35 @@ class CompositeNodes:
 
         ``step`` (an array, or a number) is in finest-lattice units and may be
         negative. On a periodic axis the step wraps around; elsewhere the lattice
-        point must be in the domain. On a uniform axis ``|step| h``.
+        point must be in the domain. On a uniform axis ``|step| h``; on a mapped
+        hierarchy the chord between the two physical points.
         """
+        if self.hierarchy.mapped:
+            return self.point_lengths(self.lattice[nodes], axis, step)
         return self.lattice_lengths(self.lattice[nodes, axis], axis, step)
+
+    def point_lengths(
+        self, start: np.ndarray, axis: int, step: np.ndarray
+    ) -> np.ndarray:
+        """Physical chord lengths from full lattice points ``start`` ``(k, ndim)``.
+
+        ``step`` is along ``axis`` in finest-lattice units. On a periodic axis the
+        point beyond the seam is the map's periodic image, so no wrap is needed.
+        """
+        hierarchy = self.hierarchy
+        start = np.asarray(start, dtype=np.int64)
+        step = np.broadcast_to(np.asarray(step, dtype=np.int64), (start.shape[0],))
+        target = start.copy()
+        target[:, axis] += step
+        if not self._periodic[axis] and (
+            (target[:, axis] < 0).any() or (target[:, axis] > self._cells[axis]).any()
+        ):
+            raise ValueError("an arm leaves the domain along a non-periodic axis")
+        logical = self._origin + start * self._spacing
+        beyond = self._origin + target * self._spacing
+        first = np.column_stack(hierarchy.physical_points(tuple(logical.T)))
+        second = np.column_stack(hierarchy.physical_points(tuple(beyond.T)))
+        return np.linalg.norm(second - first, axis=1)
 
     def lattice_lengths(
         self, start: np.ndarray, axis: int, step: np.ndarray
@@ -718,6 +778,27 @@ class CompositeNodes:
         quadrature of that integral.
         """
         radius = metric_radius(self, metric)
+        if self.mapped:
+            from patchwork.spaces.mapped import node_mass_blocks as mapped_node_mass
+            from patchwork.spaces.mass import cylindrical
+
+            cylindrical(self.hierarchy, metric)
+            if lumped and weight is None:
+                return sparse.csr_matrix(sparse.diags(self.volumes))
+            mapping = self.hierarchy.map
+            assert mapping is not None
+            blocks = mapped_node_mass(
+                mapping, self.logical_lower, self.logical_span, lumped
+            )
+            if weight is not None:
+                weight = np.broadcast_to(np.asarray(weight), blocks.shape[:1])
+                blocks = blocks * weight[:, None, None]
+            return scatter_blocks(
+                blocks,
+                self.cell_corners,
+                self.cell_corners,
+                (self.num_nodes, self.num_nodes),
+            )
         if lumped and weight is None and radius is None:
             return sparse.csr_matrix(sparse.diags(self.volumes))
         blocks = node_mass_blocks(self.cell_size, lumped=lumped, radius=radius)
@@ -893,6 +974,9 @@ class CompositeNodes:
     ) -> np.ndarray:
         """The charges of point particles at ``points`` ``(ndim, k)`` on the nodes: ``(n,)``.
 
+        A mapped hierarchy refuses it until the marker deposit carries the map's
+        Jacobian.
+
         Each charge is spread over the corners of its leaf cell with the
         (bi)linear weights of `evaluation`, whose transpose this is: the
         work a field interpolated with `evaluation` does on the particles
@@ -920,6 +1004,9 @@ class CompositeNodes:
         threadgroup memory), from ``MIN_POINTS`` points on and on meshes of at most
         ``SHARED_NODES`` nodes (others cost less on the CPU).
         """
+        from patchwork.spaces.mass import require_unmapped
+
+        require_unmapped(self, "the node deposit")
         if (
             self.ndim == 2
             and type(points) is np.ndarray
