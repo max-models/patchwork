@@ -222,21 +222,26 @@ class CompositeFaces:
             if nodes._periodic[axis]:  # the seam's faces at the lower end
                 self.lattice[:, axis] %= nodes._cells[axis]
         self.span = span.reshape(-1)[first]
-        # physical side lengths of every face's run of finest-lattice cells
-        sides = np.column_stack(
-            [
-                nodes.lattice_lengths(
-                    self.lattice[:, axis],
-                    axis,
-                    np.where(self.normal == axis, 0, self.span),
-                )
-                for axis in range(ndim)
-            ]
-        )
-        self.area = np.prod(
-            np.where(np.arange(ndim)[None, :] == self.normal[:, None], 1.0, sides),
-            axis=1,
-        )
+        # physical areas: the mapped face integral, or the product of its sides
+        if nodes.mapped:
+            from patchwork.spaces.mapped import face_areas
+
+            self.area = face_areas(nodes, self.lattice, self.normal, self.span)
+        else:
+            sides = np.column_stack(
+                [
+                    nodes.lattice_lengths(
+                        self.lattice[:, axis],
+                        axis,
+                        np.where(self.normal == axis, 0, self.span),
+                    )
+                    for axis in range(ndim)
+                ]
+            )
+            self.area = np.prod(
+                np.where(np.arange(ndim)[None, :] == self.normal[:, None], 1.0, sides),
+                axis=1,
+            )
         cells = nodes.cell_span.size
         rows = np.repeat(np.arange(cells), 2 * ndim)
         signs = np.tile([-1.0, 1.0] * ndim, cells)
@@ -352,6 +357,30 @@ class CompositeFaces:
         radius = metric_radius(self.nodes, metric)
         size = self.nodes.cell_size
         shape = (self.num_faces, self.num_faces)
+        if self.nodes.mapped:
+            from patchwork.spaces.mapped import face_mass_blocks as mapped_blocks
+            from patchwork.spaces.mass import cylindrical
+
+            cylindrical(self.nodes.hierarchy, metric)
+            mapping = self.nodes.hierarchy.map
+            assert mapping is not None
+            blocks = mapped_blocks(
+                mapping,
+                self.nodes.logical_lower,
+                self.nodes.logical_span,
+                lumped,
+            )
+            if weight is not None:
+                weight = np.broadcast_to(np.asarray(weight), blocks.shape[:1])
+                blocks = blocks * weight[:, None, None]
+            columns = np.concatenate(
+                [
+                    self.cell_faces[:, [2 * axis, 2 * axis + 1]]
+                    for axis in range(self.nodes.ndim)
+                ],
+                axis=1,
+            )
+            return scatter_blocks(blocks, columns, columns, shape)
         mass = sparse.csr_matrix(shape)
         for axis in range(self.nodes.ndim):
             faces = self.cell_faces[:, [2 * axis, 2 * axis + 1]]
@@ -366,10 +395,15 @@ class CompositeFaces:
     def evaluation(self, points: np.ndarray) -> tuple[sparse.csr_matrix, ...]:
         """The field of a face field at ``points`` ``(ndim, k)``: one ``(k, n2)`` matrix per axis.
 
+        A mapped hierarchy refuses it until the gather carries the map's Jacobian.
+
         Each point takes the face interpolant of the leaf cell it is in. Apply
         them to face values with their hanging faces filled (``T2 @ f``). A
         point outside the domain gets empty rows.
         """
+        from patchwork.spaces.mass import require_unmapped
+
+        require_unmapped(self, "the face gather")
         nodes = self.nodes
         leaf, fraction, inside = nodes.point_cells(points)
         size = nodes.cell_size[leaf]
@@ -396,6 +430,8 @@ class CompositeFaces:
     def deposit(self, points: np.ndarray, vectors: np.ndarray) -> np.ndarray:
         """Vectors ``(ndim, k)`` at ``points`` ``(ndim, k)`` on the faces: ``(n2,)``.
 
+        A mapped hierarchy refuses it until the deposit carries the map's Jacobian.
+
         The transpose of `evaluation`: ``deposit(points, v) @ f`` is the sum of
         ``v . B(points)`` for the field ``B`` of ``f``; with the magnetic moments
         of markers, their energy ``-sum m . B`` up to the sign. Hanging faces
@@ -409,6 +445,9 @@ class CompositeFaces:
                 f"expected vectors of the shape of the points {points.shape}, "
                 f"got {vectors.shape}"
             )
+        from patchwork.spaces.mass import require_unmapped
+
+        require_unmapped(self, "the face deposit")
         return sum(
             (
                 matrix.T @ vectors[axis]
@@ -470,8 +509,12 @@ class CompositeFaces:
         the field rotated by a quarter turn (a face is an edge, its flux the
         line integral of the rotated field), in 3D mpifield's face weighting
         on the block of each point's patch. Apply it to values with their
-        hanging faces filled (``T2 @ f``).
+        hanging faces filled (``T2 @ f``). A mapped hierarchy refuses it until
+        the gather carries the map's Jacobian.
         """
+        from patchwork.spaces.mass import require_unmapped
+
+        require_unmapped(self, "the face gather")
         points = np.asarray(points, dtype=float)
         values = np.asarray(values, dtype=float)
         if values.shape != (self.num_faces,):

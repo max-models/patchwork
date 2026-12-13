@@ -1199,6 +1199,12 @@ class MultigridBackend(Backend):
 
     def unsupported(self, system: LinearSystem) -> str | None:
         """Every system: also the singular ones."""
+        hierarchy = system.nodes.hierarchy
+        if getattr(hierarchy, "mapped", False):
+            return (
+                "geometric multigrid on mapped patches is not built yet: "
+                "use backend='lu', 'petsc' or 'amg'"
+            )
         return None
 
     def setup(self, system: LinearSystem) -> CompositeMultigrid:

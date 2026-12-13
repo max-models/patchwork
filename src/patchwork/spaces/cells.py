@@ -109,11 +109,32 @@ class CompositeCells:
         self.span = np.concatenate(spans).astype(np.int64)
         self.lattice = self.index * self.span[:, None]
         self._spacing = np.asarray(hierarchy.spacing(finest), dtype=float)
+        self.mapped = bool(hierarchy.mapped)
+        #: The logical lower corners and spans of the leaf cells, ``(m, ndim)``.
+        self.logical_lower = np.asarray(hierarchy.lower_bound, dtype=float) + (
+            self.lattice * self._spacing
+        )
+        self.logical_span = self.span[:, None] * self._spacing
+        if self.mapped:
+            from patchwork.spaces.mapped import cell_volumes as mapped_volumes
+
+            center = self.logical_lower + 0.5 * self.logical_span
+            coordinates = tuple(center[:, axis] for axis in range(hierarchy.ndim))
+            self.centers = np.column_stack(hierarchy.physical_points(coordinates))
+            jacobian = hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
+            self.sizes = self.logical_span * np.sqrt(np.sum(jacobian**2, axis=0)).T
+            mapping = hierarchy.map
+            assert mapping is not None
+            self.volumes = mapped_volumes(
+                mapping, self.logical_lower, self.logical_span
+            )
         # physical node positions of the finest lattice, per axis (graded or not)
         self._positions = tuple(
             np.asarray(hierarchy.node_positions(finest, axis))
             for axis in range(hierarchy.ndim)
         )
+        if self.mapped:
+            return
         low = np.column_stack(
             [self._positions[a][self.lattice[:, a]] for a in range(hierarchy.ndim)]
         )
@@ -301,6 +322,33 @@ class CompositeCells:
         position = self._positions[axis][plane]
         if hierarchy.ndim == 1:
             return np.ones(position.shape), position, np.zeros(position.shape)
+        if hierarchy.mapped:
+            from patchwork.mesh.mapping import face_measures
+
+            start = np.asarray(start)
+            count = np.asarray(count)
+            if start.ndim == 1:  # 2D: one transverse axis, one column
+                start = start[:, None]
+                count = count[:, None]
+            others = [other for other in range(hierarchy.ndim) if other != axis]
+            zeros = np.zeros(position.shape)
+            where = [zeros] * hierarchy.ndim
+            where[axis] = position
+            span = [zeros] * hierarchy.ndim
+            middles = []
+            for column, other in enumerate(others):
+                t0 = self._positions[other][start[:, column]]
+                extent = count[:, column]
+                t1 = t0 + extent * self._spacing[other]
+                where[other] = t0
+                span[other] = extent * self._spacing[other]
+                middles.append(0.5 * (t0 + t1))
+            span[axis] = zeros
+            mapping = hierarchy.map
+            assert mapping is not None
+            area = face_measures(mapping, axis, tuple(where), tuple(span))
+            middle = middles[0] if hierarchy.ndim == 2 else np.stack(middles, axis=1)
+            return area, position, middle
         if hierarchy.ndim == 3:
             area = np.ones(position.shape)
             middles = []

@@ -384,9 +384,17 @@ class CurlCurl:
             curl_mass = self.faces.mass(lumped, weight=nu)
         else:
             # the out-of-plane field is constant on a cell: nu |K|_metric / |K|^2
-            area = np.prod(nodes.cell_size, axis=1)
-            radius = metric_radius(nodes, metric)
-            ring = 1.0 if radius is None else 2 * np.pi * nodes.cell_centers[:, 0]
+            if hierarchy.mapped:
+                from patchwork.spaces.mapped import cell_volumes as mapped_volumes
+
+                mapping = hierarchy.map
+                assert mapping is not None
+                area = mapped_volumes(mapping, nodes.logical_lower, nodes.logical_span)
+                ring = 1.0
+            else:
+                area = np.prod(nodes.cell_size, axis=1)
+                radius = metric_radius(nodes, metric)
+                ring = 1.0 if radius is None else 2 * np.pi * nodes.cell_centers[:, 0]
             curl_mass = sparse.diags(nu * ring / area)
         self.curl = curl
         operator = curl.T @ curl_mass @ curl
@@ -402,7 +410,17 @@ class CurlCurl:
         if extra is not None:
             operator = operator + extra
         if gauge:
-            size = np.prod(nodes.cell_size, axis=1) ** (1.0 / nodes.ndim)
+            if hierarchy.mapped:
+                from patchwork.spaces.mapped import cell_volumes as mapped_volumes
+
+                mapping = hierarchy.map
+                assert mapping is not None
+                volumes = mapped_volumes(
+                    mapping, nodes.logical_lower, nodes.logical_span
+                )
+                size = volumes ** (1.0 / nodes.ndim)
+            else:
+                size = np.prod(nodes.cell_size, axis=1) ** (1.0 / nodes.ndim)
             operator = operator + edges.mass(
                 lumped, weight=gauge * nu / size**2, metric=metric
             )

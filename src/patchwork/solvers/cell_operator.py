@@ -872,6 +872,8 @@ class CellOperator:
         kappa = self.diffusion[cell]
         weight = self._weight(axis, cell)
         coordinates = _face_points(hierarchy.ndim, axis, position, middle)
+        if hierarchy.mapped:
+            coordinates = hierarchy.physical_points(coordinates)
         for face, condition in self._faces.items():
             mine = (names == face) & ~on_axis
             if not mine.any():
@@ -1118,6 +1120,18 @@ class CellOperator:
                 "an azimuthal component needs a cylindrical hierarchy; in the "
                 "Cartesian plane the curl-curl of a normal component is the scalar"
             )
+        if hierarchy.mapped:
+            if component == "azimuthal":
+                raise ValueError("a mapped hierarchy takes no azimuthal component")
+            if embedded:
+                raise NotImplementedError(
+                    "a mapped hierarchy takes no embedded bodies: the faces are "
+                    "not axis-aligned"
+                )
+            if coarse_fine == "conservative":
+                raise NotImplementedError(
+                    "a mapped hierarchy takes coarse_fine='symmetric' only"
+                )
         if mean not in ("harmonic", "arithmetic"):
             raise ValueError(f"mean must be 'harmonic' or 'arithmetic', got {mean!r}")
         self.cells = CompositeCells(hierarchy) if cells is None else cells
@@ -1454,6 +1468,8 @@ class CellOperator:
                 else:
                     add(cell[on_axis], -c, np.zeros(c.shape), length[on_axis])
         coordinates = _face_points(hierarchy.ndim, axis, position, middle)
+        if hierarchy.mapped:
+            coordinates = hierarchy.physical_points(coordinates)
         for face, condition in self._faces.items():
             mine = (names == face) & ~on_axis
             if not mine.any():
