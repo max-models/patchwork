@@ -7,6 +7,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Coordinate maps for the hierarchy: `patchwork.mesh.mapping.CoordinateMap`, `IdentityMap` and
+  `AnnulusMap` (`map="annulus"`), with F, DF, its inverse, det and the metric at logical points,
+  and `AMRHierarchy(map=...)` with logical bounds, point conversion and Gauss-quadrature volumes
+  and face areas. Construction refuses a left-handed map, an axis, a periodic map that does not
+  close and a map combined with graded axes. The identity map keeps the Cartesian path bit for
+  bit. Tutorial "Mapped domains".
 - `verification/`: Dafny proofs of the index-box helpers (`verification/index_box.dfy`):
   refining then coarsening a box gives it back, the reverse holds exactly for aligned boxes,
   coarsening rounds down by less than a cell, refinement keeps boxes valid and multiplies

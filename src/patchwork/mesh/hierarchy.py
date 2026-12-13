@@ -15,6 +15,12 @@ from maybempi import MPI
 from methodcard import Rule, method
 
 from patchwork._profiling import PROFILE_TAGS, markers, rank_cells
+from patchwork.mesh.mapping import (
+    CoordinateMap,
+    cell_measures,
+    face_measures,
+    map_of,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -514,6 +520,63 @@ class AMRHierarchy:
             level=level, box=box, ranks=chosen, comm=self._communicator(chosen)
         )
 
+    def _check_map(self) -> None:
+        """Refuse a map that is not right-handed, touches its axis or does not close.
+
+        The map is sampled on at most 17 points per axis (at least five, even
+        on a coarse base): ``det DF`` must be positive and finite there, and a
+        periodic logical axis must close on the whole sample grid of the other
+        axes, ``F(... lower) == F(... upper)``. The closure is compared with a
+        relative tolerance, so a large radius is not refused by the round-off
+        of ``r sin 2 pi``.
+        """
+        if self.map is None or not self.mapped:
+            return
+        samples = []
+        for axis in range(self.ndim):
+            lower, upper = self.bounds[axis]
+            count = min(max(int(self.base_shape[axis]), 4), 16)
+            samples.append(lower + (upper - lower) * np.arange(count + 1) / count)
+        grid = np.meshgrid(*samples, indexing="ij")
+        try:
+            determinant = self.map.det(tuple(grid))
+        except (AttributeError, NotImplementedError) as error:
+            raise ValueError(
+                f"the map must provide F, DF, its inverse, det and the metric: {error}"
+            ) from error
+        if not np.all(np.isfinite(determinant)) or np.min(determinant) <= 0.0:
+            raise ValueError(
+                "the map needs det DF > 0 on the domain: it is left-handed or "
+                "touches an axis (r = 0 is not part of a mapped domain)"
+            )
+        metric = self.map.metric(tuple(grid))
+        moved = np.moveaxis(metric, (0, 1), (-2, -1))
+        if not np.all(np.linalg.eigvalsh(moved) > 0.0):
+            raise ValueError("the map's metric tensor must be positive definite")
+        for axis, flag in enumerate(self.map.periodic):
+            if not flag or not self.periodic[axis]:
+                continue
+            others = [other for other in range(self.ndim) if other != axis]
+            sample = np.meshgrid(*(samples[other] for other in others), indexing="ij")
+            starts = [np.empty_like(sample[0]) for _ in range(self.ndim)]
+            ends = [np.empty_like(sample[0]) for _ in range(self.ndim)]
+            for k, other in enumerate(others):
+                starts[other] = sample[k]
+                ends[other] = sample[k]
+            starts[axis] = np.full_like(sample[0], self.bounds[axis][0])
+            ends[axis] = np.full_like(sample[0], self.bounds[axis][1])
+            first = np.array(self.map.physical(tuple(starts)))
+            second = np.array(self.map.physical(tuple(ends)))
+            scale = max(
+                1.0, float(np.max(np.abs(first))), float(np.max(np.abs(second)))
+            )
+            if not np.allclose(first, second, rtol=1e-12, atol=1e-12 * scale):
+                gap = float(np.max(np.abs(first - second)))
+                raise ValueError(
+                    f"the map does not close along periodic axis {axis}: "
+                    f"the largest gap is {gap:.3e}"
+                )
+
     def __init__(
         self,
         base_shape: tuple[int, ...],
@@ -528,6 +591,7 @@ class AMRHierarchy:
         comm: Any = None,
         geometry: str = "cartesian",
         axis_nodes: Sequence[Any] | None = None,
+        map: Any = None,
     ) -> None:
         """Create the base level: ``base_shape`` cells over the physical ``bounds``.
 
@@ -542,6 +606,12 @@ class AMRHierarchy:
         or the ``n + 1`` increasing physical positions of its base nodes; the
         bounds of a graded axis are its first and last node (``bounds`` may then
         leave them out as ``None``, or must agree).
+        ``map`` takes the logical grid to the physical domain: a
+        `patchwork.mesh.mapping.CoordinateMap` (``"annulus"`` by name), with
+        ``bounds`` and ``periodic`` in logical coordinates. Patches, lattices and
+        kernels stay in the logical coordinate; the map supplies the measures,
+        the metric and the conversion of points. The identity map, and ``None``,
+        keep the Cartesian path bit for bit.
         """
         import numpy as np
 
@@ -618,10 +688,20 @@ class AMRHierarchy:
                     "the radius of a cylindrical domain cannot be periodic"
                 )
         self.geometry = geometry
+        self.map: CoordinateMap | None = map_of(map, ndim)
+        if self.mapped:
+            if self.graded:
+                raise ValueError("a coordinate map and graded axes do not combine yet")
+            if self.cylindrical:
+                raise ValueError(
+                    "a coordinate map and geometry='cylindrical' do not combine: "
+                    "the map carries the geometry"
+                )
+        self._check_map()
         self.comm = mpa.default_comm() if comm is None else comm
         if not callable(placement) and placement not in _PLACEMENTS:
             raise ValueError(
-                f"placement must be one of {', '.join(map(repr, _PLACEMENTS))} "
+                f"placement must be one of {', '.join(repr(item) for item in _PLACEMENTS)} "
                 f"or a function, got {placement!r}"
             )
         if max_cells_per_rank is not None and int(max_cells_per_rank) < 1:
@@ -673,12 +753,18 @@ class AMRHierarchy:
 
     @property
     def lower_bound(self) -> tuple[float, ...]:
-        """Physical lower (lower-left) corner of the domain."""
+        """Lower (lower-left) corner of the domain in the hierarchy's coordinates.
+
+        That is the physical corner, or the logical one on a mapped hierarchy.
+        """
         return tuple(lo for lo, _ in self.bounds)
 
     @property
     def upper_bound(self) -> tuple[float, ...]:
-        """Physical upper (upper-right) corner of the domain."""
+        """Upper (upper-right) corner of the domain in the hierarchy's coordinates.
+
+        That is the physical corner, or the logical one on a mapped hierarchy.
+        """
         return tuple(hi for _, hi in self.bounds)
 
     @property
@@ -716,8 +802,16 @@ class AMRHierarchy:
         """Whether a cylindrical domain reaches the axis (its radius starts at 0)."""
         return self.cylindrical and self.bounds[0][0] == 0.0
 
+    @property
+    def mapped(self) -> bool:
+        """Whether a coordinate map takes the logical grid to the physical domain."""
+        return self.map is not None and not self.map.is_identity
+
     def node_positions(self, level: int, axis: int) -> Any:
-        """Physical positions of the nodes of ``level`` along ``axis``: ``n + 1`` values.
+        """Positions of the nodes of ``level`` along ``axis``: ``n + 1`` values.
+
+        They are logical on a mapped hierarchy: a mapped node has no single
+        position along an axis, and `physical_points` gives its physical one.
 
         ``n`` is the number of cells of the level along the axis. On a uniform axis
         ``x_0 + i h``; on a graded axis (``axis_nodes``) the base nodes, and between
@@ -733,7 +827,9 @@ class AMRHierarchy:
             logical = (
                 self.bounds[axis][0] + np.arange(count + 1) * self.spacing(level)[axis]
             )
-            cached = np.array(self.to_physical(axis, logical), dtype=float)
+            cached = np.array(
+                logical if self.mapped else self.to_physical(axis, logical), dtype=float
+            )
             cached.setflags(write=False)
             self._positions[key] = cached
         return cached
@@ -766,7 +862,14 @@ class AMRHierarchy:
         on a graded axis the map is linear between the base nodes and continuous.
         Beyond the domain it continues the end cells, or on a periodic axis maps a
         point whole periods beyond it to the point as many periods beyond.
+        On a mapped hierarchy the axes do not convert separately: use
+        `physical_points` and `logical_points`.
         """
+        if self.mapped:
+            raise ValueError(
+                "a mapped hierarchy converts points, not axes: use "
+                "physical_points and logical_points"
+            )
         nodes = self.axis_nodes[axis]
         if nodes is None:
             return logical
@@ -791,8 +894,13 @@ class AMRHierarchy:
 
         ``physical`` is returned as given on a uniform axis. On a graded axis the
         base cell is found by bisection of the sorted base nodes; beyond the domain
-        as `to_physical`.
+        as `to_physical`. A mapped hierarchy converts points, not axes.
         """
+        if self.mapped:
+            raise ValueError(
+                "a mapped hierarchy converts points, not axes: use "
+                "physical_points and logical_points"
+            )
         nodes = self.axis_nodes[axis]
         if nodes is None:
             return physical
@@ -812,21 +920,47 @@ class AMRHierarchy:
         return base[cell] + fraction * (base[cell + 1] - base[cell]) + shift
 
     def logical_points(self, coordinates: Sequence[Any]) -> tuple[Any, ...]:
-        """The logical coordinates of points given by one physical array per axis."""
+        """The logical coordinates of points given by one physical array per axis.
+
+        On a mapped hierarchy the map is inverted (the annulus analytically, and
+        on a periodic axis the point is moved whole periods into the domain).
+        """
+        if self.mapped:
+            logical = list(self.map.inverse(tuple(coordinates)))  # type: ignore[union-attr]
+            for axis, flag in enumerate(self.periodic):
+                if flag:
+                    lower, upper = self.bounds[axis]
+                    period = upper - lower
+                    values = np.asarray(logical[axis], dtype=float)
+                    shift = np.floor((values - lower) / period) * period
+                    logical[axis] = values - shift
+            return tuple(logical)
         return tuple(
             self.to_logical(axis, values) for axis, values in enumerate(coordinates)
         )
 
     def physical_points(self, coordinates: Sequence[Any]) -> tuple[Any, ...]:
         """The physical coordinates of points given by one logical array per axis."""
+        if self.mapped:
+            return self.map.physical(tuple(coordinates))  # type: ignore[union-attr]
         return tuple(
             self.to_physical(axis, values) for axis, values in enumerate(coordinates)
         )
 
     def cell_sizes(self, level: int, axis: int, i: Any) -> Any:
-        """Physical sizes along ``axis`` of the cells of ``level`` with index ``i`` there."""
+        """Physical sizes along ``axis`` of the cells of ``level`` with index ``i`` there.
+
+        On a mapped hierarchy the cells are images of logical boxes and their
+        physical lengths differ along the axis, so no single index suffices:
+        the spaces take the lengths from the map at the cells they know.
+        """
         import numpy as np
 
+        if self.mapped:
+            raise ValueError(
+                "a mapped cell has no single physical size along one axis: "
+                "evaluate DF at the cell's centre"
+            )
         i = np.asarray(i, dtype=np.int64)
         if self.axis_nodes[axis] is None:
             return np.full(i.shape, self.spacing(level)[axis])
@@ -862,6 +996,15 @@ class AMRHierarchy:
         import numpy as np
 
         self._check_index(index)
+        if self.mapped:
+            spacing = self.spacing(level)
+            lower = tuple(
+                self.bounds[axis][0] + np.asarray(index[axis]) * spacing[axis]
+                for axis in range(self.ndim)
+            )
+            shape = np.broadcast_shapes(*(np.shape(value) for value in index))
+            span = tuple(np.full(shape, spacing[axis]) for axis in range(self.ndim))
+            return cell_measures(self.map, lower, span)  # type: ignore[arg-type]
         volume = np.ones(())
         for axis, i in enumerate(index):
             volume = volume * self.cell_sizes(level, axis, i)
@@ -887,6 +1030,20 @@ class AMRHierarchy:
         if not 0 <= axis < self.ndim:
             raise ValueError(f"axis {axis} is not an axis of a {self.ndim}D hierarchy")
         self._check_index(index)
+        if self.mapped:
+            spacing = self.spacing(level)
+            # the face is at the position of index[axis]; the others are the
+            # lower corners of its transverse extent
+            position = tuple(
+                self.bounds[other][0] + np.asarray(index[other]) * spacing[other]
+                for other in range(self.ndim)
+            )
+            shape = np.broadcast_shapes(*(np.shape(value) for value in index))
+            span = tuple(
+                np.full(shape, spacing[other]) if other != axis else np.zeros(shape)
+                for other in range(self.ndim)
+            )
+            return face_measures(self.map, axis, position, span)  # type: ignore[arg-type]
         area = np.ones(())
         for other, i in enumerate(index):
             if other != axis:
@@ -1180,6 +1337,7 @@ class AMRHierarchy:
             comm=self.comm,
             geometry=self.geometry,
             axis_nodes=self.axis_nodes,
+            map=self.map,
         )
         if new.placement in ("morton", "hilbert") or (
             new.placement == "balanced" and cost is not None
@@ -2044,6 +2202,11 @@ class AMRHierarchy:
         CuPy backend) are deposited there: the compiled pass runs the CUDA version of
         ``scatter_blocks``.
         """
+        if self.mapped:
+            raise NotImplementedError(
+                "the marker deposit on a mapped hierarchy is not built yet: the "
+                "map's Jacobian enters the weights"
+            )
         coordinates, (charge,), name = self._split(arguments, name, 1, "deposit")
         spec = self._field_specs.get(name)
         if spec is None:
@@ -2143,6 +2306,11 @@ class AMRHierarchy:
         ``times`` collects the seconds spent per patch, as in `deposit`. Markers on
         the device are interpolated there (the CUDA version of ``gather_blocks``).
         """
+        if self.mapped:
+            raise NotImplementedError(
+                "the marker gather on a mapped hierarchy is not built yet: the "
+                "map's Jacobian enters the weights"
+            )
         coordinates, _, name = self._split(arguments, name, 0, "interpolate")
         if self.centering(name) != "node":
             raise ValueError("interpolate is for node-centered fields")
