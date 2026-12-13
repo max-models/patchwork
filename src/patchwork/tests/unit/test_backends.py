@@ -395,3 +395,46 @@ def test_kernel_threads_reads_the_runtime_then_the_environment(
     monkeypatch.setenv("OMP_NUM_THREADS", setting)
     monkeypatch.setattr(backends.os, "cpu_count", lambda: 5)
     assert backends._kernel_threads() == threads
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_solve_plain_into_gives_the_reduced_solution(dtype, monkeypatch) -> None:
+    """One pass each way: the potential of ``load @ source + constant``, in the output's type."""
+    monkeypatch.setattr(backends, "_kernel_threads", lambda: 2)
+    faces = {"x_lower": Dirichlet(1.0), "x_upper": Dirichlet(lambda x, y, z: y + z)}
+    mesh = _mesh((9, 8, 7), (False, True, True))
+    poisson = NodalPoisson(mesh, faces=faces, backend="fft")
+    load = poisson.load.tocsr()
+    weights = np.ascontiguousarray(load.data, dtype=float)
+    n = poisson.nodes.num_nodes
+    charge = np.random.default_rng(1).standard_normal(n).astype(dtype)
+    start = int(load.indices[0])
+    source = np.zeros(n)
+    source[start : start + weights.size] = charge[start : start + weights.size]
+    expected = poisson.solve_reduced(load @ source + poisson.constant)
+
+    out = np.full(n, np.nan, dtype=dtype)
+    assert poisson.solve_plain_into(out, charge, weights)
+    tolerance = 1e-5 if dtype == np.float32 else 1e-13
+    assert np.abs(out - expected).max() < tolerance * np.abs(expected).max()
+    # the prescribed values outside the unknowns
+    assert np.array_equal(out[:start], poisson._values[:start].astype(dtype))
+
+
+def test_solve_plain_into_declines_what_it_does_not_take(monkeypatch) -> None:
+    faces = {"x_lower": Dirichlet(1.0), "x_upper": Dirichlet(0.0)}
+    mesh = _mesh((9, 8, 7), (False, True, True))
+    monkeypatch.setattr(backends, "_kernel_threads", lambda: 2)
+    poisson = NodalPoisson(mesh, faces=faces, backend="fft")
+    n = poisson.nodes.num_nodes
+    weights = np.ones(poisson.constant.size)
+    good = np.zeros(n)
+    assert not poisson.solve_plain_into(np.zeros(n, dtype=np.int32), good, weights)
+    assert not poisson.solve_plain_into(good[::2], good, weights)
+    assert not poisson.solve_plain_into(good, np.zeros(n + 1), weights)
+    monkeypatch.setattr(FFTSolver, "DENSE_AXIS_LIMIT", 0)
+    transforms = NodalPoisson(mesh, faces=faces, backend="fft")
+    assert not transforms.solve_plain_into(good.copy(), good, weights)
+    assert not NodalPoisson(mesh, faces=faces).solve_plain_into(
+        good.copy(), good, weights
+    )
