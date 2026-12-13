@@ -24,6 +24,7 @@ src/patchwork/
     accumulate.py        Accumulation: summing a deposit's halo and duplicate nodes
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
     grading.py           graded_nodes: base nodes of a non-uniform axis
+    mapping.py           CoordinateMap, IdentityMap and AnnulusMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
   spaces/                lowest-order de Rham complex on the leaf cells
     nodes.py             CompositeNodes (H1, Q1), hanging nodes, deposit, evaluation
