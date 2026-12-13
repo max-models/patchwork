@@ -325,6 +325,11 @@ class CompositeCells:
         if hierarchy.mapped:
             from patchwork.mesh.mapping import face_measures
 
+            start = np.asarray(start)
+            count = np.asarray(count)
+            if start.ndim == 1:  # 2D: one transverse axis, one column
+                start = start[:, None]
+                count = count[:, None]
             others = [other for other in range(hierarchy.ndim) if other != axis]
             zeros = np.zeros(position.shape)
             where = [zeros] * hierarchy.ndim

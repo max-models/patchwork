@@ -384,8 +384,26 @@ class CompositeNodes:
                 (face, np.nonzero(outside & at_rectangle)[0]),
                 (INNER, np.nonzero(outside & ~at_rectangle)[0]),
             ):
+                if self.mapped:
+                    from patchwork.mesh.mapping import face_measures
+
+                    position = self.logical_lower[cells].copy()
+                    if side:
+                        position[:, axis] += self.logical_span[cells, axis]
+                    face_span = self.logical_span[cells].copy()
+                    face_span[:, axis] = 0.0
+                    mapping = hierarchy.map
+                    assert mapping is not None
+                    area = face_measures(
+                        mapping,
+                        axis,
+                        tuple(position[:, a] for a in range(self.ndim)),
+                        tuple(face_span[:, a] for a in range(self.ndim)),
+                    )
+                else:
+                    area = measure[cells]
                 edges[name][0].append(self.cell_corners[cells][:, on_side])
-                edges[name][1].append(measure[cells])
+                edges[name][1].append(area)
                 edges[name][2].append(
                     self._physical(self._origin + midpoint[cells] * self._spacing)
                 )

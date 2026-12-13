@@ -385,7 +385,11 @@ class CurlCurl:
         else:
             # the out-of-plane field is constant on a cell: nu |K|_metric / |K|^2
             if hierarchy.mapped:
-                area = nodes.volumes
+                from patchwork.spaces.mapped import cell_volumes as mapped_volumes
+
+                mapping = hierarchy.map
+                assert mapping is not None
+                area = mapped_volumes(mapping, nodes.logical_lower, nodes.logical_span)
                 ring = 1.0
             else:
                 area = np.prod(nodes.cell_size, axis=1)
@@ -407,7 +411,14 @@ class CurlCurl:
             operator = operator + extra
         if gauge:
             if hierarchy.mapped:
-                size = nodes.volumes ** (1.0 / nodes.ndim)
+                from patchwork.spaces.mapped import cell_volumes as mapped_volumes
+
+                mapping = hierarchy.map
+                assert mapping is not None
+                volumes = mapped_volumes(
+                    mapping, nodes.logical_lower, nodes.logical_span
+                )
+                size = volumes ** (1.0 / nodes.ndim)
             else:
                 size = np.prod(nodes.cell_size, axis=1) ** (1.0 / nodes.ndim)
             operator = operator + edges.mass(

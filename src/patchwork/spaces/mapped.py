@@ -223,3 +223,78 @@ def cell_volumes(
     points, weights = _rule(lower.shape[1], False, order)
     measure, _, _, _ = _at(mapping, lower, span, points)
     return np.sum(measure * weights[None, :], axis=1)
+
+
+def edge_lengths(
+    nodes: Any,
+    lattice: np.ndarray,
+    direction: np.ndarray,
+    span: np.ndarray,
+    order: int = 4,
+) -> np.ndarray:
+    r"""The physical length of every mapped edge: $\int |DF e_a|\, d\xi_a$.
+
+    ``lattice`` is the edge's lower corner on the finest lattice, ``direction``
+    its axis and ``span`` its width there. The annulus's angular edges are arcs,
+    not chords, so their length is $r\,\Delta\theta$.
+    """
+    hierarchy = nodes.hierarchy
+    mapping = hierarchy.map
+    ndim = nodes.ndim
+    spacing = np.asarray(nodes._spacing, dtype=float)
+    origin = np.asarray(hierarchy.lower_bound, dtype=float)
+    start = origin + np.asarray(lattice, dtype=float) * spacing
+    length = np.asarray(span, dtype=float) * spacing[direction]
+    xi, weights = quadrature(order)
+    total = np.zeros(lattice.shape[0])
+    for axis in range(ndim):
+        mine = np.nonzero(direction == axis)[0]
+        if not mine.size:
+            continue
+        base = start[mine]
+        extent = length[mine]
+        for point, weight in zip(xi, weights, strict=True):
+            logical = base.copy()
+            logical[:, axis] += point * extent
+            jacobian = mapping.jacobian(tuple(logical[:, a] for a in range(ndim)))
+            speed = np.sqrt(np.sum(jacobian[:, axis, :] ** 2, axis=0))
+            total[mine] += weight * extent * speed
+    return total
+
+
+def face_areas(
+    nodes: Any,
+    lattice: np.ndarray,
+    normal: np.ndarray,
+    span: np.ndarray,
+    order: int = 4,
+) -> np.ndarray:
+    r"""The physical area of every mapped face: $\int |\mathrm{cof}_a|\, d\xi_\perp$.
+
+    ``lattice`` is the face's lower corner on the finest lattice, ``normal`` its
+    axis and ``span`` the width of the cell it bounds there.
+    """
+    from patchwork.mesh.mapping import face_measures
+
+    hierarchy = nodes.hierarchy
+    mapping = hierarchy.map
+    ndim = nodes.ndim
+    spacing = np.asarray(nodes._spacing, dtype=float)
+    origin = np.asarray(hierarchy.lower_bound, dtype=float)
+    position = origin + np.asarray(lattice, dtype=float) * spacing
+    extent = np.asarray(span, dtype=float)[:, None] * spacing[None, :]
+    total = np.zeros(lattice.shape[0])
+    for axis in range(ndim):
+        mine = np.nonzero(normal == axis)[0]
+        if not mine.size:
+            continue
+        face_span = extent[mine].copy()
+        face_span[:, axis] = 0.0
+        total[mine] = face_measures(
+            mapping,
+            axis,
+            tuple(position[mine][:, a] for a in range(ndim)),
+            tuple(face_span[:, a] for a in range(ndim)),
+            order,
+        )
+    return total

@@ -461,13 +461,18 @@ class CompositeEdges:
                 self.lattice[:, axis] %= nodes._cells[axis]
         self.span = span.reshape(-1)[first]
         self.ends = np.stack(ends, axis=1).reshape(-1, 2)[first]
-        # physical lengths: the edge's run of finest-lattice cells along its direction
-        self.length = np.empty(self.num_edges)
-        for axis in range(ndim):
-            mine = self.direction == axis
-            self.length[mine] = nodes.arm_lengths(
-                self.ends[mine, 0], axis, self.span[mine]
-            )
+        # physical lengths: the mapped arc, or the run of finest-lattice cells
+        if nodes.mapped:
+            from patchwork.spaces.mapped import edge_lengths
+
+            self.length = edge_lengths(nodes, self.lattice, self.direction, self.span)
+        else:
+            self.length = np.empty(self.num_edges)
+            for axis in range(ndim):
+                mine = self.direction == axis
+                self.length[mine] = nodes.arm_lengths(
+                    self.ends[mine, 0], axis, self.span[mine]
+                )
         rows = np.repeat(np.arange(self.num_edges), 2)
         self.gradient = sparse.csr_matrix(
             sparse.coo_matrix(

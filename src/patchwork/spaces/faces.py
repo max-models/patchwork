@@ -222,27 +222,26 @@ class CompositeFaces:
             if nodes._periodic[axis]:  # the seam's faces at the lower end
                 self.lattice[:, axis] %= nodes._cells[axis]
         self.span = span.reshape(-1)[first]
-        # physical side lengths of every face's run of finest-lattice cells
-        sides = np.column_stack(
-            [
-                nodes.point_lengths(
-                    self.lattice,
-                    axis,
-                    np.where(self.normal == axis, 0, self.span),
-                )
-                if nodes.mapped
-                else nodes.lattice_lengths(
-                    self.lattice[:, axis],
-                    axis,
-                    np.where(self.normal == axis, 0, self.span),
-                )
-                for axis in range(ndim)
-            ]
-        )
-        self.area = np.prod(
-            np.where(np.arange(ndim)[None, :] == self.normal[:, None], 1.0, sides),
-            axis=1,
-        )
+        # physical areas: the mapped face integral, or the product of its sides
+        if nodes.mapped:
+            from patchwork.spaces.mapped import face_areas
+
+            self.area = face_areas(nodes, self.lattice, self.normal, self.span)
+        else:
+            sides = np.column_stack(
+                [
+                    nodes.lattice_lengths(
+                        self.lattice[:, axis],
+                        axis,
+                        np.where(self.normal == axis, 0, self.span),
+                    )
+                    for axis in range(ndim)
+                ]
+            )
+            self.area = np.prod(
+                np.where(np.arange(ndim)[None, :] == self.normal[:, None], 1.0, sides),
+                axis=1,
+            )
         cells = nodes.cell_span.size
         rows = np.repeat(np.arange(cells), 2 * ndim)
         signs = np.tile([-1.0, 1.0] * ndim, cells)

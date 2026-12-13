@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sparse
 from scipy import special
+from scipy.optimize import brentq
 
 from patchwork import (
     AMRHierarchy,
@@ -26,12 +27,15 @@ from patchwork import (
     NodalPoisson,
 )
 from patchwork.spaces.mapped import (
+    cell_volumes as mapped_cell_volumes,
+)
+from patchwork.spaces.mapped import (
     edge_mass_blocks,
     face_mass_blocks,
     node_mass_blocks,
 )
 from patchwork.spaces.mass import corner_bits, edge_corners
-from patchwork.spaces.projections import interpolate
+from patchwork.spaces.projections import interpolate, project
 
 
 def annulus(n: int = 4, height: int = 3, **kwargs: object) -> AMRHierarchy:
@@ -86,135 +90,72 @@ def test_the_node_mass_is_quadrature_of_the_metric_weight() -> None:
     np.testing.assert_allclose(lumped, reference, rtol=0.0, atol=1e-13)
 
 
+def _edge_basis(points: np.ndarray, axis: int) -> np.ndarray:
+    bits = corner_bits(3)[[start for start, _ in edge_corners(3, axis)]]
+    others = [a for a in range(3) if a != axis]
+    return np.prod(
+        np.where(
+            bits[None, :, others] == 1,
+            points[:, None, others],
+            1.0 - points[:, None, others],
+        ),
+        axis=2,
+    )
+
+
+def _face_basis(points: np.ndarray, axis: int) -> np.ndarray:
+    return np.stack((1.0 - points[:, axis], points[:, axis]), axis=1)
+
+
 def test_the_edge_mass_is_quadrature_of_the_metric_weight() -> None:
     mesh = annulus()
     lower, span = _cell(mesh)
-    points, weights = _quadrature()
-    logical = lower + span * points
-    determinant = mesh.map.det(tuple(logical.T)) * np.prod(span)
-    inverse = mesh.map.inverse_metric(tuple(logical.T))
-    blocks = edge_mass_blocks(mesh.map, lower, span, lumped=False, order=12)[0]
-    rng = np.random.default_rng(1)
-    values = rng.normal(size=(3, 4))
-    coefficient = np.zeros((3, points.shape[0]))
-    for axis in range(3):
-        bits = corner_bits(3)[[start for start, _ in edge_corners(3, axis)]]
-        others = [a for a in range(3) if a != axis]
-        basis = np.prod(
-            np.where(
-                bits[None, :, others] == 1,
-                points[:, None, others],
-                1.0 - points[:, None, others],
-            ),
-            axis=2,
-        )
-        for k in range(4):
-            coefficient[axis] += values[axis, k] * basis[:, k] / span[0, axis]
-    reference = np.sum(
-        weights
-        * determinant
-        * np.einsum("aq,abq,bq->q", coefficient, inverse, coefficient)
-    )
-    assert np.isclose(
-        np.einsum("ij,i,j->", blocks, values.ravel(), values.ravel()),
-        reference,
-        rtol=1e-12,
-    )
-
-    # the lumped block is the vertex rule of the same weight
-    vertex = corner_bits(3).astype(float)
-    logical = lower + span * vertex
-    determinant = mesh.map.det(tuple(logical.T)) * np.prod(span) / 8.0
-    inverse = mesh.map.inverse_metric(tuple(logical.T))
-    points = vertex
-    coefficient = np.zeros((3, points.shape[0]))
-    for axis in range(3):
-        bits = corner_bits(3)[[start for start, _ in edge_corners(3, axis)]]
-        others = [a for a in range(3) if a != axis]
-        basis = np.prod(
-            np.where(
-                bits[None, :, others] == 1,
-                points[:, None, others],
-                1.0 - points[:, None, others],
-            ),
-            axis=2,
-        )
-        for k in range(4):
-            coefficient[axis] += values[axis, k] * basis[:, k] / span[0, axis]
-    reference = np.sum(
-        determinant * np.einsum("aq,abq,bq->q", coefficient, inverse, coefficient)
-    )
-    lumped = edge_mass_blocks(mesh.map, lower, span, lumped=True)[0]
-    assert np.isclose(
-        np.einsum("ij,i,j->", lumped, values.ravel(), values.ravel()),
-        reference,
-        rtol=1e-12,
-    )
+    for lumped, points, weights in (
+        (False, *_quadrature(12)),
+        (True, corner_bits(3).astype(float), np.full(8, 1.0 / 8.0)),
+    ):
+        logical = lower + span * points
+        measure = mesh.map.det(tuple(logical.T)) * np.prod(span)
+        inverse = mesh.map.inverse_metric(tuple(logical.T))
+        basis = [_edge_basis(points, axis) for axis in range(3)]
+        reference = np.zeros((12, 12))
+        for a in range(3):
+            for b in range(3):
+                weight = weights * measure * inverse[a, b] / (span[0, a] * span[0, b])
+                reference[a * 4 : (a + 1) * 4, b * 4 : (b + 1) * 4] = np.einsum(
+                    "q,qi,qj->ij", weight, basis[a], basis[b]
+                )
+        blocks = edge_mass_blocks(mesh.map, lower, span, lumped=lumped, order=12)[0]
+        np.testing.assert_allclose(blocks, reference, rtol=0.0, atol=1e-13)
 
 
 def test_the_face_mass_is_quadrature_of_the_metric_weight() -> None:
     mesh = annulus()
     lower, span = _cell(mesh)
-    points, weights = _quadrature()
-    logical = lower + span * points
-    determinant = mesh.map.det(tuple(logical.T))
-    metric = mesh.map.metric(tuple(logical.T))
-    blocks = face_mass_blocks(mesh.map, lower, span, lumped=False, order=12)[0]
-    rng = np.random.default_rng(2)
-    values = rng.normal(size=(3, 2))
-    coefficient = np.zeros((3, points.shape[0]))
-    for axis in range(3):
-        for side in range(2):
-            hat = 1.0 - points[:, axis] if side == 0 else points[:, axis]
-            coefficient[axis] += values[axis, side] * hat
-    reference = 0.0
-    areas = np.prod(span, axis=1)[0] / span[0]
-    for a in range(3):
-        for b in range(3):
-            reference += np.sum(
-                weights
-                * determinant
-                * np.prod(span)
-                * metric[a, b]
-                * coefficient[a]
-                * coefficient[b]
-                / (areas[a] * areas[b] * determinant**2)
-            )
-    assert np.isclose(
-        np.einsum("ij,i,j->", blocks, values.ravel(), values.ravel()),
-        reference,
-        rtol=1e-12,
-    )
-
-    # the lumped block is the vertex rule of the same 2-form weight
-    vertex = corner_bits(3).astype(float)
-    at = lower + span * vertex
-    determinant = mesh.map.det(tuple(at.T))
-    metric = mesh.map.metric(tuple(at.T))
-    areas = np.prod(span, axis=1)[0] / span[0]
-    coefficient = np.zeros((3, at.shape[0]))
-    for axis in range(3):
-        for side in range(2):
-            hat = 1.0 - vertex[:, axis] if side == 0 else vertex[:, axis]
-            coefficient[axis] += values[axis, side] * hat
-    reference = 0.0
-    for a in range(3):
-        for b in range(3):
-            reference += np.sum(
-                (1.0 / 8.0)
-                * determinant
-                * np.prod(span)
-                * metric[a, b]
-                * coefficient[a]
-                * coefficient[b]
-                / (areas[a] * areas[b] * determinant**2)
-            )
-    lumped = face_mass_blocks(mesh.map, lower, span, lumped=True)[0]
-    assert np.isclose(
-        np.einsum("ij,i,j->", lumped, values.ravel(), values.ravel()),
-        reference,
-        rtol=1e-12,
-    )
+    areas = np.prod(span) / span[0]
+    for lumped, points, weights in (
+        (False, *_quadrature(12)),
+        (True, corner_bits(3).astype(float), np.full(8, 1.0 / 8.0)),
+    ):
+        logical = lower + span * points
+        determinant = mesh.map.det(tuple(logical.T))
+        measure = determinant * np.prod(span)
+        metric = mesh.map.metric(tuple(logical.T))
+        basis = [_face_basis(points, axis) for axis in range(3)]
+        reference = np.zeros((6, 6))
+        for a in range(3):
+            for b in range(3):
+                weight = (
+                    weights
+                    * measure
+                    * metric[a, b]
+                    / (areas[a] * areas[b] * determinant**2)
+                )
+                reference[2 * a : 2 * (a + 1), 2 * b : 2 * (b + 1)] = np.einsum(
+                    "q,qi,qj->ij", weight, basis[a], basis[b]
+                )
+        blocks = face_mass_blocks(mesh.map, lower, span, lumped=lumped, order=12)[0]
+        np.testing.assert_allclose(blocks, reference, rtol=0.0, atol=1e-13)
 
 
 def test_a_uniform_field_has_the_annulus_volume() -> None:
@@ -334,32 +275,176 @@ def test_the_de_rham_complex_commutes_on_the_annulus() -> None:
 
 
 def test_a_bessel_mode_commutes_with_the_curl() -> None:
-    """A coaxial mode ``A_theta = J_1(k r) + c Y_1(k r)`` on the annulus."""
+    """The coaxial Dirichlet mode of an annulus, ``A_theta(a) = A_theta(b) = 0``.
+
+    $A_\\theta = J_1(k r) + c\\,Y_1(k r)$ with $k$ the first root of the
+    Dirichlet condition and $c$ chosen to vanish at $r = a$; on a refined
+    mapped mesh its curl is the flux of $B_z = k (J_0 + c Y_0)$ to 1e-13.
+    """
     mesh = annulus(4, 3)
+    mesh.add_patch(level=1, box=((0, 2), (2, 6), (0, 2)))
     a, b = 1.0, 2.0
-    k = 5.0
-    scale = special.jv(1, k * a) * special.yv(1, k * b) - special.yv(
-        1, k * a
-    ) * special.jv(1, k * b)
-    scale = -special.jv(1, k * a) / scale
+
+    def cross(k: float) -> float:
+        return special.jv(1, k * a) * special.yv(1, k * b) - special.yv(
+            1, k * a
+        ) * special.jv(1, k * b)
+
+    k = brentq(cross, 3.0, 4.0)
+    scale = -special.jv(1, k * a) / special.yv(1, k * a)
+
+    def mode(radius):
+        return special.jv(1, k * radius) + scale * special.yv(1, k * radius)
+
+    assert abs(mode(a)) < 1e-12 and abs(mode(b)) < 1e-12
     nodes = CompositeNodes(mesh)
     edges = CompositeEdges(nodes)
     faces = CompositeFaces(edges)
 
-    def radial(x, y):
-        radius = np.hypot(x, y)
-        return radius, special.jv(1, k * radius) + scale * special.yv(1, k * radius)
-
     def vector(x, y, z):
-        radius, theta = radial(x, y)
+        radius = np.hypot(x, y)
         angle = np.arctan2(y, x)
-        return -np.sin(angle) * theta, np.cos(angle) * theta, np.zeros_like(radius)
+        tangential = mode(radius)
+        return (
+            -np.sin(angle) * tangential,
+            np.cos(angle) * tangential,
+            np.zeros_like(radius),
+        )
 
     def curl(x, y, z):
-        radius, _ = radial(x, y)
+        radius = np.hypot(x, y)
         values = k * (special.jv(0, k * radius) + scale * special.yv(0, k * radius))
         return np.zeros_like(radius), np.zeros_like(radius), values
 
     values = interpolate(edges, vector, order=12)
     flux = interpolate(faces, curl, order=12)
     np.testing.assert_allclose(faces.curl @ values, flux, rtol=0.0, atol=1e-13)
+
+
+def test_a_mapped_2d_cell_operator_converges() -> None:
+    errors = []
+    for n in (4, 8, 16):
+        mesh = AMRHierarchy(
+            (n, 2 * n),
+            ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+            periodic=(False, True),
+            map="annulus",
+        )
+        faces = {"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(1.0)}
+        solver = CellOperator(mesh, faces=faces)
+        values = solver.solve(np.zeros(solver.cells.num_cells))
+        radius = np.hypot(solver.cells.centers[:, 0], solver.cells.centers[:, 1])
+        errors.append(np.sqrt(np.mean((values - np.log(radius) / np.log(2.0)) ** 2)))
+    assert errors[0] / errors[1] > 2.8 and errors[1] / errors[2] > 2.8
+
+
+def test_a_mapped_2d_curl_curl_uses_the_cell_areas() -> None:
+    mesh = AMRHierarchy(
+        (4, 8),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    solver = CurlCurl(mesh, beta=1.0, solver="lu")
+    edges, faces = solver.edges, solver.faces
+    mapping = mesh.map
+    area = mapped_cell_volumes(
+        mapping, solver.nodes.logical_lower, solver.nodes.logical_span
+    )
+    operator = faces.cell_curl().T @ sparse.diags(
+        1.0 / area
+    ) @ faces.cell_curl() + edges.mass(lumped=True, weight=1.0)
+    reduction = sparse.csr_matrix(edges.reduction)
+    full = sparse.csr_matrix(reduction.T @ operator @ reduction)
+    np.testing.assert_array_equal(
+        solver.matrix.toarray(), full[solver.free][:, solver.free].toarray()
+    )
+
+
+def test_a_mapped_curl_curl_takes_the_gauge() -> None:
+    mesh = annulus(4, 3)
+    solver = CurlCurl(mesh, beta=1.0, gauge=1.0, solver="lu")
+    edges, faces = solver.edges, solver.faces
+    mapping = mesh.map
+    volume = mapped_cell_volumes(
+        mapping, solver.nodes.logical_lower, solver.nodes.logical_span
+    )
+    size = volume ** (1.0 / 3.0)
+    operator = (
+        faces.curl.T @ faces.mass(lumped=True) @ faces.curl
+        + edges.mass(lumped=True, weight=1.0)
+        + edges.mass(lumped=True, weight=1.0 / size**2)
+    )
+    reduction = sparse.csr_matrix(edges.reduction)
+    full = sparse.csr_matrix(reduction.T @ operator @ reduction)
+    np.testing.assert_array_equal(
+        solver.matrix.toarray(), full[solver.free][:, solver.free].toarray()
+    )
+
+
+def test_the_mapped_boundary_faces_have_their_area() -> None:
+    nodes = CompositeNodes(annulus())
+    assert np.isclose(nodes.face_pieces("x_lower")[1].sum(), 2.0 * np.pi * 1.0 * 1.0)
+    assert np.isclose(nodes.face_pieces("x_upper")[1].sum(), 2.0 * np.pi * 2.0 * 1.0)
+    assert np.isclose(nodes.face_pieces("z_upper")[1].sum(), np.pi * (2.0**2 - 1.0**2))
+
+
+def test_the_mapped_edges_and_faces_have_their_physical_measure() -> None:
+    nodes = CompositeNodes(annulus(4, 3))
+    edges = CompositeEdges(nodes)
+    faces = CompositeFaces(edges)
+    # the angular edges are arcs: r * dtheta, the radial and axial ones are straight
+    theta = edges.direction == 1
+    midpoint = 0.5 * (
+        np.hypot(
+            nodes.coordinates[edges.ends[:, 0], 0],
+            nodes.coordinates[edges.ends[:, 0], 1],
+        )
+        + np.hypot(
+            nodes.coordinates[edges.ends[:, 1], 0],
+            nodes.coordinates[edges.ends[:, 1], 1],
+        )
+    )
+    np.testing.assert_allclose(edges.length[theta], midpoint[theta] * 2.0 * np.pi / 8.0)
+    np.testing.assert_allclose(edges.length[edges.direction == 0], 0.25)
+    np.testing.assert_allclose(edges.length[edges.direction == 2], 1.0 / 3.0)
+    # the z faces are annuli: (r1^2 - r0^2) dtheta / 2
+    vertical = faces.normal == 2
+    hierarchy = nodes.hierarchy
+    spacing = hierarchy.spacing(0)
+    lower = hierarchy.lower_bound[0] + faces.lattice[vertical, 0] * spacing[0]
+    expected = 0.5 * ((lower + spacing[0]) ** 2 - lower**2) * 2.0 * np.pi / 8.0
+    np.testing.assert_allclose(faces.area[vertical], expected)
+    np.testing.assert_allclose(faces.area[faces.normal == 1], 0.25 / 3.0)
+
+
+def test_mapped_operations_that_need_the_jacobian_are_refused() -> None:
+    mesh = annulus()
+    nodes = CompositeNodes(mesh)
+    with pytest.raises(NotImplementedError, match="Jacobian"):
+        project(nodes, lambda x, y, z: x)
+    with pytest.raises(ValueError, match="fft"):
+        NodalPoisson(mesh, backend="fft")
+    with pytest.raises(ValueError, match="multigrid"):
+        NodalPoisson(mesh, backend="multigrid")
+    with pytest.raises(ValueError, match="cylindrical"):
+        nodes.mass(metric="cylindrical")
+
+
+def test_mapped_edge_and_face_fields_go_to_the_patches() -> None:
+    mesh = annulus(4, 3)
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    faces = CompositeFaces(edges)
+    for name in ("x-edge", "y-edge", "z-edge", "x-face", "y-face", "z-face"):
+        mesh.allocate_field(name, centering=name)
+    edge_values = np.ones(edges.num_edges)
+    edges.to_patches(edge_values, ("x-edge", "y-edge", "z-edge"))
+    np.testing.assert_allclose(
+        edges.from_patches(("x-edge", "y-edge", "z-edge")), edge_values, rtol=1e-12
+    )
+    face_values = np.ones(faces.num_faces)
+    faces.to_patches(face_values, ("x-face", "y-face", "z-face"))
+    np.testing.assert_allclose(
+        faces.from_patches(("x-face", "y-face", "z-face")), face_values, rtol=1e-12
+    )
