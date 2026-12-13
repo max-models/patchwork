@@ -819,6 +819,7 @@ class NodalPoisson:
             cells = None
         self._cells = cells
         self._has_hanging = bool(nodes.hanging.any())
+        self._plain_data: np.ndarray | None = None
         unknowns = self._unknowns
         # contiguous unknowns (a box with fixed end planes): a slice, not a fancy index
         self._unknown_slice = (
@@ -1223,6 +1224,48 @@ class NodalPoisson:
         if self._has_hanging:
             potential[nodes.hanging] = self._reduction_rows @ potential
         return potential
+
+    @sp.profile("patchwork.nodal_poisson_solve_reduced", tags=PROFILE_TAGS)
+    def solve_plain_into(
+        self, out: np.ndarray, charge: np.ndarray, weights: np.ndarray
+    ) -> bool:
+        """Solve for ``charge[start:] * weights + constant`` into ``out``, if it takes one pass each way.
+
+        ``charge`` and ``out`` are flat float32 or float64 host arrays over all nodes,
+        ``weights`` (float64) one per unknown: the right-hand side of a source that
+        gives every unknown its own node's value times a weight (a uniform grid).
+        ``out`` is set to the potential, the prescribed values where the potential is
+        not an unknown. It applies to the dense eigenvector solve of unknowns that
+        are one run of node numbers, without hanging nodes: the right-hand side is
+        built, solved in place and embedded by three kernels, with no NumPy
+        temporaries (the 0.1 ms of `solve_reduced`'s copies on a 33 x 32 x 32 box).
+        Returns False, and does nothing, where it does not apply: use `solve_reduced`.
+        """
+        solver = self.solver
+        where = self._unknown_slice
+        if (
+            not getattr(solver, "dense", False)
+            or where is None
+            or self._has_hanging
+            or any(
+                type(array) is not np.ndarray
+                or array.dtype not in (np.float32, np.float64)
+                or not array.flags.c_contiguous
+                or array.shape != (self._values.size,)
+                for array in (out, charge)
+            )
+        ):
+            return False
+        from patchwork.kernels.embed_solution import kernel as embed  # noqa: PLC0415
+        from patchwork.kernels.solve_source import kernel as source  # noqa: PLC0415
+
+        data = self._plain_data
+        if data is None or data.size != self._constant.size:
+            data = self._plain_data = np.empty(self._constant.size)
+        source(data, charge, weights, self._constant, where.start)
+        solver.solve_in_place(data)
+        embed(out, data, self._values, where.start)
+        return True
 
     @sp.profile("patchwork.nodal_poisson_solve_owned", tags=PROFILE_TAGS)
     def solve_owned(self, charge: Any) -> np.ndarray:

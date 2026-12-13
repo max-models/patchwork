@@ -581,6 +581,21 @@ class FFTSolver:
         ):
             self._dense = _dense_diagonalization(shape, kinds, spacing, volumes)
 
+    @property
+    def dense(self) -> bool:
+        """Whether `solve_in_place` is available (the dense eigenvector path)."""
+        return self._dense is not None
+
+    def solve_in_place(self, data: np.ndarray) -> None:
+        """Replace the right-hand side ``data`` (float64, contiguous) by the unknowns.
+
+        Only on the dense path (`dense`): no copy of the right-hand side.
+        """
+        from patchwork.kernels.diagonal_solve import kernel  # noqa: PLC0415
+
+        assert self._dense is not None
+        kernel(data, *self._dense)
+
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
         """The unknowns for the right-hand side (of all rows)."""
         if self._dense is not None:
