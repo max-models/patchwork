@@ -411,3 +411,31 @@ def test_the_diagonal_solve_inverts_its_three_axes(implementation: str) -> None:
             kernel(data, *arguments)
 
     assert np.abs(data - solution).max() < 1e-12 * np.abs(solution).max()
+
+
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_solve_source_and_embed_solution_agree_with_numpy(
+    implementation, dtype
+) -> None:
+    """The right-hand side and the potential of a plain-grid solve, every version."""
+    from patchwork.kernels.embed_solution import kernel as embed  # noqa: PLC0415
+    from patchwork.kernels.solve_source import kernel as source  # noqa: PLC0415
+
+    rng = np.random.default_rng(6)
+    charge = rng.standard_normal(1003).astype(dtype)
+    weights, constant = rng.random(900), rng.random(900)
+    data = np.empty(900)
+    host = source.host_kernel.kernel
+    if not host.available(implementation):
+        pytest.skip(f"no {implementation} version: {host.errors.get(implementation)}")
+    host.get(implementation)(data, charge, weights, constant, 50)
+    np.testing.assert_allclose(data, charge[50:950] * weights + constant, rtol=1e-14)
+
+    values = rng.random(1003)
+    out = np.empty(1003, dtype=dtype)
+    host = embed.host_kernel.kernel
+    host.get(implementation)(out, data, values, 50)
+    expected = values.astype(dtype)
+    expected[50:950] = data
+    np.testing.assert_array_equal(out, expected)
