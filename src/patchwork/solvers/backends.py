@@ -495,8 +495,8 @@ def _device_dst1(data: Any, axis: int) -> Any:
     The odd extension ``[0, x, 0, -x reversed]`` has the transform ``-i`` times the sine
     transform in its imaginary part.
     """
-    import cupy as cp  # noqa: PLC0415
-    import cupyx.scipy.fft as cufft  # noqa: PLC0415
+    import cupy as cp  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    import cupyx.scipy.fft as cufft  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     data = cp.moveaxis(data, axis, -1)
     zeros = cp.zeros((*data.shape[:-1], 1), dtype=data.dtype)
@@ -507,8 +507,8 @@ def _device_dst1(data: Any, axis: int) -> Any:
 
 def _device_dct1(data: Any, axis: int) -> Any:
     """`scipy.fft.dct` of type 1 along ``axis`` of a CuPy array: the real part of the transform of the even extension."""
-    import cupy as cp  # noqa: PLC0415
-    import cupyx.scipy.fft as cufft  # noqa: PLC0415
+    import cupy as cp  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    import cupyx.scipy.fft as cufft  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     data = cp.moveaxis(data, axis, -1)
     extended = cp.concatenate([data, data[..., -2:0:-1]], axis=-1)
@@ -619,8 +619,8 @@ class FFTSolver:
         cosine transforms of types 2 and 3 only; type 1 comes from the real FFT of the odd
         or even extension (`_device_dst1`, `_device_dct1`).
         """
-        import cupy as cp  # noqa: PLC0415
-        import cupyx.scipy.fft as cufft  # noqa: PLC0415
+        import cupy as cp  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+        import cupyx.scipy.fft as cufft  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
         if self._on_device is None:
             self._on_device = (
