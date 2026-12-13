@@ -39,6 +39,7 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import (
     Backend,
     DeviceOperators,
+    FFTSolver,
     LinearSystem,
     backend_of,
 )
@@ -1244,7 +1245,8 @@ class NodalPoisson:
         solver = self.solver
         where = self._unknown_slice
         if (
-            not getattr(solver, "dense", False)
+            not isinstance(solver, FFTSolver)
+            or not solver.dense
             or where is None
             or self._has_hanging
             or any(
