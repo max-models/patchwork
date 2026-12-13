@@ -1186,7 +1186,7 @@ class NodalPoisson:
         device = self._device
         potential = device.array("values", self._values).copy()
         if self.solver is not None:
-            if self.backend.device:
+            if self.backend.device or getattr(self.solver, "device", False):
                 solution = self.solver.solve(right_hand_side)
             else:
                 solution = xp.to_cupy(self.solver.solve(xp.to_numpy(right_hand_side)))

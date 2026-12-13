@@ -489,6 +489,33 @@ def _dense_diagonalization(
     )
 
 
+def _device_dst1(data: Any, axis: int) -> Any:
+    """`scipy.fft.dst` of type 1 along ``axis`` of a CuPy array (CuPy has only types 2 and 3).
+
+    The odd extension ``[0, x, 0, -x reversed]`` has the transform ``-i`` times the sine
+    transform in its imaginary part.
+    """
+    import cupy as cp  # noqa: PLC0415
+    import cupyx.scipy.fft as cufft  # noqa: PLC0415
+
+    data = cp.moveaxis(data, axis, -1)
+    zeros = cp.zeros((*data.shape[:-1], 1), dtype=data.dtype)
+    extended = cp.concatenate([zeros, data, zeros, -data[..., ::-1]], axis=-1)
+    transformed = -cufft.rfft(extended, axis=-1).imag[..., 1 : data.shape[-1] + 1]
+    return cp.moveaxis(transformed, -1, axis)
+
+
+def _device_dct1(data: Any, axis: int) -> Any:
+    """`scipy.fft.dct` of type 1 along ``axis`` of a CuPy array: the real part of the transform of the even extension."""
+    import cupy as cp  # noqa: PLC0415
+    import cupyx.scipy.fft as cufft  # noqa: PLC0415
+
+    data = cp.moveaxis(data, axis, -1)
+    extended = cp.concatenate([data, data[..., -2:0:-1]], axis=-1)
+    transformed = cufft.rfft(extended, axis=-1).real[..., : data.shape[-1]]
+    return cp.moveaxis(transformed, -1, axis)
+
+
 @method(
     equations={
         "scaled": r"V^{-1} A\,\phi = V^{-1} b, \qquad V^{-1} A = -\sum_a \delta^2_a \ \text{(the difference Laplacian)}",
@@ -532,6 +559,9 @@ class FFTSolver:
     #: The most unknowns along an axis for the dense matrices.
     DENSE_AXIS_LIMIT: ClassVar[int] = 64
 
+    #: A CuPy right-hand side is solved on the device (`_solve_device`).
+    device: ClassVar[bool] = True
+
     def __init__(
         self,
         shape: tuple[int, ...],
@@ -571,6 +601,7 @@ class FFTSolver:
         np.divide(1.0, eigenvalues, out=inverse, where=eigenvalues > 0.0)
         self._inverse = inverse
         self._inverse_volumes = (1.0 / volumes).reshape(shape)
+        self._on_device: tuple[Any, Any] | None = None
         self._dense = None
         if (
             len(shape) in (2, 3)
@@ -581,8 +612,51 @@ class FFTSolver:
         ):
             self._dense = _dense_diagonalization(shape, kinds, spacing, volumes)
 
+    def _solve_device(self, right_hand_side: Any) -> Any:
+        """`solve` for a CuPy right-hand side: the transforms of CuPy, the answer on the device.
+
+        The eigenvalues and volumes are copied to the device once. CuPy has the sine and
+        cosine transforms of types 2 and 3 only; type 1 comes from the real FFT of the odd
+        or even extension (`_device_dst1`, `_device_dct1`).
+        """
+        import cupy as cp  # noqa: PLC0415
+        import cupyx.scipy.fft as cufft  # noqa: PLC0415
+
+        if self._on_device is None:
+            self._on_device = (
+                cp.asarray(self._inverse),
+                cp.asarray(self._inverse_volumes),
+            )
+        inverse, inverse_volumes = self._on_device
+        data = cp.asarray(right_hand_side, dtype=float).reshape(self.shape)
+        data = data * inverse_volumes
+        for axis, kind in enumerate(self.kinds):
+            if kind == "dirichlet":
+                data = _device_dst1(data, axis)
+            elif kind == "neumann":
+                data = _device_dct1(data, axis)
+        if self._real_axis is not None:
+            data = cufft.rfft(data, axis=self._real_axis)
+        if self._complex_axes:
+            data = cufft.fftn(data, axes=self._complex_axes)
+        data = data * inverse
+        if self._complex_axes:
+            data = cufft.ifftn(data, axes=self._complex_axes)
+        if self._real_axis is not None:
+            data = cufft.irfft(
+                data, n=self.shape[self._real_axis], axis=self._real_axis
+            )
+        for axis, kind in enumerate(self.kinds):
+            if kind == "dirichlet":  # the inverse of type 1 is itself over 2 (n + 1)
+                data = _device_dst1(data, axis) / (2 * (data.shape[axis] + 1))
+            elif kind == "neumann":
+                data = _device_dct1(data, axis) / (2 * (data.shape[axis] - 1))
+        return data.reshape(-1)
+
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
         """The unknowns for the right-hand side (of all rows)."""
+        if xp.is_gpu(right_hand_side):
+            return self._solve_device(right_hand_side)
         if self._dense is not None:
             from patchwork.kernels.diagonal_solve import kernel  # noqa: PLC0415
 
