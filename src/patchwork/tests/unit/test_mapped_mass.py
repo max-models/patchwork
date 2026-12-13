@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import scipy.sparse as sparse
 from scipy import special
 
 from patchwork import (
@@ -19,6 +20,7 @@ from patchwork import (
     CompositeEdges,
     CompositeFaces,
     CompositeNodes,
+    CurlCurl,
     Dirichlet,
     Neumann,
     NodalPoisson,
@@ -119,6 +121,36 @@ def test_the_edge_mass_is_quadrature_of_the_metric_weight() -> None:
         rtol=1e-12,
     )
 
+    # the lumped block is the vertex rule of the same weight
+    vertex = corner_bits(3).astype(float)
+    logical = lower + span * vertex
+    determinant = mesh.map.det(tuple(logical.T)) * np.prod(span) / 8.0
+    inverse = mesh.map.inverse_metric(tuple(logical.T))
+    points = vertex
+    coefficient = np.zeros((3, points.shape[0]))
+    for axis in range(3):
+        bits = corner_bits(3)[[start for start, _ in edge_corners(3, axis)]]
+        others = [a for a in range(3) if a != axis]
+        basis = np.prod(
+            np.where(
+                bits[None, :, others] == 1,
+                points[:, None, others],
+                1.0 - points[:, None, others],
+            ),
+            axis=2,
+        )
+        for k in range(4):
+            coefficient[axis] += values[axis, k] * basis[:, k] / span[0, axis]
+    reference = np.sum(
+        determinant * np.einsum("aq,abq,bq->q", coefficient, inverse, coefficient)
+    )
+    lumped = edge_mass_blocks(mesh.map, lower, span, lumped=True)[0]
+    assert np.isclose(
+        np.einsum("ij,i,j->", lumped, values.ravel(), values.ravel()),
+        reference,
+        rtol=1e-12,
+    )
+
 
 def test_the_face_mass_is_quadrature_of_the_metric_weight() -> None:
     mesh = annulus()
@@ -154,6 +186,36 @@ def test_the_face_mass_is_quadrature_of_the_metric_weight() -> None:
         rtol=1e-12,
     )
 
+    # the lumped block is the vertex rule of the same 2-form weight
+    vertex = corner_bits(3).astype(float)
+    at = lower + span * vertex
+    determinant = mesh.map.det(tuple(at.T))
+    metric = mesh.map.metric(tuple(at.T))
+    areas = np.prod(span, axis=1)[0] / span[0]
+    coefficient = np.zeros((3, at.shape[0]))
+    for axis in range(3):
+        for side in range(2):
+            hat = 1.0 - vertex[:, axis] if side == 0 else vertex[:, axis]
+            coefficient[axis] += values[axis, side] * hat
+    reference = 0.0
+    for a in range(3):
+        for b in range(3):
+            reference += np.sum(
+                (1.0 / 8.0)
+                * determinant
+                * np.prod(span)
+                * metric[a, b]
+                * coefficient[a]
+                * coefficient[b]
+                / (areas[a] * areas[b] * determinant**2)
+            )
+    lumped = face_mass_blocks(mesh.map, lower, span, lumped=True)[0]
+    assert np.isclose(
+        np.einsum("ij,i,j->", lumped, values.ravel(), values.ravel()),
+        reference,
+        rtol=1e-12,
+    )
+
 
 def test_a_uniform_field_has_the_annulus_volume() -> None:
     mesh = annulus()
@@ -184,7 +246,7 @@ def _log_solution(radius: np.ndarray) -> np.ndarray:
     return np.log(radius) / np.log(2.0)
 
 
-def test_a_vacuum_field_converges_on_the_annulus() -> None:
+def test_the_vacuum_annulus_converges_at_second_order() -> None:
     errors = []
     for n in (4, 8, 16):
         mesh = annulus(n, max(1, n // 2))
@@ -221,6 +283,31 @@ def test_the_cell_operator_converges_on_the_annulus() -> None:
         exact = -(radius**2) / 4.0 + constant * np.log(radius) + offset
         errors.append(np.sqrt(np.mean((values - exact) ** 2)))
     assert errors[1] / errors[2] > 2.8
+
+
+def test_the_curl_curl_assembles_the_mapped_masses() -> None:
+    solver = CurlCurl(annulus(4, 3), beta=1.0, solver="lu")
+    edges, faces = solver.edges, solver.faces
+    operator = faces.curl.T @ faces.mass(lumped=True) @ faces.curl + edges.mass(
+        lumped=True, weight=1.0
+    )
+    reduction = sparse.csr_matrix(edges.reduction)
+    full = sparse.csr_matrix(reduction.T @ operator @ reduction)
+    np.testing.assert_array_equal(
+        solver.matrix.toarray(), full[solver.free][:, solver.free].toarray()
+    )
+
+
+def test_the_identity_map_keeps_the_curl_curl_bit_for_bit() -> None:
+    first = AMRHierarchy((4, 4, 4))
+    second = AMRHierarchy((4, 4, 4), map="identity")
+    left = CurlCurl(first, beta=1.0, solver="lu")
+    right = CurlCurl(second, beta=1.0, solver="lu")
+    np.testing.assert_array_equal(left.matrix.toarray(), right.matrix.toarray())
+    np.testing.assert_array_equal(
+        left.edges.mass(lumped=True).toarray(),
+        right.edges.mass(lumped=True).toarray(),
+    )
 
 
 def test_the_de_rham_complex_commutes_on_the_annulus() -> None:
@@ -275,4 +362,4 @@ def test_a_bessel_mode_commutes_with_the_curl() -> None:
 
     values = interpolate(edges, vector, order=12)
     flux = interpolate(faces, curl, order=12)
-    np.testing.assert_allclose(faces.curl @ values, flux, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(faces.curl @ values, flux, rtol=0.0, atol=1e-13)
