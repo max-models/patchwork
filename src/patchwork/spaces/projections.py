@@ -261,6 +261,29 @@ def _cells_of(space: Any) -> tuple[np.ndarray, np.ndarray]:
     return nodes.cell_centers, nodes.cell_size
 
 
+def _mapped_cell_integrals(
+    cells: CompositeCells, function: Field, order: int
+) -> np.ndarray:
+    r"""The integral of a scalar over every mapped leaf cell: ``f det DF``."""
+    hierarchy = cells.hierarchy
+    unit, weights = _tensor(order, hierarchy.ndim)
+    lower = cells.logical_lower
+    span = cells.logical_span
+    logical = lower[:, None, :] + span[:, None, :] * unit[None, :, :]
+    count, points, ndim = logical.shape
+    flat = logical.reshape(-1, ndim)
+    coordinates = tuple(flat[:, a] for a in range(ndim))
+    where = np.column_stack(hierarchy.physical_points(coordinates))
+    determinant = hierarchy.map.det(coordinates)  # type: ignore[union-attr]
+    measure = (
+        determinant.reshape(count, points)
+        * np.prod(span, axis=1)[:, None]
+        * weights[None, :]
+    )
+    values = _scalar(function, where).reshape(count, points)
+    return np.sum(measure * values, axis=1)
+
+
 @method(
     equations={
         "nodes": r"(\Pi_0 \phi)_p = \phi(\mathbf{x}_p)",
@@ -302,29 +325,6 @@ def interpolate(space: Space, function: Field, *, order: int = 4) -> np.ndarray:
     return np.bincount(
         cells, weights * _scalar(function, points), minlength=space.num_cells
     )
-
-
-def _mapped_cell_integrals(
-    cells: CompositeCells, function: Field, order: int
-) -> np.ndarray:
-    r"""The integral of a scalar over every mapped leaf cell: ``f det DF``."""
-    hierarchy = cells.hierarchy
-    unit, weights = _tensor(order, hierarchy.ndim)
-    lower = cells.logical_lower
-    span = cells.logical_span
-    logical = lower[:, None, :] + span[:, None, :] * unit[None, :, :]
-    count, points, ndim = logical.shape
-    flat = logical.reshape(-1, ndim)
-    coordinates = tuple(flat[:, a] for a in range(ndim))
-    where = np.column_stack(hierarchy.physical_points(coordinates))
-    determinant = hierarchy.map.det(coordinates)  # type: ignore[union-attr]
-    measure = (
-        determinant.reshape(count, points)
-        * np.prod(span, axis=1)[:, None]
-        * weights[None, :]
-    )
-    values = _scalar(function, where).reshape(count, points)
-    return np.sum(measure * values, axis=1)
 
 
 # The L2 projection ----------------------------------------------------------------#
