@@ -214,26 +214,18 @@ make install    # uv sync --extra dev, plus the pre-commit hooks
 uv run python examples/two_level_mesh.py
 ```
 
-Or create and activate a Python environment (3.10 or newer):
-
-``` bash
-python -m venv env
-source env/bin/activate
-pip install --upgrade pip
-```
-
 Install the release from PyPI, where the package is called
 `patchwork-amr` (`patchwork` there is an unrelated project); the import
 is `import patchwork`:
 
 ``` bash
-pip install patchwork-amr
+uv add patchwork-amr
 ```
 
-Or install the code and requirements from a clone with pip:
+Or install the code and requirements from a clone with uv:
 
 ``` bash
-pip install -e ".[plot]"  # add ,mpi for MPI-enabled runs
+uv sync --extra plot  # add --extra mpi for MPI-enabled runs
 ```
 
 Run the code with:
@@ -246,7 +238,7 @@ The `plot` extra installs Matplotlib. The `test`, `docs` and `dev`
 extras install the test runner, documentation tooling and linters:
 
 ``` bash
-pip install -e ".[dev]"
+uv sync --extra dev
 ```
 
 ## Development

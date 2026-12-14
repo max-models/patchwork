@@ -3,25 +3,17 @@ title: Installation
 description: Create a Python environment and install patchwork.
 ---
 
-Create and activate a Python environment:
-
-```bash
-python -m venv env
-source env/bin/activate
-pip install --upgrade pip
-```
-
 Install the release from PyPI, where the package is called `patchwork-amr` (`patchwork` there
 is an unrelated project); the import is `import patchwork`:
 
 ```bash
-pip install patchwork-amr
+uv add patchwork-amr
 ```
 
-Or install the package and its requirements from a clone with pip:
+Or install the package and its requirements from a clone with uv:
 
 ```bash
-pip install -e .
+uv sync
 ```
 
 Run the code with:
@@ -42,7 +34,7 @@ patchwork
 | `dev`  | formatters and linters, plus the `test` and `docs` extras |
 
 ```bash
-pip install -e ".[dev]"
+uv sync --extra dev
 ```
 
 ## On a GPU
@@ -67,13 +59,13 @@ examples that save figures. SciPy, used by the composite Poisson solver, is inst
 as a core dependency:
 
 ```bash
-pip install -e ".[plot]"
+uv sync --extra plot
 ```
 
 For multi-rank runs, install the optional MPI bindings too:
 
 ```bash
-pip install -e ".[mpi,plot]"
+uv sync --extra mpi --extra plot
 ```
 
 `mpiarray` uses its serial communicator when MPI is not installed or no MPI
