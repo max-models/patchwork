@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@astrojs/starlight": "^0.43.3",
-    "@max-models/starlight-theme": "github:max-models/starlight-theme#v0",
+    "@max-models/maxpages": "github:max-models/maxpages#v0",
     "@scope-profiler/plotly": "^0.4.0",
     "astro": "^7.5.0",
     "plotly.js-dist-min": "^4.3.1",
