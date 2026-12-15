@@ -319,6 +319,9 @@ class CoreDiscMap(CoordinateMap):
 
     singular_corners = True
 
+    #: how far inside the square a corner is evaluated for the Jacobian (a fraction of the half width)
+    corner_margin = 1e-3
+
     def __init__(
         self,
         ndim: int = 2,
@@ -450,9 +453,6 @@ class CoreDiscMap(CoordinateMap):
         """The point of the disc."""
         x, y, _ = self._in_plane(logical)
         return (x, y) if self.ndim == 2 else (x, y, logical[2])
-
-    #: how far inside the square a corner is evaluated for the Jacobian (a fraction of the half width)
-    corner_margin = 1e-3
 
     def _off_corners(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The points, the ones in a corner of the square moved ``corner_margin`` inside.
