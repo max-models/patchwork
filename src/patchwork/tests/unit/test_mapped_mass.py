@@ -171,12 +171,35 @@ def test_a_uniform_field_has_the_annulus_volume() -> None:
     assert np.isclose(one @ nodes.mass(lumped=True) @ one, volume, rtol=1e-12)
 
 
-def test_marker_operations_are_refused_on_a_mapped_hierarchy() -> None:
+def test_the_node_deposit_of_a_point_charge_is_logical() -> None:
+    mesh = AMRHierarchy(
+        (4, 8),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    nodes = CompositeNodes(mesh)
+    rng = np.random.default_rng(0)
+    points = np.array([[1.0], [0.0]]) + rng.random((2, 40)) * np.array(
+        [[1.0], [2.0 * np.pi]]
+    )
+    points[1] = np.clip(points[1], 0.0, 2.0 * np.pi - 1e-9)
+    charges = rng.random(40)
+    deposited = nodes.deposit(points, charges, logical=True)
+    # the physical points of the same markers give the same charge
+    physical = np.stack(mesh.map.physical(tuple(points)))
+    assert np.allclose(nodes.deposit(physical, charges), deposited, atol=1e-10)
+    # the charge is kept, and its first moment is the logical one: no Jacobian
+    assert np.isclose(deposited.sum(), charges.sum(), rtol=1e-13)
+    # (the periodic angle's seam nodes are separate nodes, so the moment holds there too)
+    radial = deposited @ (mesh.bounds[0][0] + nodes.lattice[:, 0] * mesh.spacing(0)[0])
+    assert np.isclose(radial, charges @ points[0], rtol=1e-12)
+
+
+def test_marker_gather_is_refused_on_a_mapped_hierarchy() -> None:
     mesh = annulus()
     nodes = CompositeNodes(mesh)
     points = np.array([[1.2], [0.4], [0.5]])
-    with pytest.raises(NotImplementedError, match="Jacobian"):
-        nodes.deposit(points, np.array([1.0]))
     edges = CompositeEdges(nodes)
     with pytest.raises(NotImplementedError, match="Jacobian"):
         edges.gather(points, np.zeros(edges.num_edges))

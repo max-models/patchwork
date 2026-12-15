@@ -989,11 +989,16 @@ class CompositeNodes:
         charges: np.ndarray,
         *,
         patches: np.ndarray | None = None,
+        logical: bool = False,
     ) -> np.ndarray:
         """The charges of point particles at ``points`` ``(ndim, k)`` on the nodes: ``(n,)``.
 
-        A mapped hierarchy refuses it until the marker deposit carries the map's
-        Jacobian.
+        The points are physical; with ``logical`` they are in the hierarchy's
+        logical coordinate (the uniform one of a graded axis, the map's domain
+        on a mapped hierarchy), which skips the inversion of the map. On a mapped
+        hierarchy the weights are the logical (bi)linear ones: a point charge is
+        an invariant of the map, so no Jacobian enters (a density would carry it
+        into the markers' weights).
 
         Each charge is spread over the corners of its leaf cell with the
         (bi)linear weights of `evaluation`, whose transpose this is: the
@@ -1022,9 +1027,6 @@ class CompositeNodes:
         threadgroup memory), from ``MIN_POINTS`` points on and on meshes of at most
         ``SHARED_NODES`` nodes (others cost less on the CPU).
         """
-        from patchwork.spaces.mass import require_unmapped
-
-        require_unmapped(self, "the node deposit")
         if (
             self.ndim == 2
             and type(points) is np.ndarray
@@ -1065,7 +1067,7 @@ class CompositeNodes:
             # one pass of the compiled kernel, the same cells and weights
             deposit_nodes = _deposit_kernel(self.ndim)
             deposit_nodes(
-                _c_order(self._logical(points)),
+                _c_order(points if logical else self._logical(points)),
                 _c_order(charges),
                 *self._deposit_maps(on_device=on_gpu),
                 patches,
