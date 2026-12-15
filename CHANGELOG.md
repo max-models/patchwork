@@ -12,7 +12,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `CompositeNodes.deposit` takes a mapped hierarchy (a point charge needs no Jacobian) and `logical=True` for
   points already in the hierarchy's logical coordinate.
 - Coordinate maps for the hierarchy: `patchwork.mesh.mapping.CoordinateMap`, `IdentityMap` and
-  `AnnulusMap` (`map="annulus"`), `ColellaMap` (`map="colella"`, the smooth non-affine map of the unit square onto a rectangle), with F, DF, its inverse, det and the metric at logical points,
+  `AnnulusMap` (`map="annulus"`), `ColellaMap` (`map="colella"`, the smooth non-affine map of the unit square onto a rectangle), `SquareRingMap` (`map="square_ring"`, the ring between a square and a circle around a Cartesian core: no axis, conforming to the core's boundary nodes, with a cell quality report), with F, DF, its inverse, det and the metric at logical points,
   and `AMRHierarchy(map=...)` with logical bounds, point conversion and Gauss-quadrature volumes
   and face areas. Construction refuses a left-handed map, an axis, a periodic map that does not
   close and a map combined with graded axes. The identity map keeps the Cartesian path bit for
