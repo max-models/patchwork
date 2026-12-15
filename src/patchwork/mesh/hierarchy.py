@@ -569,7 +569,8 @@ class AMRHierarchy:
             raise ValueError("the map's metric tensor must be positive definite")
         # the lines where the map's Jacobian jumps must be cell faces of the base lattice,
         # or a kink inside a cell makes the discretization first order
-        for axis, lines in enumerate(getattr(self.map, "kinks", ())):
+        kinks: tuple = getattr(self.map, "kinks", ())
+        for axis, lines in enumerate(kinks):
             lower, upper = self.bounds[axis]
             cells = int(self.base_shape[axis])
             for position in lines:
