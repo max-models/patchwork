@@ -8,7 +8,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Coordinate maps for the hierarchy: `patchwork.mesh.mapping.CoordinateMap`, `IdentityMap` and
-  `AnnulusMap` (`map="annulus"`), with F, DF, its inverse, det and the metric at logical points,
+  `AnnulusMap` (`map="annulus"`), `ColellaMap` (`map="colella"`, the smooth non-affine map of the unit square onto a rectangle), with F, DF, its inverse, det and the metric at logical points,
   and `AMRHierarchy(map=...)` with logical bounds, point conversion and Gauss-quadrature volumes
   and face areas. Construction refuses a left-handed map, an axis, a periodic map that does not
   close and a map combined with graded axes. The identity map keeps the Cartesian path bit for

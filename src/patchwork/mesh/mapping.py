@@ -196,8 +196,108 @@ class AnnulusMap(CoordinateMap):
         return radius, angle, physical[2]
 
 
+class ColellaMap(CoordinateMap):
+    r"""The smooth, non-affine Colella map of the unit square onto a rectangle.
+
+    $$
+    x = L_x\,(\xi + \alpha \sin 2\pi\xi \sin 2\pi\eta), \qquad
+    y = L_y\,(\eta + \alpha \sin 2\pi\xi \sin 2\pi\eta),
+    $$
+
+    the logical box $[0, 1]^2$ onto $[0, L_x] \times [0, L_y]$ with its sides on the
+    straight sides of the rectangle and curved coordinate lines inside; in 3D the
+    third axis is the identity. $\det DF = L_x L_y (1 + 2\pi\alpha \sin 2\pi(\xi + \eta))$
+    is positive for $|\alpha| < 1 / (2\pi)$. The map is the model of the smooth
+    non-affine tests of Struphy (free streaming and pushes on the Colella domain). It is
+    periodic as a map (the Jacobian repeats with the period 1, $F(\xi + 1) = F + L_x e_x$),
+    which a periodic box of markers can use; the hierarchy takes it on a bounded box.
+    The inverse is found by Newton's method.
+    """
+
+    def __init__(
+        self,
+        ndim: int = 2,
+        amplitude: float = 0.05,
+        lengths: tuple[float, float] = (1.0, 1.0),
+    ) -> None:
+        """The Colella map on two or three axes with ``amplitude`` (alpha)."""
+        if int(ndim) not in (2, 3):
+            raise ValueError("the Colella map is the 2D or the 3D one")
+        if not abs(amplitude) < 1.0 / (2.0 * np.pi):
+            raise ValueError("the amplitude must satisfy |alpha| < 1 / (2 pi)")
+        if not all(length > 0.0 for length in lengths):
+            raise ValueError("the lengths must be positive")
+        self.ndim = int(ndim)
+        self.amplitude = float(amplitude)
+        self.lengths = (float(lengths[0]), float(lengths[1]))
+        self.periodic = (False,) * self.ndim
+
+    def _bump(self, xi: Any, eta: Any) -> Any:
+        return self.amplitude * np.sin(2.0 * np.pi * xi) * np.sin(2.0 * np.pi * eta)
+
+    def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The Colella point of the logical one."""
+        xi, eta = logical[0], logical[1]
+        bump = self._bump(xi, eta)
+        x = self.lengths[0] * (xi + bump)
+        y = self.lengths[1] * (eta + bump)
+        if self.ndim == 2:
+            return x, y
+        return x, y, logical[2]
+
+    def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
+        """The Jacobian: the derivatives of the two coordinates along the logical axes."""
+        xi, eta = logical[0], logical[1]
+        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
+        tau = 2.0 * np.pi
+        a = tau * self.amplitude
+        s1, c1 = np.sin(tau * xi), np.cos(tau * xi)
+        s2, c2 = np.sin(tau * eta), np.cos(tau * eta)
+        lx, ly = self.lengths
+        jacobian = np.zeros((self.ndim, self.ndim) + shape)
+        jacobian[0, 0] = lx * (1.0 + a * c1 * s2)
+        jacobian[0, 1] = lx * a * s1 * c2
+        jacobian[1, 0] = ly * a * c1 * s2
+        jacobian[1, 1] = ly * (1.0 + a * s1 * c2)
+        if self.ndim == 3:
+            jacobian[2, 2] = 1.0
+        return jacobian
+
+    def det(self, logical: tuple[Any, ...]) -> np.ndarray:
+        """``L_x L_y (1 + 2 pi alpha sin 2 pi (xi + eta))``."""
+        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
+        tau = 2.0 * np.pi
+        values = self.lengths[0] * self.lengths[1]
+        values = values * (
+            1.0 + tau * self.amplitude * np.sin(tau * (logical[0] + logical[1]))
+        )
+        return np.broadcast_to(np.asarray(values, dtype=float), shape).copy()
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The logical point of a physical one, by Newton's method from the affine guess."""
+        x, y = (
+            np.asarray(physical[0], dtype=float),
+            np.asarray(physical[1], dtype=float),
+        )
+        xi, eta = x / self.lengths[0], y / self.lengths[1]
+        for _ in range(60):
+            bump = self._bump(xi, eta)
+            fx, fy = self.lengths[0] * (xi + bump), self.lengths[1] * (eta + bump)
+            rx, ry = fx - x, fy - y
+            jacobian = self.jacobian((xi, eta))
+            det = jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
+            dxi = (jacobian[1, 1] * rx - jacobian[0, 1] * ry) / det
+            deta = (-jacobian[1, 0] * rx + jacobian[0, 0] * ry) / det
+            xi, eta = xi - dxi, eta - deta
+            if np.all(np.abs(dxi) + np.abs(deta) < 1e-15):
+                break
+        if self.ndim == 2:
+            return xi, eta
+        return xi, eta, physical[2]
+
+
 #: The maps a hierarchy accepts by name.
-MAPS = {"identity": IdentityMap, "annulus": AnnulusMap}
+MAPS = {"identity": IdentityMap, "annulus": AnnulusMap, "colella": ColellaMap}
 
 
 def quadrature(order: int = 3) -> tuple[np.ndarray, np.ndarray]:

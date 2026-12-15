@@ -389,3 +389,65 @@ def test_the_identity_map_is_cartesian_bit_for_bit(map: object) -> None:
         operator.matrix.toarray(), reference_operator.matrix.toarray()
     )
     np.testing.assert_array_equal(mesh.bounds, reference.bounds)
+
+
+# The Colella map ------------------------------------------------------------------#
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_the_colella_jacobian_det_and_inverse(ndim: int) -> None:
+    from patchwork.mesh.mapping import ColellaMap
+
+    mapping = ColellaMap(ndim, amplitude=0.08, lengths=(2.0, 0.5))
+    rng = np.random.default_rng(1)
+    points = tuple(rng.uniform(0.0, 1.0, 50) for _ in range(ndim))
+    jacobian = mapping.jacobian(points)
+    step = 1e-6
+    for axis in range(ndim):
+        ahead, behind = list(points), list(points)
+        ahead[axis] = ahead[axis] + step
+        behind[axis] = behind[axis] - step
+        difference = np.array(mapping.physical(tuple(ahead))) - np.array(
+            mapping.physical(tuple(behind))
+        )
+        np.testing.assert_allclose(
+            jacobian[:, axis], difference / (2 * step), atol=1e-8
+        )
+    np.testing.assert_allclose(
+        mapping.det(points),
+        np.linalg.det(np.moveaxis(jacobian, (0, 1), (-2, -1))),
+        rtol=1e-12,
+    )
+    assert np.all(mapping.det(points) > 0.0)
+    back = mapping.inverse(mapping.physical(points))
+    np.testing.assert_allclose(np.array(back), np.array(points), atol=1e-12)
+
+
+def test_the_colella_map_keeps_the_sides_of_the_rectangle() -> None:
+    from patchwork.mesh.mapping import ColellaMap
+
+    mapping = ColellaMap(2, amplitude=0.05, lengths=(3.0, 2.0))
+    t = np.linspace(0.0, 1.0, 11)
+    x, _ = mapping.physical((np.zeros(11), t))
+    np.testing.assert_allclose(x, 0.0, atol=1e-15)
+    x, _ = mapping.physical((np.ones(11), t))
+    np.testing.assert_allclose(x, 3.0, atol=1e-14)
+    _, y = mapping.physical((t, np.zeros(11)))
+    np.testing.assert_allclose(y, 0.0, atol=1e-15)
+    _, y = mapping.physical((t, np.ones(11)))
+    np.testing.assert_allclose(y, 2.0, atol=1e-14)
+
+
+def test_the_colella_map_in_a_hierarchy_and_its_refusals() -> None:
+    from patchwork.mesh.mapping import ColellaMap
+
+    hierarchy = AMRHierarchy(
+        (8, 8), ((0.0, 1.0), (0.0, 1.0)), periodic=(False, False), map="colella"
+    )
+    # the cells tile the unit square of the rectangle
+    volumes = hierarchy.cell_volumes(0, *np.ix_(np.arange(8), np.arange(8)))
+    assert abs(volumes.sum() - 1.0) < 1e-12
+    with pytest.raises(ValueError, match="amplitude"):
+        ColellaMap(2, amplitude=0.2)
+    with pytest.raises(ValueError, match="lengths"):
+        ColellaMap(2, lengths=(1.0, -1.0))
+    with pytest.raises(ValueError, match="2D or the 3D"):
+        ColellaMap(1)
