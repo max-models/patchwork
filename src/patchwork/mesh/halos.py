@@ -610,6 +610,20 @@ def conservative_from_below(
         radius = hierarchy._mid_radius(patch.level - 1, parent[0])
         squares = np.sum((((np.arange(ratio) + 0.5) / ratio) - 0.5) ** 2)
         offsets[:, 0] -= spacing * squares / (ratio * radius)
+    elif hierarchy.mapped:
+        # the fine cells weigh with their volumes: measure the offsets from the
+        # volume-weighted centre of the coarse cell, so that the volume-weighted
+        # mean of the fine cells is the coarse value.
+        local = np.stack(
+            np.meshgrid(*(np.arange(ratio),) * len(index), indexing="ij"), axis=-1
+        ).reshape(-1, len(index))
+        fine_index = tuple(
+            np.asarray(parent[axis])[:, None] * ratio + local[None, :, axis]
+            for axis in range(len(index))
+        )
+        volumes = hierarchy.cell_volumes(patch.level, *fine_index)
+        steps = (local + 0.5) / ratio - 0.5
+        offsets -= (volumes @ steps) / volumes.sum(axis=1, keepdims=True)
     buffer_box = tuple((int(p.min()) - 1, int(p.max()) + 2) for p in parent)
     shape = tuple(hi - lo for lo, hi in buffer_box)
     buffer, available = _coarse_buffer(
@@ -878,7 +892,8 @@ class Restriction:
     """Give the coarse points under finer patches the fine values of field ``name``.
 
     Cell-centered: the mean of the fine cells of each coarse cell, weighted by
-    their volumes in r–z (where they grow with the radius).
+    their volumes in r–z (where they grow with the radius) and on a mapped
+    hierarchy (where they follow the Jacobian).
     Node-centered: the fine node at each coarse node. On faces and edges: the
     coinciding fine points along the node axes, their mean over the cell axes
     (the mean value over a coarse face, or along a coarse edge). Only the points of each
@@ -923,6 +938,20 @@ class Restriction:
                 volumes = hierarchy.cell_volumes(
                     level, radial[chosen], np.zeros(1, dtype=np.int64)
                 )
+                weights[chosen] = volumes / volumes.sum(axis=1, keepdims=True)
+        elif hierarchy.mapped and not any(nodal) and samples.size:
+            # the fine cells of a coarse cell differ in their volume: volume weights
+            fine = targets[:, 2]
+            halo = int(spec["halo"])
+            for number in np.unique(fine).tolist():
+                chosen = np.flatnonzero(fine == number)
+                patch = patches[number]
+                shape = tuple(rows["storage_shapes"][number][: hierarchy.ndim].tolist())
+                at = np.unravel_index(samples[chosen], shape)
+                index = tuple(
+                    values - halo + patch.box[axis][0] for axis, values in enumerate(at)
+                )
+                volumes = hierarchy.cell_volumes(patch.level, *index)
                 weights[chosen] = volumes / volumes.sum(axis=1, keepdims=True)
         places = Placement(hierarchy, name)
         comm = hierarchy.comm

@@ -451,3 +451,27 @@ def test_the_colella_map_in_a_hierarchy_and_its_refusals() -> None:
         ColellaMap(2, lengths=(1.0, -1.0))
     with pytest.raises(ValueError, match="2D or the 3D"):
         ColellaMap(1)
+
+
+def test_restriction_and_regridding_conserve_on_a_map() -> None:
+    mesh = AMRHierarchy(
+        (8, 16), ((1.0, 2.0), (0.0, 2.0 * np.pi)), periodic=(False, True), map="annulus"
+    )
+    mesh.add_patch(level=1, box=((4, 10), (6, 14)))
+    mesh.allocate_field("density", conservative=True)
+    for patch in mesh.local_patches:
+        r, theta = patch.local_cell_centers(mesh, "density")
+        patch.field("density").local[...] = 1.0 + 0.5 * r + np.sin(theta)
+    before = mesh.integral("density")
+    mesh.restrict("density")
+    coarse = AMRHierarchy(
+        (8, 16), ((1.0, 2.0), (0.0, 2.0 * np.pi)), periodic=(False, True), map="annulus"
+    )
+    coarse.allocate_field("density")
+    coarse.patches[0].field("density").local[...] = (
+        mesh.patches[0].field("density").local
+    )
+    assert coarse.integral("density") == pytest.approx(before, rel=1e-12)
+    tags = {0: np.zeros((8, 16), dtype=bool)}
+    tags[0][1:5, 2:7] = True
+    assert mesh.regrid(tags).integral("density") == pytest.approx(before, rel=1e-12)
