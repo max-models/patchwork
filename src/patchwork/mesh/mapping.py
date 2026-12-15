@@ -451,9 +451,27 @@ class CoreDiscMap(CoordinateMap):
         x, y, _ = self._in_plane(logical)
         return (x, y) if self.ndim == 2 else (x, y, logical[2])
 
+    #: how far inside the square a corner is evaluated for the Jacobian (a fraction of the half width)
+    corner_margin = 1e-3
+
+    def _off_corners(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The points, the ones in a corner of the square moved ``corner_margin`` inside.
+
+        ``DF`` is singular at the four corners, so its inverse (the metric of a lumped
+        edge mass) is not defined there; a corner node is evaluated just inside, and
+        every other point exactly.
+        """
+        x = np.asarray(logical[0], dtype=float)
+        y = np.asarray(logical[1], dtype=float)
+        edge = 0.5 * (1.0 - self.corner_margin)
+        corner = (np.abs(x - 0.5) > edge) & (np.abs(y - 0.5) > edge)
+        x = np.where(corner, 0.5 + np.clip(x - 0.5, -edge, edge), x)
+        y = np.where(corner, 0.5 + np.clip(y - 0.5, -edge, edge), y)
+        return (x, y, *logical[2:])
+
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         """``DF`` by the closed form of the Coons patch, rotated for each block."""
-        _, _, in_plane = self._in_plane(logical)
+        _, _, in_plane = self._in_plane(self._off_corners(logical))
         if self.ndim == 2:
             return in_plane
         jacobian = np.zeros((3, 3) + in_plane.shape[2:])
@@ -462,8 +480,8 @@ class CoreDiscMap(CoordinateMap):
         return jacobian
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
-        """The in-plane determinant."""
-        _, _, jac = self._in_plane(logical)
+        """The in-plane determinant (at the corner nodes: just inside, see ``jacobian``)."""
+        _, _, jac = self._in_plane(self._off_corners(logical))
         return jac[0, 0] * jac[1, 1] - jac[0, 1] * jac[1, 0]
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:

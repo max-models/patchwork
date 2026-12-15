@@ -573,3 +573,19 @@ def test_restriction_and_regridding_conserve_on_a_map() -> None:
     tags = {0: np.zeros((8, 16), dtype=bool)}
     tags[0][1:5, 2:7] = True
     assert mesh.regrid(tags).integral("density") == pytest.approx(before, rel=1e-12)
+
+
+def test_the_core_disc_metric_is_finite_at_the_corner_nodes() -> None:
+    """A lumped edge mass evaluates at the corners of the square, where ``DF`` is singular."""
+    from patchwork.mesh.mapping import CoreDiscMap
+
+    mapping = CoreDiscMap(2)
+    corners = (np.array([0.0, 1.0, 0.0, 1.0]), np.array([0.0, 0.0, 1.0, 1.0]))
+    assert np.all(mapping.det(corners) > 0.0)
+    assert np.all(np.isfinite(mapping.inverse_metric(corners)))
+    # away from the corners the Jacobian is exact, also on the walls
+    wall = (np.array([1.0, 1.0, 0.5]), np.array([0.5, 0.9, 1.0]))
+    inside = (np.array([1.0 - 1e-9, 1.0 - 1e-9, 0.5]), np.array([0.5, 0.9, 1.0 - 1e-9]))
+    np.testing.assert_allclose(
+        mapping.jacobian(wall), mapping.jacobian(inside), atol=1e-7
+    )
