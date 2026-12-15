@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `CoreDiscMap` evaluates the Jacobian at the four corner nodes of the logical square just inside, so the
+  metric of a lumped edge mass is finite there.
 - On a mapped hierarchy `restrict` and the conservative regrid weigh the fine cells by their volumes, so a cell
   field keeps its `integral` (round-off) through restriction and regridding.
 - `CompositeNodes.deposit` takes a mapped hierarchy (a point charge needs no Jacobian) and `logical=True` for
