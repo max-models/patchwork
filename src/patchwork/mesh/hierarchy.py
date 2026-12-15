@@ -544,15 +544,43 @@ class AMRHierarchy:
             raise ValueError(
                 f"the map must provide F, DF, its inverse, det and the metric: {error}"
             ) from error
-        if not np.all(np.isfinite(determinant)) or np.min(determinant) <= 0.0:
+        # a map with singular corners (``CoreDiscMap``) has det DF = 0 at the corners of
+        # its first two axes, where a right angle meets a smooth boundary: those points
+        # are not checked
+        checked = np.ones(determinant.shape, dtype=bool)
+        if getattr(self.map, "singular_corners", False):
+            at_bound = [
+                np.isclose(grid[axis], self.bounds[axis][0])
+                | np.isclose(grid[axis], self.bounds[axis][1])
+                for axis in range(min(2, self.ndim))
+            ]
+            checked = ~(at_bound[0] & at_bound[1])
+        if (
+            not np.all(np.isfinite(determinant[checked]))
+            or np.min(determinant[checked]) <= 0.0
+        ):
             raise ValueError(
                 "the map needs det DF > 0 on the domain: it is left-handed or "
                 "touches an axis (r = 0 is not part of a mapped domain)"
             )
         metric = self.map.metric(tuple(grid))
         moved = np.moveaxis(metric, (0, 1), (-2, -1))
-        if not np.all(np.linalg.eigvalsh(moved) > 0.0):
+        if not np.all(np.linalg.eigvalsh(moved)[checked] > 0.0):
             raise ValueError("the map's metric tensor must be positive definite")
+        # the lines where the map's Jacobian jumps must be cell faces of the base lattice,
+        # or a kink inside a cell makes the discretization first order
+        kinks: tuple = getattr(self.map, "kinks", ())
+        for axis, lines in enumerate(kinks):
+            lower, upper = self.bounds[axis]
+            cells = int(self.base_shape[axis])
+            for position in lines:
+                index = (position - lower) / (upper - lower) * cells
+                if abs(index - round(index)) > 1e-9:
+                    raise ValueError(
+                        f"the map has a kink at {position:g} on axis {axis}, which is not "
+                        f"a cell face of the {cells} base cells: the kink would lie "
+                        "inside a cell and the solve would be first order"
+                    )
         for axis, flag in enumerate(self.map.periodic):
             if not flag or not self.periodic[axis]:
                 continue

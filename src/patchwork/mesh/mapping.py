@@ -296,163 +296,236 @@ class ColellaMap(CoordinateMap):
         return xi, eta, physical[2]
 
 
-class SquareRingMap(CoordinateMap):
-    r"""The ring between a square and a circle: the axis-free part around a Cartesian core.
+class CoreDiscMap(CoordinateMap):
+    r"""A disc of radius $R$ on one logical square, with a Cartesian core and no axis.
 
-    A Cartesian core $[-a, a]^2$ takes the place of the axis, and this map covers
-    the rest of the disc of radius $R$. The logical axes are $(\xi, \eta)$ in 2D
-    and $(\xi, \eta, z)$ in 3D: $\xi \in [0, 1]$ runs from the square to the
-    circle and $\eta \in [0, 1)$ once around, counterclockwise from the corner
-    $(a, -a)$, periodic. With $P(\eta)$ the point of the square's perimeter at
-    the fraction $\eta$ of its length ($8a$) and $C(\eta) = R(\cos\theta,
-    \sin\theta)$, $\theta = 2\pi\eta - \pi/4$, the circle point in the direction
-    of the square's point at the corners,
+    The logical square $[0, 1]^2$ (axes $\xi, \eta$, and $z$ as the identity in 3D) is
+    $u = 2\xi - 1$, $v = 2\eta - 1 \in [-1, 1]$. The core $|u|, |v| \le c$ is the square
+    $[-a, a]^2$ by a scaling, so its cells are Cartesian and uniform. The frame around
+    it is four blocks in a pinwheel, each a rotation by a quarter turn of the right block
+    $u \in [c, 1]$, $v \in [-c, 1]$; the right block is the Coons patch of its four edges:
+    the core's side (and the ray from the core's corner out to the circle at $45^\circ$)
+    on the left, the ray from the other corner out to the circle at $-45^\circ$ at the
+    bottom, and the circle itself on the top and the right (angle linear in the logical
+    coordinate). Every kink of the map (the Jacobian jumps there) lies on one of the lines
+    $u, v = \pm c$, which must be cell faces of the base lattice: with that, a finite-element
+    solve is second order, as on a smooth map (a kink inside a cell makes it first order).
 
-    $$
-    F(\xi, \eta) = (1 - \xi)\, P(\eta) + \xi\, C(\eta).
-    $$
-
-    The map is smooth on each quarter $\eta \in [k/4, (k+1)/4]$ and has a kink at the
-    corners of the square, so the angular cell count must be a multiple of four
-    (the Jacobian is then smooth inside every cell). With $4n$ angular cells the nodes
-    at $\xi = 0$ are the $4n$ boundary nodes of an $n \times n$ core, so the two blocks
-    meet conformingly. $\det DF > 0$ needs $a < R/\sqrt 2$ (the circle outside
-    the square). The inverse is Newton's method on the quarter the point lies in.
+    $\det DF > 0$ inside, but vanishes at the four corners of the logical square: the
+    boundary is a smooth circle there and the square's $90^\circ$ corner maps to $180^\circ$
+    (as in the elliptic square-to-disc map). The hierarchy accepts that
+    (``singular_corners``); the cells at the corners are degenerate.
     """
 
+    singular_corners = True
+
     def __init__(
-        self, ndim: int = 2, half_side: float = 0.45, radius: float = 1.0
+        self,
+        ndim: int = 2,
+        core: float = 1.0 / 3.0,
+        half_side: float = 0.45,
+        radius: float = 1.0,
     ) -> None:
-        """The ring around the square of half side ``half_side`` inside ``radius``."""
+        """The disc of ``radius`` whose core, ``core`` of the logical half width, is ``[-half_side, half_side]^2``."""
         if int(ndim) not in (2, 3):
-            raise ValueError("the square-ring map is the 2D or the 3D one")
+            raise ValueError("the core-disc map is the 2D or the 3D one")
+        if not 0.0 < core < 1.0:
+            raise ValueError("the core's logical half width must be in (0, 1)")
         if not 0.0 < half_side < radius / np.sqrt(2.0):
             raise ValueError(
                 "the square must lie inside the circle: 0 < half_side < radius / sqrt(2)"
             )
         self.ndim = int(ndim)
+        self.core = float(core)
         self.half_side = float(half_side)
         self.radius = float(radius)
-        self.periodic = (False, True) + ((False,) if self.ndim == 3 else ())
+        self.periodic = (False,) * self.ndim
+        # the logical positions of the kinks: the lines u, v = +-c of [0, 1]
+        lines = ((1.0 - self.core) / 2.0, (1.0 + self.core) / 2.0)
+        self.kinks = (lines, lines) + (() if self.ndim == 2 else ((),))
 
-    def _square(self, quarter: Any, eta: Any) -> tuple[Any, Any, Any, Any]:
-        """The square's point and its derivative along eta, on the given quarter.
-
-        The quarter's line is extended beyond its ends, which the Newton inverse
-        uses to stay on one smooth piece.
-        """
-        a = self.half_side
-        u = 4.0 * eta - quarter
-        zero = np.zeros_like(u)
-        conditions = [quarter == 0, quarter == 1, quarter == 2]
-        # right side (up), top (left), left (down), bottom (right)
-        px = np.select(
-            conditions, [a + zero, a - 2.0 * a * u, -a + zero], -a + 2.0 * a * u
+    def _right(self, u: Any, v: Any) -> tuple[Any, ...]:
+        """The right block: the point and the derivatives along ``u`` and ``v``."""
+        c, a, big = self.core, self.half_side, self.radius
+        quarter = 0.25 * np.pi
+        theta = quarter * c
+        s = (u - c) / (1.0 - c)
+        t = (v + c) / (1.0 + c)
+        k = big / np.sqrt(2.0)
+        # the edges and their derivatives along their own coordinate
+        weight = np.clip((v - c) / (1.0 - c), 0.0, None)
+        below = v <= c
+        left_x = np.where(below, a, a + weight * (k - a))
+        left_y = np.where(below, a * v / c, a + weight * (k - a))
+        left_dx = np.where(below, 0.0, (k - a) / (1.0 - c))
+        left_dy = np.where(below, a / c, (k - a) / (1.0 - c))
+        wb = (u - c) / (1.0 - c)
+        bottom_x, bottom_y = a + wb * (k - a), -a + wb * (a - k)
+        bottom_dx, bottom_dy = (k - a) / (1.0 - c), (a - k) / (1.0 - c)
+        phi_r = -quarter + (theta + quarter) * (v + c) / (1.0 + c)
+        right_x, right_y = big * np.cos(phi_r), big * np.sin(phi_r)
+        rate_r = (theta + quarter) / (1.0 + c)
+        right_dx, right_dy = -right_y * rate_r, right_x * rate_r
+        phi_t = quarter - quarter * (u - c)
+        top_x, top_y = big * np.cos(phi_t), big * np.sin(phi_t)
+        top_dx, top_dy = top_y * quarter, -top_x * quarter
+        corners = (
+            (a, -a),
+            (k, -k),
+            (k, k),
+            (big * np.cos(theta), big * np.sin(theta)),
         )
-        py = np.select(
-            conditions, [-a + 2.0 * a * u, a + zero, a - 2.0 * a * u], -a + zero
+        (c00x, c00y), (c10x, c10y), (c01x, c01y), (c11x, c11y) = (
+            corners[0],
+            corners[1],
+            corners[2],
+            corners[3],
         )
-        dpx = np.select(conditions, [zero, -8.0 * a + zero, zero], 8.0 * a + zero)
-        dpy = np.select(conditions, [8.0 * a + zero, zero, -8.0 * a + zero], zero)
-        return px, py, dpx, dpy
+        bilinear_x = (
+            (1 - s) * (1 - t) * c00x
+            + s * (1 - t) * c10x
+            + (1 - s) * t * c01x
+            + s * t * c11x
+        )
+        bilinear_y = (
+            (1 - s) * (1 - t) * c00y
+            + s * (1 - t) * c10y
+            + (1 - s) * t * c01y
+            + s * t * c11y
+        )
+        sx = -(1 - t) * c00x + (1 - t) * c10x - t * c01x + t * c11x
+        sy = -(1 - t) * c00y + (1 - t) * c10y - t * c01y + t * c11y
+        tx = -(1 - s) * c00x - s * c10x + (1 - s) * c01x + s * c11x
+        ty = -(1 - s) * c00y - s * c10y + (1 - s) * c01y + s * c11y
+        x = (1 - s) * left_x + s * right_x + (1 - t) * bottom_x + t * top_x - bilinear_x
+        y = (1 - s) * left_y + s * right_y + (1 - t) * bottom_y + t * top_y - bilinear_y
+        fu_x = (right_x - left_x - sx) / (1 - c) + (1 - t) * bottom_dx + t * top_dx
+        fu_y = (right_y - left_y - sy) / (1 - c) + (1 - t) * bottom_dy + t * top_dy
+        fv_x = (1 - s) * left_dx + s * right_dx + (top_x - bottom_x - tx) / (1 + c)
+        fv_y = (1 - s) * left_dy + s * right_dy + (top_y - bottom_y - ty) / (1 + c)
+        return x, y, fu_x, fu_y, fv_x, fv_y
 
-    def _terms(self, xi: Any, eta: Any, quarter: Any = None) -> tuple[Any, ...]:
-        eta = np.asarray(eta, dtype=float)
-        xi = np.asarray(xi, dtype=float)
-        if quarter is None:
-            eta = eta - np.floor(eta)
-            quarter = np.minimum(np.floor(4.0 * eta), 3.0)
-        px, py, dpx, dpy = self._square(quarter, eta)
-        theta = 2.0 * np.pi * eta - 0.25 * np.pi
-        cx, cy = self.radius * np.cos(theta), self.radius * np.sin(theta)
-        return xi, px, py, dpx, dpy, cx, cy, -2.0 * np.pi * cy, 2.0 * np.pi * cx
+    def _in_plane(self, logical: tuple[Any, ...]) -> tuple[np.ndarray, ...]:
+        """The in-plane point and Jacobian: ``x``, ``y`` and ``DF`` with respect to the logical axes."""
+        xi = np.asarray(logical[0], dtype=float)
+        eta = np.asarray(logical[1], dtype=float)
+        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
+        u = np.broadcast_to(2.0 * xi - 1.0, shape)
+        v = np.broadcast_to(2.0 * eta - 1.0, shape)
+        c = self.core
+        x, y = np.zeros(shape), np.zeros(shape)
+        jac = np.zeros((2, 2) + shape)
+        inside = (np.abs(u) <= c) & (np.abs(v) <= c)
+        scale = self.half_side / c
+        x[inside], y[inside] = scale * u[inside], scale * v[inside]
+        jac[0, 0][inside] = jac[1, 1][inside] = 2.0 * scale
+        done = inside.copy()
+        tolerance = 1e-12
+        for quarter in range(4):
+            cq, sq = np.cos(-quarter * 0.5 * np.pi), np.sin(-quarter * 0.5 * np.pi)
+            ur, vr = cq * u - sq * v, sq * u + cq * v
+            block = (
+                ~done
+                & (ur >= c - tolerance)
+                & (ur <= 1.0 + tolerance)
+                & (vr >= -c - tolerance)
+                & (vr <= 1.0 + tolerance)
+            )
+            if not block.any():
+                continue
+            px, py, fux, fuy, fvx, fvy = self._right(ur[block], vr[block])
+            back_c, back_s = cq, -sq
+            x[block] = back_c * px - back_s * py
+            y[block] = back_s * px + back_c * py
+            right = np.array([[fux, fvx], [fuy, fvy]])
+            rotate = np.array([[back_c, -back_s], [back_s, back_c]])
+            forward = np.array([[cq, -sq], [sq, cq]])
+            jac[:, :, block] = 2.0 * np.einsum(
+                "ij,jk...,kl->il...", rotate, right, forward
+            )
+            done |= block
+        return x, y, jac
 
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The point ``(1 - xi) P(eta) + xi C(eta)``."""
-        xi, px, py, _, _, cx, cy, _, _ = self._terms(logical[0], logical[1])
-        x = (1.0 - xi) * px + xi * cx
-        y = (1.0 - xi) * py + xi * cy
-        if self.ndim == 2:
-            return x, y
-        return x, y, logical[2]
-
-    def _jacobian_of(
-        self, terms: tuple[Any, ...], logical: tuple[Any, ...]
-    ) -> np.ndarray:
-        xi, px, py, dpx, dpy, cx, cy, dcx, dcy = terms
-        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
-        jacobian = np.zeros((self.ndim, self.ndim) + shape)
-        jacobian[0, 0] = cx - px
-        jacobian[1, 0] = cy - py
-        jacobian[0, 1] = (1.0 - xi) * dpx + xi * dcx
-        jacobian[1, 1] = (1.0 - xi) * dpy + xi * dcy
-        if self.ndim == 3:
-            jacobian[2, 2] = 1.0
-        return jacobian
+        """The point of the disc."""
+        x, y, _ = self._in_plane(logical)
+        return (x, y) if self.ndim == 2 else (x, y, logical[2])
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
-        """The columns ``C - P`` and ``(1 - xi) P' + xi C'`` (and 1 along z)."""
-        return self._jacobian_of(self._terms(logical[0], logical[1]), logical)
+        """``DF`` by the closed form of the Coons patch, rotated for each block."""
+        _, _, in_plane = self._in_plane(logical)
+        if self.ndim == 2:
+            return in_plane
+        jacobian = np.zeros((3, 3) + in_plane.shape[2:])
+        jacobian[:2, :2] = in_plane
+        jacobian[2, 2] = 1.0
+        return jacobian
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
-        """The determinant of the in-plane Jacobian."""
-        jacobian = self.jacobian(logical)
-        return jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
+        """The in-plane determinant."""
+        _, _, jac = self._in_plane(logical)
+        return jac[0, 0] * jac[1, 1] - jac[0, 1] * jac[1, 0]
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The logical point of a physical one: Newton on the quarter of its angle."""
+        """The logical point of a physical one: Newton from the sector's guess."""
         x = np.asarray(physical[0], dtype=float)
         y = np.asarray(physical[1], dtype=float)
+        a, big, c = self.half_side, self.radius, self.core
         theta = np.arctan2(y, x)
-        eta = np.mod(theta + 0.25 * np.pi, 2.0 * np.pi) / (2.0 * np.pi)
-        quarter = np.minimum(np.floor(4.0 * eta), 3.0)
-        inner = self.half_side / np.maximum(
-            np.abs(np.cos(theta)), np.abs(np.sin(theta))
-        )
-        xi = (np.hypot(x, y) - inner) / (self.radius - inner)
-        for _ in range(60):
-            terms = self._terms(xi, eta, quarter)
-            px, py, cx, cy = terms[1], terms[2], terms[5], terms[6]
-            rx = (1.0 - xi) * px + xi * cx - x
-            ry = (1.0 - xi) * py + xi * cy - y
-            jac = self._jacobian_of(terms, (xi, eta))
-            det = jac[0, 0] * jac[1, 1] - jac[0, 1] * jac[1, 0]
-            dxi = (jac[1, 1] * rx - jac[0, 1] * ry) / det
-            deta = (-jac[1, 0] * rx + jac[0, 0] * ry) / det
-            xi, eta = xi - dxi, eta - deta
-            if np.all(np.abs(dxi) + np.abs(deta) < 1e-15):
-                break
-        eta = eta - np.floor(eta)
-        if self.ndim == 2:
-            return xi, eta
-        return xi, eta, physical[2]
-
-    def quality(self, radial_cells: int, core_cells: int) -> dict[str, float]:
-        """Cell quality of a ring of ``radial_cells`` by ``4 core_cells`` cells.
-
-        ``min_det_ratio`` is the smallest cell area over the mean cell area, and
-        ``max_angle`` the largest interior angle of a cell, in degrees. The cells
-        at the corners of the square are the most skewed.
-        """
-        xi = np.linspace(0.0, 1.0, int(radial_cells) + 1)
-        eta = np.arange(4 * int(core_cells) + 1) / (4.0 * int(core_cells))
-        grid = np.meshgrid(xi, eta, indexing="ij")
-        x, y = self.physical((grid[0], grid[1]))[:2]
-        px = np.stack([x[:-1, :-1], x[1:, :-1], x[1:, 1:], x[:-1, 1:]])
-        py = np.stack([y[:-1, :-1], y[1:, :-1], y[1:, 1:], y[:-1, 1:]])
-        area = 0.5 * np.abs(
-            sum(px[k] * py[(k + 1) % 4] - px[(k + 1) % 4] * py[k] for k in range(4))
-        )
-        widest = 0.0
-        for k in range(4):
-            ux, uy = px[k - 1] - px[k], py[k - 1] - py[k]
-            vx, vy = px[(k + 1) % 4] - px[k], py[(k + 1) % 4] - py[k]
-            cosine = (ux * vx + uy * vy) / np.hypot(ux, uy) / np.hypot(vx, vy)
-            widest = max(widest, float(np.degrees(np.arccos(np.min(cosine)))))
-        return {
-            "min_det_ratio": float(np.min(area) / np.mean(area)),
-            "max_angle": widest,
-        }
+        sector = np.floor((theta + 0.25 * np.pi) / (0.5 * np.pi))
+        angle = theta - sector * 0.5 * np.pi  # the angle in the right sector
+        inner = a / np.cos(angle)
+        radius = np.hypot(x, y)
+        u = c + (1.0 - c) * np.clip((radius - inner) / (big - inner), 0.0, 1.0)
+        v = np.clip(angle / (0.25 * np.pi), -1.0, 1.0)
+        # Newton in the right block of the point's sector, restarted from a few other
+        # guesses where it has not converged (near a corner det DF is small)
+        ang = sector * 0.5 * np.pi
+        cq, sq = np.cos(ang), np.sin(ang)
+        target_x = np.cos(-ang) * x - np.sin(-ang) * y
+        target_y = np.sin(-ang) * x + np.cos(-ang) * y
+        ur, vr = np.clip(u, c, 1.0), np.clip(v, -c, 1.0)
+        best = None
+        for scale in (1.0, 0.7, 0.4, 0.15):
+            if best is not None:
+                bad = best[2] > 1e-12
+                if not bad.any():
+                    break
+                start_u = c + (1.0 - c) * scale * (0.5 + 0.5 * np.sign(ur))
+                ur = np.where(bad, np.clip(start_u, c, 1.0), best[0])
+                vr = np.where(bad, np.clip(vr * scale, -c, 1.0), best[1])
+            for _ in range(80):
+                bx, by, fux, fuy, fvx, fvy = self._right(ur, vr)
+                rx, ry = bx - target_x, by - target_y
+                det = fux * fvy - fvx * fuy
+                det = np.where(np.abs(det) < 1e-300, 1e-300, det)
+                dur = (fvy * rx - fvx * ry) / det
+                dvr = (-fuy * rx + fux * ry) / det
+                ur = np.clip(ur - dur, c, 1.0)
+                vr = np.clip(vr - dvr, -c, 1.0)
+                if np.all(np.abs(dur) + np.abs(dvr) < 1e-15):
+                    break
+            bx, by = self._right(ur, vr)[:2]
+            error = np.hypot(bx - target_x, by - target_y)
+            if best is None:
+                best = (ur, vr, error)
+            else:
+                better = error < best[2]
+                best = (
+                    np.where(better, ur, best[0]),
+                    np.where(better, vr, best[1]),
+                    np.minimum(error, best[2]),
+                )
+        ur, vr = best[0], best[1]
+        # the core: the point is in it when both coordinates are within the square
+        in_core = (np.abs(x) <= a) & (np.abs(y) <= a)
+        u_full = cq * ur - sq * vr
+        v_full = sq * ur + cq * vr
+        u_core, v_core = x * c / a, y * c / a
+        u_full = np.where(in_core, u_core, u_full)
+        v_full = np.where(in_core, v_core, v_full)
+        xi, eta = 0.5 * (u_full + 1.0), 0.5 * (v_full + 1.0)
+        return (xi, eta) if self.ndim == 2 else (xi, eta, physical[2])
 
 
 #: The maps a hierarchy accepts by name.
@@ -460,7 +533,7 @@ MAPS = {
     "identity": IdentityMap,
     "annulus": AnnulusMap,
     "colella": ColellaMap,
-    "square_ring": SquareRingMap,
+    "core_disc": CoreDiscMap,
 }
 
 

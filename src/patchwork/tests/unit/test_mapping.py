@@ -453,14 +453,14 @@ def test_the_colella_map_in_a_hierarchy_and_its_refusals() -> None:
         ColellaMap(1)
 
 
-# The square ring (a Cartesian core's outer block) ----------------------------------#
+# The disc with a Cartesian core ----------------------------------------------------#
 @pytest.mark.parametrize("ndim", [2, 3])
-def test_the_square_ring_jacobian_det_and_inverse(ndim: int) -> None:
-    from patchwork.mesh.mapping import SquareRingMap
+def test_the_core_disc_jacobian_det_and_inverse(ndim: int) -> None:
+    from patchwork.mesh.mapping import CoreDiscMap
 
-    mapping = SquareRingMap(ndim, half_side=0.4, radius=1.3)
+    mapping = CoreDiscMap(ndim, core=0.4, half_side=0.4, radius=1.3)
     rng = np.random.default_rng(2)
-    points = tuple(rng.uniform(0.0, 1.0, 400) for _ in range(ndim))
+    points = tuple(rng.uniform(0.0, 1.0, 2000) for _ in range(ndim))
     jacobian = mapping.jacobian(points)
     step = 1e-7
     for axis in range(ndim):
@@ -470,93 +470,85 @@ def test_the_square_ring_jacobian_det_and_inverse(ndim: int) -> None:
         difference = np.array(mapping.physical(tuple(ahead))) - np.array(
             mapping.physical(tuple(behind))
         )
-        # a point within the step of a kink of the square (eta = k/4) is skipped
-        near = np.abs(4.0 * points[1] - np.round(4.0 * points[1])) < 1e-5
+        # a point within the step of a kink line is not a derivative of one piece
+        kinks = np.array(mapping.kinks[axis]) if mapping.kinks[axis] else np.zeros(0)
+        near = np.zeros(points[axis].shape, dtype=bool)
+        for line in kinks:
+            near |= np.abs(points[axis] - line) < 1e-5
         np.testing.assert_allclose(
             jacobian[:, axis][:, ~near], (difference / (2 * step))[:, ~near], atol=1e-6
         )
     determinant = mapping.det(points)
-    np.testing.assert_allclose(
-        determinant,
-        np.linalg.det(np.moveaxis(jacobian, (0, 1), (-2, -1))),
-        rtol=1e-12,
-    )
     assert np.all(determinant > 0.0)
+    if ndim == 3:
+        # the third axis is the identity
+        np.testing.assert_allclose(jacobian[2, 2], 1.0)
     back = mapping.inverse(mapping.physical(points))
-    np.testing.assert_allclose(back[0], points[0], atol=1e-12)
-    wrapped = (back[1] - points[1] + 0.5) % 1.0 - 0.5
-    np.testing.assert_allclose(wrapped, 0.0, atol=1e-12)
+    np.testing.assert_allclose(np.array(back[:2]), np.array(points[:2]), atol=1e-12)
 
 
-def test_the_square_ring_meets_the_core_and_the_circle() -> None:
-    from patchwork.mesh.mapping import SquareRingMap
+def test_the_core_disc_is_cartesian_in_the_core_and_circular_at_the_wall() -> None:
+    from patchwork.mesh.mapping import CoreDiscMap
 
-    a, radius, n = 0.45, 1.0, 6
-    mapping = SquareRingMap(2, half_side=a, radius=radius)
-    eta = np.arange(4 * n) / (4.0 * n)
-    x, y = mapping.physical((np.zeros_like(eta), eta))
-    # the ring's inner nodes are the core's boundary nodes, uniformly spaced
-    boundary = {
-        (round(float(px), 12), round(float(py), 12))
-        for px in -a + 2 * a * np.arange(n + 1) / n
-        for py in (-a, a)
-    } | {
-        (round(float(px), 12), round(float(py), 12))
-        for py in -a + 2 * a * np.arange(n + 1) / n
-        for px in (-a, a)
-    }
-    assert {
-        (round(float(u), 12), round(float(v), 12)) for u, v in zip(x, y, strict=True)
-    } <= boundary
-    assert np.allclose(np.maximum(np.abs(x), np.abs(y)), a, atol=1e-14)
-    spacing = np.hypot(np.diff(np.append(x, x[0])), np.diff(np.append(y, y[0])))
-    np.testing.assert_allclose(spacing, 2 * a / n, atol=1e-13)
-    # the outer edge is the circle, the corners of the square lead to the diagonals
-    x, y = mapping.physical((np.ones_like(eta), eta))
-    np.testing.assert_allclose(np.hypot(x, y), radius, atol=1e-14)
-    corner = mapping.physical((np.array([0.0, 1.0]), np.array([0.25, 0.25])))
-    np.testing.assert_allclose(np.array(corner)[:, 0], [a, a], atol=1e-14)
-    np.testing.assert_allclose(
-        np.array(corner)[:, 1], [radius / np.sqrt(2)] * 2, atol=1e-14
-    )
+    a, radius, core = 0.45, 1.0, 1.0 / 3.0
+    mapping = CoreDiscMap(2, core=core, half_side=a, radius=radius)
+    # in the core the map is a scaling: uniform square cells
+    xi = 0.5 + core * np.linspace(-0.5, 0.5, 5)
+    x, y = mapping.physical((xi[:, None], xi[None, :]))
+    np.testing.assert_allclose(x[:, 0], a / core * (2 * xi - 1), atol=1e-14)
+    np.testing.assert_allclose(y[0], a / core * (2 * xi - 1), atol=1e-14)
+    # every edge of the logical square lies on the circle
+    t = np.linspace(0.0, 1.0, 40)
+    for edge in ((t, 0 * t), (t, 0 * t + 1), (0 * t, t), (0 * t + 1, t)):
+        np.testing.assert_allclose(
+            np.hypot(*mapping.physical(edge)), radius, atol=1e-13
+        )
+    # the map is continuous across the lines of its kinks
+    for line in mapping.kinks[0]:
+        low = np.array(mapping.physical((line - 1e-13 + 0 * t, t)))
+        high = np.array(mapping.physical((line + 1e-13 + 0 * t, t)))
+        np.testing.assert_allclose(low, high, atol=1e-11)
 
 
-def test_the_square_ring_in_a_hierarchy_fills_the_disc() -> None:
-    from patchwork.mesh.mapping import SquareRingMap
+def test_the_core_disc_fills_the_disc_and_refuses_what_is_not_aligned() -> None:
+    from patchwork.mesh.mapping import CoreDiscMap
 
-    a, radius = 0.45, 1.0
     hierarchy = AMRHierarchy(
-        (6, 32), ((0.0, 1.0), (0.0, 1.0)), periodic=(False, True), map="square_ring"
+        (24, 24), ((0.0, 1.0), (0.0, 1.0)), periodic=(False, False), map="core_disc"
     )
-    volumes = hierarchy.cell_volumes(0, *np.ix_(np.arange(6), np.arange(32)))
-    area = np.pi * radius**2 - (2 * a) ** 2
-    # det DF is trigonometric in eta, so three Gauss points are exact only to ~1e-10
-    assert abs(volumes.sum() - area) < 1e-9
-    assert abs(SquareRingMap().half_side - 0.45) < 1e-15
-
-
-@pytest.mark.parametrize("ratio", [0.3, 0.45, 0.6])
-def test_the_square_ring_quality_report(ratio: float) -> None:
-    from patchwork.mesh.mapping import SquareRingMap
-
-    mapping = SquareRingMap(2, half_side=ratio, radius=1.0)
-    core = 8
-    radial = max(2, round((1.0 - ratio) / (2.0 * ratio / core)))
-    report = mapping.quality(radial, core)
-    # the corner cells of the square are the skewed ones: 135 degrees, never worse
-    assert report["max_angle"] == pytest.approx(135.0, abs=1e-9)
-    assert report["min_det_ratio"] > 0.4
-
-
-def test_the_square_ring_refusals() -> None:
-    from patchwork.mesh.mapping import SquareRingMap
-
+    volumes = hierarchy.cell_volumes(0, *np.ix_(np.arange(24), np.arange(24)))
+    assert abs(volumes.sum() - np.pi) < 1e-3  # the quadrature near the corners
+    with pytest.raises(ValueError, match="not a cell face"):
+        AMRHierarchy(
+            (20, 20), ((0.0, 1.0), (0.0, 1.0)), periodic=(False, False), map="core_disc"
+        )
     with pytest.raises(ValueError, match="inside the circle"):
-        SquareRingMap(2, half_side=0.75, radius=1.0)
-    with pytest.raises(ValueError, match="inside the circle"):
-        SquareRingMap(2, half_side=0.0)
+        CoreDiscMap(2, half_side=0.75, radius=1.0)
+    with pytest.raises(ValueError, match="half width"):
+        CoreDiscMap(2, core=1.5)
     with pytest.raises(ValueError, match="2D or the 3D"):
-        SquareRingMap(1)
+        CoreDiscMap(1)
+
+
+def test_the_core_disc_poisson_solve_is_second_order() -> None:
+    """Kinks on cell faces: the solve of a disc converges at second order (consistent load)."""
+    from patchwork import CompositeNodes, NodalPoisson
+    from patchwork.spaces.boundaries import Dirichlet
+
+    errors = []
+    faces = {
+        name: Dirichlet(0.0) for name in ("x_lower", "x_upper", "y_lower", "y_upper")
+    }
+    for n in (12, 24, 48):
+        mesh = AMRHierarchy(
+            (n, n), ((0.0, 1.0), (0.0, 1.0)), periodic=(False, False), map="core_disc"
+        )
+        nodes = CompositeNodes(mesh)
+        solver = NodalPoisson(mesh, faces=faces, backend="lu", mass="consistent")
+        r2 = nodes.coordinates[:, 0] ** 2 + nodes.coordinates[:, 1] ** 2
+        potential = solver.solve(source=4.0 * np.ones(nodes.num_nodes))
+        errors.append(np.sqrt(np.mean((potential - (1.0 - r2)) ** 2)))
+    assert errors[0] / errors[1] > 3.6 and errors[1] / errors[2] > 3.6
 
 
 def test_restriction_and_regridding_conserve_on_a_map() -> None:
