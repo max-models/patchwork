@@ -9,7 +9,7 @@ clustering, regridding), `accumulate` (deposit accumulation across patch edges),
 
 from patchwork.mesh.grading import graded_nodes
 from patchwork.mesh.hierarchy import AMRHierarchy, IndexBox, Patch
-from patchwork.mesh.mapping import AnnulusMap, CoordinateMap, IdentityMap
+from patchwork.mesh.mapping import AnnulusMap, ColellaMap, CoordinateMap, IdentityMap
 from patchwork.mesh.plotting import plot_patches
 from patchwork.mesh.reflux import FluxRegister
 from patchwork.mesh.regrid import (
@@ -27,6 +27,7 @@ from patchwork.mesh.regrid import (
 __all__ = [
     "AMRHierarchy",
     "AnnulusMap",
+    "ColellaMap",
     "CoordinateMap",
     "FluxRegister",
     "IdentityMap",

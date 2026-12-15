@@ -12,6 +12,7 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.mesh import (
     AMRHierarchy,
     AnnulusMap,
+    ColellaMap,
     CoordinateMap,
     FluxRegister,
     IdentityMap,
@@ -75,6 +76,7 @@ __all__ = [
     "AMGBackend",
     "AMGSolver",
     "AnnulusMap",
+    "ColellaMap",
     "AutoBackend",
     "Backend",
     "BlockMultigrid",
