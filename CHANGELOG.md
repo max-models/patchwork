@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `CompositeNodes.deposit` takes a mapped hierarchy (a point charge needs no Jacobian) and `logical=True` for
+  points already in the hierarchy's logical coordinate.
 - Coordinate maps for the hierarchy: `patchwork.mesh.mapping.CoordinateMap`, `IdentityMap` and
   `AnnulusMap` (`map="annulus"`), `ColellaMap` (`map="colella"`, the smooth non-affine map of the unit square onto a rectangle), with F, DF, its inverse, det and the metric at logical points,
   and `AMRHierarchy(map=...)` with logical bounds, point conversion and Gauss-quadrature volumes
