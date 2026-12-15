@@ -296,8 +296,172 @@ class ColellaMap(CoordinateMap):
         return xi, eta, physical[2]
 
 
+class SquareRingMap(CoordinateMap):
+    r"""The ring between a square and a circle: the axis-free part around a Cartesian core.
+
+    A Cartesian core $[-a, a]^2$ takes the place of the axis, and this map covers
+    the rest of the disc of radius $R$. The logical axes are $(\xi, \eta)$ in 2D
+    and $(\xi, \eta, z)$ in 3D: $\xi \in [0, 1]$ runs from the square to the
+    circle and $\eta \in [0, 1)$ once around, counterclockwise from the corner
+    $(a, -a)$, periodic. With $P(\eta)$ the point of the square's perimeter at
+    the fraction $\eta$ of its length ($8a$) and $C(\eta) = R(\cos\theta,
+    \sin\theta)$, $\theta = 2\pi\eta - \pi/4$, the circle point in the direction
+    of the square's point at the corners,
+
+    $$
+    F(\xi, \eta) = (1 - \xi)\, P(\eta) + \xi\, C(\eta).
+    $$
+
+    The map is smooth on each quarter $\eta \in [k/4, (k+1)/4]$ and has a kink at the
+    corners of the square, so the angular cell count must be a multiple of four
+    (the Jacobian is then smooth inside every cell). With $4n$ angular cells the nodes
+    at $\xi = 0$ are the $4n$ boundary nodes of an $n \times n$ core, so the two blocks
+    meet conformingly. $\det DF > 0$ needs $a < R/\sqrt 2$ (the circle outside
+    the square). The inverse is Newton's method on the quarter the point lies in.
+    """
+
+    def __init__(
+        self, ndim: int = 2, half_side: float = 0.45, radius: float = 1.0
+    ) -> None:
+        """The ring around the square of half side ``half_side`` inside ``radius``."""
+        if int(ndim) not in (2, 3):
+            raise ValueError("the square-ring map is the 2D or the 3D one")
+        if not 0.0 < half_side < radius / np.sqrt(2.0):
+            raise ValueError(
+                "the square must lie inside the circle: 0 < half_side < radius / sqrt(2)"
+            )
+        self.ndim = int(ndim)
+        self.half_side = float(half_side)
+        self.radius = float(radius)
+        self.periodic = (False, True) + ((False,) if self.ndim == 3 else ())
+
+    def _square(self, quarter: Any, eta: Any) -> tuple[Any, Any, Any, Any]:
+        """The square's point and its derivative along eta, on the given quarter.
+
+        The quarter's line is extended beyond its ends, which the Newton inverse
+        uses to stay on one smooth piece.
+        """
+        a = self.half_side
+        u = 4.0 * eta - quarter
+        zero = np.zeros_like(u)
+        conditions = [quarter == 0, quarter == 1, quarter == 2]
+        # right side (up), top (left), left (down), bottom (right)
+        px = np.select(
+            conditions, [a + zero, a - 2.0 * a * u, -a + zero], -a + 2.0 * a * u
+        )
+        py = np.select(
+            conditions, [-a + 2.0 * a * u, a + zero, a - 2.0 * a * u], -a + zero
+        )
+        dpx = np.select(conditions, [zero, -8.0 * a + zero, zero], 8.0 * a + zero)
+        dpy = np.select(conditions, [8.0 * a + zero, zero, -8.0 * a + zero], zero)
+        return px, py, dpx, dpy
+
+    def _terms(self, xi: Any, eta: Any, quarter: Any = None) -> tuple[Any, ...]:
+        eta = np.asarray(eta, dtype=float)
+        xi = np.asarray(xi, dtype=float)
+        if quarter is None:
+            eta = eta - np.floor(eta)
+            quarter = np.minimum(np.floor(4.0 * eta), 3.0)
+        px, py, dpx, dpy = self._square(quarter, eta)
+        theta = 2.0 * np.pi * eta - 0.25 * np.pi
+        cx, cy = self.radius * np.cos(theta), self.radius * np.sin(theta)
+        return xi, px, py, dpx, dpy, cx, cy, -2.0 * np.pi * cy, 2.0 * np.pi * cx
+
+    def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The point ``(1 - xi) P(eta) + xi C(eta)``."""
+        xi, px, py, _, _, cx, cy, _, _ = self._terms(logical[0], logical[1])
+        x = (1.0 - xi) * px + xi * cx
+        y = (1.0 - xi) * py + xi * cy
+        if self.ndim == 2:
+            return x, y
+        return x, y, logical[2]
+
+    def _jacobian_of(
+        self, terms: tuple[Any, ...], logical: tuple[Any, ...]
+    ) -> np.ndarray:
+        xi, px, py, dpx, dpy, cx, cy, dcx, dcy = terms
+        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
+        jacobian = np.zeros((self.ndim, self.ndim) + shape)
+        jacobian[0, 0] = cx - px
+        jacobian[1, 0] = cy - py
+        jacobian[0, 1] = (1.0 - xi) * dpx + xi * dcx
+        jacobian[1, 1] = (1.0 - xi) * dpy + xi * dcy
+        if self.ndim == 3:
+            jacobian[2, 2] = 1.0
+        return jacobian
+
+    def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
+        """The columns ``C - P`` and ``(1 - xi) P' + xi C'`` (and 1 along z)."""
+        return self._jacobian_of(self._terms(logical[0], logical[1]), logical)
+
+    def det(self, logical: tuple[Any, ...]) -> np.ndarray:
+        """The determinant of the in-plane Jacobian."""
+        jacobian = self.jacobian(logical)
+        return jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The logical point of a physical one: Newton on the quarter of its angle."""
+        x = np.asarray(physical[0], dtype=float)
+        y = np.asarray(physical[1], dtype=float)
+        theta = np.arctan2(y, x)
+        eta = np.mod(theta + 0.25 * np.pi, 2.0 * np.pi) / (2.0 * np.pi)
+        quarter = np.minimum(np.floor(4.0 * eta), 3.0)
+        inner = self.half_side / np.maximum(
+            np.abs(np.cos(theta)), np.abs(np.sin(theta))
+        )
+        xi = (np.hypot(x, y) - inner) / (self.radius - inner)
+        for _ in range(60):
+            terms = self._terms(xi, eta, quarter)
+            px, py, cx, cy = terms[1], terms[2], terms[5], terms[6]
+            rx = (1.0 - xi) * px + xi * cx - x
+            ry = (1.0 - xi) * py + xi * cy - y
+            jac = self._jacobian_of(terms, (xi, eta))
+            det = jac[0, 0] * jac[1, 1] - jac[0, 1] * jac[1, 0]
+            dxi = (jac[1, 1] * rx - jac[0, 1] * ry) / det
+            deta = (-jac[1, 0] * rx + jac[0, 0] * ry) / det
+            xi, eta = xi - dxi, eta - deta
+            if np.all(np.abs(dxi) + np.abs(deta) < 1e-15):
+                break
+        eta = eta - np.floor(eta)
+        if self.ndim == 2:
+            return xi, eta
+        return xi, eta, physical[2]
+
+    def quality(self, radial_cells: int, core_cells: int) -> dict[str, float]:
+        """Cell quality of a ring of ``radial_cells`` by ``4 core_cells`` cells.
+
+        ``min_det_ratio`` is the smallest cell area over the mean cell area, and
+        ``max_angle`` the largest interior angle of a cell, in degrees. The cells
+        at the corners of the square are the most skewed.
+        """
+        xi = np.linspace(0.0, 1.0, int(radial_cells) + 1)
+        eta = np.arange(4 * int(core_cells) + 1) / (4.0 * int(core_cells))
+        grid = np.meshgrid(xi, eta, indexing="ij")
+        x, y = self.physical((grid[0], grid[1]))[:2]
+        px = np.stack([x[:-1, :-1], x[1:, :-1], x[1:, 1:], x[:-1, 1:]])
+        py = np.stack([y[:-1, :-1], y[1:, :-1], y[1:, 1:], y[:-1, 1:]])
+        area = 0.5 * np.abs(
+            sum(px[k] * py[(k + 1) % 4] - px[(k + 1) % 4] * py[k] for k in range(4))
+        )
+        widest = 0.0
+        for k in range(4):
+            ux, uy = px[k - 1] - px[k], py[k - 1] - py[k]
+            vx, vy = px[(k + 1) % 4] - px[k], py[(k + 1) % 4] - py[k]
+            cosine = (ux * vx + uy * vy) / np.hypot(ux, uy) / np.hypot(vx, vy)
+            widest = max(widest, float(np.degrees(np.arccos(np.min(cosine)))))
+        return {
+            "min_det_ratio": float(np.min(area) / np.mean(area)),
+            "max_angle": widest,
+        }
+
+
 #: The maps a hierarchy accepts by name.
-MAPS = {"identity": IdentityMap, "annulus": AnnulusMap, "colella": ColellaMap}
+MAPS = {
+    "identity": IdentityMap,
+    "annulus": AnnulusMap,
+    "colella": ColellaMap,
+    "square_ring": SquareRingMap,
+}
 
 
 def quadrature(order: int = 3) -> tuple[np.ndarray, np.ndarray]:
