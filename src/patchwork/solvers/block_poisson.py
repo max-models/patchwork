@@ -227,24 +227,6 @@ class BlockPoisson:
             **self._backend.options,
         )
 
-    def axis_kinds(self) -> tuple[str | None, ...]:
-        """Per axis of the solve: ``"periodic"``, ``"dirichlet"``, ``"neumann"`` or None (mixed faces)."""
-        known = list(faces_of(self.layout.ndim))
-        kinds: list[str | None] = []
-        for axis, periodic in enumerate(self._periodic):
-            if periodic:
-                kinds.append("periodic")
-                continue
-            lower, upper = (
-                self._faces.get(face, Dirichlet(0.0))
-                for face in known[2 * axis : 2 * axis + 2]
-            )
-            if type(lower) is not type(upper):
-                kinds.append(None)
-            else:
-                kinds.append("dirichlet" if isinstance(lower, Dirichlet) else "neumann")
-        return tuple(kinds)
-
     def _block_fft(self, diagonal: float) -> BlockFFT:
         """The `BlockFFT` of the rows; raises where the transforms do not apply."""
         layout = self.layout
@@ -416,6 +398,24 @@ class BlockPoisson:
         )
         self._assemble()
         self._update_values()
+
+    def axis_kinds(self) -> tuple[str | None, ...]:
+        """Per axis of the solve: ``"periodic"``, ``"dirichlet"``, ``"neumann"`` or None (mixed faces)."""
+        known = list(faces_of(self.layout.ndim))
+        kinds: list[str | None] = []
+        for axis, periodic in enumerate(self._periodic):
+            if periodic:
+                kinds.append("periodic")
+                continue
+            lower, upper = (
+                self._faces.get(face, Dirichlet(0.0))
+                for face in known[2 * axis : 2 * axis + 2]
+            )
+            if type(lower) is not type(upper):
+                kinds.append(None)
+            else:
+                kinds.append("dirichlet" if isinstance(lower, Dirichlet) else "neumann")
+        return tuple(kinds)
 
     def set_conditions(
         self,
