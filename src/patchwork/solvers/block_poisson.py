@@ -15,8 +15,9 @@ block are numbered as the layout numbers the nodes, rank after rank and
 C-ordered in each block (as mpiarray and a PETSc DMDA number them). A node
 without an equation (a Dirichlet face, inside a body) gets the row of its
 prescribed value. The rows are solved by a geometric multigrid split as the
-grid is (`BlockMultigrid`, also on the GPU; the default) or by PETSc
-(`PetscSystem`).
+grid is (`BlockMultigrid`, also on the GPU; the default), by PETSc
+(`PetscSystem`) or, on a box without bodies, by distributed transforms
+(`BlockFFT`, a direct solve).
 
 The source and the potential are the rank's block of the grid: what the
 `DistributedArray` of a field split by the same layout holds without its halos.
@@ -40,6 +41,7 @@ from patchwork.solvers.backends import (
     LinearSystem,
     PetscBackend,
 )
+from patchwork.solvers.block_fft import BlockFFT, BlockFFTBackend
 from patchwork.solvers.block_multigrid import BlockMultigridBackend, layout_rows
 from patchwork.solvers.nodal_poisson import NodalPoisson
 from patchwork.spaces.boundaries import (
@@ -120,8 +122,10 @@ class BlockPoisson:
     ``embedded`` and ``min_fraction`` are those of `AMRHierarchy` and
     `NodalPoisson`; a cylindrical grid that reaches the axis takes no
     condition on ``x_lower``. ``backend`` is a `PetscBackend` (its tolerance
-    and options) or a `BlockMultigridBackend` (the default,
-    `default_backend`). ``axes`` gives, for every axis of the solve (the order of
+    and options), a `BlockMultigridBackend` (the default,
+    `default_backend`) or a `BlockFFTBackend` (a Cartesian box without
+    bodies, both faces of every axis that is not periodic of one kind:
+    `BlockFFT`; refused with a `ValueError` otherwise). ``axes`` gives, for every axis of the solve (the order of
     ``bounds``, ``periodic`` and the faces), the axis of the layout it is:
     ``(1, 0)`` solves an r–z plane whose layout has the radius second. The
     source and the potential are in the layout's order. Collective over
@@ -132,7 +136,7 @@ class BlockPoisson:
         block: The `NodalPoisson` of this rank's block with its ghost layer.
         matrix: This rank's rows of the operator over all nodes, in the
             layout's numbering (a row of a prescribed node is its diagonal).
-        system: The `PetscSystem` or `BlockMultigrid` that solves it.
+        system: The `PetscSystem`, `BlockMultigrid` or `BlockFFT` that solves it.
         num_unknowns: The number of nodes with an equation, over all ranks.
     """
 
@@ -203,7 +207,7 @@ class BlockPoisson:
             for body in self._embedded
         ]
 
-    def _block_multigrid(self) -> Any:
+    def _block_multigrid(self, backend: BlockMultigridBackend) -> Any:
         """The `BlockMultigrid` of the rows."""
         from patchwork.solvers.block_multigrid import BlockMultigrid
 
@@ -220,7 +224,38 @@ class BlockPoisson:
             process_grid=layout.process_grid,
             comm=layout.comm,
             symmetric=not self._embedded,
-            **self._backend.options,
+            **backend.options,
+        )
+
+    def _block_fft(self, backend: BlockFFTBackend, diagonal: float) -> BlockFFT:
+        """The `BlockFFT` of the rows; raises where the transforms do not apply."""
+        layout = self.layout
+        kinds = self.axis_kinds()
+        reason = BlockFFTBackend.refuses(
+            kinds,
+            geometry=self._geometry,
+            bodies=len(self._embedded),
+            shape=self._shape,
+            size=layout.comm.Get_size(),
+        )
+        if reason is not None:
+            raise ValueError(reason)
+        layout_kinds: list[str] = [""] * layout.ndim
+        layout_spacing = [0.0] * layout.ndim
+        for axis, layout_axis in enumerate(self._axes):
+            layout_kinds[layout_axis] = str(kinds[axis])
+            layout_spacing[layout_axis] = float(self._spacing[axis])
+        volumes = np.zeros(self._equation.size)
+        block = self.block
+        volumes[self._equation] = block.volumes[block.free[self._position]]
+        return BlockFFT(
+            layout,
+            layout_kinds,
+            layout_spacing,
+            volumes,
+            self._equation,
+            diagonal,
+            workers=backend.workers,
         )
 
     def _assemble(self) -> None:
@@ -284,7 +319,10 @@ class BlockPoisson:
                 "a fixed body the potential is only known up to a constant"
             )
         if isinstance(self._backend, BlockMultigridBackend):
-            self.system = self._block_multigrid()
+            self.system = self._block_multigrid(self._backend)
+            return
+        if isinstance(self._backend, BlockFFTBackend):
+            self.system = self._block_fft(self._backend, diagonal=scale)
             return
         from patchwork.solvers.distributed import PetscSystem
 
@@ -320,7 +358,7 @@ class BlockPoisson:
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         embedded: Sequence[EmbeddedDirichlet | EmbeddedNeumann] = (),
         min_fraction: float = 1.0e-3,
-        backend: PetscBackend | BlockMultigridBackend | None = None,
+        backend: PetscBackend | BlockMultigridBackend | BlockFFTBackend | None = None,
         axes: Sequence[int] | None = None,
     ) -> None:
         """Assemble this rank's rows and set up the distributed solve."""
@@ -360,6 +398,24 @@ class BlockPoisson:
         )
         self._assemble()
         self._update_values()
+
+    def axis_kinds(self) -> tuple[str | None, ...]:
+        """Per axis of the solve: ``"periodic"``, ``"dirichlet"``, ``"neumann"`` or None (mixed faces)."""
+        known = list(faces_of(self.layout.ndim))
+        kinds: list[str | None] = []
+        for axis, periodic in enumerate(self._periodic):
+            if periodic:
+                kinds.append("periodic")
+                continue
+            lower, upper = (
+                self._faces.get(face, Dirichlet(0.0))
+                for face in known[2 * axis : 2 * axis + 2]
+            )
+            if type(lower) is not type(upper):
+                kinds.append(None)
+            else:
+                kinds.append("dirichlet" if isinstance(lower, Dirichlet) else "neumann")
+        return tuple(kinds)
 
     def set_conditions(
         self,

@@ -5,7 +5,8 @@ must be what `NodalPoisson` gives for the whole grid on one rank
 (``MPI.COMM_SELF``), which every rank computes for itself. The cases: a
 periodic axis with a body across its seam, a Neumann body, the r-z plane and
 3D; every split of the ranks over the axes; the block multigrid
-(`BlockMultigrid`) and, where petsc4py is, PETSc. Prints ``MPI_JOB_OK`` on rank 0 if
+(`BlockMultigrid`) and, where petsc4py is, PETSc; and boxes without bodies by
+the distributed FFT (`BlockFFT`). Prints ``MPI_JOB_OK`` on rank 0 if
 all checks pass; a failed check aborts the job.
 """
 
@@ -19,6 +20,7 @@ from maybempi import MPI
 
 from patchwork import (
     AMRHierarchy,
+    BlockFFTBackend,
     BlockMultigridBackend,
     BlockPoisson,
     Dirichlet,
@@ -99,6 +101,32 @@ CASES = {
 }
 
 
+#: Boxes without bodies, which the distributed FFT (`BlockFFT`) also solves.
+FFT_CASES = {
+    "fft slab": dict(
+        shape=(17, 12, 10),
+        periodic=(False, True, True),
+        bounds=((0.0, 1.0), (0.0, 0.8), (0.0, 0.7)),
+        faces={"x_upper": Dirichlet(lambda x, y, z: 1.0 + y * z)},
+        embedded=[],
+    ),
+    "fft neumann": dict(
+        shape=(13, 15),
+        periodic=(False, False),
+        bounds=((0.0, 1.0), (0.0, 1.2)),
+        faces={"y_lower": Neumann(0.3), "y_upper": Neumann(-0.2)},
+        embedded=[],
+    ),
+    "fft odd periodic": dict(
+        shape=(11, 9),
+        periodic=(True, False),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        faces={},
+        embedded=[],
+    ),
+}
+
+
 def process_grids(ndim: int) -> list[tuple[int, ...]]:
     """Every way to split the ranks over ``ndim`` axes."""
     divisors = [d for d in range(1, SIZE + 1) if SIZE % d == 0]
@@ -110,7 +138,8 @@ def process_grids(ndim: int) -> list[tuple[int, ...]]:
 
 
 def main() -> None:
-    for name, case in CASES.items():
+    for name, case in {**CASES, **FFT_CASES}.items():
+        backends = {"block fft": BlockFFTBackend} if name in FFT_CASES else BACKENDS
         shape, periodic = case["shape"], case["periodic"]
         geometry = case.get("geometry", "cartesian")
         cells = tuple(n if p else n - 1 for n, p in zip(shape, periodic, strict=True))
@@ -136,7 +165,7 @@ def main() -> None:
         if name == "r-z":
             orders.append((1, 0))  # the layout with the radius second, as picnic's
         for axes, grid, backend in itertools.product(
-            orders, process_grids(len(shape)), BACKENDS
+            orders, process_grids(len(shape)), backends
         ):
             # the layout's axes in the order ``axes`` gives
             back = tuple(int(a) for a in np.argsort(axes))
@@ -153,7 +182,7 @@ def main() -> None:
                 geometry=geometry,
                 faces=case["faces"],
                 embedded=case["embedded"],
-                backend=BACKENDS[backend](),
+                backend=backends[backend](),
                 axes=axes,
             )
             own = tuple(slice(*bounds) for bounds in layout.index_bounds)

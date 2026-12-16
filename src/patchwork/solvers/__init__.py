@@ -5,7 +5,8 @@
 with hypre's AMS), `backends` (the linear solvers behind them:
 LU, PETSc, FFT, AMG), `multigrid` (geometric multigrid over the patches), `distributed` (the PETSc system distributed by rows) and
 `block_poisson` (`BlockPoisson`: a uniform grid split into blocks over the ranks,
-solved by PETSc or by `block_multigrid`) and
+solved by PETSc, by `block_multigrid` or, for a box without bodies, by the
+distributed transforms of `block_fft`) and
 `poisson` (the legacy cell-centred Poisson solve).
 """
 
@@ -19,6 +20,7 @@ from patchwork.solvers.backends import (
     LUBackend,
     PetscBackend,
 )
+from patchwork.solvers.block_fft import BlockFFT, BlockFFTBackend
 from patchwork.solvers.block_multigrid import BlockMultigrid, BlockMultigridBackend
 from patchwork.solvers.block_poisson import BlockPoisson
 from patchwork.solvers.cell_operator import CellOperator
@@ -33,6 +35,8 @@ __all__ = [
     "AMGSolver",
     "AutoBackend",
     "Backend",
+    "BlockFFT",
+    "BlockFFTBackend",
     "BlockMultigrid",
     "BlockMultigridBackend",
     "BlockPoisson",
