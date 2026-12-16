@@ -20,17 +20,17 @@ carry the names of the AMReX drivers' timers.
 
 ## The MHD step
 
-`bench_mhd.py` times a step of carafe's `MHD2D` (Orszag-Tang, three levels regridded on the
-current) and a regrid. It needs carafe, which depends on patchwork, so its profiling case
-belongs to carafe's own Profiling section. A profile of one run shows where it spends its time:
+`bench_mhd.py` times a step of fluidplasma's `MHD2D` (Orszag-Tang, three levels regridded on the
+current) and a regrid. It needs fluidplasma, which depends on patchwork, so its profiling case
+belongs to fluidplasma's own Profiling section. A profile of one run shows where it spends its time:
 
 ```sh
-scope-profiler run --enable-tag patchwork --enable-tag carafe -o prof.h5 \
+scope-profiler run --enable-tag patchwork --enable-tag fluidplasma -o prof.h5 \
     bench_mhd.py --n 128 --levels 2
 scope-profiler inspect prof.h5 --sort total --top 15
 ```
 
-One core, the quick case of carafe's `examples/plasmoid_reconnection.py` (25 patches,
+One core, the quick case of fluidplasma's `examples/plasmoid_reconnection.py` (25 patches,
 18k leaf cells): HLLD in NumPy 44% of a step, `FluxRegister.update` (once per conserved
 field) 26%, halos and restriction 13%; the refined run then costs 1.6-2x the uniform mesh
 of the finest level per step, with 55% of its cells.
