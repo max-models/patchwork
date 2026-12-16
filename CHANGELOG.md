@@ -513,6 +513,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The multigrid backend (`CompositeMultigrid`, `BlockMultigrid`) runs BLAS on one thread while its compiled
+  V-cycle runs its OpenMP threads (`threadpoolctl`, a new dependency): OpenBLAS's spinning threads took the
+  cores the cycle needed. A 513² solve with a body on 4 cores 803 → 81 ms, 129² 394 → 6 ms. GMRES's
+  preconditioner states its dtype, which saves the cycle SciPy ran to find it.
 - The wheel ships the C kernels (`*.c`, and `*.h` for their headers): an installed (not
   editable) patchwork had no `deposit_nodes_c.c` and deposited with the Pyccel version.
 - The multigrid's interpolations drop the round-off weights (below 1e-12) of fine nodes on
