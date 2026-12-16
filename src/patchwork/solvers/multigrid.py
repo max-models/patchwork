@@ -60,6 +60,7 @@ import scipy.sparse as sparse
 import scipy.sparse.linalg
 import scope_profiler as sp
 from methodcard import method
+from threadpoolctl import ThreadpoolController
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import (
@@ -105,6 +106,28 @@ def _num_threads() -> int:
         return int(value)
     affinity = getattr(os, "sched_getaffinity", None)
     return len(affinity(0)) if affinity is not None else os.cpu_count() or 1
+
+
+#: The BLAS thread pools of the process (`_blas_limited`), found on the first host solve.
+_THREADPOOLS: list[ThreadpoolController] = []
+
+
+def _blas_limited(threads: int) -> Any:
+    """A context that runs BLAS on one thread while the compiled V-cycle uses ``threads``.
+
+    The Krylov loop around the cycle calls BLAS (dot products, norms, GMRES's
+    Hessenberg updates); OpenBLAS's threads then spin on the cores the cycle's
+    OpenMP threads need, and each slows the other down by an order of magnitude
+    (a 513^2 solve with a body on 4 cores: 800 ms against 80). With one cycle
+    thread there is nothing to share and BLAS keeps its threads.
+    """
+    import contextlib
+
+    if threads <= 1:
+        return contextlib.nullcontext()
+    if not _THREADPOOLS:
+        _THREADPOOLS.append(ThreadpoolController())
+    return _THREADPOOLS[0].limit(limits=1, user_api="blas")
 
 
 def _rebuilt(
@@ -1076,6 +1099,7 @@ class CompositeMultigrid:
         return scipy.sparse.linalg.LinearOperator(
             (size, size),
             matvec=self.cycle,  # pyright: ignore[reportCallIssue]
+            dtype=float,  # pyright: ignore[reportCallIssue] (else SciPy runs a cycle to find it)
         )
 
     def _conjugate_gradients(self, b: np.ndarray) -> np.ndarray:
@@ -1156,7 +1180,9 @@ class CompositeMultigrid:
             return xp.to_cupy(self.solve(xp.to_numpy(b)))
         if self.singular:
             b = b - b.mean()
-        x = self._conjugate_gradients(b) if self.symmetric else self._gmres(b)
+        threads = self.num_threads if self._compiled is not None and not on_gpu else 1
+        with _blas_limited(threads):
+            x = self._conjugate_gradients(b) if self.symmetric else self._gmres(b)
         if self.singular:
             volumes = self._volumes
             if on_gpu:

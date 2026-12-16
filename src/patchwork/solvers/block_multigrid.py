@@ -60,7 +60,7 @@ from mpiarray import IndexPlan
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import Backend, DeviceOperators, LinearSystem
-from patchwork.solvers.multigrid import _num_threads
+from patchwork.solvers.multigrid import _blas_limited, _num_threads
 
 #: The coarsest level of the V-cycle has at most this many nodes (gathered, LU).
 COARSEST_NODES = 4096
@@ -1157,10 +1157,12 @@ class BlockMultigrid:
             return module.zeros_like(b)
         reference = float(np.sqrt(bb))
         x = module.zeros_like(b) if self._last is None else self._last.copy()
-        if self.symmetric:
-            x = self._conjugate_gradients(b, x, reference)
-        else:
-            x = self._bicgstab(b, x, reference)
+        # the kernels' OpenMP threads and BLAS's would share the cores (`_blas_limited`)
+        with _blas_limited(1 if self.device else self._threads):
+            if self.symmetric:
+                x = self._conjugate_gradients(b, x, reference)
+            else:
+                x = self._bicgstab(b, x, reference)
         self._last = x.copy()
         return x
 

@@ -3294,6 +3294,7 @@ dependencies = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "scope-profiler" },
+    { name = "threadpoolctl" },
 ]
 
 [package.optional-dependencies]
@@ -3387,6 +3388,7 @@ requires-dist = [
     { name = "scipy" },
     { name = "scope-profiler", git = "https://github.com/max-models/scope-profiler?branch=devel" },
     { name = "scope-profiler", extras = ["pproc", "site"], marker = "extra == 'docs'", git = "https://github.com/max-models/scope-profiler?branch=devel" },
+    { name = "threadpoolctl", specifier = ">=3.1" },
 ]
 provides-extras = ["mpi", "amg", "petsc", "plot", "pyccel", "dev", "docs", "test"]
 

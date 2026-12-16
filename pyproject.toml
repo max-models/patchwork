@@ -33,6 +33,8 @@ dependencies = [
   "numpy",
   "scipy",
   "scope-profiler>=0.9.0",
+  # one BLAS thread while the compiled multigrid cycle runs its OpenMP threads
+  "threadpoolctl>=3.1",
 ]
 
 [project.optional-dependencies]

@@ -434,3 +434,42 @@ def test_a_reaction_is_taken_without_the_finest_galerkin_products(levels: int) -
     without._stiffness = None
     with pytest.raises(ValueError, match="without a reaction"):
         without.update_reaction(np.zeros(solver.nodes.num_nodes))
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_blas_runs_on_one_thread_while_the_compiled_cycle_runs_threaded(
+    threads: int,
+) -> None:
+    from threadpoolctl import threadpool_info
+
+    backend = MultigridBackend(
+        smoother="gauss-seidel", coarsest_unknowns=50, num_threads=threads
+    )
+    multigrid = _box_3d((17, 17, 17), backend=backend).solver
+    assert multigrid._compiled is not None
+    seen = []
+    cycle = multigrid.cycle
+
+    def recording(b: np.ndarray) -> np.ndarray:
+        seen.append(
+            {
+                pool["num_threads"]
+                for pool in threadpool_info()
+                if pool["user_api"] == "blas"
+            }
+        )
+        return cycle(b)
+
+    multigrid.cycle = recording
+    before = [pool["num_threads"] for pool in threadpool_info()]
+    blas = {
+        pool["num_threads"] for pool in threadpool_info() if pool["user_api"] == "blas"
+    }
+    b = np.random.default_rng(5).standard_normal(multigrid.matrix.shape[0])
+    x = multigrid.solve(b)
+    assert seen
+    # one BLAS thread beside a threaded cycle; BLAS keeps its own beside one thread
+    assert all(pools == ({1} if threads > 1 else blas) for pools in seen)
+    # the limit ends with the solve
+    assert [pool["num_threads"] for pool in threadpool_info()] == before
+    assert np.linalg.norm(b - multigrid.matrix @ x) <= 1e-8 * np.linalg.norm(b)
