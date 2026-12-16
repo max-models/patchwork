@@ -1,10 +1,10 @@
-"""One step of carafe's MHD on patches, timed on many ranks (needs carafe).
+"""One step of fluidplasma's MHD on patches, timed on many ranks (needs fluidplasma).
 
 The Orszag-Tang vortex on a periodic ``n x n`` base, regridded on the current density up to
 ``--levels`` refined levels (the tags of the initial state, so the mesh is the same on any
-number of ranks), then timed: ``--steps`` steps of `carafe.MHD2D` (Heun, HLLD, constrained
+number of ranks), then timed: ``--steps`` steps of `fluidplasma.MHD2D` (Heun, HLLD, constrained
 transport of the potential on the nodes, refluxing), and one regrid. The phases of a step
-come from scope-profiler's regions when the ``carafe`` and ``patchwork`` tags are on.
+come from scope-profiler's regions when the ``fluidplasma`` and ``patchwork`` tags are on.
 
 Run under ``mpiexec -n <ranks>``. Prints one JSON line (rank 0).
 """
@@ -29,7 +29,7 @@ def peak_mb() -> float:
 
 def main() -> None:
     """Build the case, time the steps and a regrid, print the JSON line."""
-    from carafe.mhd import MHD2D
+    from fluidplasma.mhd import MHD2D
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n", type=int, default=64)
