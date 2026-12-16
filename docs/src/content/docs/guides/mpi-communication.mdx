@@ -327,6 +327,12 @@ does (`PetscSystem.solve_local`). A product with a level's rows fetches the ghos
 with one `mpiarray.IndexPlan` exchange; the restriction sends the parts of other ranks' coarse
 nodes to them (another `IndexPlan`), where a sparse sum adds them up, and the interpolation fetches the coarse
 ghosts. The coarsest level (a few thousand nodes) is gathered on every rank and factorized once.
+A box without bodies, Cartesian, with the same kind of condition on both faces of every axis that
+is not periodic, takes `BlockFFTBackend`: a direct solve by transforms (`BlockFFT`). A transform
+needs its axis whole on a rank, so the data moves from the blocks to one *pencil* per split axis
+(that axis whole, the others split over all ranks) and back, each move one `Alltoallv` of a
+block's size (`DistributedArray.redistribute`); the axes the blocks hold whole are transformed in
+place.
 
 ## Summary
 
@@ -350,6 +356,7 @@ ghosts. The coarsest level (a few thousand nodes) is gathered on every rank and 
 | `CompositeNodes.node_sum`          | `alltoall` of the requested nodes (the plans)        | `Alltoallv` to the owners and back; `to_owned` one                  |
 | `NodalPoisson.solve_owned` (PETSc) | as `NodalPoisson(backend="petsc")`                   | PETSc's solve                                                       |
 | `BlockPoisson` (PETSc)             | `allgather` of the row counts; PETSc's setup         | PETSc's solve                                                       |
+| `BlockPoisson` (`BlockFFT`)        | none                                                 | two `Alltoallv`s per split axis                                     |
 | `BlockPoisson` (`BlockMultigrid`)  | `alltoall` per level (plans, coarse rows); `allgather` of the coarsest | per V-cycle level: `Alltoallv`s of ghosts and coarse parts; `Allreduce`s of the dot products; `allgather` of the coarsest |
 
 Every row is **collective**: all ranks of the hierarchy's communicator call it, whether they
