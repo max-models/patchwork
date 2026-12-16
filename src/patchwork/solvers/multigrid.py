@@ -1099,7 +1099,7 @@ class CompositeMultigrid:
         return scipy.sparse.linalg.LinearOperator(
             (size, size),
             matvec=self.cycle,  # pyright: ignore[reportCallIssue]
-            dtype=float,  # else SciPy runs a cycle on zeros to find it
+            dtype=float,  # pyright: ignore[reportCallIssue] (else SciPy runs a cycle to find it)
         )
 
     def _conjugate_gradients(self, b: np.ndarray) -> np.ndarray:
