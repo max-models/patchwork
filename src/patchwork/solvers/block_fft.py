@@ -47,7 +47,7 @@ def _hartley(data: np.ndarray, axis: int, workers: int | None) -> np.ndarray:
     above, mirrored: ``H_{n-k}``). Its own inverse up to a factor ``n``.
     """
     n = data.shape[axis]
-    half = scipy.fft.rfft(data, axis=axis, workers=workers)
+    half: Any = scipy.fft.rfft(data, axis=axis, workers=workers)
     half *= 1.0 + 1.0j
     out = np.empty(data.shape)
     head = [slice(None)] * data.ndim
@@ -189,7 +189,7 @@ class BlockFFT:
                     data[tuple(inner)], type=1, axis=axis, workers=workers
                 )
             else:
-                data = transform(data, type=1, axis=axis, workers=workers)
+                data = np.asarray(transform(data, type=1, axis=axis, workers=workers))
         return data
 
     @staticmethod

@@ -207,7 +207,7 @@ class BlockPoisson:
             for body in self._embedded
         ]
 
-    def _block_multigrid(self) -> Any:
+    def _block_multigrid(self, backend: BlockMultigridBackend) -> Any:
         """The `BlockMultigrid` of the rows."""
         from patchwork.solvers.block_multigrid import BlockMultigrid
 
@@ -224,10 +224,10 @@ class BlockPoisson:
             process_grid=layout.process_grid,
             comm=layout.comm,
             symmetric=not self._embedded,
-            **self._backend.options,
+            **backend.options,
         )
 
-    def _block_fft(self, diagonal: float) -> BlockFFT:
+    def _block_fft(self, backend: BlockFFTBackend, diagonal: float) -> BlockFFT:
         """The `BlockFFT` of the rows; raises where the transforms do not apply."""
         layout = self.layout
         kinds = self.axis_kinds()
@@ -255,7 +255,7 @@ class BlockPoisson:
             volumes,
             self._equation,
             diagonal,
-            workers=self._backend.workers,
+            workers=backend.workers,
         )
 
     def _assemble(self) -> None:
@@ -319,10 +319,10 @@ class BlockPoisson:
                 "a fixed body the potential is only known up to a constant"
             )
         if isinstance(self._backend, BlockMultigridBackend):
-            self.system = self._block_multigrid()
+            self.system = self._block_multigrid(self._backend)
             return
         if isinstance(self._backend, BlockFFTBackend):
-            self.system = self._block_fft(diagonal=scale)
+            self.system = self._block_fft(self._backend, diagonal=scale)
             return
         from patchwork.solvers.distributed import PetscSystem
 
