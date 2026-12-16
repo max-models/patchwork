@@ -42,22 +42,24 @@ KINDS = ("periodic", "dirichlet", "neumann")
 def _hartley(data: np.ndarray, axis: int, workers: int | None) -> np.ndarray:
     """The discrete Hartley transform along ``axis``: ``Re F - Im F`` of the DFT ``F``.
 
-    From the real FFT: ``H_k = Re r_k - Im r_k`` up to ``n // 2`` and
-    ``H_{n-k} = Re r_k + Im r_k``. Its own inverse up to a factor ``n``.
+    From the real FFT ``r`` times ``1 + i``, whose real part is ``Re r - Im r``
+    (the wave numbers up to ``n // 2``) and imaginary part ``Re r + Im r`` (those
+    above, mirrored: ``H_{n-k}``). Its own inverse up to a factor ``n``.
     """
     n = data.shape[axis]
     half = scipy.fft.rfft(data, axis=axis, workers=workers)
+    half *= 1.0 + 1.0j
     out = np.empty(data.shape)
     head = [slice(None)] * data.ndim
     head[axis] = slice(0, half.shape[axis])
-    out[tuple(head)] = half.real - half.imag
+    out[tuple(head)] = half.real
     count = n - half.shape[axis]  # the wave numbers above n // 2
     if count:
         tail = [slice(None)] * data.ndim
         tail[axis] = slice(n - count, n)
         mirror = [slice(None)] * data.ndim
         mirror[axis] = slice(count, 0, -1)
-        out[tuple(tail)] = (half.real + half.imag)[tuple(mirror)]
+        out[tuple(tail)] = half.imag[tuple(mirror)]
     return out
 
 
@@ -190,29 +192,34 @@ class BlockFFT:
                 data = transform(data, type=1, axis=axis, workers=workers)
         return data
 
+    @staticmethod
+    def _move(
+        data: np.ndarray, layout: mpa.Layout, target: mpa.Layout
+    ) -> tuple[np.ndarray, mpa.Layout]:
+        """This rank's part of the grid in ``target``, from its part in ``layout``."""
+        if target == layout:
+            return data, layout
+        with sp.region("patchwork.block_fft_move", tags=PROFILE_TAGS):
+            array = mpa.DistributedArray(layout, np.ascontiguousarray(data))
+            moved = array.redistribute(target)
+        return moved.local, target
+
     @sp.profile("patchwork.block_fft_solve", tags=PROFILE_TAGS)
     def solve_local(self, right_hand_side: np.ndarray) -> np.ndarray:
         """The solution of this rank's rows for their right-hand side. Collective."""
         rhs = np.asarray(right_hand_side, dtype=float).reshape(-1)
         data = (rhs * self._inverse_volumes).reshape(self._block_shape)
-        array = mpa.DistributedArray(self._block, np.ascontiguousarray(data))
         stages = self._stages
-        for layout, axes in stages:
-            if layout != array.layout:
-                with sp.region("patchwork.block_fft_move", tags=PROFILE_TAGS):
-                    array = array.redistribute(layout)
-            array.local[...] = self._transform(array.local, axes, inverse=False)
-        array.local[...] *= self._inverse
-        for index in range(len(stages) - 1, -1, -1):
-            layout, axes = stages[index]
-            array.local[...] = self._transform(array.local, axes, inverse=True)
-            if index:
-                with sp.region("patchwork.block_fft_move", tags=PROFILE_TAGS):
-                    array = array.redistribute(stages[index - 1][0])
-        if array.layout != self._block:
-            with sp.region("patchwork.block_fft_move", tags=PROFILE_TAGS):
-                array = array.redistribute(self._block)
-        solution = np.array(array.local, dtype=float).reshape(-1)
+        layout = self._block
+        for target, axes in stages:
+            data, layout = self._move(data, layout, target)
+            data = self._transform(data, axes, inverse=False)
+        data *= self._inverse
+        for target, axes in reversed(stages):
+            data, layout = self._move(data, layout, target)
+            data = self._transform(data, axes, inverse=True)
+        data, layout = self._move(data, layout, self._block)
+        solution = data.reshape(-1)
         fixed = ~self._equation
         solution[fixed] = rhs[fixed] / self._scale
         return solution
