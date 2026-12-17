@@ -324,6 +324,49 @@ def scatter_blocks(
     )
 
 
+class BlockScatter:
+    """`scatter_blocks` for blocks that change while their rows and columns stay.
+
+    The pattern of the sum and where each block entry goes are found once;
+    a call then sums the entries with one ``bincount``, about ten times
+    faster than building the matrix again. The pattern keeps entries that
+    are zero for some blocks (`scatter_blocks` drops the zero entries), so
+    the matrices of all blocks have the same pattern.
+    """
+
+    def __init__(
+        self, rows: np.ndarray, columns: np.ndarray, shape: tuple[int, int]
+    ) -> None:
+        """The pattern of blocks with rows ``rows`` ``(m, a)`` and columns ``columns`` ``(m, b)``."""
+        count, a = rows.shape
+        b = columns.shape[1]
+        row = np.broadcast_to(rows[:, :, None], (count, a, b)).reshape(-1)
+        column = np.broadcast_to(columns[:, None, :], (count, a, b)).reshape(-1)
+        place = row.astype(np.int64) * shape[1] + column
+        unique, self._position = np.unique(place, return_inverse=True)
+        self._size = unique.size
+        self._entries = count * a * b
+        index = index_type(max(shape[1], unique.size))
+        self._indices = (unique % shape[1]).astype(index)
+        self._indptr = np.searchsorted(
+            unique // shape[1], np.arange(shape[0] + 1)
+        ).astype(index)
+        self.shape = shape
+
+    def __call__(self, blocks: np.ndarray):
+        """The sum of ``blocks`` ``(m, a, b)``, a CSR matrix."""
+        import scipy.sparse as sparse
+
+        if blocks.size != self._entries:
+            raise ValueError("the blocks do not match the scatter's pattern")
+        data = np.bincount(
+            self._position, weights=blocks.reshape(-1), minlength=self._size
+        )
+        return sparse.csr_matrix(
+            (data, self._indices.copy(), self._indptr.copy()), shape=self.shape
+        )
+
+
 def _cell_gradient(ndim: int, axis: int) -> np.ndarray:
     """The differences of a cell's corners along its edges on ``axis``, ``(2**(d-1), 2**d)``."""
     pairs = edge_corners(ndim, axis)

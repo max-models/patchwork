@@ -309,3 +309,21 @@ def test_every_lumped_ring_block_is_the_vertex_quadrature() -> None:
         for blocks, a, b in cases:
             expected = _vertex_ring_quadrature(a, b, size[cell], r0[cell])
             assert np.abs(blocks[cell] - expected).max() < 1e-13
+
+
+def test_block_scatter_sums_like_scatter_blocks() -> None:
+    from patchwork.spaces.mass import BlockScatter, scatter_blocks
+
+    rng = np.random.default_rng(3)
+    rows = rng.integers(0, 9, (40, 4))
+    columns = rng.integers(0, 7, (40, 4))
+    scatter = BlockScatter(rows, columns, (9, 7))
+    for _ in range(2):
+        blocks = rng.normal(size=(40, 4, 4))
+        blocks[::3] = 0.0  # zero blocks keep their place in the pattern
+        expected = scatter_blocks(blocks, rows, columns, (9, 7))
+        result = scatter(blocks)
+        assert np.allclose(result.toarray(), expected.toarray(), atol=1e-14)
+    assert result.has_sorted_indices or result.nnz == 0
+    with pytest.raises(ValueError, match="pattern"):
+        scatter(np.ones((39, 4, 4)))
