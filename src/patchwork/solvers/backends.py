@@ -420,11 +420,6 @@ def _uniform_kinds(system: LinearSystem) -> tuple[str, ...]:
     return tuple(kinds)
 
 
-#: The unknowns from which `FFTSolver` runs its transforms on the OpenMP threads:
-#: on smaller boxes the threads gain nothing (31 x 32 x 32: none; 511^2: 3x on 4).
-FFT_THREADED_SIZE = 1 << 16
-
-
 def _kernel_threads() -> int:
     """The OpenMP threads of a kernel: the loaded runtime's, else ``OMP_NUM_THREADS``."""
     from cunumpy.threads import openmp_threads  # noqa: PLC0415
@@ -616,10 +611,11 @@ class FFTSolver:
         self._cosine_axes = tuple(
             a for a, kind in enumerate(kinds) if kind == "neumann"
         )
-        # threads only where they pay: not on small boxes (`FFT_THREADED_SIZE`)
+        # one thread unless asked: next to the compiled kernels, whose OpenMP threads
+        # spin for tens of milliseconds after each one (cunumpy's GOMP_SPINCOUNT),
+        # the transforms' threads find no free core (a 513^2 solve with a body in a
+        # PIC-like loop: 15.5 ms on one thread, 18.5 on four)
         self._workers = workers
-        if workers is None and int(np.prod(shape)) >= FFT_THREADED_SIZE:
-            self._workers = _kernel_threads()
         self._on_device: tuple[Any, Any] | None = None
         self._dense = None
         if (
@@ -746,8 +742,8 @@ class FFTSolver:
 CAPACITANCE_MAX_ROWS = 4000
 
 #: The fewest unknowns of a box with bodies for which `AutoBackend` takes the FFT and
-#: its correction instead of the LU (2D, 4 threads: equal near 129^2, 4x at 513^2).
-CAPACITANCE_MIN_UNKNOWNS = 1 << 15
+#: its correction instead of the LU (2D, a disc: equal near 200^2, 1.6-2x at 513^2).
+CAPACITANCE_MIN_UNKNOWNS = 1 << 16
 
 #: Differences between the assembled rows and the box stencil below this, relative to
 #: the stencil's largest entry, are round-off of the assembly, not a corrected row.
@@ -958,7 +954,7 @@ class FFTBackend(Backend):
     or Neumann, in 2D and 3D, on one rank, with a Dirichlet axis) are taken by
     `CapacitanceSolver`: the box's FFT solve corrected on the rows next to the
     bodies, two solves each time (a 513^2 box with a disc: 15 ms against the
-    LU's 32, 1025^2: 46 against 154; setup without a factorization).
+    LU's 32, 1025^2: 83 against 140; setup without a factorization).
 
     ``spectral=True`` (every axis periodic) replaces the eigenvalues of the
     difference Laplacian by those of the exact one, ``|k|**2``: a spectral
