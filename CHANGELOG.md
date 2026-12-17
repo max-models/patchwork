@@ -18,7 +18,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `set_coefficient` or `set_reaction` the solves run GMRES on the new operator, right-preconditioned
   by the kept factors, to the direct solve's round-off, and factorize again only when that takes
   more than `LAG_MAX_ITERATIONS` iterations. A new coefficient per step (the direct implicit PIC
-  step) at 257^2 nodes: 500 ms per step down to about 250.
+  step) on a 2D box, per step: 257^2 290 -> 125 ms, 513^2 1.5 -> 0.67 s.
 - `BlockScatter`: the sum of per-cell blocks whose rows and columns stay, one `bincount` per call;
   `NodalPoisson` keeps one per mesh for its coefficient operator.
 - `BlockFFTBackend` for `BlockPoisson`: a direct solve of a uniform grid split into blocks by
