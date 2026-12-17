@@ -7,6 +7,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FFTBackend` takes embedded bodies (Dirichlet or Neumann, 2D and 3D, one rank, a Dirichlet axis):
+  `CapacitanceSolver` solves the box by FFT and corrects the rows next to the bodies by Woodbury's
+  identity, two transforms and a dense solve of the corrected rows; the capacitance matrix comes
+  from the box's Green's function by images (one FFT of the reflected box), without a
+  factorization. `AutoBackend` takes it over the LU on boxes of at least `CAPACITANCE_MIN_UNKNOWNS`
+  unknowns and at most `CAPACITANCE_MAX_ROWS` corrected rows: a 2D box with a disc, 4 threads,
+  513^2 15 ms per solve against the LU's 32, 1025^2 46 against 154, setup 5 s against 10.
 - `BlockFFTBackend` for `BlockPoisson`: a direct solve of a uniform grid split into blocks by
   distributed transforms (`BlockFFT`), for a Cartesian box without bodies whose every axis is
   periodic or has one kind of condition on both faces. Sine (Dirichlet), cosine (Neumann) and
@@ -519,6 +526,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `FFTSolver` transforms the axes of one kind in one call, on the OpenMP threads from
+  `FFT_THREADED_SIZE` unknowns on: a 511^2 solve 9.4 -> 4.3 ms on 4 threads, 1023^2 44 -> 17.
+  `NodalPoisson.solve_reduced` fills unknowns that are a box of a lattice-numbered mesh by a
+  strided copy instead of a scatter.
 - The multigrid backend (`CompositeMultigrid`, `BlockMultigrid`) runs BLAS on one thread while its compiled
   V-cycle runs its OpenMP threads (`threadpoolctl`, a new dependency): OpenBLAS's spinning threads took the
   cores the cycle needed. A 513² solve with a body on 4 cores 803 → 81 ms, 129² 394 → 6 ms. GMRES's

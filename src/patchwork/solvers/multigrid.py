@@ -539,7 +539,7 @@ class _Level:
         """``steps`` Chebyshev iterations (or Gauss--Seidel sweeps) on ``A x = b`` from ``x``."""
         if not self.chebyshev:
             assert self.groups is not None
-            off = self.matrix - sparse.diags(self.matrix.diagonal())
+            off = sparse.csr_matrix(self.matrix - sparse.diags(self.matrix.diagonal()))
             order = self.groups if forward else self.groups[::-1]
             x = np.array(x, dtype=float)
             for _ in range(self.steps):
