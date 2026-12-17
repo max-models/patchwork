@@ -56,6 +56,7 @@ from patchwork.spaces.boundaries import (
 )
 from patchwork.spaces.mapped import stiffness_blocks as mapped_stiffness_blocks
 from patchwork.spaces.mass import (
+    BlockScatter,
     edge_corners,
     edge_mass_blocks,
     index_type,
@@ -190,6 +191,37 @@ def _nodal_problem() -> ConvergenceProblem:
         return float(np.sqrt(np.sum(difference**2 * solver.nodes.volumes)))
 
     return ConvergenceProblem(error, steps=[1 / 16, 1 / 32, 1 / 64])
+
+
+def _node_box(
+    nodes: CompositeNodes, unknowns: np.ndarray
+) -> tuple[tuple[int, ...], tuple[slice, ...]] | None:
+    """``(node shape, box)`` if the nodes are numbered in C order on their lattice and the unknowns are a box of it.
+
+    Then the unknowns of a potential over all nodes are
+    ``potential.reshape(node shape)[box]``, in their order: `NodalPoisson.solve_reduced`
+    fills them by a strided copy (a uniform grid with Dirichlet faces: 2.5x faster than
+    the scatter by node numbers at 1025^2).
+    """
+    lattice = np.asarray(nodes.lattice)
+    if not unknowns.size or lattice.size == 0:
+        return None
+    node_shape = tuple(int(n) for n in lattice.max(axis=0) + 1)
+    if int(np.prod(node_shape)) != lattice.shape[0]:
+        return None
+    if not np.array_equal(
+        np.ravel_multi_index(lattice.T, node_shape), np.arange(lattice.shape[0])
+    ):
+        return None
+    corners = lattice[unknowns]
+    lower, upper = corners.min(axis=0), corners.max(axis=0) + 1
+    box = tuple(slice(int(a), int(b)) for a, b in zip(lower, upper, strict=True))
+    if int(np.prod(upper - lower)) != unknowns.size:
+        return None
+    numbers = np.arange(lattice.shape[0]).reshape(node_shape)[box]
+    if not np.array_equal(numbers.reshape(-1), unknowns):
+        return None
+    return node_shape, box
 
 
 @method(
@@ -566,8 +598,10 @@ class NodalPoisson:
             None if self._tensor is None else self._tensor[pick],
             None if self._edge_scale is None else self._edge_scale[pick],
         )
-        operator = scatter_blocks(blocks, corners, corners, (n, n))
-        return operator, sparse.csr_matrix((n, 1))
+        # the pattern stays while the mesh does (`_assemble` forgets it)
+        if self._weighted_scatter is None:
+            self._weighted_scatter = BlockScatter(corners, corners, (n, n))
+        return self._weighted_scatter(blocks), sparse.csr_matrix((n, 1))
 
     def _mapped_operator(
         self, cells: np.ndarray | None
@@ -859,6 +893,7 @@ class NodalPoisson:
             self.rows = self.free
             cells = None
         self._cells = cells
+        self._weighted_scatter: BlockScatter | None = None
         self._has_hanging = bool(nodes.hanging.any())
         self._plain_data: np.ndarray | None = None
         unknowns = self._unknowns
@@ -870,6 +905,9 @@ class NodalPoisson:
                 unknowns, np.arange(unknowns[0], unknowns[0] + unknowns.size)
             )
             else None
+        )
+        self._unknown_box = (
+            None if self._unknown_slice is not None else _node_box(self.nodes, unknowns)
         )
         self.solver = None
         self._assemble_matrix()
@@ -1258,10 +1296,19 @@ class NodalPoisson:
             return self._solve_on_device(right_hand_side)
         potential = self._values.copy()
         if self.solver is not None:
-            where = (
-                self._unknowns if self._unknown_slice is None else self._unknown_slice
-            )
-            potential[where] = self.solver.solve(right_hand_side)
+            solution = self.solver.solve(right_hand_side)
+            if self._unknown_box is not None:
+                # a box of a lattice-numbered mesh: a strided copy, not a scatter
+                node_shape, box = self._unknown_box
+                target = potential.reshape(node_shape)[box]
+                target[...] = solution.reshape(target.shape)
+            else:
+                where = (
+                    self._unknowns
+                    if self._unknown_slice is None
+                    else self._unknown_slice
+                )
+                potential[where] = solution
         if self._has_hanging:
             potential[nodes.hanging] = self._reduction_rows @ potential
         return potential

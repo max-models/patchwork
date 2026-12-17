@@ -15,11 +15,14 @@ give the same answer to round-off (or to the tolerance of an iterative one).
 - ``"petsc"`` (`PetscBackend`): the rows distributed over the ranks, a
   PETSc Krylov method with algebraic multigrid (needs petsc4py).
 - ``"fft"`` (`FFTBackend`): fast transforms on a uniform mesh (a
-  hierarchy of one level that fills its box) without embedded bodies, every
+  hierarchy of one level that fills its box), every
   axis periodic or with the same kind of condition, Dirichlet or Neumann, on
   both of its faces. Also the singular operators: all axes periodic or Neumann.
+  Embedded bodies (2D, 3D, a Dirichlet axis) by a correction of the rows next to
+  them (`CapacitanceSolver`): two transforms and a small dense solve.
 - ``"auto"`` (`AutoBackend`): the tridiagonal LU on a line, the FFT
-  where it applies, the LU elsewhere.
+  where it applies (with bodies on boxes of at least `CAPACITANCE_MIN_UNKNOWNS`
+  unknowns), the LU elsewhere.
 - ``"amg"`` (`AMGBackend`): algebraic multigrid (pyamg's classical Ruge--Stueben
   hierarchy) preconditioning CG for a symmetric operator and GMRES otherwise, on every
   rank; the preconditioner can be kept and reused for nearby operators (`AMGSolver`).
@@ -36,6 +39,7 @@ solve refuses such a system with that reason. A new backend subclasses
 
 from __future__ import annotations
 
+import itertools
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -48,6 +52,7 @@ import scipy.linalg
 import scipy.sparse as sparse
 import scipy.sparse.linalg
 from methodcard import method
+from threadpoolctl import ThreadpoolController
 
 if TYPE_CHECKING:
     from patchwork.spaces.boundaries import Dirichlet, Neumann
@@ -217,6 +222,130 @@ def _tridiagonal(matrix: sparse.spmatrix) -> bool:
     return bool(np.all(np.abs(matrix.row - matrix.col) <= 1))
 
 
+#: The BLAS thread pools of the process (`one_blas_thread`), found on first use.
+_THREADPOOLS: list[ThreadpoolController] = []
+
+
+def one_blas_thread() -> Any:
+    """A context that runs BLAS on one thread.
+
+    For Krylov loops on vectors: their dot products, norms and small dense
+    updates gain nothing from threads, and OpenBLAS's threads spin on the
+    cores the solve's other threads need (OpenMP kernels, SuperLU, other
+    ranks), slowing them by up to an order of magnitude.
+    """
+    if not _THREADPOOLS:
+        _THREADPOOLS.append(ThreadpoolController())
+    return _THREADPOOLS[0].limit(limits=1, user_api="blas")
+
+
+LAG_MAX_ITERATIONS = 10
+"""GMRES iterations a solve with kept factors may take before the operator is factorized again."""
+
+LAG_RTOL = 1.0e-12
+"""Residual, relative to the right-hand side, of a solve with kept factors.
+
+Ten times the residual of the direct solve if that is larger.
+"""
+
+
+def _superlu(matrix: sparse.spmatrix) -> Any:
+    """SciPy's SuperLU of ``matrix``: minimum degree on ``A + A^T``, diagonal pivots."""
+    return scipy.sparse.linalg.splu(
+        sparse.csc_matrix(matrix),
+        permc_spec="MMD_AT_PLUS_A",
+        options={"SymmetricMode": True},
+    )
+
+
+class LaggedLU:
+    r"""SuperLU of an operator, kept as the preconditioner of the operators that follow it.
+
+    `update` takes a new operator of the same unknowns (a new coefficient,
+    `NodalPoisson.set_coefficient`, or reaction) without factorizing it: the
+    next solves run GMRES on the new operator, preconditioned by the kept
+    factors (from the right, so that it stops on the true residual), from
+    their solution, to a residual of `LAG_RTOL` of the right-hand side (ten
+    times the direct solve's, if that is larger). A nearby operator takes a few iterations, each a
+    triangular solve and a product, far cheaper than a factorization (at
+    257² nodes with an electrode a solve is about 4 ms, a factorization
+    0.2 s). When a solve does not reach the tolerance in `LAG_MAX_ITERATIONS`
+    iterations, the present operator is factorized and solved directly; so
+    is an operator of another size. The factorized operator itself is solved
+    by SuperLU alone.
+    """
+
+    def _factorize(self, matrix: sparse.csr_matrix) -> None:
+        factor = _superlu(matrix)
+        self._factor = factor
+        self.matrix = matrix
+        #: whether `matrix` is the factorized operator
+        self.current = True
+        self.factorizations += 1
+        # the round-off of the direct solve, which a lagged one need not beat
+        probe = np.random.default_rng(0).random(int(np.shape(matrix)[0]))
+        direct = np.linalg.norm(matrix @ factor.solve(probe) - probe)
+        self._tolerance = max(LAG_RTOL, 10.0 * direct / np.linalg.norm(probe))
+
+    def __init__(self, matrix: sparse.spmatrix) -> None:
+        """Factorize ``matrix``."""
+        #: factorizations so far
+        self.factorizations = 0
+        #: iterations of the last solve with a kept factorization (0: direct)
+        self.iterations = 0
+        self._factorize(sparse.csr_matrix(matrix))
+
+    def update(self, system: LinearSystem) -> None:
+        """Take ``system.matrix`` from the next solve on; keep the factors if its size is the same."""
+        matrix = sparse.csr_matrix(system.matrix)
+        if matrix.shape != self.matrix.shape:
+            self._factorize(matrix)
+        else:
+            self.matrix = matrix
+            self.current = False
+
+    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """The solution for ``right_hand_side`` (a vector, or one per column)."""
+        b = np.asarray(right_hand_side, dtype=np.float64)
+        if b.ndim == 2:
+            return np.stack([self.solve(column) for column in b.T], axis=1)
+        if self.current:
+            self.iterations = 0
+            return self._factor.solve(b)
+        guess = self._factor.solve(b)
+        count = 0
+
+        def counter(_: Any) -> None:
+            nonlocal count
+            count += 1
+
+        # right preconditioned, so that GMRES stops on the true residual (SciPy's
+        # own preconditioning is from the left, its residual scaled by the factors)
+        matrix, factor = self.matrix, self._factor
+        residual = b - matrix @ guess
+        operator = scipy.sparse.linalg.LinearOperator(
+            np.shape(matrix),
+            matvec=lambda v: matrix @ factor.solve(v),  # pyright: ignore[reportCallIssue]
+            dtype=float,  # pyright: ignore[reportCallIssue]
+        )
+        with one_blas_thread():
+            correction, info = scipy.sparse.linalg.gmres(
+                operator,
+                residual,
+                rtol=0.0,
+                atol=self._tolerance * float(np.linalg.norm(b)),
+                restart=LAG_MAX_ITERATIONS,
+                maxiter=1,
+                callback=counter,
+                callback_type="pr_norm",
+            )
+        self.iterations = count
+        if info != 0:
+            self._factorize(matrix)
+            return self._factor.solve(b)
+        return guess + factor.solve(correction)
+
+
 @method(
     equations={
         "tridiagonal": r"A = L D L^\top \ (\texttt{pttrf/pttrs}, \text{ equal off-diagonals}), \qquad P A = L U \ (\texttt{gttrf/gttrs})",
@@ -226,6 +355,7 @@ def _tridiagonal(matrix: sparse.spmatrix) -> bool:
         "the whole matrix on every rank; a line without a periodic seam is tridiagonal",
         "SuperLU in symmetric mode: diagonal pivots, as the ordering assumes (the operator is diagonally dominant)",
         "refuses a singular operator (no Dirichlet face, no body)",
+        "a new operator of the same unknowns keeps the factors: GMRES preconditioned by them, a new factorization past `LAG_MAX_ITERATIONS` iterations",
     ),
     references=(
         "[E. Anderson et al., LAPACK Users' Guide, 3rd ed., SIAM (1999)](https://netlib.org/lapack/lug/)",
@@ -241,6 +371,9 @@ class LUBackend(Backend):
     graph, with about half the fill of the default column ordering; the
     symmetric mode keeps the diagonal pivots that ordering assumes (the
     operator is diagonally dominant), a fifth faster than threshold pivoting.
+    A new operator of the same unknowns (a new coefficient) is solved with the
+    kept factors as GMRES's preconditioner until they no longer converge fast
+    (`LaggedLU`).
     """
 
     name = "lu"
@@ -249,11 +382,7 @@ class LUBackend(Backend):
         """Factorize the matrix."""
         if _tridiagonal(system.matrix):
             return TridiagonalLU(system.matrix)
-        return scipy.sparse.linalg.splu(
-            sparse.csc_matrix(system.matrix),
-            permc_spec="MMD_AT_PLUS_A",
-            options={"SymmetricMode": True},
-        )
+        return LaggedLU(system.matrix)
 
 
 class PetscBackend(Backend):
@@ -601,6 +730,17 @@ class FFTSolver:
         np.divide(1.0, eigenvalues, out=inverse, where=eigenvalues > 0.0)
         self._inverse = inverse
         self._inverse_volumes = (1.0 / volumes).reshape(shape)
+        self._sine_axes = tuple(
+            a for a, kind in enumerate(kinds) if kind == "dirichlet"
+        )
+        self._cosine_axes = tuple(
+            a for a, kind in enumerate(kinds) if kind == "neumann"
+        )
+        # one thread unless asked: next to the compiled kernels, whose OpenMP threads
+        # spin for tens of milliseconds after each one (cunumpy's GOMP_SPINCOUNT),
+        # the transforms' threads find no free core (a 513^2 solve with a body in a
+        # PIC-like loop: 15.5 ms on one thread, 18.5 on four)
+        self._workers = workers
         self._on_device: tuple[Any, Any] | None = None
         self._dense = None
         if (
@@ -678,44 +818,268 @@ class FFTSolver:
             data = np.array(right_hand_side, dtype=float).reshape(-1)
             kernel(data, *self._dense)
             return data
-        workers = self.workers
-        data: Any = np.asarray(right_hand_side, dtype=float).reshape(self.shape)
-        data = data * self._inverse_volumes
-        for axis, kind in enumerate(self.kinds):
-            if kind == "dirichlet":
-                data = scipy.fft.dst(data, type=1, axis=axis, workers=workers)
-            elif kind == "neumann":
-                data = scipy.fft.dct(data, type=1, axis=axis, workers=workers)
+        workers = self._workers
+        fft = scipy.fft
+        data: Any = np.multiply(
+            np.asarray(right_hand_side, dtype=float).reshape(self.shape),
+            self._inverse_volumes,
+        )
+        # the axes of one kind in one call: fewer passes over the data
+        if self._sine_axes:
+            data = fft.dstn(
+                data, type=1, axes=self._sine_axes, workers=workers, overwrite_x=True
+            )
+        if self._cosine_axes:
+            data = fft.dctn(
+                data, type=1, axes=self._cosine_axes, workers=workers, overwrite_x=True
+            )
         if self._real_axis is not None:
-            data = scipy.fft.rfft(data, axis=self._real_axis, workers=workers)
+            data = fft.rfft(data, axis=self._real_axis, workers=workers)
         if self._complex_axes:
-            data = scipy.fft.fftn(data, axes=self._complex_axes, workers=workers)
+            data = fft.fftn(
+                data, axes=self._complex_axes, workers=workers, overwrite_x=True
+            )
         data *= self._inverse
         if self._complex_axes:
-            data = scipy.fft.ifftn(data, axes=self._complex_axes, workers=workers)
+            data = fft.ifftn(
+                data, axes=self._complex_axes, workers=workers, overwrite_x=True
+            )
         if self._real_axis is not None:
-            data = scipy.fft.irfft(
+            data = fft.irfft(
                 data,
                 n=self.shape[self._real_axis],
                 axis=self._real_axis,
                 workers=workers,
             )
-        for axis, kind in enumerate(self.kinds):
-            if kind == "dirichlet":
-                data = scipy.fft.idst(data, type=1, axis=axis, workers=workers)
-            elif kind == "neumann":
-                data = scipy.fft.idct(data, type=1, axis=axis, workers=workers)
+        if self._cosine_axes:
+            data = fft.idctn(
+                data, type=1, axes=self._cosine_axes, workers=workers, overwrite_x=True
+            )
+        if self._sine_axes:
+            data = fft.idstn(
+                data, type=1, axes=self._sine_axes, workers=workers, overwrite_x=True
+            )
         return data.reshape(-1)
+
+
+#: The most corrected rows (`CapacitanceSolver`) for which `AutoBackend` takes the
+#: FFT with a body: its setup and the dense correction grow as their square and cube.
+CAPACITANCE_MAX_ROWS = 4000
+
+#: The fewest unknowns of a box with bodies for which `AutoBackend` takes the FFT and
+#: its correction instead of the LU (2D, a disc: equal near 200^2, 1.6-2x at 513^2).
+CAPACITANCE_MIN_UNKNOWNS = 1 << 16
+
+#: Differences between the assembled rows and the box stencil below this, relative to
+#: the stencil's largest entry, are round-off of the assembly, not a corrected row.
+CAPACITANCE_ROUND_OFF = 1.0e-13
+
+
+def _box_ranges(kinds: tuple[str, ...], cells: tuple[int, ...]) -> list[np.ndarray]:
+    """The lattice coordinates of the box's unknowns along every axis.
+
+    A periodic axis has no copy of its first node, a Dirichlet face no unknown.
+    """
+    bounds = {"periodic": (0, 0), "dirichlet": (1, 0), "neumann": (0, 1)}
+    return [
+        np.arange(bounds[kind][0], n + bounds[kind][1])
+        for kind, n in zip(kinds, cells, strict=True)
+    ]
+
+
+def _box_numbers(nodes: CompositeNodes, ranges: list[np.ndarray]) -> np.ndarray | None:
+    """The node numbers of the box's points in C order; ``None`` if a point is no node."""
+    lattice = np.asarray(nodes.lattice, dtype=np.int64)
+    extent = lattice.max(axis=0) + 1
+    lookup = np.full(int(np.prod(extent)), -1, dtype=np.int64)
+    lookup[np.ravel_multi_index(lattice.T, extent)] = np.arange(lattice.shape[0])
+    grids = np.meshgrid(*ranges, indexing="ij")
+    if any(int(axis.max()) >= int(n) for axis, n in zip(ranges, extent, strict=True)):
+        return None
+    numbers = lookup[np.ravel_multi_index([g.ravel() for g in grids], extent)]
+    return None if (numbers < 0).any() else numbers
+
+
+def _box_operator(
+    kinds: tuple[str, ...],
+    shape: tuple[int, ...],
+    spacing: tuple[float, ...],
+    volumes: np.ndarray,
+) -> sparse.csr_matrix:
+    """The operator `FFTSolver` inverts: the volumes times the difference Laplacian.
+
+    The second differences of the axes as in `_axis_eigenvectors` (around a periodic
+    axis; rows ``2, -2`` at Neumann faces), summed as Kronecker products.
+    """
+    total = sparse.csr_matrix((int(np.prod(shape)),) * 2)
+    for axis, (kind, n, h) in enumerate(zip(kinds, shape, spacing, strict=True)):
+        stencil = sparse.lil_matrix((n, n))
+        stencil.setdiag(2.0)
+        stencil.setdiag(-1.0, 1)
+        stencil.setdiag(-1.0, -1)
+        if kind == "periodic" and n > 1:
+            stencil[0, n - 1] -= 1.0
+            stencil[n - 1, 0] -= 1.0
+        elif kind == "neumann":
+            stencil[0, 1] = stencil[n - 1, n - 2] = -2.0
+        factors = [sparse.identity(m, format="csr") for m in shape]
+        factors[axis] = sparse.csr_matrix(stencil) / h**2
+        term = factors[0]
+        for factor in factors[1:]:
+            term = sparse.kron(term, factor, format="csr")
+        total = total + term
+    return sparse.csr_matrix(sparse.diags(volumes) @ total)
+
+
+def _torus_green(
+    kinds: tuple[str, ...], cells: tuple[int, ...], spacing: tuple[float, ...]
+) -> tuple[np.ndarray, tuple[int, ...]]:
+    """The difference Laplacian's Green's function on the torus of the reflected box.
+
+    A Dirichlet or Neumann axis of ``n`` cells is reflected into a period of ``2 n``;
+    a periodic axis keeps its period ``n``. The constants are left out (zero mean).
+    """
+    periods = tuple(
+        int(n) if kind == "periodic" else 2 * int(n)
+        for kind, n in zip(kinds, cells, strict=True)
+    )
+    eigenvalues = np.zeros(())
+    for axis, (period, h) in enumerate(zip(periods, spacing, strict=True)):
+        values = (4.0 / h**2) * np.sin(np.pi * np.arange(period) / period) ** 2
+        index: list[slice | None] = [None] * len(periods)
+        index[axis] = slice(None)
+        eigenvalues = eigenvalues + values[tuple(index)]
+    inverse = np.zeros(eigenvalues.shape)
+    np.divide(1.0, eigenvalues, out=inverse, where=eigenvalues > 0.0)
+    return np.real(scipy.fft.ifftn(inverse)), periods
+
+
+def _box_green(
+    kinds: tuple[str, ...],
+    cells: tuple[int, ...],
+    spacing: tuple[float, ...],
+    targets: np.ndarray,
+    sources: np.ndarray,
+) -> np.ndarray:
+    """``L^-1[targets, sources]`` of the box's difference Laplacian ``L``, by images.
+
+    ``targets`` and ``sources`` are lattice coordinates. A source has an odd image
+    across the faces of a Dirichlet axis and an even one across those of a Neumann
+    axis (none if it lies on the face); the torus Green's function
+    (`_torus_green`) summed over the images, with their signs, is the box's. With a
+    Dirichlet axis the signs sum to zero, so the constants left out of the torus
+    Green's function cancel.
+    """
+    green, periods = _torus_green(kinds, cells, spacing)
+    flat = green.reshape(-1)
+    result = np.zeros((targets.shape[0], sources.shape[0]))
+    options = []
+    for axis, (kind, n) in enumerate(zip(kinds, cells, strict=True)):
+        if kind == "periodic":
+            options.append(((1, 1.0, None),))
+        else:
+            sign = -1.0 if kind == "dirichlet" else 1.0
+            # an even image of a node on the face is the node itself: not counted twice
+            on_face = (sources[:, axis] == 0) | (sources[:, axis] == n)
+            options.append(((1, 1.0, None), (-1, sign, on_face)))
+    for combination in itertools.product(*options):
+        offset = np.zeros(result.shape, dtype=np.int64)
+        weight = np.ones(sources.shape[0])
+        for axis, (direction, sign, skip) in enumerate(combination):
+            difference = targets[:, axis, None] - direction * sources[None, :, axis]
+            offset = offset * periods[axis] + np.mod(difference, periods[axis])
+            weight = weight * sign
+            if skip is not None:
+                weight = np.where(skip, 0.0, weight)
+        result += flat[offset] * weight[None, :]
+    return result
+
+
+class CapacitanceSolver:
+    r"""The FFT solve of a box with embedded bodies: the box's stencil corrected on a few rows.
+
+    The bodies' operator ``A`` is the box stencil ``A0`` (`FFTSolver`) on every row
+    but the cut ones next to a body. Extended to the whole box, with the stencil's rows
+    on the nodes that are not unknowns (inside the bodies) and a zero right-hand
+    side there, ``M = A0 + E Delta`` differs from ``A0`` in the ``k`` rows ``E``
+    selects, and its solution on the unknowns is ``A``'s. Woodbury's identity
+
+    $$M^{-1} = G - G E\,(I + \Delta G E)^{-1} \Delta G, \qquad G = A_0^{-1},$$
+
+    costs two FFT solves and a dense ``k x k`` solve per solve. The capacitance
+    matrix ``I + Delta G E`` needs ``G`` at the stencil neighbours of the corrected
+    rows only, from the method of images (`_box_green`): one FFT of the reflected box
+    and ``O(k^2)`` lookups, no factorization.
+    """
+
+    #: A CuPy right-hand side is copied to the host and back.
+    device: ClassVar[bool] = False
+
+    def __init__(
+        self,
+        fft: FFTSolver,
+        positions: np.ndarray,
+        rows: np.ndarray,
+        delta: sparse.csr_matrix,
+        kinds: tuple[str, ...],
+        cells: tuple[int, ...],
+        spacing: tuple[float, ...],
+        lattice: np.ndarray,
+        volumes: np.ndarray,
+    ) -> None:
+        """Form and factorize the capacitance matrix of the corrected ``rows``.
+
+        ``positions`` are the unknowns' places in the box, ``delta`` the corrected
+        rows minus the stencil's (``k x box``), ``lattice`` the box points' lattice
+        coordinates and ``volumes`` their control volumes.
+        """
+        self.fft = fft
+        self.positions = positions
+        self.rows = rows
+        self.delta = delta
+        self.size = int(lattice.shape[0])
+        k = rows.size
+        neighbours = np.unique(delta.indices)
+        reduced = sparse.csr_matrix(delta[:, neighbours])
+        capacitance = np.eye(k)
+        block = max(1, (1 << 22) // max(neighbours.size, 1))
+        for start in range(0, k, block):
+            sources = rows[start : start + block]
+            green = _box_green(
+                kinds, cells, spacing, lattice[neighbours], lattice[sources]
+            )
+            green /= volumes[sources][None, :]
+            capacitance[:, start : start + block] += reduced @ green
+        self._factors = scipy.linalg.lu_factor(capacitance, check_finite=False)
+
+    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """The unknowns for the right-hand side of the unknowns."""
+        if xp.is_gpu(right_hand_side):
+            return xp.to_cupy(self.solve(xp.to_numpy(right_hand_side)))
+        extended = np.zeros(self.size)
+        extended[self.positions] = right_hand_side
+        solution = self.fft.solve(extended)
+        weights = scipy.linalg.lu_solve(
+            self._factors, self.delta @ solution, check_finite=False
+        )
+        correction = np.zeros(self.size)
+        correction[self.rows] = weights
+        solution -= self.fft.solve(correction)
+        return solution[self.positions]
 
 
 class FFTBackend(Backend):
     """Fast transforms on a uniform mesh: `FFTSolver`.
 
-    The mesh is one level that fills its box (a uniform grid), without
-    embedded bodies; on every axis that is not periodic, both faces are
-    Dirichlet or both are Neumann (any values). The singular operators (every
-    axis periodic or Neumann) are solved too, for the solution of zero mean.
-    The cost of a solve is ``O(N log N)`` and there is no factorization.
+    The mesh is one level that fills its box (a uniform grid); on every axis
+    that is not periodic, both faces are Dirichlet or both are Neumann (any
+    values). The singular operators (every axis periodic or Neumann) are
+    solved too, for the solution of zero mean. The cost of a solve is
+    ``O(N log N)`` and there is no factorization. Embedded bodies (Dirichlet
+    or Neumann, in 2D and 3D, on one rank, with a Dirichlet axis) are taken by
+    `CapacitanceSolver`: the box's FFT solve corrected on the rows next to the
+    bodies, two solves each time (a 513^2 box with a disc: 15 ms against the
+    LU's 32, 1025^2: 83 against 140; setup without a factorization).
 
     ``spectral=True`` (every axis periodic) replaces the eigenvalues of the
     difference Laplacian by those of the exact one, ``|k|**2``: a spectral
@@ -735,7 +1099,12 @@ class FFTBackend(Backend):
         nodes = system.nodes
         hierarchy = nodes.hierarchy
         if system.bodies:
-            return "the 'fft' backend takes no embedded bodies"
+            if self.spectral:
+                return "spectral=True takes no embedded bodies"
+            if nodes.ndim < 2:
+                return "the 'fft' backend takes embedded bodies in 2D and 3D"
+            if system.comm is not None and system.comm.Get_size() > 1:
+                return "the 'fft' backend takes embedded bodies on one rank"
         if system.reaction:
             return (
                 "the 'fft' backend diagonalizes the Laplacian alone: no reaction term"
@@ -762,21 +1131,30 @@ class FFTBackend(Backend):
             )
         if self.spectral and set(kinds) != {"periodic"}:
             return "spectral=True needs every axis periodic"
+        if system.bodies and "dirichlet" not in kinds:
+            return (
+                "the 'fft' backend corrects for embedded bodies on a box with a "
+                "Dirichlet axis (the box stencil must be nonsingular)"
+            )
         return None
 
     def setup(self, system: LinearSystem) -> Solver:
-        """The eigenvalues of the operator and the layout of the unknowns."""
+        """The eigenvalues of the operator and the layout of the unknowns.
+
+        With embedded bodies the FFT solve of the whole box, corrected on the
+        rows next to the bodies (`CapacitanceSolver`).
+        """
+        if system.bodies:
+            parts = self.capacitance_parts(system)
+            if isinstance(parts, str):
+                raise ValueError(parts)
+            return CapacitanceSolver(**parts)
         nodes = system.nodes
         hierarchy = nodes.hierarchy
         cells = tuple(int(n) for n in hierarchy.level_shape(0))
         kinds = _uniform_kinds(system)
-        # the unknowns of every axis on the lattice, in C order: a periodic
-        # axis has no copy of its first node, a Dirichlet face no unknown
-        bounds = {"periodic": (0, 0), "dirichlet": (1, 0), "neumann": (0, 1)}
-        ranges = [
-            np.arange(bounds[kind][0], n + bounds[kind][1])
-            for kind, n in zip(kinds, cells, strict=True)
-        ]
+        # the unknowns of every axis on the lattice, in C order
+        ranges = _box_ranges(kinds, cells)
         expected = np.stack(
             [axis.ravel() for axis in np.meshgrid(*ranges, indexing="ij")], axis=1
         )
@@ -792,6 +1170,75 @@ class FFTBackend(Backend):
             spectral=self.spectral,
             workers=self.workers,
         )
+
+    def _capacitance_parts(self, system: LinearSystem) -> dict[str, Any] | str:
+        """`capacitance_parts`, built."""
+        nodes = system.nodes
+        hierarchy = nodes.hierarchy
+        cells = tuple(int(n) for n in hierarchy.level_shape(0))
+        kinds = _uniform_kinds(system)
+        spacing = tuple(float(h) for h in hierarchy.spacing(0))
+        ranges = _box_ranges(kinds, cells)
+        shape = tuple(axis.size for axis in ranges)
+        box = _box_numbers(nodes, ranges)
+        if box is None:
+            return "the nodes do not cover the box"
+        place = np.full(nodes.lattice.shape[0], -1, dtype=np.int64)
+        place[box] = np.arange(box.size)
+        positions = place[system.unknowns]
+        if (positions < 0).any() or not np.array_equal(system.rows, system.unknowns):
+            return "the unknowns are not nodes of the box"
+        volumes = np.asarray(nodes.volumes, dtype=float)[box]
+        stencil = _box_operator(kinds, shape, spacing, volumes)
+        # the bodies' rows on the unknowns, the stencil's on the other nodes
+        matrix = sparse.coo_matrix(system.matrix)
+        outside = np.ones(box.size)
+        outside[positions] = 0.0
+        extended = (
+            sparse.csr_matrix(
+                (matrix.data, (positions[matrix.row], positions[matrix.col])),
+                shape=stencil.shape,
+            )
+            + sparse.diags(outside) @ stencil
+        )
+        delta = sparse.csr_matrix(extended - stencil)
+        scale = float(abs(stencil).max())
+        delta.data[np.abs(delta.data) <= CAPACITANCE_ROUND_OFF * scale] = 0.0
+        delta.eliminate_zeros()
+        rows = np.flatnonzero(np.diff(delta.indptr))
+        fft = FFTSolver(
+            shape=shape,
+            kinds=kinds,
+            cells=cells,
+            spacing=spacing,
+            volumes=volumes,
+            workers=self.workers,
+        )
+        return {
+            "fft": fft,
+            "positions": positions,
+            "rows": rows,
+            "delta": sparse.csr_matrix(delta[rows]),
+            "kinds": kinds,
+            "cells": cells,
+            "spacing": spacing,
+            "lattice": np.asarray(nodes.lattice, dtype=np.int64)[box],
+            "volumes": volumes,
+        }
+
+    def capacitance_parts(self, system: LinearSystem) -> dict[str, Any] | str:
+        """The arguments of `CapacitanceSolver` for a box with bodies, or why there are none.
+
+        The bodies' rows are compared with the box stencil (`_box_operator`); the
+        rows that differ by more than round-off are corrected. Kept for the
+        system last asked about, so that `AutoBackend` builds them once.
+        """
+        cached = getattr(self, "_parts", None)
+        if cached is not None and cached[0] is system.matrix:
+            return cached[1]
+        parts = self._capacitance_parts(system)
+        self._parts = (system.matrix, parts)
+        return parts
 
     def __repr__(self) -> str:
         """The backend with its options."""
@@ -809,7 +1256,7 @@ class AutoBackend(Backend):
     name = "auto"
 
     def __init__(self) -> None:
-        """The two candidates."""
+        """The two candidates; with bodies the FFT only on large boxes, where it is faster."""
         self.fft = FFTBackend()
         self.lu = LUBackend()
 
@@ -817,7 +1264,16 @@ class AutoBackend(Backend):
         """The backend ``system`` gets."""
         if self.lu.unsupported(system) is None and _tridiagonal(system.matrix):
             return self.lu
-        return self.fft if self.fft.unsupported(system) is None else self.lu
+        if self.fft.unsupported(system) is not None:
+            return self.lu
+        if system.bodies:
+            # the FFT and its correction where they beat the LU's triangular solves
+            if system.unknowns.size < CAPACITANCE_MIN_UNKNOWNS:
+                return self.lu
+            parts = self.fft.capacitance_parts(system)
+            if isinstance(parts, str) or parts["rows"].size > CAPACITANCE_MAX_ROWS:
+                return self.lu
+        return self.fft
 
     def unsupported(self, system: LinearSystem) -> str | None:
         """What the chosen backend cannot solve."""
