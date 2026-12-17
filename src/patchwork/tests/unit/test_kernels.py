@@ -439,3 +439,37 @@ def test_solve_source_and_embed_solution_agree_with_numpy(
     expected = values.astype(dtype)
     expected[50:950] = data
     np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+@pytest.mark.parametrize("dtype, rtol", [(np.float64, 1e-13), (np.float32, 1e-5)])
+def test_the_line_kernels_agree_with_numpy(implementation, dtype, rtol) -> None:
+    """The sweeps and the end corrections of `BlockFFT`'s lines, every version and
+    float type."""
+    from patchwork.kernels.line_correct import kernel as correct  # noqa: PLC0415
+    from patchwork.kernels.line_sweep import kernel as sweep  # noqa: PLC0415
+    from patchwork.solvers.block_fft import _factor, _sweep  # noqa: PLC0415
+
+    rng = np.random.default_rng(8)
+    rows, modes, off = 7, 6, -2.0
+    upper, inverse = _factor(5.0 + rng.random(modes), rows, off)
+    upper, inverse = upper.astype(dtype), inverse.astype(dtype)
+    data = rng.standard_normal((rows, modes)).astype(dtype)
+    expected = data.copy()
+    _sweep(expected, upper, inverse, off)
+    host = sweep.host_kernel.kernel
+    if not host.available(implementation):
+        pytest.skip(f"no {implementation} version: {host.errors.get(implementation)}")
+    values = data.reshape(-1).copy()
+    host.get(implementation)(values, upper.reshape(-1), inverse.reshape(-1), off, modes)
+    np.testing.assert_allclose(values, expected.reshape(-1), rtol=rtol)
+
+    left, right = rng.random((2, rows, modes)).astype(dtype)
+    before, after = rng.random((2, modes)).astype(dtype)
+    values = data.reshape(-1).copy()
+    correct.host_kernel.kernel.get(implementation)(
+        values, left.reshape(-1), right.reshape(-1), before, after
+    )
+    np.testing.assert_allclose(
+        values, (data + before * left + after * right).reshape(-1), rtol=rtol
+    )

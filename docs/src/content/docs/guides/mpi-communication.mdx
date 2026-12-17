@@ -328,11 +328,16 @@ with one `mpiarray.IndexPlan` exchange; the restriction sends the parts of other
 nodes to them (another `IndexPlan`), where a sparse sum adds them up, and the interpolation fetches the coarse
 ghosts. The coarsest level (a few thousand nodes) is gathered on every rank and factorized once.
 A box without bodies, Cartesian, with the same kind of condition on both faces of every axis that
-is not periodic, takes `BlockFFTBackend`: a direct solve by transforms (`BlockFFT`). A transform
-needs its axis whole on a rank, so the data moves from the blocks to one *pencil* per split axis
-(that axis whole, the others split over all ranks) and back, each move one `Alltoallv` of a
-block's size (`DistributedArray.redistribute`); the axes the blocks hold whole are transformed in
-place.
+is not periodic, takes `BlockFFTBackend`: a direct solve by transforms and lines (`BlockFFT`).
+One axis between Dirichlet faces, the one the blocks split most, is solved by tridiagonal lines
+and never moves: every rank solves its piece of each line, and one `Allgather` of the first and
+last rows corrects the pieces to the whole line. The other axes are transformed. A transform needs
+its axis whole on a rank, so a split transformed axis moves to a *pencil* (that axis whole, the
+cuts of the line axis kept) and back, each move one `Alltoallv` of a block's size
+(`mpiarray.RedistributePlan`); the axes the blocks hold whole are transformed in place.
+`BlockFFTBackend(precision="single")` runs the transforms, the moves and the lines in 32-bit
+floats: half the bytes to move and faster transforms, for a relative round-off of about 1e-7 in
+the potential, which stays a 64-bit array.
 
 ## Summary
 

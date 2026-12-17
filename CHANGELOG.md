@@ -21,12 +21,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   step) on a 2D box, per step: 257^2 290 -> 125 ms, 513^2 1.5 -> 0.67 s.
 - `BlockScatter`: the sum of per-cell blocks whose rows and columns stay, one `bincount` per call;
   `NodalPoisson` keeps one per mesh for its coefficient operator.
-- `BlockFFTBackend` for `BlockPoisson`: a direct solve of a uniform grid split into blocks by
-  distributed transforms (`BlockFFT`), for a Cartesian box without bodies whose every axis is
-  periodic or has one kind of condition on both faces. Sine (Dirichlet), cosine (Neumann) and
-  Hartley (periodic) transforms keep the data real; the data moves to one pencil per split axis
-  and back, two `Alltoallv`s per split axis, nothing gathered. On 129 x 128 x 128 nodes it takes
-  130, 74 and 44 ms per solve on 1, 2 and 4 ranks.
+- `BlockFFTBackend` for `BlockPoisson`: a direct solve of a uniform grid split into blocks
+  (`BlockFFT`), for a Cartesian box without bodies whose every axis is periodic or has one kind
+  of condition on both faces, one of them Dirichlet. That axis is solved by tridiagonal lines,
+  split over the ranks along it by the responses to the values beyond every rank's ends (one
+  `Allgather` of two rows); the other axes are transformed: the real FFT on one periodic axis
+  (half the data from then on), the complex FFT on the others, sine (Dirichlet) and cosine
+  (Neumann) transforms. A split transformed axis is moved to a pencil and back by
+  `mpiarray.RedistributePlan`; the line axis never moves. The lines run in the compiled
+  `line_sweep` and `line_correct` kernels. On 129 x 128 x 128 nodes it takes 36, 24 and 14 ms per
+  solve on 1, 2 and 4 ranks (2 x 1 x 2 blocks: two moves of half a block).
+  `BlockFFTBackend(precision="single")` runs the transforms, the moves and the lines in 32-bit
+  floats (relative round-off about 1e-7; the potential stays 64-bit).
 - `CoreDiscMap` evaluates the Jacobian at the four corner nodes of the logical square just inside, so the
   metric of a lumped edge mass is finite there.
 - On a mapped hierarchy `restrict` and the conservative regrid weigh the fine cells by their volumes, so a cell

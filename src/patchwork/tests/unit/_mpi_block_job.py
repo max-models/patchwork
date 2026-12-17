@@ -127,6 +127,13 @@ FFT_CASES = {
 }
 
 
+#: The distributed FFT in double and in single precision (round-off about 1e-7).
+FFT_BACKENDS = {
+    "block fft": BlockFFTBackend,
+    "block fft single": lambda: BlockFFTBackend(precision="single"),
+}
+
+
 def process_grids(ndim: int) -> list[tuple[int, ...]]:
     """Every way to split the ranks over ``ndim`` axes."""
     divisors = [d for d in range(1, SIZE + 1) if SIZE % d == 0]
@@ -139,7 +146,7 @@ def process_grids(ndim: int) -> list[tuple[int, ...]]:
 
 def main() -> None:
     for name, case in {**CASES, **FFT_CASES}.items():
-        backends = {"block fft": BlockFFTBackend} if name in FFT_CASES else BACKENDS
+        backends = FFT_BACKENDS if name in FFT_CASES else BACKENDS
         shape, periodic = case["shape"], case["periodic"]
         geometry = case.get("geometry", "cartesian")
         cells = tuple(n if p else n - 1 for n, p in zip(shape, periodic, strict=True))
@@ -190,7 +197,7 @@ def main() -> None:
             potential = block.solve(np.transpose(source[numbers], back)[own])
             error = np.abs(potential - expected).max() / np.abs(reference).max()
             check(
-                error < 1e-8,
+                error < (1e-5 if "single" in backend else 1e-8),
                 f"{name} on {grid}, axes {axes}, {backend}: differs by {error:.2e}",
             )
             check(

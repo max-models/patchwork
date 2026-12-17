@@ -256,6 +256,7 @@ class BlockPoisson:
             self._equation,
             diagonal,
             workers=backend.workers,
+            precision=backend.precision,
         )
 
     def _assemble(self) -> None:
@@ -469,6 +470,17 @@ class BlockPoisson:
         solved on the device and gives a CuPy potential; PETSc solves on the
         host (two copies).
         """
+        if isinstance(self.system, BlockFFT) and not xp.is_gpu(source):
+            source = np.asarray(source)
+            if source.dtype not in (np.float32, np.float64):
+                source = source.astype(float)
+            if source.shape != self.shape:
+                raise ValueError(
+                    f"expected a source of the block {self.shape}, got {source.shape}"
+                )
+            return self.system.solve_source(source, self._rhs_arrays).reshape(
+                self.shape
+            )
         rhs = self.right_hand_side(source)
         if xp.is_gpu(rhs) and not isinstance(self._backend, BlockMultigridBackend):
             return xp.to_cupy(self.solve(xp.to_numpy(source)))
