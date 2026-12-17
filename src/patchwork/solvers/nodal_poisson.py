@@ -56,6 +56,7 @@ from patchwork.spaces.boundaries import (
 )
 from patchwork.spaces.mapped import stiffness_blocks as mapped_stiffness_blocks
 from patchwork.spaces.mass import (
+    BlockScatter,
     edge_corners,
     edge_mass_blocks,
     index_type,
@@ -597,8 +598,10 @@ class NodalPoisson:
             None if self._tensor is None else self._tensor[pick],
             None if self._edge_scale is None else self._edge_scale[pick],
         )
-        operator = scatter_blocks(blocks, corners, corners, (n, n))
-        return operator, sparse.csr_matrix((n, 1))
+        # the pattern stays while the mesh does (`_assemble` forgets it)
+        if self._weighted_scatter is None:
+            self._weighted_scatter = BlockScatter(corners, corners, (n, n))
+        return self._weighted_scatter(blocks), sparse.csr_matrix((n, 1))
 
     def _mapped_operator(
         self, cells: np.ndarray | None
@@ -890,6 +893,7 @@ class NodalPoisson:
             self.rows = self.free
             cells = None
         self._cells = cells
+        self._weighted_scatter: BlockScatter | None = None
         self._has_hanging = bool(nodes.hanging.any())
         self._plain_data: np.ndarray | None = None
         unknowns = self._unknowns

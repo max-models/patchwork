@@ -14,6 +14,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   factorization. `AutoBackend` takes it over the LU on boxes of at least `CAPACITANCE_MIN_UNKNOWNS`
   unknowns and at most `CAPACITANCE_MAX_ROWS` corrected rows: a 2D box with a disc,
   513^2 15 ms per solve against the LU's 32, 1025^2 83 against 140, setup 5 s against 10.
+- `LUBackend` keeps its factors for a new operator of the same unknowns (`LaggedLU`): after
+  `set_coefficient` or `set_reaction` the solves run GMRES on the new operator, right-preconditioned
+  by the kept factors, to the direct solve's round-off, and factorize again only when that takes
+  more than `LAG_MAX_ITERATIONS` iterations. A new coefficient per step (the direct implicit PIC
+  step) at 257^2 nodes: 500 ms per step down to about 250.
+- `BlockScatter`: the sum of per-cell blocks whose rows and columns stay, one `bincount` per call;
+  `NodalPoisson` keeps one per mesh for its coefficient operator.
 - `BlockFFTBackend` for `BlockPoisson`: a direct solve of a uniform grid split into blocks by
   distributed transforms (`BlockFFT`), for a Cartesian box without bodies whose every axis is
   periodic or has one kind of condition on both faces. Sine (Dirichlet), cosine (Neumann) and

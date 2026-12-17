@@ -60,7 +60,6 @@ import scipy.sparse as sparse
 import scipy.sparse.linalg
 import scope_profiler as sp
 from methodcard import method
-from threadpoolctl import ThreadpoolController
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import (
@@ -68,6 +67,7 @@ from patchwork.solvers.backends import (
     Backend,
     DeviceOperators,
     LinearSystem,
+    one_blas_thread,
 )
 from patchwork.spaces.boundaries import Dirichlet
 from patchwork.spaces.mass import index_type
@@ -108,10 +108,6 @@ def _num_threads() -> int:
     return len(affinity(0)) if affinity is not None else os.cpu_count() or 1
 
 
-#: The BLAS thread pools of the process (`_blas_limited`), found on the first host solve.
-_THREADPOOLS: list[ThreadpoolController] = []
-
-
 def _blas_limited(threads: int) -> Any:
     """A context that runs BLAS on one thread while the compiled V-cycle uses ``threads``.
 
@@ -125,9 +121,7 @@ def _blas_limited(threads: int) -> Any:
 
     if threads <= 1:
         return contextlib.nullcontext()
-    if not _THREADPOOLS:
-        _THREADPOOLS.append(ThreadpoolController())
-    return _THREADPOOLS[0].limit(limits=1, user_api="blas")
+    return one_blas_thread()
 
 
 def _rebuilt(

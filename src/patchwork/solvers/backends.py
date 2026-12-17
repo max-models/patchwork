@@ -52,6 +52,7 @@ import scipy.linalg
 import scipy.sparse as sparse
 import scipy.sparse.linalg
 from methodcard import method
+from threadpoolctl import ThreadpoolController
 
 if TYPE_CHECKING:
     from patchwork.spaces.boundaries import Dirichlet, Neumann
@@ -221,6 +222,130 @@ def _tridiagonal(matrix: sparse.spmatrix) -> bool:
     return bool(np.all(np.abs(matrix.row - matrix.col) <= 1))
 
 
+#: The BLAS thread pools of the process (`one_blas_thread`), found on first use.
+_THREADPOOLS: list[ThreadpoolController] = []
+
+
+def one_blas_thread() -> Any:
+    """A context that runs BLAS on one thread.
+
+    For Krylov loops on vectors: their dot products, norms and small dense
+    updates gain nothing from threads, and OpenBLAS's threads spin on the
+    cores the solve's other threads need (OpenMP kernels, SuperLU, other
+    ranks), slowing them by up to an order of magnitude.
+    """
+    if not _THREADPOOLS:
+        _THREADPOOLS.append(ThreadpoolController())
+    return _THREADPOOLS[0].limit(limits=1, user_api="blas")
+
+
+LAG_MAX_ITERATIONS = 10
+"""GMRES iterations a solve with kept factors may take before the operator is factorized again."""
+
+LAG_RTOL = 1.0e-12
+"""Residual, relative to the right-hand side, of a solve with kept factors.
+
+Ten times the residual of the direct solve if that is larger.
+"""
+
+
+def _superlu(matrix: sparse.spmatrix) -> Any:
+    """SciPy's SuperLU of ``matrix``: minimum degree on ``A + A^T``, diagonal pivots."""
+    return scipy.sparse.linalg.splu(
+        sparse.csc_matrix(matrix),
+        permc_spec="MMD_AT_PLUS_A",
+        options={"SymmetricMode": True},
+    )
+
+
+class LaggedLU:
+    r"""SuperLU of an operator, kept as the preconditioner of the operators that follow it.
+
+    `update` takes a new operator of the same unknowns (a new coefficient,
+    `NodalPoisson.set_coefficient`, or reaction) without factorizing it: the
+    next solves run GMRES on the new operator, preconditioned by the kept
+    factors (from the right, so that it stops on the true residual), from
+    their solution, to a residual of `LAG_RTOL` of the right-hand side (ten
+    times the direct solve's, if that is larger). A nearby operator takes a few iterations, each a
+    triangular solve and a product, far cheaper than a factorization (at
+    257² nodes with an electrode a solve is about 4 ms, a factorization
+    0.2 s). When a solve does not reach the tolerance in `LAG_MAX_ITERATIONS`
+    iterations, the present operator is factorized and solved directly; so
+    is an operator of another size. The factorized operator itself is solved
+    by SuperLU alone.
+    """
+
+    def _factorize(self, matrix: sparse.csr_matrix) -> None:
+        factor = _superlu(matrix)
+        self._factor = factor
+        self.matrix = matrix
+        #: whether `matrix` is the factorized operator
+        self.current = True
+        self.factorizations += 1
+        # the round-off of the direct solve, which a lagged one need not beat
+        probe = np.random.default_rng(0).random(int(np.shape(matrix)[0]))
+        direct = np.linalg.norm(matrix @ factor.solve(probe) - probe)
+        self._tolerance = max(LAG_RTOL, 10.0 * direct / np.linalg.norm(probe))
+
+    def __init__(self, matrix: sparse.spmatrix) -> None:
+        """Factorize ``matrix``."""
+        #: factorizations so far
+        self.factorizations = 0
+        #: iterations of the last solve with a kept factorization (0: direct)
+        self.iterations = 0
+        self._factorize(sparse.csr_matrix(matrix))
+
+    def update(self, system: LinearSystem) -> None:
+        """Take ``system.matrix`` from the next solve on; keep the factors if its size is the same."""
+        matrix = sparse.csr_matrix(system.matrix)
+        if matrix.shape != self.matrix.shape:
+            self._factorize(matrix)
+        else:
+            self.matrix = matrix
+            self.current = False
+
+    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """The solution for ``right_hand_side`` (a vector, or one per column)."""
+        b = np.asarray(right_hand_side, dtype=np.float64)
+        if b.ndim == 2:
+            return np.stack([self.solve(column) for column in b.T], axis=1)
+        if self.current:
+            self.iterations = 0
+            return self._factor.solve(b)
+        guess = self._factor.solve(b)
+        count = 0
+
+        def counter(_: Any) -> None:
+            nonlocal count
+            count += 1
+
+        # right preconditioned, so that GMRES stops on the true residual (SciPy's
+        # own preconditioning is from the left, its residual scaled by the factors)
+        matrix, factor = self.matrix, self._factor
+        residual = b - matrix @ guess
+        operator = scipy.sparse.linalg.LinearOperator(
+            np.shape(matrix),
+            matvec=lambda v: matrix @ factor.solve(v),  # pyright: ignore[reportCallIssue]
+            dtype=float,  # pyright: ignore[reportCallIssue]
+        )
+        with one_blas_thread():
+            correction, info = scipy.sparse.linalg.gmres(
+                operator,
+                residual,
+                rtol=0.0,
+                atol=self._tolerance * float(np.linalg.norm(b)),
+                restart=LAG_MAX_ITERATIONS,
+                maxiter=1,
+                callback=counter,
+                callback_type="pr_norm",
+            )
+        self.iterations = count
+        if info != 0:
+            self._factorize(matrix)
+            return self._factor.solve(b)
+        return guess + factor.solve(correction)
+
+
 @method(
     equations={
         "tridiagonal": r"A = L D L^\top \ (\texttt{pttrf/pttrs}, \text{ equal off-diagonals}), \qquad P A = L U \ (\texttt{gttrf/gttrs})",
@@ -230,6 +355,7 @@ def _tridiagonal(matrix: sparse.spmatrix) -> bool:
         "the whole matrix on every rank; a line without a periodic seam is tridiagonal",
         "SuperLU in symmetric mode: diagonal pivots, as the ordering assumes (the operator is diagonally dominant)",
         "refuses a singular operator (no Dirichlet face, no body)",
+        "a new operator of the same unknowns keeps the factors: GMRES preconditioned by them, a new factorization past `LAG_MAX_ITERATIONS` iterations",
     ),
     references=(
         "[E. Anderson et al., LAPACK Users' Guide, 3rd ed., SIAM (1999)](https://netlib.org/lapack/lug/)",
@@ -245,6 +371,9 @@ class LUBackend(Backend):
     graph, with about half the fill of the default column ordering; the
     symmetric mode keeps the diagonal pivots that ordering assumes (the
     operator is diagonally dominant), a fifth faster than threshold pivoting.
+    A new operator of the same unknowns (a new coefficient) is solved with the
+    kept factors as GMRES's preconditioner until they no longer converge fast
+    (`LaggedLU`).
     """
 
     name = "lu"
@@ -253,11 +382,7 @@ class LUBackend(Backend):
         """Factorize the matrix."""
         if _tridiagonal(system.matrix):
             return TridiagonalLU(system.matrix)
-        return scipy.sparse.linalg.splu(
-            sparse.csc_matrix(system.matrix),
-            permc_spec="MMD_AT_PLUS_A",
-            options={"SymmetricMode": True},
-        )
+        return LaggedLU(system.matrix)
 
 
 class PetscBackend(Backend):

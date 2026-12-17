@@ -23,6 +23,7 @@ from patchwork.solvers import backends
 from patchwork.solvers.backends import (
     CapacitanceSolver,
     FFTSolver,
+    LaggedLU,
     TridiagonalLU,
     backend_of,
 )
@@ -526,3 +527,48 @@ def test_auto_takes_the_fft_with_a_body_on_large_boxes_only(monkeypatch) -> None
         backend="auto",
     )
     assert not isinstance(many.solver, CapacitanceSolver)
+
+
+def _coefficient_case(shape=(24, 20)):
+    mesh = _mesh(shape)
+    faces = {"x_lower": Dirichlet(1.0), "x_upper": Dirichlet(lambda x, y: y)}
+    solver = NodalPoisson(mesh, faces=faces, backend="lu")
+    centres = solver.nodes.cell_centers
+    return solver, centres
+
+
+def test_a_new_coefficient_keeps_the_lu_factors_while_they_converge() -> None:
+    solver, centres = _coefficient_case()
+    assert isinstance(solver.solver, LaggedLU)
+    right_hand_side = np.cos(3.0 * solver.nodes.coordinates[solver.unknowns, 1])
+    factorizations = []
+    for k in range(4):
+        weight = 1.0 + 0.5 * np.exp(-((centres[:, 0] - 0.4 - 0.01 * k) ** 2) / 0.05)
+        solver.set_coefficient(weight)
+        lagged = solver.solver.solve(right_hand_side)
+        exact = scipy.sparse.linalg.spsolve(solver.matrix.tocsc(), right_hand_side)
+        assert np.allclose(lagged, exact, rtol=0.0, atol=1e-9 * np.abs(exact).max())
+        factorizations.append(solver.solver.factorizations)
+    # the steps after the first move the coefficient a little: no factorization
+    assert factorizations[1:] == [factorizations[0]] * 3
+    assert 0 < solver.solver.iterations <= backends.LAG_MAX_ITERATIONS
+    # two solves of one step: the second also with the kept factors, a matrix too
+    both = solver.solver.solve(np.stack([right_hand_side, 2.0 * right_hand_side], 1))
+    assert np.allclose(both[:, 1], 2.0 * both[:, 0])
+
+
+def test_a_far_coefficient_or_new_size_is_factorized_again() -> None:
+    solver, centres = _coefficient_case()
+    right_hand_side = np.ones(solver.unknowns.size)
+    solver.set_coefficient(1.0 + 1.0e4 * (centres[:, 0] > 0.5))
+    result = solver.solver.solve(right_hand_side)
+    assert solver.solver.factorizations == 2
+    assert solver.solver.current and solver.solver.iterations > 0
+    exact = scipy.sparse.linalg.spsolve(solver.matrix.tocsc(), right_hand_side)
+    assert np.allclose(result, exact, rtol=1e-10, atol=0.0)
+    # back to the factorized operator: SuperLU alone
+    assert np.array_equal(solver.solver.solve(right_hand_side), result)
+    assert solver.solver.iterations == 0
+    other = _coefficient_case((10, 9))[0]
+    solver.solver.update(other.system)
+    assert solver.solver.factorizations == 3 and solver.solver.current
