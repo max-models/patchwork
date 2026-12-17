@@ -250,7 +250,16 @@ class BlockFFT:
                     system[:, row, 2 * r - 1] = -on_left
                 if r < parts - 1:
                     system[:, row, 2 * r + 2] = -on_right
-        self._ends_inverse = np.linalg.inv(system)
+        # a rank needs only the last end of the rank before it and the first of
+        # the rank after it: those rows of the inverse, laid out (row, end, mode)
+        r = self._position
+        self._before = r > 0
+        self._after = r < parts - 1
+        needed = [2 * r - 1] * self._before + [2 * r + 2] * self._after
+        inverse = np.linalg.inv(system)[:, needed, :]
+        self._ends_rows = np.ascontiguousarray(
+            np.moveaxis(inverse, 0, -1), dtype=self._real
+        )
         self._gathered = np.empty((parts, 2, count), dtype=self._real)
         self._zeros = np.zeros(count, dtype=self._real)
 
@@ -382,18 +391,18 @@ class BlockFFT:
         if self._parts > 1:
             gathered = self._gathered
             self._line_comm.Allgather(np.stack([rows[0], rows[-1]]), gathered)
+            # the values beyond this rank's ends, per mode
             ends = np.einsum(
-                "mij,jm->im",
-                self._ends_inverse,
+                "ijm,jm->im",
+                self._ends_rows,
                 gathered.reshape(-1, gathered.shape[-1]),
-            ).astype(self._real)  # the values of the ends, one row per unknown
-            r = self._position
+            )
             line_correct(
                 rows.reshape(-1),
                 self._left.reshape(-1),
                 self._right.reshape(-1),
-                ends[2 * r - 1] if r > 0 else self._zeros,
-                ends[2 * r + 2] if r < self._parts - 1 else self._zeros,
+                ends[0] if self._before else self._zeros,
+                ends[-1] if self._after else self._zeros,
             )
         return moved if line == 0 else np.moveaxis(moved, 0, line)
 
