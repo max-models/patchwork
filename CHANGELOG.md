@@ -17,6 +17,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `mpiarray.RedistributePlan`; the line axis never moves. The lines run in the compiled
   `line_sweep` and `line_correct` kernels. On 129 x 128 x 128 nodes it takes 36, 24 and 14 ms per
   solve on 1, 2 and 4 ranks (2 x 1 x 2 blocks: two moves of half a block).
+  `BlockFFTBackend(precision="single")` runs the transforms, the moves and the lines in 32-bit
+  floats (relative round-off about 1e-7; the potential stays 64-bit).
 - `CoreDiscMap` evaluates the Jacobian at the four corner nodes of the logical square just inside, so the
   metric of a lumped edge mass is finite there.
 - On a mapped hierarchy `restrict` and the conservative regrid weigh the fine cells by their volumes, so a cell

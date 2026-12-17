@@ -25,6 +25,12 @@ to a *pencil* (that axis whole, the line axis cut as in the blocks, the others
 split over the remaining ranks) and back, by `mpiarray.RedistributePlan`: one
 ``Alltoallv`` each, its buffers kept between solves.
 
+With ``precision="single"`` the transforms, the moves and the lines run in 32-bit
+floats (complex64 after the real FFT), which halves what they read, write and send;
+the right-hand side, the system of the lines' ends and the solution stay 64-bit. The
+potential is then exact to a few 1e-7 of its range, far below the noise of a
+particle code's charge density.
+
 On the 65 x 64 x 64 nodes of a slab split 2 x 1 x 2 over 4 ranks (Dirichlet x,
 periodic y and z), a solve takes the real FFT along y in the blocks, one move
 to the pencil of z and back, the FFT along z there and the lines along x: two
@@ -50,6 +56,9 @@ from patchwork.solvers.backends import Backend, LinearSystem
 
 #: The kinds of an axis that `BlockFFT` solves.
 KINDS = ("periodic", "dirichlet", "neumann")
+
+#: The float type of the transforms, the moves and the lines, per ``precision``.
+PRECISIONS = {"double": np.float64, "single": np.float32}
 
 
 def _eigenvalues(
@@ -134,8 +143,9 @@ class BlockFFT:
     of the nodes, ``kinds`` and ``spacing`` per axis of the layout,
     ``volumes`` the control volume of every row of this rank (zero on a
     prescribed row), ``equation`` whether a row is an equation, and
-    ``scale`` the diagonal of a prescribed row. Collective over
-    ``layout.comm``.
+    ``scale`` the diagonal of a prescribed row, ``precision`` the float
+    type of the transforms, the moves and the lines (`PRECISIONS`).
+    Collective over ``layout.comm``.
 
     Attributes:
         line: The axis solved by lines.
@@ -196,7 +206,9 @@ class BlockFFT:
                 "every rank along the line axis needs a node between its Dirichlet faces"
             )
         self._rows = slice(first - start, end - start)
-        self._upper, self._pivots = _factor(2.0 / h**2 + modes, end - first, off)
+        upper, pivots = _factor(2.0 / h**2 + modes, end - first, off)
+        self._upper = upper.astype(self._real)
+        self._pivots = pivots.astype(self._real)
         parts = final.process_grid[line]
         self._parts = parts
         if parts == 1:
@@ -216,11 +228,11 @@ class BlockFFT:
         unit = np.zeros((end - first, 2 * count))
         unit[0, :count] = -off
         unit[-1, count:] = -off
-        _sweep(unit, np.tile(self._upper, 2), np.tile(self._pivots, 2), off)
-        self._left = np.ascontiguousarray(unit[:, :count])
-        self._right = np.ascontiguousarray(unit[:, count:])
+        _sweep(unit, np.tile(upper, 2), np.tile(pivots, 2), off)
+        self._left = np.ascontiguousarray(unit[:, :count], dtype=self._real)
+        self._right = np.ascontiguousarray(unit[:, count:], dtype=self._real)
         ends = np.stack(
-            [self._left[0], self._left[-1], self._right[0], self._right[-1]]
+            [unit[0, :count], unit[-1, :count], unit[0, count:], unit[-1, count:]]
         )
         everyone = np.empty((parts, 4, count))
         self._line_comm.Allgather(np.ascontiguousarray(ends), everyone)
@@ -239,8 +251,8 @@ class BlockFFT:
                 if r < parts - 1:
                     system[:, row, 2 * r + 2] = -on_right
         self._ends_inverse = np.linalg.inv(system)
-        self._gathered = np.empty((parts, 2, count))
-        self._zeros = np.zeros(count)
+        self._gathered = np.empty((parts, 2, count), dtype=self._real)
+        self._zeros = np.zeros(count, dtype=self._real)
 
     def __init__(
         self,
@@ -251,8 +263,16 @@ class BlockFFT:
         equation: np.ndarray,
         scale: float,
         workers: int | None = None,
+        precision: str = "double",
     ) -> None:
         """Plan the transforms and the moves, and factor the lines."""
+        if precision not in PRECISIONS:
+            raise ValueError(
+                f"precision {precision!r}: expected one of {tuple(PRECISIONS)}"
+            )
+        self.precision = precision
+        self._real = np.dtype(PRECISIONS[precision])
+        self._complex = np.result_type(self._real, np.complex64)
         shape = tuple(int(n) for n in layout.shape)
         ndim = len(shape)
         self.shape = shape
@@ -276,7 +296,7 @@ class BlockFFT:
         # need no move first: the real FFT halves what the moves carry
         order = sorted(others, key=lambda a: (grid[a] > 1, self.kinds[a] == "periodic"))
         steps: list[tuple] = []
-        dtype: Any = float
+        dtype: Any = self._real
         real_axis = None
         for axis in order:
             if current.process_grid[axis] > 1:
@@ -287,7 +307,7 @@ class BlockFFT:
             steps.append(("transform", axis, self.kinds[axis], shape[axis], real))
             if real:
                 real_axis = axis
-                dtype = complex
+                dtype = self._complex
                 half = list(current.shape)
                 half[axis] = shape[axis] // 2 + 1
                 cuts: list[Any] = list(current.bounds)
@@ -348,7 +368,7 @@ class BlockFFT:
         moved = np.ascontiguousarray(np.moveaxis(data, line, 0))
         flat = moved.reshape(moved.shape[0], -1)
         if np.iscomplexobj(flat):
-            flat = flat.view(float)
+            flat = flat.view(self._real)
         flat[: self._rows.start] = 0.0  # the Dirichlet faces
         flat[self._rows.stop :] = 0.0
         rows = flat[self._rows]
@@ -366,7 +386,7 @@ class BlockFFT:
                 "mij,jm->im",
                 self._ends_inverse,
                 gathered.reshape(-1, gathered.shape[-1]),
-            )  # the values of the ends, one row per unknown
+            ).astype(self._real)  # the values of the ends, one row per unknown
             r = self._position
             line_correct(
                 rows.reshape(-1),
@@ -390,7 +410,8 @@ class BlockFFT:
 
     def _solve_scaled(self, data: np.ndarray) -> np.ndarray:
         """The solution of the equation rows for ``data``, the right-hand side over the volumes."""
-        data = self._run(data.reshape(self._block_shape), self._forward, inverse=False)
+        data = data.astype(self._real, copy=False).reshape(self._block_shape)
+        data = self._run(data, self._forward, inverse=False)
         with sp.region("patchwork.block_fft_lines", tags=PROFILE_TAGS):
             data = self._solve_lines(data)
         data = self._run(data, self._backward, inverse=True)
@@ -433,15 +454,22 @@ class BlockFFTBackend(Backend):
 
     Only for `BlockPoisson` (its ``backend``): a `NodalPoisson` takes
     `FFTBackend`. ``workers`` is passed to `scipy.fft` (threads per
-    transform). `BlockPoisson` raises where it does not apply (`refuses`).
+    transform); ``precision`` is ``"double"`` or ``"single"`` (`BlockFFT`: the
+    transforms, the moves and the lines in 32-bit floats, about twice as fast,
+    the potential exact to a few 1e-7 of its range). `BlockPoisson` raises where it does not apply (`refuses`).
     """
 
     name = "block-fft"
     device = False
 
-    def __init__(self, workers: int | None = None) -> None:
+    def __init__(self, workers: int | None = None, precision: str = "double") -> None:
         """Keep the options."""
+        if precision not in PRECISIONS:
+            raise ValueError(
+                f"precision {precision!r}: expected one of {tuple(PRECISIONS)}"
+            )
         self.workers = workers
+        self.precision = precision
 
     def unsupported(self, system: LinearSystem) -> str | None:
         """Every `NodalPoisson` system: this backend solves a `BlockPoisson`."""
@@ -491,4 +519,6 @@ class BlockFFTBackend(Backend):
 
     def __repr__(self) -> str:
         """The backend with its options."""
-        return f"BlockFFTBackend(workers={self.workers!r})"
+        return (
+            f"BlockFFTBackend(workers={self.workers!r}, precision={self.precision!r})"
+        )

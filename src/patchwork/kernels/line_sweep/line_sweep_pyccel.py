@@ -5,12 +5,17 @@ NumPy version with the same arguments. ``data`` holds ``rows`` rows of ``modes``
 values in C order (``data[row * modes + mode]``), one system per mode, whose rows are
 ``(off, d, off)`` with zero beyond the ends; ``upper`` and ``inverse`` (the same
 layout) are the eliminated upper diagonal and the inverse pivots. ``data`` is replaced
-by the solution, the modes in the innermost loop.
+by the solution, the modes in the innermost loop. The arrays are all 32- or all
+64-bit floats.
 """
+
+from typing import TypeVar
+
+S = TypeVar("S", "float32", "float64")  # noqa: F821 -- Pyccel types
 
 
 def line_sweep(
-    data: "float[:]", upper: "float[:]", inverse: "float[:]", off: float, modes: int
+    data: "S[:]", upper: "S[:]", inverse: "S[:]", off: float, modes: int
 ) -> None:
     """Replace ``data`` by the solution of its systems (see the module)."""
     rows = data.shape[0] // modes

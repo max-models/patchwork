@@ -256,6 +256,7 @@ class BlockPoisson:
             self._equation,
             diagonal,
             workers=backend.workers,
+            precision=backend.precision,
         )
 
     def _assemble(self) -> None:

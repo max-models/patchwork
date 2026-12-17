@@ -59,7 +59,7 @@ def _whole(case):
     return solver, numbers[tuple(slice(0, n) for n in shape)]
 
 
-def _block(case, **kwargs):
+def _block(case, precision="double", **kwargs):
     layout = mpa.Layout(
         case["shape"], comm=MPI.COMM_SELF, periodic=case["periodic"], **kwargs
     )
@@ -68,22 +68,28 @@ def _block(case, **kwargs):
         case["bounds"],
         periodic=case["periodic"],
         faces=case["faces"],
-        backend=BlockFFTBackend(),
+        backend=BlockFFTBackend(precision=precision),
     )
 
 
+@pytest.mark.parametrize("precision, tolerance", [("double", 1e-12), ("single", 1e-6)])
 @pytest.mark.parametrize("name", CASES)
-def test_one_block_gives_what_the_whole_grid_gives(name: str) -> None:
+def test_one_block_gives_what_the_whole_grid_gives(
+    name: str, precision: str, tolerance: float
+) -> None:
     case = CASES[name]
     whole, numbers = _whole(case)
     x = whole.nodes.coordinates
     source = np.cos(3 * x[:, 0]) * (1 + x[:, 1] ** 2)
-    block = _block(case)
+    block = _block(case, precision)
     assert isinstance(block.system, BlockFFT)
     assert block.system.moves == 0  # nothing split: no redistribution
     potential = block.solve(source[numbers])
+    assert potential.dtype == np.float64  # the result is double in either precision
     reference = whole.solve(source)[numbers]
-    np.testing.assert_allclose(potential, reference, atol=1e-12 * abs(reference).max())
+    np.testing.assert_allclose(
+        potential, reference, atol=tolerance * abs(reference).max()
+    )
     assert block.num_unknowns == whole.free.size
 
 
@@ -171,3 +177,6 @@ def test_what_it_refuses() -> None:
     assert "2 x 4" in BlockFFTBackend.refuses(kinds, shape=(7, 4), size=4)
     assert BlockFFTBackend.refuses(kinds, shape=(8, 4), size=4) is None
     assert "workers=2" in repr(BlockFFTBackend(workers=2))
+    assert "'single'" in repr(BlockFFTBackend(precision="single"))
+    with pytest.raises(ValueError, match="precision 'half'"):
+        BlockFFTBackend(precision="half")

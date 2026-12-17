@@ -5,16 +5,21 @@ the NumPy version with the same arguments. ``data``, ``left`` and ``right`` hold
 of ``modes`` values in C order (``data[row * modes + mode]``): the solutions with zero
 beyond the ends, and the responses to a value 1 just before the first row and just
 after the last. ``before`` and ``after`` are those values per mode; ``data`` becomes
-``data + before * left + after * right``.
+``data + before * left + after * right``. The arrays are all 32- or all 64-bit
+floats.
 """
+
+from typing import TypeVar
+
+S = TypeVar("S", "float32", "float64")  # noqa: F821 -- Pyccel types
 
 
 def line_correct(
-    data: "float[:]",
-    left: "float[:]",
-    right: "float[:]",
-    before: "float[:]",
-    after: "float[:]",
+    data: "S[:]",
+    left: "S[:]",
+    right: "S[:]",
+    before: "S[:]",
+    after: "S[:]",
 ) -> None:
     """Add the responses to the values beyond the ends (see the module)."""
     modes = before.shape[0]
