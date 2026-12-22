@@ -13,9 +13,10 @@ with the charge of all markers, which every rank computes for itself:
 - the fetched potential of every node, and of a random subset (hanging nodes among
   them, some twice), is SuperLU's to 1e-8;
 - nothing is gathered: no ``Scatter.toAll`` in the solve; a call of a built fetch makes
-  one ``Alltoallv`` and nothing else, a deposit of markers on their own rank's cells
-  that and one ``allreduce`` of a count (a communicator that records every call and
-  the entries it carries);
+  one `mpiarray.IndexPlan` exchange (an ``Allreduce`` of its two flags, then the
+  ``Alltoallv``, over the peers only if they are few) and nothing else, a deposit of
+  markers on their own rank's cells that and one ``allreduce`` of a count (a
+  communicator that records every call and the entries it carries);
 - PETSc's gathered solve (`solve`, BoomerAMG) and the multigrid backend (every rank
   the whole system) on the same placed hierarchies give SuperLU's potential to 1e-8;
 - 1D and 2D with a periodic axis, and meshes whose hanging nodes hang from hanging
@@ -28,6 +29,7 @@ Prints ``MPI_JOB_OK`` on rank 0 if all checks pass; a failed check aborts the jo
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import numpy as np
@@ -52,12 +54,18 @@ def check(condition: bool, message: str) -> None:
 class Recorder:
     """A communicator that records every call that communicates: its name and payload.
 
-    The payload is the number of entries of the arrays among the arguments (a
-    scalar or another object counts one): a reduction of a per-node array shows.
+    The payload is the number of entries of the arrays among the first two arguments
+    (a scalar or another object counts one): a reduction of a per-node array shows.
+    A graph communicator made from it records into the same lists.
     """
 
-    #: The calls that only ask about the communicator.
-    QUIET = ("Get_rank", "Get_size")
+    #: The calls that move nothing.
+    QUIET = ("Get_rank", "Get_size", "Free")
+    #: One execution of an `mpiarray.IndexPlan`: its two flags (in place), the graph of
+    #: the peers if it is not the current one, the move.
+    EXCHANGE = re.compile(
+        r"Allreduce:3 (Create_dist_graph_adjacent:\d+ )?(Neighbor_a|A)lltoallv:\d+"
+    )
 
     def __init__(self, comm: Any) -> None:
         self._comm = comm
@@ -72,6 +80,13 @@ class Recorder:
             return sum(Recorder._entries(item) for item in value)
         return 1
 
+    def summary(self) -> list[str]:
+        """The calls as ``name:entries``, every plan execution as one ``exchange``."""
+        calls = zip(self.calls, self.payloads, strict=True)
+        return self.EXCHANGE.sub(
+            "exchange", " ".join(f"{c}:{n}" for c, n in calls)
+        ).split()
+
     def clear(self) -> None:
         self.calls.clear()
         self.payloads.clear()
@@ -83,8 +98,12 @@ class Recorder:
 
         def recorded(*args: Any, **kwargs: Any) -> Any:
             self.calls.append(name)
-            self.payloads.append(self._entries(args[:1]))
-            return attribute(*args, **kwargs)
+            self.payloads.append(self._entries(args[:2]))
+            result = attribute(*args, **kwargs)
+            if name == "Create_dist_graph_adjacent":
+                result = Recorder(result)
+                result.calls, result.payloads = self.calls, self.payloads
+            return result
 
         return recorded
 
@@ -264,17 +283,19 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
         inside, mesh_nodes.cell_ranks[cells], np.arange(charges.size) % SIZE
     )
     own = holder == RANK
-    exchange = ["Alltoallv"] if SIZE > 1 else []
+    exchange = ["exchange"] if SIZE > 1 else []
     recorder.clear()
     again = mesh_nodes.deposit_owned(points[:, own], charges[own])
     check(
-        recorder.calls == [*exchange, "allreduce"] and recorder.payloads[-1] == 1,
-        f"{what}: a deposit on the own cells communicates {recorder.calls} "
-        f"({recorder.payloads} entries)",
+        recorder.summary() == [*exchange, "allreduce:1"],
+        f"{what}: a deposit on the own cells communicates {recorder.summary()}",
     )
     recorder.clear()
     values = subset(potential)
-    check(recorder.calls == exchange, f"{what}: a fetch communicates {recorder.calls}")
+    check(
+        recorder.summary() == exchange,
+        f"{what}: a fetch communicates {recorder.summary()}",
+    )
     check(
         _worst(again - charge) <= 1e-12 * scale,
         f"{what}: the same charge from the markers on their own cells",
@@ -299,8 +320,8 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
     recorder.clear()
     summed = plan(own_raw[support[::-1]])
     check(
-        recorder.calls == exchange * 2,
-        f"{what}: a node sum communicates {recorder.calls}",
+        recorder.summary() == exchange * 2,
+        f"{what}: a node sum communicates {recorder.summary()}",
     )
     scale = np.abs(raw).max()
     check(
@@ -309,7 +330,10 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
     )
     recorder.clear()
     to_owned = plan.to_owned(own_raw[support[::-1]])
-    check(recorder.calls == exchange, f"{what}: to_owned communicates {recorder.calls}")
+    check(
+        recorder.summary() == exchange,
+        f"{what}: to_owned communicates {recorder.summary()}",
+    )
     check(
         _worst(to_owned - reduced[owned]) <= 1e-12 * scale,
         f"{what}: the node sum to the owners is T^T of the summed deposit",
