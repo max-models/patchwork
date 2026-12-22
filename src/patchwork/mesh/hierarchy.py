@@ -417,12 +417,13 @@ def _metric_rules() -> dict:
     symbolic=_metric_rules,
 )
 class AMRHierarchy:
-    """A 1D or 2D nested patch hierarchy with mpiarray-backed fields.
+    """A 1D, 2D or 3D nested patch hierarchy with mpiarray-backed fields.
 
     The number of dimensions is that of ``base_shape``: ``(nx,)`` cells for a
     line (a uniform 1D grid is a hierarchy of one level), ``(nx, ny)`` for a
-    plane. Boxes, bounds, ``periodic`` and point coordinates then have one
-    entry per axis, and everything below works the same way in both.
+    plane, ``(nx, ny, nz)`` for a box. Boxes, bounds, ``periodic`` and point
+    coordinates then have one entry per axis, and everything below works the
+    same way in all of them.
 
     Patch coordinates are integer cell bounds on their own refinement level.
     A child patch's bounds must align with the parent level and lie within the

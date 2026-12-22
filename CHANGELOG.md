@@ -93,6 +93,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
+  (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
 - `locate_points` has a C version (`locate_points_c.c`), bit for bit the Pyccel one and 1.7
   times faster per point (12 ns against 20 on a 2D two-level spoke case): `locate` and the
   owner of a marker on split patches, once per marker and step in a migration.

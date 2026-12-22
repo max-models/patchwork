@@ -86,7 +86,7 @@ fill its rectangle); an unlisted face is grounded.
 ## Not in the model
 
 - No time integration or particle push: the fluxes of refluxing and the markers are the caller's.
-- The cell operator has the LU only, on every rank, and is 1D and 2D only.
+- The cell operator has the LU only, on every rank.
 - No per-axis or per-level refinement ratios, no non-rectangular patches.
 - The edge space is Cartesian only (1D, 2D, 3D); the nodal Poisson solve uses Cartesian control
   volumes also on an $(r, z)$ hierarchy.

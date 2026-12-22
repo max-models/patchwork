@@ -8,7 +8,7 @@ requires = [ "setuptools", "wheel" ]
 # `import patchwork`.
 name = "patchwork-amr"
 version = "0.2.0"
-description = "Block-structured adaptive meshes backed by mpiarray."
+description = "Block-structured adaptive meshes in 1D, 2D and 3D, backed by mpiarray."
 readme = "README.md"
 keywords = [ "python" ]
 authors = [ { name = "Max" } ]
