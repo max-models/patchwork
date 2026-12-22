@@ -361,6 +361,23 @@ def test_a_mapped_2d_cell_operator_converges() -> None:
     assert errors[0] / errors[1] > 2.8 and errors[1] / errors[2] > 2.8
 
 
+def test_a_mapped_cell_operator_takes_symmetric_coarse_fine_faces_only() -> None:
+    mesh = AMRHierarchy(
+        (4, 8),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    mesh.add_patch(level=1, box=((2, 6), (4, 12)))
+    default = CellOperator(mesh)
+    assert default.coarse_fine == "symmetric"
+    explicit = CellOperator(mesh, coarse_fine="symmetric")
+    np.testing.assert_array_equal(default.matrix.toarray(), explicit.matrix.toarray())
+    assert abs(default.matrix - default.matrix.T).max() < 1e-12
+    with pytest.raises(NotImplementedError, match="symmetric"):
+        CellOperator(mesh, coarse_fine="conservative")
+
+
 def test_a_mapped_2d_curl_curl_uses_the_cell_areas() -> None:
     mesh = AMRHierarchy(
         (4, 8),

@@ -97,6 +97,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `CellOperator` takes `coarse_fine="conservative"` when it is not given (it was `"symmetric"`):
+  second order in the maximum norm next to coarse-fine edges too, at the same cost. The matrix is
+  then not symmetric; ask for `"symmetric"` where conjugate gradients or an energy balance need
+  it. A mapped hierarchy takes only `"symmetric"` and uses that.
 - The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
   (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
 - `locate_points` has a C version (`locate_points_c.c`), bit for bit the Pyccel one and 1.7

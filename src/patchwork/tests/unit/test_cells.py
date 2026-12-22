@@ -104,6 +104,65 @@ def test_a_manufactured_solution_converges_at_second_order(coarse_fine: str) -> 
         assert max_order.min() > 0.9
 
 
+def _default_and_explicit(mesh: AMRHierarchy, **options) -> dict:
+    """The matrices with ``coarse_fine`` not given and with each of its values."""
+    given = {"default": {}} | {
+        name: {"coarse_fine": name} for name in ("symmetric", "conservative")
+    }
+    return {
+        name: CellOperator(mesh, reaction=1.0, **option, **options).matrix.toarray()
+        for name, option in given.items()
+    }
+
+
+@pytest.mark.parametrize(
+    "ndim, geometry, component",
+    [
+        (1, "cartesian", "scalar"),
+        (2, "cartesian", "scalar"),
+        (3, "cartesian", "scalar"),
+        (2, "cylindrical", "scalar"),
+        (2, "cylindrical", "azimuthal"),
+    ],
+)
+def test_the_coarse_fine_faces_are_conservative_by_default(ndim, geometry, component):
+    mesh = AMRHierarchy(base_shape=(8,) * ndim, geometry=geometry)
+    mesh.add_patch(level=1, box=((4, 12),) * ndim)
+    assert CellOperator(mesh, component=component).coarse_fine == "conservative"
+    matrices = _default_and_explicit(mesh, component=component)
+    np.testing.assert_array_equal(matrices["default"], matrices["conservative"])
+    assert abs(matrices["default"] - matrices["symmetric"]).max() > 1e-3
+
+
+def test_one_level_has_the_same_matrix_with_both_coarse_fine_treatments() -> None:
+    matrices = _default_and_explicit(
+        AMRHierarchy(base_shape=(8, 8)), diffusion=_diffusion
+    )
+    np.testing.assert_array_equal(matrices["default"], matrices["symmetric"])
+    np.testing.assert_array_equal(matrices["default"], matrices["conservative"])
+
+
+def test_the_default_is_more_accurate_next_to_the_coarse_fine_edges() -> None:
+    # a Gaussian that reaches over the edges of the patches (the case of
+    # benchmarks/amrex): the edges set the largest error
+    def gaussian(x, y):
+        return np.exp(-((x - 0.5) ** 2 + (y - 0.5) ** 2) / 0.01)
+
+    def source(x, y):  # -laplacian u + u
+        r2 = (x - 0.5) ** 2 + (y - 0.5) ** 2
+        return (401.0 - 4.0e4 * r2) * gaussian(x, y)
+
+    errors = {}
+    for name, option in {
+        "default": {},
+        "symmetric": {"coarse_fine": "symmetric"},
+    }.items():
+        solver = CellOperator(_refined(32), reaction=1.0, **option)
+        difference = solver.solve(source) - gaussian(*solver.cells.centers.T)
+        errors[name] = np.abs(difference).max()
+    assert errors["default"] < 0.5 * errors["symmetric"], errors
+
+
 def test_a_patch_over_the_whole_domain_is_the_uniform_fine_grid() -> None:
     covered = AMRHierarchy(base_shape=(8, 8))
     covered.add_patch(level=1, box=((0, 16), (0, 16)))
@@ -180,7 +239,10 @@ def test_a_complex_skin_layer_matches_its_closed_form(coarse_fine: str) -> None:
 def test_the_operator_is_complex_symmetric() -> None:
     mesh = _refined(8)
     solver = CellOperator(
-        mesh, diffusion=_diffusion, reaction=lambda x, y: 1.0 + 2j * x
+        mesh,
+        diffusion=_diffusion,
+        reaction=lambda x, y: 1.0 + 2j * x,
+        coarse_fine="symmetric",
     )
     matrix = solver.matrix
     assert np.iscomplexobj(matrix.data)

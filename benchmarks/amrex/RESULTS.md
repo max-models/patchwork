@@ -28,7 +28,7 @@ B4, B5 and the halo3d case of B7 were run again on 2026-12-07 (same kind of cont
   (AMReX: 10 ms, plus a first solve that costs about one solve), and patchwork peaks at
   0.75-2.0 GB where AMReX needs 140 MB (5-14x).
 - *Cell-centered (B3):* with `coarse_fine="conservative"` patchwork has AMReX's error (3.60e-6
-  against 3.56e-6 at 512) and solves 2x faster after an 8.4 s factorization; the default
+  against 3.56e-6 at 512) and solves 2x faster after an 8.4 s factorization;
   `"symmetric"` is 3-4x less accurate in the max norm (the coarse-fine faces, not the
   coefficient average: the arithmetic mean and a constant coefficient give the same error).
 - *Discretization:* the lumped (five-point) nodal Laplacian has 1.4x AMReX's error, the
@@ -74,7 +74,8 @@ not scale (106 to 123 ms). Beyond 4 ranks, and on GPUs, not measured.
   matrices instead of stencils.
 - New: the halo schedule build is quadratic in the patches; the per-patch Python overhead of
   halos, restriction and regridding is 6-40x AMReX's.
-- `coarse_fine="conservative"` as `CellOperator`'s default: same cost, AMReX's accuracy.
+- `coarse_fine="conservative"` as `CellOperator`'s default (it is since): same cost, AMReX's
+  accuracy.
 - Markers: the deposit and gather (mpifield's kernels called patch by patch) are the 5-9x.
 
 ## B1: 2D node-centered Poisson
