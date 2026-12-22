@@ -139,6 +139,21 @@ for step in range(steps):
     register.reflux("n")  # coarse cells next to finer patches; restrict
 ```
 
+The conserved fields of a system take one update: the fluxes are then one tuple per field, in the
+order of the names, and the face areas, volumes and coarse–fine faces of a patch are found once.
+
+```python
+def system_fluxes(patch):
+    """The fluxes of the density and of the energy through the block's faces."""
+    ...
+    return (density_x, density_y), (energy_x, energy_y)
+
+
+register.update(["density", "energy"], system_fluxes, dt)
+for name in ("density", "energy"):
+    register.reflux(name)
+```
+
 - `update` advances the cells of every patch with the face areas and cell volumes of the
   hierarchy (`face_areas`, `cell_volumes`; rings in r–z) and records the coarse flux and
   the sum of the fine fluxes through every coarse face on the edge of a finer level.

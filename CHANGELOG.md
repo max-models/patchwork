@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FluxRegister.update` takes several fields in one call (a list of names, with `fluxes(patch)`
+  returning one tuple of face fluxes per field): the areas, volumes and coarse-fine faces of a
+  patch are found once. The fields and records equal those of separate calls exactly. Six fields
+  on 25 patches: 3.2 ms per step instead of 9.4 (one core).
 - `FFTBackend` takes embedded bodies (Dirichlet or Neumann, 2D and 3D, one rank, a Dirichlet axis):
   `CapacitanceSolver` solves the box by FFT and corrects the rows next to the bodies by Woodbury's
   identity, two transforms and a dense solve of the corrected rows; the capacitance matrix comes

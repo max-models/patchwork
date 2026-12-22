@@ -404,3 +404,124 @@ def test_subcycling_on_a_line_with_walls_is_conservative() -> None:
     assert abs(mesh.integral("u") - before) < 1e-14 * before
     with pytest.raises(ValueError, match="shapes"):
         register.update("u", lambda patch: (np.zeros(1),), 0.1)
+
+
+def together(*fluxes):
+    """The fluxes of several fields, as `FluxRegister.update` takes them."""
+    return lambda patch: [of_field(patch) for of_field in fluxes]
+
+
+def system_mesh(split):
+    """Three fields of different dtype on three levels, ``c`` split unlike the others."""
+    mesh = periodic_mesh(16, split=split, levels=2)
+    mesh.allocate_field("a", halo=1, split=split)
+    mesh.allocate_field("b", halo=1, split=split, dtype=np.float32)
+    mesh.allocate_field("c", halo=1, split=None, dtype=complex)
+    fill(mesh, "a", blob)
+    fill(mesh, "b", lambda x, y: 2.0 + np.sin(2 * np.pi * x))
+    fill(mesh, "c", lambda x, y: blob(x, y) + 1j * np.cos(2 * np.pi * y))
+    return mesh
+
+
+def system_fluxes(mesh):
+    return {
+        "a": upwind("a", (1.0, 0.5)),
+        "b": diffusive(mesh, "b", 0.1),
+        "c": upwind("c", (-0.3, 1.0)),
+    }
+
+
+def advance_system(mesh, register, dt, level, at_once):
+    """A Heun step of ``level`` and of the finer levels, two per step of ``level``."""
+    fluxes = system_fluxes(mesh)
+    for _ in range(2):
+        for name in fluxes:
+            mesh.exchange_halos(name, level=level)
+        options = {"level": level, "scale": 0.5 * dt}
+        if at_once:
+            register.update(list(fluxes), together(*fluxes.values()), dt, **options)
+        else:
+            for name, of_field in fluxes.items():
+                register.update(name, of_field, dt, **options)
+    if level < mesh.max_level:
+        for _ in range(mesh.refinement_ratio):
+            advance_system(mesh, register, dt / 2, level + 1, at_once)
+
+
+@pytest.mark.parametrize("split", [0, None])
+def test_several_fields_in_one_update_equal_separate_updates(split) -> None:
+    results = []
+    for at_once in (True, False):
+        mesh = system_mesh(split)
+        register = FluxRegister(mesh)
+        advance_system(mesh, register, 1e-3, 0, at_once)
+        records = {name: register._records[name].copy() for name in "abc"}
+        for level in range(mesh.max_level, -1, -1):
+            for name in "abc":
+                register.reflux(name, level=level)
+        fields = {
+            name: [patch.field(name).local.copy() for patch in mesh.local_patches]
+            for name in "abc"
+        }
+        results.append((records, fields))
+    (records, fields), (records_apart, fields_apart) = results
+    for name, dtype in (("a", np.float64), ("b", np.float64), ("c", np.complex128)):
+        assert records[name].dtype == dtype
+        assert SIZE > 1 or np.all(records[name] != 0.0)
+        np.testing.assert_array_equal(records[name], records_apart[name])
+        for one, apart in zip(fields[name], fields_apart[name], strict=True):
+            np.testing.assert_array_equal(one, apart)
+
+
+def test_the_geometry_is_found_once_per_patch(monkeypatch) -> None:
+    mesh = periodic_mesh(16, levels=2)
+    names = ["u"] + [f"u{k}" for k in range(5)]
+    for name in names[1:]:
+        mesh.allocate_field(name, halo=1)
+    calls = []
+    volumes = AMRHierarchy.cell_volumes
+
+    def counted(self, *args):
+        calls.append(args[0])
+        return volumes(self, *args)
+
+    monkeypatch.setattr(AMRHierarchy, "cell_volumes", counted)
+    register = FluxRegister(mesh)
+    calls.clear()
+    fluxes = [upwind(name, (1.0, 0.5)) for name in names]
+    register.update(names, together(*fluxes), 1e-3)
+    assert len(calls) == len(mesh.local_patches)
+
+
+def test_a_rank_without_patches_takes_part_in_the_reflux() -> None:
+    mesh = AMRHierarchy((16, 16), periodic=(True, True), comm=WORLD, base_ranks=[0])
+    mesh.add_patch(1, ((8, 24), (8, 24)), ranks=0)
+    for name in ("u", "v"):
+        mesh.allocate_field(name, halo=1)
+        fill(mesh, name, blob)
+    before = mesh.integral("u")
+    register = FluxRegister(mesh)
+    fluxes = together(upwind("u", (1.0, 0.5)), upwind("v", (1.0, 0.5)))
+    for _ in range(5):
+        for name in ("u", "v"):
+            mesh.exchange_halos(name)
+        register.update(("u", "v"), fluxes, 1e-3)
+        for name in ("u", "v"):
+            register.reflux(name)
+    assert mesh.integral("u") == pytest.approx(before, rel=1e-14)
+    assert mesh.integral("v") == mesh.integral("u")
+
+
+def test_the_fluxes_of_every_field_are_needed() -> None:
+    mesh = system_mesh(0)
+    register = FluxRegister(mesh)
+    fluxes = system_fluxes(mesh)
+    start = [patch.field("a").local.copy() for patch in mesh.local_patches]
+    with pytest.raises(ValueError, match="2 fields need the fluxes of each, got 1"):
+        register.update(["a", "b"], together(fluxes["a"]), 0.1)
+    with pytest.raises(ValueError, match="shapes"):
+        register.update(["a", "b"], lambda patch: (fluxes["a"](patch), ()), 0.1)
+    with pytest.raises(ValueError, match="twice"):
+        register.update(["a", "a"], together(fluxes["a"], fluxes["a"]), 0.1)
+    for patch, before in zip(mesh.local_patches, start, strict=True):
+        np.testing.assert_array_equal(patch.field("a").local, before)
