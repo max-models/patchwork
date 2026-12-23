@@ -292,24 +292,36 @@ def test_files_that_cannot_be_read(path) -> None:
         AMRHierarchy.load(path)
 
 
-def test_a_failed_save_keeps_the_older_file(path) -> None:
+def ordinary_h5py(monkeypatch) -> None:
+    """Take h5py for a build without MPI: rank 0 writes the file."""
+    config = SimpleNamespace(mpi=False)
+    monkeypatch.setattr(h5py, "get_config", lambda: config)
+
+
+def test_a_failed_save_keeps_the_older_file(path, monkeypatch) -> None:
     mesh = build(COMM)
     mesh.save(path)
     mesh.attrs["bad"] = {"a": 1}
-    with pytest.raises((TypeError, RuntimeError), match=r"attrs\['bad'\]"):
+    with pytest.raises(TypeError, match=r"attrs\['bad'\]"):
         mesh.save(path)
+    assert differences(AMRHierarchy.load(path)) == []
+    if SIZE > 1:
+        COMM.Barrier()
+    ordinary_h5py(monkeypatch)
+
+    def full(self, name, value):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(h5py.Group, "__setitem__", full)
+    with pytest.raises((OSError, RuntimeError), match="No space left"):
+        build(COMM).save(path)
+    monkeypatch.undo()
     assert differences(AMRHierarchy.load(path)) == []
     if SIZE > 1:
         COMM.Barrier()
     assert [file.name for file in path.parent.iterdir()] == ["mesh.h5"]
     with pytest.raises((OSError, RuntimeError)):
-        mesh.save(path.parent / "missing" / "mesh.h5")
-
-
-def ordinary_h5py(monkeypatch) -> None:
-    """Take h5py for a build without MPI: rank 0 writes the file."""
-    config = SimpleNamespace(mpi=False)
-    monkeypatch.setattr(h5py, "get_config", lambda: config)
+        build(COMM).save(path.parent / "missing" / "mesh.h5")
 
 
 def test_rank_zero_writes_the_same_file(path, monkeypatch) -> None:
@@ -354,6 +366,108 @@ def test_a_write_that_fails_raises_on_every_rank(path, monkeypatch) -> None:
     with pytest.raises((OSError, RuntimeError), match="No space left"):
         build(COMM).save(path)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("rank", range(SIZE))
+def test_a_block_that_fails_raises_on_every_rank(path, monkeypatch, rank) -> None:
+    """One rank cannot write its blocks: with an MPI h5py the others do not wait."""
+    if SIZE == 1 or not h5py.get_config().mpi:
+        pytest.skip("rank 0 writes")
+    write = h5py.Dataset.__setitem__
+
+    def full(self, where, value):
+        if RANK == rank and self.name.endswith("/phi"):
+            raise OSError("No space left on device")
+        write(self, where, value)
+
+    monkeypatch.setattr(h5py.Dataset, "__setitem__", full)
+    with pytest.raises((OSError, RuntimeError), match="No space left"):
+        build(COMM).save(path)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("rank", range(SIZE))
+def test_a_file_that_one_rank_does_not_see(path, rank: int) -> None:
+    """Every rank raises, not that one alone."""
+    build(COMM).save(path)
+    if SIZE > 1:
+        COMM.Barrier()
+    mine = path.with_name("none.h5") if RANK == rank else path
+    with pytest.raises((FileNotFoundError, RuntimeError), match="none.h5"):
+        AMRHierarchy.load(mine)
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (lambda: 0, TypeError, "is not a number"),
+        (None, TypeError, "is not a number"),
+        ([1, [2, 3]], TypeError, "is not a number"),
+        (np.zeros(20_000), ValueError, "has 160000 bytes"),
+    ],
+)
+def test_attributes_that_the_file_cannot_keep(path, value, error, message) -> None:
+    mesh = AMRHierarchy((4, 4), comm=COMM)
+    mesh.attrs["odd"] = value
+    with pytest.raises(error, match=rf"attrs\['odd'\] .*{message}|.*{message}"):
+        mesh.save(path)
+    assert not path.exists()
+
+
+def test_attributes_of_every_type_come_back(path) -> None:
+    mesh = AMRHierarchy((4, 4), comm=COMM)
+    attrs = {"flag": True, "z": 1.5 - 2j, "name": "φ", "species": ["e", "Ar+"]}
+    mesh.attrs = {**attrs, "matrix": np.arange(6).reshape(2, 3)}
+    mesh.save(path)
+    new = AMRHierarchy.load(path).attrs
+    assert {key: new[key] for key in ("flag", "z", "name")} == {
+        key: attrs[key] for key in ("flag", "z", "name")
+    }
+    assert list(new["species"]) == ["e", "Ar+"]
+    np.testing.assert_array_equal(new["matrix"], mesh.attrs["matrix"])
+
+
+def test_a_link_stays_a_link(path) -> None:
+    link = path.with_name("latest.h5")
+    if RANK == 0:
+        link.symlink_to(path)
+    if SIZE > 1:
+        COMM.Barrier()
+    mesh = AMRHierarchy((4, 4), comm=COMM)
+    mesh.save(link)
+    assert link.is_symlink()
+    assert_same(AMRHierarchy.load(path), mesh)
+
+
+def test_one_field_name_as_a_string(path) -> None:
+    mesh = AMRHierarchy((4, 4), comm=COMM)
+    for name in ("ne", "n", "e"):
+        mesh.allocate_field(name)
+    mesh.save(path)
+    assert AMRHierarchy.load(path, fields="ne").field_names == ("ne",)
+    assert list(mesh.to_xarray(level=0, fields="ne").data_vars) == ["ne"]
+
+
+def test_the_limit_of_cells_per_rank_comes_back(path) -> None:
+    """The base box is on as many ranks as before, and so are the patches of a regrid."""
+    mesh = AMRHierarchy((8, 8), placement="balanced", max_cells_per_rank=32, comm=COMM)
+    mesh.allocate_field("n")
+    fill(mesh)
+    mesh.save(path)
+    new = AMRHierarchy.load(path)
+    assert new.max_cells_per_rank == 32
+    assert_same(new, mesh)
+
+
+def test_base_boxes_return_to_their_ranks(path) -> None:
+    """Ranks that the placement rule would not choose."""
+    boxes = [((0, 4), (0, 8)), ((4, 8), (0, 8))]
+    mesh = AMRHierarchy(
+        (8, 8), base_boxes=boxes, base_ranks=[SIZE - 1, SIZE - 1], comm=COMM
+    )
+    mesh.save(path)
+    new = AMRHierarchy.load(path)
+    assert [patch.ranks for patch in new.patches] == [(SIZE - 1,)] * 2
 
 
 def test_a_patch_as_a_dataset() -> None:
@@ -438,6 +552,38 @@ def test_datasets_of_other_geometries() -> None:
     )
     radius = np.hypot(data["x"].values, data["y"].values)
     np.testing.assert_allclose(radius[:, 0], data["xi"])
+
+
+def test_every_centering_on_a_mapped_hierarchy() -> None:
+    """The physical position of every point, under a name of its own per centering."""
+    mesh = AMRHierarchy(**GEOMETRIES["annulus"], comm=COMM)
+    centerings = ("cell", "node", "x-face", "y-face", "x-edge", "y-edge")
+    for centering in centerings:
+        mesh.allocate_field(centering, centering=centering)
+    data = mesh.to_xarray(level=0)
+    assert data["xi"].attrs == data["xi_node"].attrs == {"long_name": r"$\xi$"}
+    assert data["eta"].attrs == data["eta_node"].attrs == {"long_name": r"$\eta$"}
+    for centering in centerings:
+        suffix = "" if centering == "cell" else "_" + centering.replace("-", "_")
+        field = data[centering]
+        radius, angle = (field[dim].values for dim in field.dims)
+        x, y = data["x" + suffix], data["y" + suffix]
+        assert x.dims == y.dims == field.dims
+        np.testing.assert_allclose(x, np.outer(radius, np.cos(angle)), atol=1e-14)
+        np.testing.assert_allclose(y, np.outer(radius, np.sin(angle)), atol=1e-14)
+        nodal = {"node": (1, 1), "x-face": (1, 0), "y-face": (0, 1)} | {
+            "x-edge": (0, 1),
+            "y-edge": (1, 0),
+        }
+        extra = nodal.get(centering, (0, 0))
+        assert field.shape == (8 + extra[0], 12 + extra[1])
+
+
+def test_a_field_named_like_a_coordinate() -> None:
+    mesh = AMRHierarchy((4, 4), comm=COMM)
+    mesh.allocate_field("x")
+    with pytest.raises(ValueError, match="field 'x' has the name of a coordinate"):
+        mesh.to_xarray(level=0)
 
 
 def test_what_a_dataset_is_made_of() -> None:

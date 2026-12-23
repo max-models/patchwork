@@ -1408,14 +1408,16 @@ class AMRHierarchy:
         comm: Any = None,
         placement: str | Callable[[int, IndexBox], Any] | None = None,
         map: Any = None,
-        fields: Sequence[str] | None = None,
+        fields: str | Sequence[str] | None = None,
         fill_halos: bool = False,
     ) -> AMRHierarchy:
         """The hierarchy in a file written by `save`, on any number of ranks.
 
         Collective over ``comm``. On as many ranks as it was saved from, every patch is on
         the ranks it was on; on another number, the saved ``placement`` rule places the
-        patches again, as does ``placement`` if it is given. A placement function and a
+        patches again, as does ``placement`` if it is given. A patch that is too narrow to
+        split over all ranks (``placement="all"``) raises as it does in `allocate_field`:
+        load it with ``placement="balanced"`` or another rule of one rank per patch. A placement function and a
         coordinate map of your own are not in the file: pass them again as ``placement``
         (not needed on one rank) and ``map``. ``fields`` are the fields to read, by default
         all of them. The halos are zero, as after `regrid`, unless ``fill_halos``.
@@ -1437,7 +1439,7 @@ class AMRHierarchy:
         *,
         level: int | None = None,
         patch: Patch | None = None,
-        fields: Sequence[str] | None = None,
+        fields: str | Sequence[str] | None = None,
         length_units: str | None = None,
         root: int | None = None,
     ) -> xr.Dataset | None:
