@@ -18,6 +18,7 @@ from patchwork import (
     CompositeEdges,
     CompositeNodes,
     Dirichlet,
+    IdentityMap,
     Line,
     Neumann,
     NodalPoisson,
@@ -187,6 +188,42 @@ def test_a_line_is_regridded_and_saved_as_a_hierarchy(tmp_path) -> None:
     assert fine.max_level == 1 and fine.line().nodes.size > NODES.size
 
 
+def on_the_wall(mesh, x: float) -> tuple[float, float, float]:
+    """The charge, the value of a constant and the field at a marker on ``x``."""
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    point = np.array([[x]])
+    return (
+        float(nodes.deposit(point, np.ones(1)).sum()),
+        float((nodes.evaluation(point) @ np.ones(nodes.num_nodes))[0]),
+        float(np.asarray(edges.gather(point, np.ones(edges.num_edges))).reshape(-1)[0]),
+    )
+
+
+# where (upper - lower) / h rounds above n, on the uniform or on the graded axis
+WALL_CASES = [
+    *((-1.0, 1.1, 7), (-0.4, 1.7, 7), (0.1, 1.2, 7), (0.6, 1.1, 7)),
+    *((-1.0, -0.6, 3), (-1.0, -0.2, 3), (-1.0, 0.6, 3), (-1.0, 1.7, 3)),
+    *((0.0, 1.0, 5), (-0.4, 1.6, 12)),
+]
+
+
+@pytest.mark.parametrize(("lower", "upper", "n"), WALL_CASES)
+def test_a_marker_on_a_wall_keeps_its_charge(lower, upper, n) -> None:
+    s = np.linspace(0.0, 1.0, n + 1)
+    graded = lower + (upper - lower) * (s + 2.0 * s**2) / 3.0
+    graded[-1] = upper
+    uniform = AMRHierarchy((n,), ((lower, upper),), comm=MPI.COMM_SELF)
+    for mesh in (Line(graded), uniform, uniform.line()):
+        for x in (lower, upper):
+            charge, value, field = on_the_wall(mesh, x)
+            assert charge == pytest.approx(1.0, rel=1e-12)
+            assert value == pytest.approx(1.0, rel=1e-12)
+            assert field > 0.0
+        # just outside there is none
+        assert on_the_wall(mesh, upper + 1e-9)[0] == 0.0
+
+
 # The smallest lines ----------------------------------------------------------------- #
 
 
@@ -328,6 +365,12 @@ def test_the_cell_solves_agree(mesh, faces) -> None:
     close(b.solve(source[order]), a.solve(source)[order])
 
 
+class Curved(IdentityMap):
+    """A map that is not known to be the identity."""
+
+    is_identity = False
+
+
 def test_hierarchies_without_a_line() -> None:
     with pytest.raises(ValueError, match="not a 2D one"):
         AMRHierarchy((4, 4), comm=MPI.COMM_SELF).line()
@@ -335,6 +378,8 @@ def test_hierarchies_without_a_line() -> None:
         AMRHierarchy((2, 2, 2), comm=MPI.COMM_SELF).line()
     with pytest.raises(ValueError, match="leave a gap"):
         AMRHierarchy((8,), base_boxes=[((0, 3),), ((5, 8),)], comm=MPI.COMM_SELF).line()
+    with pytest.raises(ValueError, match="mapped hierarchy has no line"):
+        AMRHierarchy((8,), map=Curved(1), comm=MPI.COMM_SELF).line()
     # boxes that touch leave none
     touching = AMRHierarchy((8,), base_boxes=[((3, 8),), ((0, 3),)], comm=MPI.COMM_SELF)
     np.testing.assert_allclose(touching.line().nodes, np.arange(9) / 8, atol=1e-16)

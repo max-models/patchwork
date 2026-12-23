@@ -422,6 +422,24 @@ class CompositeNodes:
             for face, (corners, measure, midpoint) in edges.items()
         }
 
+    def _keep_the_walls_inside(self) -> None:
+        """Round the spacing up where a point on an upper wall would lie past the last cell.
+
+        The compiled and NumPy kernels divide by it and take a point inside up to
+        ``position <= cells``; without this the division can round to just above and a
+        marker exactly on the wall loses its charge. One or two units in the last place.
+        """
+        hierarchy = self.hierarchy
+        for axis, (_, upper) in enumerate(hierarchy.bounds):
+            if self._periodic[axis]:
+                continue
+            wall = upper
+            if hierarchy.axis_nodes[axis] is not None:
+                wall = float(hierarchy.to_logical(axis, np.array([upper]))[0])
+            length = wall - self._origin[axis]
+            while length / self._spacing[axis] > self._cells[axis]:
+                self._spacing[axis] = np.nextafter(self._spacing[axis], np.inf)
+
     @sp.profile("patchwork.composite_nodes", tags=PROFILE_TAGS)
     def __init__(self, hierarchy: AMRHierarchy) -> None:
         """Number the nodes of ``hierarchy`` and find its leaf cells and hanging nodes."""
@@ -432,8 +450,9 @@ class CompositeNodes:
         self._finest = finest
         self._cells = np.asarray(hierarchy.level_shape(finest), dtype=np.int64)
         self._periodic = tuple(hierarchy.periodic)
-        self._spacing = np.asarray(hierarchy.spacing(finest), dtype=float)
+        self._spacing = np.array(hierarchy.spacing(finest), dtype=float)
         self._origin = np.asarray(hierarchy.lower_bound, dtype=float)
+        self._keep_the_walls_inside()
         # the mesh arguments of the deposit kernels (`_deposit_maps`)
         self._maps: tuple[Any, ...] | None = None
 
