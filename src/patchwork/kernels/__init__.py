@@ -63,13 +63,13 @@ def fine_nodes(args: tuple) -> int:
 
 
 def last_size(args: tuple) -> int:
-    """The launch size of ``block_restrict`` and ``block_cg``: one thread per element of the last argument.
+    """The launch size of ``block_restrict``, ``block_cg`` and ``csr_apply``: one thread per element of the last argument.
 
     Parameters
     ----------
     args : tuple
         The kernel's arguments; the last is the array written (``block_restrict``:
-        the coarse box; ``block_cg``: the residual).
+        the coarse box; ``block_cg``: the residual; ``csr_apply``: the result).
 
     Returns:
     -------
@@ -77,3 +77,19 @@ def last_size(args: tuple) -> int:
         The number of elements of the last argument.
     """
     return int(args[-1].shape[0])
+
+
+def rows_of_colour(args: tuple) -> int:
+    """The launch size of ``csr_relax``: one thread per row of the colour ``[low, high)``.
+
+    Parameters
+    ----------
+    args : tuple
+        The kernel's arguments: ``ptr``, ``idx``, ``val``, ``low``, ``high``, ...
+
+    Returns:
+    -------
+    int
+        The number of rows.
+    """
+    return int(args[4]) - int(args[3])

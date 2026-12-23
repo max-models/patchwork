@@ -323,6 +323,14 @@ def test_a_new_diagonal_is_taken_without_the_galerkin_product() -> None:
         (mapping @ d, pattern.indices, pattern.indptr), shape=pattern.shape
     )
     assert abs(product - p.T @ sparse.diags(d) @ p).max() < 1e-14
+    # pairs that the coarse matrix does not hold are added to its pattern
+    lacking = sparse.identity(p.shape[1], format="csr")
+    pattern, mapping = _galerkin_of_diagonal(p, lacking)
+    assert abs(pattern - lacking).max() == 0.0
+    product = sparse.csr_matrix(
+        (mapping @ d, pattern.indices, pattern.indptr), shape=pattern.shape
+    )
+    assert abs(product - p.T @ sparse.diags(d) @ p).max() < 1e-14
     multigrid._reference = None
     with pytest.raises(ValueError, match="full update"):
         multigrid.update_diagonal(jacobian.diagonal())

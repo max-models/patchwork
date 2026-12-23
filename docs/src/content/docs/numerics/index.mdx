@@ -69,7 +69,8 @@ module by module; this one shows how they fit together.
 The assembled operators go to a **[solver backend](/patchwork/numerics/solvers-backends/)**: a direct LU
 on every rank, fast transforms on a uniform mesh, or the
 [distributed solve](/patchwork/numerics/solvers-distributed/) with PETSc's Krylov methods and algebraic
-multigrid; the geometric multigrid with Gauss–Seidel smoothing also solves a CuPy right-hand
+multigrid, or with the
+[split geometric multigrid](/patchwork/numerics/solvers-distributed-multigrid/); the geometric multigrid with Gauss–Seidel smoothing also solves a CuPy right-hand
 side on the GPU. A uniform grid split into blocks over many ranks has the
 [block-split solve](/patchwork/numerics/solvers-block-poisson/), in which no rank holds an array
 of the whole grid, by a [multigrid split as the grid is](/patchwork/numerics/solvers-block-multigrid/)
