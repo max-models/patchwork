@@ -182,7 +182,7 @@ def main() -> None:
     parser.add_argument("--mass", default="lumped")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--placement", default="all")
-    parser.add_argument("--coarse-fine", default="symmetric")
+    parser.add_argument("--coarse-fine", default="conservative")
     profiled.add_arguments(parser)
     args = parser.parse_args()
     comm = MPI.COMM_WORLD

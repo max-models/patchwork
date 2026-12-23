@@ -410,7 +410,9 @@ def test_a_complex_skin_layer_matches_its_closed_form(coarse_fine) -> None:
 
 
 def test_the_operator_is_symmetric_and_conservative() -> None:
-    operator = CellOperator(refined(16), diffusion=diffusion, reaction=1j)
+    operator = CellOperator(
+        refined(16), diffusion=diffusion, reaction=1j, coarse_fine="symmetric"
+    )
     matrix = operator.matrix
     assert abs(matrix - matrix.T).max() < 1e-12
     # the conservative variant: every face flux leaves one cell and enters the other

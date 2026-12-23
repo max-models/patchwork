@@ -45,8 +45,8 @@ storage, plotting, and composite linear solves:
 - `CellOperator`: cell-centered, `-div(a grad u) + c u = f` with a variable
   diffusion coefficient and a real or complex reaction (a skin layer, an
   inductive field), the same faces, periodic axes and bodies, quadratic
-  interpolation along coarse-fine faces (symmetric, or conservative face by
-  face), factorized once; fixed and floating bodies (`EmbeddedFloating`, one
+  interpolation along coarse-fine faces (conservative face by face, or
+  symmetric), factorized once; fixed and floating bodies (`EmbeddedFloating`, one
   unknown with a given net flux), bodies made of cells (`cell_body`), and the
   gradient and curl of a solution from the operator's own faces.
 

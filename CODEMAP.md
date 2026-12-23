@@ -119,7 +119,8 @@ Solvers (`src/patchwork/solvers/`):
   `solve_nodal_poisson` is the one-call wrapper.
 - `CellOperator` (`solvers/cell_operator.py`): `-div(a grad u) + c u = f` per leaf
   cell, real or complex `c`, `component="azimuthal"` for the r-z curl-curl,
-  `coarse_fine` `symmetric`/`conservative`. Methods `solve`, `apply`,
+  `coarse_fine` `conservative` (default) or `symmetric` (the only one, and the
+  default, on a mapped hierarchy). Methods `solve`, `apply`,
   `set_diffusion`, `set_reaction`, `set_conditions`, `floating_values`,
   `face_gradients`, `gradient`, `curl`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
