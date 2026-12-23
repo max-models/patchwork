@@ -52,7 +52,7 @@ linear interpolation of the coarse values before and after its step.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -70,7 +70,7 @@ if TYPE_CHECKING:
 #: the faces normal to each axis of this rank's block of the patch, positive
 #: along the axis: in 2D ``(fx, fy)`` of shapes ``(nx + 1, ny)`` and
 #: ``(nx, ny + 1)`` for a block of ``(nx, ny)`` cells; on a line ``(fx,)`` of
-#: shape ``(nx + 1,)``.
+#: shape ``(nx + 1,)``. For an update of several fields, one such tuple per field.
 Fluxes = Callable[["Patch"], tuple[Any, ...]]
 
 
@@ -185,17 +185,65 @@ class FluxRegister:
             self._records[name] = np.zeros(self.num_faces, dtype=dtype)
         return self._records[name]
 
+    def _block_geometry(
+        self, number: int, patch: Patch, layout: Any
+    ) -> tuple[list[Any], Any, list[tuple[np.ndarray, list[Any], float]]]:
+        """The face areas, cell volumes and coarse–fine faces of a block of ``patch``.
+
+        The faces are ``(entries, picks, sign)``: the records they add to, and per axis
+        with such faces which of them are normal to it and their indices in the array of
+        the fluxes along it.
+        """
+        hierarchy = self.hierarchy
+        ndim = hierarchy.ndim
+        bounds = layout.index_bounds
+        first = [lo for lo, _ in patch.box]
+        areas = []
+        for axis in range(ndim):
+            index = np.ix_(
+                *(
+                    first[a] + np.arange(b0, b1 + (a == axis))
+                    for a, (b0, b1) in enumerate(bounds)
+                )
+            )
+            areas.append(hierarchy.face_areas(patch.level, axis, *index))
+        index = np.ix_(
+            *(first[a] + np.arange(b0, b1) for a, (b0, b1) in enumerate(bounds))
+        )
+        volume = hierarchy.cell_volumes(patch.level, *index)
+        faces: list[tuple[np.ndarray, list[Any], float]] = []
+        # a patch on several ranks that all hold all of it records once
+        if not layout.split and patch.comm.Get_rank() != 0:
+            return areas, volume, faces
+        low = np.array([lo for lo, _ in bounds], dtype=np.int64)
+        high = np.array([hi for _, hi in bounds], dtype=np.int64)
+        for by_patch, sign in ((self._coarse, -1.0), (self._fine, 1.0)):
+            if number not in by_patch:
+                continue
+            entry, index, axis, side = by_patch[number]
+            mine = np.all((index >= low) & (index < high), axis=1)
+            local, axis, side = index[mine] - low, axis[mine], side[mine]
+            picks = []
+            for normal in range(ndim):
+                on = np.flatnonzero(axis == normal)
+                if on.size:
+                    at = local[on]
+                    at[:, normal] += side[on]
+                    picks.append((normal, on, tuple(at.T)))
+            faces.append((entry[mine], picks, sign))
+        return areas, volume, faces
+
     @sp.profile("patchwork.flux_update", tags=PROFILE_TAGS)
     def update(
         self,
-        name: str,
+        name: str | Sequence[str],
         fluxes: Fluxes,
         dt: float,
         *,
         level: int | None = None,
         scale: float | None = None,
     ) -> None:
-        """Advance field ``name`` by the divergence of face fluxes, and record them.
+        """Advance fields by the divergence of their face fluxes, and record them.
 
         For every patch this rank holds (of ``level`` only, if given), the
         cells of its block take ``u -= dt / V * sum(A F n)`` with the flux
@@ -204,67 +252,71 @@ class FluxRegister:
         `reflux`. A multi-stage method records each stage with its
         weight: the two stages of Heun's method (SSP-RK2) with ``scale=dt / 2``.
 
+        ``name`` is one field, or several (the conserved fields of a system), whose
+        fluxes ``fluxes(patch)`` then returns together, one tuple per field in the
+        same order::
+
+            register.update(["density", "energy"], lambda patch: (mass, heat), dt)
+
+        with ``mass`` and ``heat`` each ``(fx, fy)``. The areas, volumes and
+        coarse–fine faces of a patch are found once for all of them, and its fluxes
+        are computed before any of its fields changes.
+
         Local to this rank: no communication. The fluxes of a face that two
         patches of the same level, or two ranks of one patch, share must agree
         (as they do when computed alike from the values the halos give).
         """
         hierarchy = self.hierarchy
-        if hierarchy.centering(name) != "cell":
-            raise ValueError(f"field {name!r} is not cell-centered")
-        records = self._record(name)
+        names = [name] if isinstance(name, str) else list(name)
+        if len(set(names)) != len(names):
+            raise ValueError(f"a field is named twice: {names}")
+        for field in names:
+            if hierarchy.centering(field) != "cell":
+                raise ValueError(f"field {field!r} is not cell-centered")
+        records = [self._record(field) for field in names]
         weight = dt if scale is None else scale
         ndim = hierarchy.ndim
         for number, patch in enumerate(hierarchy.patches):
             if not patch.is_local or (level is not None and patch.level != level):
                 continue
-            array = patch.field(name)
-            bounds = array.layout.index_bounds
-            low = np.array([lo for lo, _ in bounds], dtype=np.int64)
-            high = np.array([hi for _, hi in bounds], dtype=np.int64)
-            block = tuple(int(n) for n in high - low)
-            flux = tuple(np.asarray(f) for f in fluxes(patch))
-            shapes = tuple(
-                tuple(n + (a == axis) for a, n in enumerate(block))
-                for axis in range(ndim)
-            )
-            if tuple(f.shape for f in flux) != shapes:
+            arrays = [patch.field(field) for field in names]
+            of_fields: Any = fluxes(patch)
+            if isinstance(name, str):
+                of_fields = (of_fields,)
+            if len(of_fields) != len(names):
                 raise ValueError(
-                    f"the fluxes of a block of {block} cells have the shapes "
-                    f"{shapes}, got {tuple(f.shape for f in flux)}"
+                    f"{len(names)} fields need the fluxes of each, got {len(of_fields)}"
                 )
-            first = [lo for lo, _ in patch.box]
-            through = []
-            for axis in range(ndim):
-                index = np.ix_(
-                    *(
-                        first[a] + np.arange(b0, b1 + (a == axis))
-                        for a, (b0, b1) in enumerate(bounds)
+            checked = []
+            for array, of_field in zip(arrays, of_fields, strict=True):
+                flux = tuple(np.asarray(f) for f in of_field)
+                block = tuple(int(b1 - b0) for b0, b1 in array.layout.index_bounds)
+                shapes = tuple(
+                    tuple(n + (a == axis) for a, n in enumerate(block))
+                    for axis in range(ndim)
+                )
+                if tuple(f.shape for f in flux) != shapes:
+                    raise ValueError(
+                        f"the fluxes of a block of {block} cells have the shapes "
+                        f"{shapes}, got {tuple(f.shape for f in flux)}"
                     )
-                )
-                area = hierarchy.face_areas(patch.level, axis, *index)
-                through.append(flux[axis] * area)
-            net = sum(np.diff(t, axis=axis) for axis, t in enumerate(through))
-            index = np.ix_(
-                *(first[a] + np.arange(b0, b1) for a, (b0, b1) in enumerate(bounds))
-            )
-            volume = hierarchy.cell_volumes(patch.level, *index)
-            array.local[...] -= dt * net / volume
-            # a patch on several ranks that all hold all of it records once
-            if not array.layout.split and patch.comm.Get_rank() != 0:
-                continue
-            for faces, sign in ((self._coarse, -1.0), (self._fine, 1.0)):
-                if number not in faces:
-                    continue
-                entry, index, axis, side = faces[number]
-                mine = np.all((index >= low) & (index < high), axis=1)
-                local, axis, side = index[mine] - low, axis[mine], side[mine]
-                value = np.empty(local.shape[0], dtype=records.dtype)
-                for normal in range(ndim):
-                    on = axis == normal
-                    at = local[on].copy()
-                    at[:, normal] += side[on]
-                    value[on] = through[normal][tuple(at.T)]
-                np.add.at(records, entry[mine], sign * weight * value)
+                checked.append(flux)
+            # one geometry for the fields that are split over the ranks alike
+            geometries: dict[Any, Any] = {}
+            for array, flux, record in zip(arrays, checked, records, strict=True):
+                layout = array.layout
+                key = (tuple(map(tuple, layout.index_bounds)), bool(layout.split))
+                if key not in geometries:
+                    geometries[key] = self._block_geometry(number, patch, layout)
+                areas, volume, faces = geometries[key]
+                through = [f * area for f, area in zip(flux, areas, strict=True)]
+                net = sum(np.diff(t, axis=axis) for axis, t in enumerate(through))
+                array.local[...] -= dt * net / volume
+                for entry, picks, sign in faces:
+                    value = np.empty(entry.size, dtype=record.dtype)
+                    for normal, on, at in picks:
+                        value[on] = through[normal][at]
+                    np.add.at(record, entry, sign * weight * value)
 
     @sp.profile("patchwork.mesh.reflux", tags=PROFILE_TAGS)
     def reflux(self, name: str, *, level: int | None = None) -> None:

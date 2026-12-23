@@ -267,7 +267,7 @@ hierarchy by the caller.
 
 ## Refluxing, integrals and the composite solves
 
-**Refluxing.** `FluxRegister.advance` is local: each rank advances its blocks and records
+**Refluxing.** `FluxRegister.update` is local: each rank advances its blocks and records
 the fluxes through the coarse-fine faces of its cells, times their weight. `reflux` sums the
 records of all ranks with **one `allreduce`** of a vector with one value per coarse face
 (the coarse and the fine side of a face can be on different ranks), corrects the coarse cells
