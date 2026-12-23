@@ -50,6 +50,14 @@ Step by step, from a first hierarchy to stencils on patches:
 17. [Output and restart](/patchwork/examples/17-output-and-restart/): a hierarchy and its fields
     in one HDF5 file, a restart on another number of ranks, and a level or a patch as an
     xarray dataset.
+18. [Solver backends](/patchwork/examples/18-solver-backends/): LU, FFT, `"auto"` and PETSc on
+    one problem with a known discrete solution, what a backend refuses, and a singular operator.
+19. [Floating conductors](/patchwork/examples/19-floating-conductors/): a cylinder in a uniform
+    field and a slab made of leaf cells, whose potentials are unknowns of the solve.
+20. [Axisymmetric solves](/patchwork/examples/20-axisymmetric-solves/): `CellOperator` on the rings
+    of an r–z mesh, a potential in a can and the skin effect in a conducting rod.
+21. [Conservation across patches](/patchwork/examples/21-conservation-across-patches/): an
+    advected pulse with and without the flux register, and the order of the scheme with it.
 
 Every notebook in `tutorials/` is executed when the site is built and published here with its
 outputs. Download a notebook from its page to run the steps yourself.
