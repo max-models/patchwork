@@ -184,6 +184,22 @@ needs 0.9 s to factorize; the two potentials agree to 0.13%.
 ![The potential of a moving charge, with the patches that follow
 it](docs/public/figures/regrid_moving_charge.png)
 
+## Output and restart
+
+One HDF5 file holds a hierarchy with its fields, and loads on any number
+of ranks (with the `hdf5` extra); a level or a patch is an xarray
+dataset for plots (with the `xarray` extra):
+
+``` python
+mesh.attrs["time"] = 2.5e-7
+mesh.save("state.h5")
+mesh = AMRHierarchy.load("state.h5")
+data = mesh.to_xarray(level=0, length_units="m")  # coordinates, units and names
+```
+
+[`tutorials/17_output_and_restart.ipynb`](tutorials/17_output_and_restart.ipynb)
+shows both.
+
 ## Compared with AMReX
 
 [`benchmarks/amrex`](benchmarks/amrex) runs the same problems in

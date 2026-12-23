@@ -7,6 +7,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `AMRHierarchy.save` and `AMRHierarchy.load`: a hierarchy with its fields in one HDF5 file (the
+  `hdf5` extra), for output and for a restart on any number of ranks, with the values exactly as
+  saved. Every rank writes its blocks with an MPI build of h5py, rank 0 otherwise.
+- `AMRHierarchy.to_xarray`: the fields of a level or of a patch as an `xarray.Dataset` (the
+  `xarray` extra), with the physical positions on mapped hierarchies.
+- `allocate_field` takes `units` and `long_name`, and `AMRHierarchy.attrs` holds free attributes
+  (the time, the step), which `regrid`, `save` and `to_xarray` keep.
 - `FluxRegister.update` takes several fields in one call (a list of names, with `fluxes(patch)`
   returning one tuple of face fluxes per field): the areas, volumes and coarse-fine faces of a
   patch are found once. The fields and records equal those of separate calls exactly. Six fields

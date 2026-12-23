@@ -362,6 +362,9 @@ the potential, which stays a 64-bit array.
 | `deposit`, `interpolate`           | as `owner`                                           | `allreduce` (the check of the owners)                               |
 | `accumulate_halos`                 | as `owner`                                           | `Isend`/`Irecv` inside each split patch; `alltoall` + `Alltoallv`s  |
 | `regrid`                           |                                                      | `Allreduce` per tagged level; `allgather` + `Alltoallv` per level   |
+| `save`                             |                                                      | an MPI build of h5py: collective creation of the datasets, each rank writes its blocks; else a `gather` to rank 0 per field and patch |
+| `load`                             | as `AMRHierarchy`, `add_patch`                       | none for the values (each rank reads its blocks), `allgather` of the errors |
+| `to_xarray`                        | none                                                 | a `gather` per field and patch                                      |
 | `FluxRegister.reflux`              | as `restrict`                                        | `allreduce` of the face records, then as `restrict`                 |
 | `integral`                         | none                                                 | `allreduce`                                                         |
 | `CompositeNodes.from_patches`      | none                                                 | `bcast` per patch                                                   |

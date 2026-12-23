@@ -23,8 +23,10 @@ from patchwork.mesh.mapping import (
 )
 
 if TYPE_CHECKING:
+    import os
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
+    import xarray as xr
     from mpiarray import DistributedArray
 
 #: A half-open box of cells, ``((i_lower, i_upper),)`` in 1D and
@@ -753,6 +755,9 @@ class AMRHierarchy:
         # their device copies, and those of the node maps, for points on a GPU
         self._device_copies = xp.memory.DeviceCopies()
         self._field_specs: dict[str, dict[str, Any]] = {}
+        #: free attributes, such as the time and the step: numbers, strings or arrays,
+        #: which `save`, `load`, `regrid` and `to_xarray` keep
+        self.attrs: dict[str, Any] = {}
         whole = tuple((0, n) for n in self.base_shape)
         boxes = (
             [whole] if base_boxes is None else [_box(box, ndim) for box in base_boxes]
@@ -1212,6 +1217,8 @@ class AMRHierarchy:
         split: Any = 0,
         centering: str = "cell",
         conservative: bool = False,
+        units: str | None = None,
+        long_name: str | None = None,
     ) -> None:
         """Allocate a named zero-filled field on every existing patch.
 
@@ -1239,6 +1246,9 @@ class AMRHierarchy:
         before a regrid, and the cells of new patches are filled from the level
         below so that the fine cells of a coarse cell keep its mean. It must be
         cell-centered.
+
+        ``units`` and ``long_name`` label the field in `to_xarray` and in the file of
+        `save`; patchwork computes nothing with them.
         """
         if not name or name in self._field_specs:
             raise ValueError(f"field name must be non-empty and unique, got {name!r}")
@@ -1255,6 +1265,8 @@ class AMRHierarchy:
             "split": split,
             "centering": centering,
             "conservative": bool(conservative),
+            "units": units,
+            "long_name": long_name,
         }
         arrays = {id(p): self._zeros(p, spec) for p in self._patches if p.is_local}
         self._field_specs[name] = spec
@@ -1340,6 +1352,122 @@ class AMRHierarchy:
 
         self._schedule("restrict", name, Restriction).execute(level=level)
 
+    def _add_patches(
+        self,
+        boxes: Mapping[int, Sequence[IndexBox]],
+        cost: Mapping[Any, Any] | None = None,
+    ) -> None:
+        """Add the refined ``boxes`` of each level on the ranks ``placement`` gives them."""
+        if self.placement in ("morton", "hilbert") or (
+            self.placement == "balanced" and cost is not None
+        ):
+            from patchwork.mesh.regrid import box_costs, curve_ranks, knapsack_ranks
+
+            weights, load = None, list(self.cells_on_rank)  # the base level
+            if cost is not None:
+                weights, load = box_costs(self, boxes, cost)
+            size = self.comm.Get_size()
+            if self.placement == "balanced":
+                ranks = knapsack_ranks(boxes, size, load=load, weights=weights)
+            else:
+                ranks = curve_ranks(
+                    boxes,
+                    size,
+                    curve=str(self.placement),
+                    ratio=self.refinement_ratio,
+                    load=load,
+                    weights=weights,
+                )
+            for level in sorted(boxes):
+                for box, rank in zip(boxes[level], ranks[level], strict=True):
+                    self.add_patch(level, box, ranks=rank)
+        else:
+            for level in sorted(boxes):
+                for box in sorted(boxes[level], key=lambda b: -_shared_cells(b, b)):
+                    self.add_patch(level, box)
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write the hierarchy and its fields to one HDF5 file, for output or a restart.
+
+        The file holds the patches with their levels and ranks, the geometry, every field
+        without its halos, and ``attrs`` (rank 0's). `load` reads it. Collective: with an
+        MPI-enabled build of h5py every rank writes its own blocks; with an ordinary one
+        rank 0 writes the file and receives one field of one patch at a time. A file of
+        this name is replaced once the new one is complete. Needs h5py
+        (``patchwork-amr[hdf5]``).
+        """
+        from patchwork.mesh.output import save
+
+        save(self, path)
+
+    @classmethod
+    def load(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        comm: Any = None,
+        placement: str | Callable[[int, IndexBox], Any] | None = None,
+        map: Any = None,
+        fields: str | Sequence[str] | None = None,
+        fill_halos: bool = False,
+    ) -> AMRHierarchy:
+        """The hierarchy in a file written by `save`, on any number of ranks.
+
+        Collective over ``comm``. On as many ranks as it was saved from, every patch is on
+        the ranks it was on; on another number, the saved ``placement`` rule places the
+        patches again, as does ``placement`` if it is given. A patch that is too narrow to
+        split over all ranks (``placement="all"``) raises as it does in `allocate_field`:
+        load it with ``placement="balanced"`` or another rule of one rank per patch. A placement function and a
+        coordinate map of your own are not in the file: pass them again as ``placement``
+        (not needed on one rank) and ``map``. ``fields`` are the fields to read, by default
+        all of them. The halos are zero, as after `regrid`, unless ``fill_halos``.
+        """
+        from patchwork.mesh.output import load
+
+        return load(
+            cls,
+            path,
+            comm=comm,
+            placement=placement,
+            map=map,
+            fields=fields,
+            fill_halos=fill_halos,
+        )
+
+    def to_xarray(
+        self,
+        *,
+        level: int | None = None,
+        patch: Patch | None = None,
+        fields: str | Sequence[str] | None = None,
+        length_units: str | None = None,
+        root: int | None = None,
+    ) -> xr.Dataset | None:
+        """The fields of one ``level``, or of one ``patch``, as an ``xarray.Dataset``.
+
+        The dimensions are ``x, y, z`` (``r, z`` in r–z) for cell centres and ``x_node``,
+        ... for nodes, so fields of any centering share one dataset. On a mapped hierarchy
+        they are the logical ``xi, eta, zeta``, and the physical position of every point is
+        in the coordinates ``x, y, z`` (``x_node``, ... ``x_x_face``, ... for the other
+        centerings). Fields carry the ``units`` and ``long_name`` of `allocate_field`,
+        lengths the ``length_units`` given here, and the dataset ``attrs``.
+
+        A level is one array over the smallest box around its patches, NaN where it has no
+        patch (integer fields become floats there); where patches share a node it has the
+        value of the first of them in `patches`. Collective, like `gather`: with ``root``
+        the other ranks get ``None``. Needs xarray (``patchwork-amr[xarray]``).
+        """
+        from patchwork.mesh.output import to_xarray
+
+        return to_xarray(
+            self,
+            level=level,
+            patch=patch,
+            fields=fields,
+            length_units=length_units,
+            root=root,
+        )
+
     def _rebuilt(
         self,
         boxes: Mapping[int, Sequence[IndexBox]],
@@ -1368,33 +1496,8 @@ class AMRHierarchy:
             axis_nodes=self.axis_nodes,
             map=self.map,
         )
-        if new.placement in ("morton", "hilbert") or (
-            new.placement == "balanced" and cost is not None
-        ):
-            from patchwork.mesh.regrid import box_costs, curve_ranks, knapsack_ranks
-
-            weights, load = None, list(new.cells_on_rank)  # the base level
-            if cost is not None:
-                weights, load = box_costs(new, boxes, cost)
-            size = self.comm.Get_size()
-            if new.placement == "balanced":
-                ranks = knapsack_ranks(boxes, size, load=load, weights=weights)
-            else:
-                ranks = curve_ranks(
-                    boxes,
-                    size,
-                    curve=str(new.placement),
-                    ratio=self.refinement_ratio,
-                    load=load,
-                    weights=weights,
-                )
-            for level in sorted(boxes):
-                for box, rank in zip(boxes[level], ranks[level], strict=True):
-                    new.add_patch(level, box, ranks=rank)
-        else:
-            for level in sorted(boxes):
-                for box in sorted(boxes[level], key=lambda b: -_shared_cells(b, b)):
-                    new.add_patch(level, box)
+        new.attrs = dict(self.attrs)
+        new._add_patches(boxes, cost)
         moved = set(self._field_specs if fields is None else fields)
         unknown = moved - set(self._field_specs)
         if unknown:

@@ -62,7 +62,8 @@ jobs:
         uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: petsc
-          create-args: python=3.12 petsc4py mpi4py openmpi
+          # h5py built for MPI: every rank writes its blocks in AMRHierarchy.save
+          create-args: python=3.12 petsc4py mpi4py openmpi h5py=*=mpi_openmpi*
           cache-environment: true
 
       - name: Set up uv

@@ -47,6 +47,9 @@ Step by step, from a first hierarchy to stencils on patches:
 16. [Mapped domains](/patchwork/examples/16-mapped-domains/): the annulus as a coordinate map,
     its grid drawn in the plane, cell volumes, the mass weights of the metric, a vacuum
     potential solved on it, and the identity map that keeps the Cartesian path bit for bit.
+17. [Output and restart](/patchwork/examples/17-output-and-restart/): a hierarchy and its fields
+    in one HDF5 file, a restart on another number of ranks, and a level or a patch as an
+    xarray dataset.
 
 Every notebook in `tutorials/` is executed when the site is built and published here with its
 outputs. Download a notebook from its page to run the steps yourself.
