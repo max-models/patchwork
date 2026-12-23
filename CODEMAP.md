@@ -130,7 +130,9 @@ Solvers (`src/patchwork/solvers/`):
   `FFTBackend`, `AMGBackend` (`AMGSolver`), `AutoBackend`; each has
   `unsupported(system)` and `setup(system)` returning an object with `solve(rhs)`.
   `backend_of` maps a name to a backend. `MultigridBackend` / `CompositeMultigrid`
-  live in `solvers/multigrid.py`.
+  live in `solvers/multigrid.py`, `DistributedMultigridBackend` /
+  `DistributedMultigrid` (the same V-cycle, its rows split over the ranks) in
+  `solvers/distributed_multigrid.py`.
 - `PetscSystem` (`solvers/distributed.py`): row-distributed PETSc matrix and KSP.
 - `solve_poisson` (`solvers/poisson.py`): cell-centred, 2D, uniform axes, one constant
   Dirichlet value; kept for the early examples and tutorials.
@@ -176,7 +178,10 @@ Multigrid (`solvers/multigrid.py`): `coarser_hierarchies` drops levels and then 
 the base level; prolongations come from `CompositeNodes.evaluation`, coarse operators
 are Galerkin products; Chebyshev or Gauss-Seidel smoothing, LU on the coarsest level;
 the V-cycle preconditions CG (GMRES with embedded bodies). The cycle itself can run as
-the `multigrid_vcycle` kernel.
+the `multigrid_vcycle` kernel. `solvers/distributed_multigrid.py` splits the levels above
+`GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, `_Level` per level, ghosts by
+persistent messages in `_Halo`, kernels `csr_relax` and `csr_apply`) and runs the levels
+below on every rank (`VCycle`).
 
 Kernels (`src/patchwork/kernels/`): each folder has `__init__.py` defining
 `kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=...)`, plus
@@ -239,7 +244,8 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
 - `src/patchwork/tests/unit/`: one `test_<topic>.py` per area (`test_mesh`, `test_halos`,
   `test_regrid`, `test_nodal`, `test_cells`, `test_edges`, `test_faces`,
   `test_curl_curl`, `test_multigrid`, `test_backends`, `test_kernels`, `test_device`,
-  `test_3d`, `test_cylindrical`, ...). `test_mpi.py`, `test_distributed.py` and
+  `test_3d`, `test_cylindrical`, ...). `test_mpi.py`, `test_distributed.py`,
+  `test_distributed_multigrid.py` and
   `test_curl_curl.py` launch `_mpi_*_job.py` under `mpirun` and skip without mpirun and
   mpi4py. `test_method_cards.py` runs methodcard's `method_suite("patchwork")`, which
   checks every `@method` card (convergence problems are defined next to the code, e.g.

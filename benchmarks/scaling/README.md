@@ -18,6 +18,15 @@ drivers profile themselves with `--profile-out` and grow with the ranks with `--
 (`benchmarks/amrex/profiled.py`). Their regions (`b2.setup`, `b4.fill`, `b6.migrate`, ...)
 carry the names of the AMReX drivers' timers.
 
+## The split multigrid
+
+`bench_multigrid.py` times `DistributedMultigridBackend` on a 3D box with two electrodes (setup, a
+new reaction, a V-cycle, a solve); `--serial` times `MultigridBackend` on the same box:
+
+```sh
+OMP_NUM_THREADS=1 mpirun -n 4 python benchmarks/scaling/bench_multigrid.py
+```
+
 ## The MHD step
 
 `bench_mhd.py` times a step of fluidplasma's `MHD2D` (Orszag-Tang, three levels regridded on the
