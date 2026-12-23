@@ -8,9 +8,13 @@
 #include <cunumpy/atomic.cuh>
 #include <cunumpy/index.cuh>
 
-extern "C" __global__ void deposit_nodes_3d(
-    Array2D<double> points,
-    Array1D<double> charges,
+// A template over the element types of the points and the charges (float or double, deduced
+// by cunumpy): float32 markers are read as they are stored, with no float64 copy of them.
+// The arithmetic is in double for both.
+template <typename Real, typename Charge>
+__global__ void deposit_nodes_3d(
+    Array2D<Real> points,
+    Array1D<Charge> charges,
     Array1D<double> origin,
     Array1D<double> spacing,
     Array1D<long long> cells,
@@ -30,7 +34,7 @@ extern "C" __global__ void deposit_nodes_3d(
     bool line[3];
     found(point) = -1;
     for (int axis = 0; axis < 3; ++axis) {
-        double position = (points(axis, point) - origin(axis)) / spacing(axis);
+        double position = ((double)points(axis, point) - origin(axis)) / spacing(axis);
         // NaN (and infinite) positions deposit nothing
         if (!(position > -1.0e300 && position < 1.0e300)) return;
         long long number = cells(axis);
