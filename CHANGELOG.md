@@ -554,6 +554,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- With CuPy as cunumpy's active backend `CompositeNodes.fetch`, `deposit_owned` and `node_sum` (also of
+  the edges and faces) no longer fail: the exchange packs arrays of that backend and the sums are
+  added on the host (`HostExchange`).
 - `FFTSolver` transforms the axes of one kind in one call: a 511^2 solve 9.4 -> 5.7 ms on one
   thread. It stays on one thread unless given `workers`: after a compiled kernel the OpenMP
   threads spin for tens of milliseconds (cunumpy's `GOMP_SPINCOUNT`) and the transforms' threads

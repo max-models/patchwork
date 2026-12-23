@@ -3,7 +3,8 @@
 One V-cycle of `DistributedMultigrid` must be what `CompositeMultigrid` gives on one rank
 (``MPI.COMM_SELF``) for the same mesh, to round-off, and the solutions must agree; on
 refined, periodic, singular and odd meshes, with bodies, in 1D, 2D, r-z and 3D, after a
-new coefficient and after new reactions. Prints ``MPI_JOB_OK`` on rank 0 if all checks
+new coefficient and after new reactions; and the owned deposit, solve, fetch and node sum
+(`patchwork.spaces.owned`). Prints ``MPI_JOB_OK`` on rank 0 if all checks
 pass; a failed check aborts the job.
 """
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import traceback
 
+import cunumpy as xp
 import numpy as np
 from maybempi import MPI
 
@@ -129,7 +131,43 @@ def reactions(what: str, split: NodalPoisson, serial: NodalPoisson) -> None:
         check_pair(f"{what}, set_reaction", split, serial)
 
 
+def owned() -> None:
+    """The owned deposit, solve, fetch and node sum give what one rank gives."""
+    faces = {"x_lower": Neumann(0.3)}
+    split = NodalPoisson(
+        rectangle(WORLD, patches=NESTED),
+        faces=faces,
+        backend=DistributedMultigridBackend(rtol=1e-12, gathered_unknowns=60),
+    )
+    serial = NodalPoisson(rectangle(MPI.COMM_SELF, patches=NESTED), faces=faces)
+    nodes = split.nodes
+    rng = np.random.default_rng(0)
+    points, charges = rng.uniform(0, 1, (2, 3000)), rng.uniform(0, 1, 3000)
+    summed = xp.to_numpy(serial.nodes.deposit(points, charges))
+    mine = slice(RANK, None, SIZE)
+    charge = nodes.deposit_owned(points[:, mine], charges[mine])
+    reduced = (nodes.reduction.T @ summed)[nodes.owned]
+    check(np.allclose(charge, reduced, rtol=0, atol=1e-10), "deposit_owned")
+    everywhere = np.arange(nodes.num_nodes)
+    potential = nodes.fetch(everywhere)(split.solve_owned(charge))
+    expected = serial.solve(charge=summed)
+    error = np.abs(potential - expected).max() / np.abs(expected).max()
+    check(error < 1e-8, f"the owned solve and the fetch differ by {error:.2e}")
+    raw = xp.to_numpy(nodes.deposit(points[:, mine], charges[mine]))
+    support = everywhere[::-1]
+    total = nodes.node_sum(support)
+    check(
+        np.allclose(total(raw[support]), summed[support], rtol=0, atol=1e-10),
+        "node_sum",
+    )
+    check(
+        np.allclose(total.to_owned(raw[support]), reduced, rtol=0, atol=1e-10),
+        "to_owned",
+    )
+
+
 def main() -> None:
+    owned()
     faces = {"x_lower": Neumann(0.3), "x_upper": Dirichlet(lambda x, y: 1.0 + y)}
     pair = compare("a rectangle", rectangle, faces=faces, steps=2)
     check(pair[0].solver.num_distributed > 0, "no level is split")

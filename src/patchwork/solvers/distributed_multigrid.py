@@ -35,7 +35,6 @@ import scipy.sparse as sparse
 import scope_profiler as sp
 from maybempi import MPI
 from methodcard import method
-from mpiarray import IndexPlan
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.kernels.csr_apply import kernel as csr_apply
@@ -56,6 +55,7 @@ from patchwork.solvers.multigrid import (
     prolongation,
 )
 from patchwork.spaces.nodes import CompositeNodes
+from patchwork.spaces.owned import HostExchange
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -272,16 +272,6 @@ class _RowSum:
         size = self.pattern[0].size
         total = np.bincount(self._places.ravel(), weights=values, minlength=size)
         return sparse.csr_matrix((total, *self.pattern), shape=self.shape)
-
-
-def _move(plan: IndexPlan, values: np.ndarray, size: int) -> np.ndarray:
-    """The ``size`` host values that ``plan`` brings here from the ranks' ``values``.
-
-    The plan packs on the active backend, which may be CuPy.
-    """
-    target = xp.empty(size, dtype=float)
-    plan.execute([xp.asarray(values)], [target])
-    return xp.to_numpy(target)
 
 
 def _requests(
@@ -736,15 +726,14 @@ class DistributedMultigrid:
         ranks = np.repeat(np.arange(self._size), counts)
         starts = np.cumsum([0, *counts])
         there = numbering.owner[serial]
-        zeros = np.zeros(ranks.size, dtype=np.int64)
         own = np.arange(ranks.size) - starts[ranks]
         target = self._columns - numbering.offsets[there]
         self._num_rows = int(system.rows.size)
-        self._to_parts = IndexPlan(
-            ranks, zeros, own, there, zeros, target, comm=self.comm
+        self._to_parts = HostExchange(
+            ranks, own, there, target, numbering.high - numbering.low, self.comm
         )
-        self._from_parts = IndexPlan(
-            there, zeros, target, ranks, zeros, own, comm=self.comm
+        self._from_parts = HostExchange(
+            there, target, ranks, own, self._num_rows, self.comm
         )
         first = starts[self._rank]
         self._row_numbers = self._columns[first : first + self._num_rows]
@@ -1177,7 +1166,7 @@ class DistributedMultigrid:
                 f"got {b.shape}"
             )
         level = self.levels[0]
-        return _move(self._to_parts, b, level.size)[level.order]
+        return self._to_parts(b)[level.order]
 
     def _by_number(self, x: np.ndarray) -> np.ndarray:
         """The own values ``x`` in the order of their numbers."""
@@ -1236,7 +1225,7 @@ class DistributedMultigrid:
     ) -> np.ndarray:
         """As `solve`, but only this rank's rows of the solution: nothing is gathered."""
         part = self._by_number(self._solve(right_hand_side, rtol))
-        return _move(self._from_parts, part, self._num_rows)
+        return self._from_parts(part)
 
 
 class DistributedMultigridBackend(Backend):
