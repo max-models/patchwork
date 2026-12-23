@@ -105,6 +105,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
+  (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
 - The first new diagonal of the multigrid (`set_reaction`, `update_diagonal`) looks the pairs
   of the interpolations up in the coarse matrix instead of sorting them all: 0.66 s instead of
   2.7 with 419 000 unknowns, the same matrices bit for bit.
