@@ -224,6 +224,24 @@ def test_a_marker_on_a_wall_keeps_its_charge(lower, upper, n) -> None:
         assert on_the_wall(mesh, upper + 1e-9)[0] == 0.0
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_a_marker_on_a_wall_of_a_box_keeps_its_charge(ndim) -> None:
+    """The kernel of 2D multiplies by ``1 / h``, which rounds otherwise than the division."""
+    for lower, upper, n in [*WALL_CASES, (-1.0, -0.3, 3)]:
+        box = AMRHierarchy((n,) * ndim, ((lower, upper),) * ndim, comm=MPI.COMM_SELF)
+        nodes = CompositeNodes(box)
+        middle = 0.5 * (lower + upper)
+        # on each upper face, and on the corner
+        points = np.full((ndim, ndim + 1), middle)
+        points[np.arange(ndim), np.arange(ndim)] = upper
+        points[:, -1] = upper
+        for point in points.T:
+            charge = nodes.deposit(point[:, None], np.ones(1)).sum()
+            assert charge == pytest.approx(1.0, rel=1e-12), (lower, upper, n)
+        values = nodes.evaluation(points) @ np.ones(nodes.num_nodes)
+        np.testing.assert_allclose(values, 1.0, rtol=1e-12)
+
+
 # The smallest lines ----------------------------------------------------------------- #
 
 

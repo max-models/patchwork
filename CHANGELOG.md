@@ -578,8 +578,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The base nodes of a graded axis are at the given positions to the last bit in `node_positions` and
   `CompositeNodes.coordinates`.
-- A marker exactly on an upper wall keeps its charge, and a point there its value and field, for
-  every domain and number of cells: the division by the cell size could round to just outside.
+- A marker exactly on the upper bound of an axis keeps its charge, and a point there its value and
+  field, whatever the bounds and the number of cells: its position in cells could round to just
+  outside. (In float64; not at the inner walls of a domain with gaps.)
 - `NodalPoisson` with one unknown on a line no longer fails in the tridiagonal factorization.
 - With CuPy as cunumpy's active backend `CompositeNodes.fetch`, `deposit_owned` and `node_sum` (also of
   the edges and faces) no longer fail: the exchange packs arrays of that backend and the sums are

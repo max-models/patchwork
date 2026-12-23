@@ -425,9 +425,10 @@ class CompositeNodes:
     def _keep_the_walls_inside(self) -> None:
         """Round the spacing up where a point on an upper wall would lie past the last cell.
 
-        The compiled and NumPy kernels divide by it and take a point inside up to
-        ``position <= cells``; without this the division can round to just above and a
-        marker exactly on the wall loses its charge. One or two units in the last place.
+        The kernels divide by it, or multiply by its inverse, in float64 and take a point
+        inside up to ``position <= cells``; without this either can round to just above and
+        a marker exactly on an upper bound of the domain loses its charge. A few units in
+        the last place.
         """
         hierarchy = self.hierarchy
         for axis, (_, upper) in enumerate(hierarchy.bounds):
@@ -437,7 +438,11 @@ class CompositeNodes:
             if hierarchy.axis_nodes[axis] is not None:
                 wall = float(hierarchy.to_logical(axis, np.array([upper]))[0])
             length = wall - self._origin[axis]
-            while length / self._spacing[axis] > self._cells[axis]:
+            cells = self._cells[axis]
+            while (
+                length / self._spacing[axis] > cells
+                or length * (1.0 / self._spacing[axis]) > cells
+            ):
                 self._spacing[axis] = np.nextafter(self._spacing[axis], np.inf)
 
     @sp.profile("patchwork.composite_nodes", tags=PROFILE_TAGS)
