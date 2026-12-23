@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     import xarray as xr
     from mpiarray import DistributedArray
 
+    from patchwork.mesh.line import Line
+
 #: A half-open box of cells, ``((i_lower, i_upper),)`` in 1D and
 #: ``((i_lower, i_upper), (j_lower, j_upper))`` in 2D.
 IndexBox = tuple[tuple[int, int], ...]
@@ -867,9 +869,26 @@ class AMRHierarchy:
             cached = np.array(
                 logical if self.mapped else self.to_physical(axis, logical), dtype=float
             )
+            if not self.mapped and self.axis_nodes[axis] is not None:
+                # the base nodes to the last bit: the end nodes lie on the bounds
+                cached[:: self.refinement_ratio**level] = self.axis_nodes[axis]
             cached.setflags(write=False)
             self._positions[key] = cached
         return cached
+
+    def line(self) -> Line:
+        """The leaf nodes of a 1D hierarchy, sorted, as a `Line`.
+
+        The spaces and solves give the same results on it as on the hierarchy, with the
+        nodes, edges and cells numbered from left to right (`CellOperator` with
+        ``coarse_fine="symmetric"``: its default takes a quadratic ghost value at the level
+        jumps, which a line does not have). It is taken from the patches
+        there are now: a patch added later is not in it. Under MPI every rank gets the
+        whole line, and the solves on it are serial.
+        """
+        from patchwork.mesh.line import line_of
+
+        return line_of(self)
 
     @property
     def graded(self) -> bool:

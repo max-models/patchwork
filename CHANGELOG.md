@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
+  `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
+  a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
 - Tutorials 18 to 21: the solver backends, floating conductors and bodies made of cells,
   `CellOperator` in r–z, and the flux register, each against an analytic solution.
 - `AMRHierarchy.save` and `AMRHierarchy.load`: a hierarchy with its fields in one HDF5 file (the
@@ -573,6 +576,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The base nodes of a graded axis are at the given positions to the last bit in `node_positions` and
+  `CompositeNodes.coordinates`. A marker at the last node could lie a rounding error outside the
+  domain and lose its charge.
+- `NodalPoisson` with one unknown on a line no longer fails in the tridiagonal factorization.
 - With CuPy as cunumpy's active backend `CompositeNodes.fetch`, `deposit_owned` and `node_sum` (also of
   the edges and faces) no longer fail: the exchange packs arrays of that backend and the sums are
   added on the host (`HostExchange`).

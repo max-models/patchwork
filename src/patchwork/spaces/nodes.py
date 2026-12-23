@@ -504,7 +504,18 @@ class CompositeNodes:
         self.lattice = np.column_stack(
             np.unravel_index(self._keys, tuple(int(n) + 1 for n in self._cells))
         )
-        self.coordinates = self._physical(self._origin + self.lattice * self._spacing)
+        if hierarchy.mapped:
+            self.coordinates = self._physical(
+                self._origin + self.lattice * self._spacing
+            )
+        else:
+            # on a graded axis the base nodes to the last bit, the ends on the bounds
+            self.coordinates = np.column_stack(
+                [
+                    hierarchy.node_positions(self._finest, axis)[self.lattice[:, axis]]
+                    for axis in range(self.ndim)
+                ]
+            )
 
         if self.mapped:
             mapping = hierarchy.map
