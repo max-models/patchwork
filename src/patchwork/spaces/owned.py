@@ -22,10 +22,10 @@ gathering a vector of all of them on any rank:
   them; or, with the hanging entities' share given to their parents
   (``T^T``), summed on the owners of ``owned``.
 
-All are mpiarray `IndexPlan` objects built once per mesh. The requests of the
-ranks are exchanged once when a plan is built; afterwards every call is one
-``Alltoallv`` of the entries that cross ranks. The hierarchy's boxes and the
-spaces stay on every rank (the numbering is replicated).
+All are mpiarray `IndexPlan` objects (`HostExchange`) built once per mesh. The
+requests of the ranks are exchanged once when a plan is built; afterwards every
+call is one ``Alltoallv`` of the entries that cross ranks. The hierarchy's boxes
+and the spaces stay on every rank (the numbering is replicated).
 """
 
 from __future__ import annotations
@@ -41,6 +41,54 @@ from mpiarray import IndexPlan
 
 if TYPE_CHECKING:
     from patchwork.spaces.nodes import CompositeNodes
+
+
+class HostExchange:
+    """An `mpiarray.IndexPlan` from one host vector per rank to another.
+
+    The plan packs on cunumpy's active backend, which may be CuPy, while the
+    values of a distributed solve are on the host: a call hands it arrays of
+    that backend and brings the result back. With ``add`` the values that reach
+    one entry are added, on the host: every value travels to a place of its own,
+    since the plan's ``"add"`` mode needs ``add.at``, which cunumpy's CuPy
+    namespace does not have.
+    """
+
+    def __init__(
+        self,
+        source_rank: np.ndarray,
+        source_index: np.ndarray,
+        target_rank: np.ndarray,
+        target_index: np.ndarray,
+        size: int,
+        comm: Any,
+        *,
+        add: bool = False,
+    ) -> None:
+        """Build the plan from its rows, for ``size`` entries here. Collective."""
+        self._size = self._places = int(size)
+        self._entries: np.ndarray | None = None
+        if add:
+            here = target_rank == comm.Get_rank()
+            self._entries = target_index[here]
+            self._places = self._entries.size
+            target_index = target_index.copy()
+            target_index[here] = np.arange(self._places)
+        zeros = np.zeros(source_rank.size, dtype=np.int64)
+        self._plan = IndexPlan(
+            source_rank, zeros, source_index, target_rank, zeros, target_index,
+            comm=comm,
+        )  # fmt: skip
+
+    def __call__(self, values: np.ndarray) -> np.ndarray:
+        """The entries of this rank from the ranks' host ``values``. Collective."""
+        target = xp.zeros(self._places, dtype=float)
+        self._plan.execute([xp.asarray(np.ascontiguousarray(values))], [target])
+        moved = xp.to_numpy(target)
+        if self._entries is None:
+            return moved
+        total = np.bincount(self._entries, weights=moved, minlength=self._size)
+        return total.astype(float, copy=False)  # integers if nothing arrives
 
 
 @dataclass(frozen=True)
@@ -125,14 +173,14 @@ def _owner_rows(
     parts: _View,
     needed: np.ndarray,
     index: np.ndarray | None = None,
-) -> tuple[np.ndarray, ...]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The rows of a plan that moves the values of ``needed`` from their owners here.
 
     ``needed`` are entity numbers this rank wants, one target entry each in
-    that order; their owner is the space's owner rank. Returns the six columns
-    of the `IndexPlan` rows this rank takes part in (as receiver and as
-    sender), the owner's source being the entity's place in ``index`` (its
-    ``owned``, `owned_index`, by default: entities that do not hang only).
+    that order; their owner is the space's owner rank. Returns the source rank
+    and index and the target rank and index of the rows this rank takes part in
+    (as receiver and as sender), the owner's source being the entity's place in
+    ``index`` (its ``owned``, `owned_index`, by default: entities that do not hang only).
     Collective: the ranks tell the owners what they need.
     """
     comm = parts.comm
@@ -155,7 +203,7 @@ def _owner_rows(
     # within the rank are listed once, as a sender's
     receive = list(enumerate(requests))
     send = list(enumerate(asked))
-    columns: list[list[np.ndarray]] = [[] for _ in range(6)]
+    columns: list[list[np.ndarray]] = [[] for _ in range(4)]
     for other, part in receive:
         if other == rank:
             continue
@@ -164,10 +212,8 @@ def _owner_rows(
             columns,
             (
                 np.full(count, other),
-                np.zeros(count),
                 index[part[0]],
                 np.full(count, rank),
-                np.zeros(count),
                 part[1],
             ),
             strict=True,
@@ -179,21 +225,29 @@ def _owner_rows(
             columns,
             (
                 np.full(count, rank),
-                np.zeros(count),
                 index[part[0]],
                 np.full(count, other),
-                np.zeros(count),
                 part[1],
             ),
             strict=True,
         ):
             column.append(values)
-    return tuple(
-        np.concatenate(column).astype(np.int64)
-        if column
-        else np.zeros(0, dtype=np.int64)
-        for column in columns
+    empty = np.zeros(0, dtype=np.int64)
+    source_rank, source_index, target_rank, target_index = (
+        np.concatenate([empty, *column]).astype(np.int64) for column in columns
     )
+    return source_rank, source_index, target_rank, target_index
+
+
+def _to_owners(
+    parts: _View, support: np.ndarray, size: int, index: np.ndarray | None = None
+) -> HostExchange:
+    """The fetch of `_owner_rows` reversed: values on ``support`` added on the owners.
+
+    ``size`` are the entries this rank owns.
+    """
+    owner, place, rank, here = _owner_rows(parts, support, index)
+    return HostExchange(rank, here, owner, place, size, parts.comm, add=True)
 
 
 def _wanted(parts: _View, wanted: Any) -> np.ndarray:
@@ -242,8 +296,8 @@ class Fetch:
         self.needed = np.unique(rows.indices).astype(np.int64)
         self._map = sparse.csr_matrix(rows[:, self.needed])
         self._owned = owned(space).size
-        self._plan = IndexPlan(
-            *_owner_rows(parts, self.needed), mode="set", comm=parts.comm
+        self._plan = HostExchange(
+            *_owner_rows(parts, self.needed), self.needed.size, parts.comm
         )
 
     def __call__(self, values: Any) -> np.ndarray:
@@ -254,9 +308,7 @@ class Fetch:
                 f"expected the values of the {self._owned} owned {self._kind}s, "
                 f"got {values.size}"
             )
-        needed = np.empty(self.needed.size)
-        self._plan.execute([values], [needed])
-        return self._map @ needed
+        return self._map @ self._plan(values)
 
 
 @method(
@@ -286,22 +338,9 @@ class OwnedDeposit:
         support: The nodes that do not hang that this rank's leaf cells reach.
     """
 
-    def _sum_plan(self, support: np.ndarray) -> IndexPlan:
+    def _sum_plan(self, support: np.ndarray) -> HostExchange:
         """The plan that adds this rank's charge on ``support`` to the owners."""
-        source_rank, source_array, source_index, target_rank, target_array, place = (
-            _owner_rows(view(self._nodes), support)
-        )
-        # the fetch reversed: from here to the owner, added there
-        return IndexPlan(
-            target_rank,
-            target_array,
-            place,
-            source_rank,
-            source_array,
-            source_index,
-            mode="add",
-            comm=self._comm,
-        )
+        return _to_owners(view(self._nodes), support, self._nodes.owned.size)
 
     def __init__(self, nodes: CompositeNodes) -> None:
         """Find the nodes this rank reaches and exchange them with their owners."""
@@ -321,13 +360,11 @@ class OwnedDeposit:
         nodes = self._nodes
         local = xp.to_numpy(nodes.deposit(points, charges, patches=patches))
         reduced = self._transposed @ np.asarray(local, dtype=float)
-        result = np.zeros(nodes.owned.size)
-        self._plan.execute([np.ascontiguousarray(reduced[self.support])], [result])
+        result = self._plan(reduced[self.support])
         stray = np.nonzero(self._outside & (reduced != 0.0))[0]
         # points off this rank's cells (not migrated yet): a plan for this call
         if self._comm.allreduce(int(stray.size)) > 0:
-            extra = self._sum_plan(stray)
-            extra.execute([np.ascontiguousarray(reduced[stray])], [result])
+            result = result + self._sum_plan(stray)(reduced[stray])
         return result
 
 
@@ -379,41 +416,16 @@ class RankSum:
         comm = parts.comm
         self._comm = comm
         held, index = _holders(parts)
-        self._held = held.size
-        columns = _owner_rows(parts, self.support, index=index)
-        # gathered on the owners (added), then sent back (set)
-        source_rank, source_array, source_index, target_rank, target_array, place = (
-            columns
+        # added on the owners, then sent back
+        self._gather = _to_owners(parts, self.support, held.size, index)
+        self._scatter = HostExchange(
+            *_owner_rows(parts, self.support, index), self.support.size, comm
         )
-        self._gather = IndexPlan(
-            target_rank,
-            target_array,
-            place,
-            source_rank,
-            source_array,
-            source_index,
-            mode="add",
-            comm=comm,
-        )
-        self._scatter = IndexPlan(*columns, mode="set", comm=comm)
         # the hanging nodes' share to their parents, then summed on the owners
         rows = sparse.csr_matrix(parts.reduction[self.support])
         self._reduced = np.unique(rows.indices).astype(np.int64)
         self._transposed = sparse.csr_matrix(rows[:, self._reduced].T)
-        self._owned = owned(space).size
-        source_rank, source_array, source_index, target_rank, target_array, place = (
-            _owner_rows(parts, self._reduced)
-        )
-        self._to_owned = IndexPlan(
-            target_rank,
-            target_array,
-            place,
-            source_rank,
-            source_array,
-            source_index,
-            mode="add",
-            comm=comm,
-        )
+        self._to_owned = _to_owners(parts, self._reduced, owned(space).size)
 
     def _values(self, values: Any) -> np.ndarray:
         values = np.ascontiguousarray(xp.to_numpy(values), dtype=float).reshape(-1)
@@ -427,16 +439,8 @@ class RankSum:
 
     def to_owned(self, values: Any) -> np.ndarray:
         """The sum over the ranks of ``T^T values`` on this rank's owned nodes."""
-        reduced = self._transposed @ self._values(values)
-        result = np.zeros(self._owned)
-        self._to_owned.execute([np.ascontiguousarray(reduced)], [result])
-        return result
+        return self._to_owned(self._transposed @ self._values(values))
 
     def __call__(self, values: Any) -> np.ndarray:
         """The sum over the ranks of every support node's ``values``, on ``support``."""
-        values = self._values(values)
-        held = np.zeros(self._held)
-        self._gather.execute([values], [held])
-        summed = np.empty(self.support.size)
-        self._scatter.execute([held], [summed])
-        return summed
+        return self._scatter(self._gather(self._values(values)))
