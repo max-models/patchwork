@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Tutorials 18 to 21: the solver backends, floating conductors and bodies made of cells,
+  `CellOperator` in r–z, and the flux register, each against an analytic solution.
 - `AMRHierarchy.save` and `AMRHierarchy.load`: a hierarchy with its fields in one HDF5 file (the
   `hdf5` extra), for output and for a restart on any number of ranks, with the values exactly as
   saved. Every rank writes its blocks with an MPI build of h5py, rank 0 otherwise.
