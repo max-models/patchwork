@@ -20,10 +20,8 @@ test:  ## pytest with coverage
 verify:  ## check the Dafny proofs in verification/ (needs dafny on the PATH)
 	dafny verify verification/*.dfy
 
-lint:  ## ruff, ssort and pyright
-	uv run ruff check .
-	uv run ruff format --check .
-	uvx ssort --check --diff .
+lint:  ## the pre-commit hooks on every file, and pyright, as in CI
+	uvx pre-commit run --all-files
 	uv run pyright src/
 
 readme:  ## render README.md from README.qmd with quarto
