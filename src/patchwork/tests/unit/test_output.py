@@ -1,0 +1,466 @@
+"""Hierarchies in HDF5 files, and their fields as xarray datasets.
+
+The tests also run under ``mpirun`` (`test_mpi`): the file is then in one folder that every
+rank uses, and the hierarchies are on all the ranks.
+"""
+
+from __future__ import annotations
+
+import builtins
+import shutil
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import h5py
+import mpiarray as mpa
+import numpy as np
+import pytest
+
+from patchwork import (
+    AMRHierarchy,
+    AnnulusMap,
+    ColellaMap,
+    CoreDiscMap,
+)
+from patchwork.tests.unit._mpi_output_job import build, differences
+
+COMM = mpa.default_comm()
+SIZE = COMM.Get_size()
+RANK = COMM.Get_rank()
+
+
+@pytest.fixture
+def path():
+    """A file in a new folder, the same on every rank."""
+    folder = tempfile.mkdtemp(prefix="patchwork-") if RANK == 0 else None
+    if SIZE > 1:
+        folder = COMM.bcast(folder, root=0)
+    yield Path(folder) / "mesh.h5"
+    if SIZE > 1:
+        COMM.Barrier()
+    if RANK == 0:
+        shutil.rmtree(folder)
+
+
+def edit(path: Path, change) -> None:
+    """Change the file on one rank."""
+    if RANK == 0:
+        with h5py.File(path, "r+") as handle:
+            change(handle)
+    if SIZE > 1:
+        COMM.Barrier()
+
+
+def fill(mesh: AMRHierarchy) -> None:
+    """Fill every field with numbers that differ from point to point."""
+    for number, patch in enumerate(mesh.patches):
+        if not patch.is_local:
+            continue
+        for name in mesh.field_names:
+            array = patch.field(name)
+            count = np.arange(np.prod(array.shape)).reshape(array.shape)
+            values = np.sin(1.0 + number + count) / 3.0
+            array.local[...] = values[array.layout.global_slices()]
+
+
+def assert_same(new: AMRHierarchy, old: AMRHierarchy) -> None:
+    """The two hierarchies have the same patches, geometry and fields, exactly."""
+    assert [(p.level, p.box, p.ranks) for p in new.patches] == [
+        (p.level, p.box, p.ranks) for p in old.patches
+    ]
+    for name in ("base_shape", "bounds", "periodic", "refinement_ratio", "geometry"):
+        assert getattr(new, name) == getattr(old, name)
+    assert new._field_specs.keys() == old._field_specs.keys()
+    for level in range(old.max_level + 1):
+        for axis in range(old.ndim):
+            np.testing.assert_array_equal(
+                new.node_positions(level, axis), old.node_positions(level, axis)
+            )
+    for ours, theirs in zip(new.patches, old.patches, strict=True):
+        for name in old.field_names:
+            a, b = new.gather(ours, name), old.gather(theirs, name)
+            assert a.dtype == b.dtype
+            np.testing.assert_array_equal(a, b)
+
+
+def test_fields_of_every_kind_come_back_exactly(path) -> None:
+    """Values, types, halos, splits, labels, attributes and ranks of the patches."""
+    mesh = build(COMM)
+    mesh.save(path)
+    new = AMRHierarchy.load(path)
+    assert differences(new) == []
+    assert_same(new, mesh)
+    for name, spec in mesh._field_specs.items():
+        assert new._field_specs[name] == {**spec, "dtype": np.dtype(spec["dtype"]).str}
+    assert isinstance(new.attrs["step"], int)
+    np.testing.assert_array_equal(new.attrs["drift"], np.arange(3.0))
+
+
+def test_a_loaded_hierarchy_goes_on_as_the_saved_one(path) -> None:
+    """Halos, restriction and a regrid give the same after a restart."""
+
+    def step(mesh: AMRHierarchy) -> AMRHierarchy:
+        for name in mesh.field_names:
+            mesh.exchange_halos(name)
+            mesh.restrict(name)
+        tags = {0: np.zeros((16, 16), dtype=bool)}
+        tags[0][2:6, 3:9] = True
+        return mesh.regrid(tags)
+
+    mesh = AMRHierarchy((16, 16), base_ranks=[0], placement="balanced", comm=COMM)
+    mesh.add_patch(1, ((8, 16), (8, 24)))
+    mesh.allocate_field("n", conservative=True)
+    mesh.allocate_field("phi", centering="node")
+    fill(mesh)
+    mesh.attrs["time"] = 0.25
+    mesh.save(path)
+    new, old = step(AMRHierarchy.load(path)), step(mesh)
+    assert_same(new, old)
+    assert new.attrs == old.attrs == {"time": 0.25}
+
+
+def test_the_halos_are_filled_on_request(path) -> None:
+    mesh = AMRHierarchy((8, 8), periodic=(True, True), comm=COMM)
+    mesh.allocate_field("n")
+    fill(mesh)
+    mesh.exchange_halos("n")
+    mesh.save(path)
+    storage = mesh.patches[0].field("n").local_with_halos
+    filled = AMRHierarchy.load(path, fill_halos=True).patches[0].field("n")
+    np.testing.assert_array_equal(filled.local_with_halos, storage)
+    empty = AMRHierarchy.load(path).patches[0].field("n")
+    assert np.all(empty.local_with_halos[0] == 0.0)
+    np.testing.assert_array_equal(empty.local, filled.local)
+
+
+GEOMETRIES = {
+    "line": {"base_shape": (12,), "bounds": ((0.1, 0.7),)},
+    "box": {"base_shape": (8, 8, 8), "refinement_ratio": 3},
+    "rz": {
+        "base_shape": (8, 8),
+        "bounds": ((0.0, 0.3), (-1.0, 1.0)),
+        "geometry": "cylindrical",
+    },
+    "graded": {
+        "base_shape": (8, 12),
+        "axis_nodes": (np.linspace(0.0, 1.0, 9) ** 2 / 3.0, None),
+    },
+    "annulus": {
+        "base_shape": (8, 12),
+        "bounds": ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        "periodic": (False, True),
+        "map": "annulus",
+    },
+    "colella": {
+        "base_shape": (8, 8, 8),
+        "map": ColellaMap(3, amplitude=0.1 / 3.0, lengths=(2.0, 0.7)),
+    },
+    "core disc": {"base_shape": (12, 12), "map": CoreDiscMap(radius=2.0 / 3.0)},
+    "identity": {"base_shape": (8, 8), "map": "identity"},
+}
+
+
+@pytest.mark.parametrize("kind", GEOMETRIES)
+def test_every_geometry_comes_back(path, kind: str) -> None:
+    """The nodes, volumes and physical points are the same to the last bit."""
+    mesh = AMRHierarchy(**GEOMETRIES[kind], comm=COMM)
+    ratio = mesh.refinement_ratio
+    mesh.add_patch(1, ((2 * ratio, 6 * ratio),) * mesh.ndim)
+    mesh.allocate_field("n")
+    mesh.allocate_field("phi", centering="node")
+    fill(mesh)
+    mesh.save(path)
+    new = AMRHierarchy.load(path)
+    assert_same(new, mesh)
+    assert type(new.map) is type(mesh.map)
+    cells = tuple(np.arange(8) for _ in range(mesh.ndim))
+    np.testing.assert_array_equal(
+        new.cell_volumes(1, *cells), mesh.cell_volumes(1, *cells)
+    )
+    points = tuple(np.linspace(lo, hi, 7) for lo, hi in mesh.bounds)
+    np.testing.assert_array_equal(
+        new.physical_points(points), mesh.physical_points(points)
+    )
+
+
+class OwnMap(AnnulusMap):
+    """A map that the file cannot hold."""
+
+
+def test_a_map_of_your_own_is_passed_again(path) -> None:
+    options = GEOMETRIES["annulus"]
+    mesh = AMRHierarchy(**{**options, "map": OwnMap(2)}, comm=COMM)
+    mesh.save(path)
+    with pytest.raises(ValueError, match="OwnMap.*pass it as map"):
+        AMRHierarchy.load(path)
+    with pytest.raises(ValueError, match="OwnMap, not AnnulusMap"):
+        AMRHierarchy.load(path, map=AnnulusMap(2))
+    assert isinstance(AMRHierarchy.load(path, map=OwnMap(2)).map, OwnMap)
+    AMRHierarchy(**options, comm=COMM).save(path)
+    with pytest.raises(ValueError, match="its own coordinate map"):
+        AMRHierarchy.load(path, map=OwnMap(2))
+
+
+def test_a_placement_function_is_passed_again(path) -> None:
+    def last(level, box):
+        return SIZE - 1
+
+    mesh = AMRHierarchy((8, 8), placement=last, comm=COMM)
+    mesh.allocate_field("n")
+    fill(mesh)
+    mesh.save(path)
+    assert_same(AMRHierarchy.load(path, placement=last), mesh)
+    if SIZE == 1:  # nothing to place
+        assert AMRHierarchy.load(path).placement == "all"
+    else:
+        with pytest.raises(ValueError, match="pass placement"):
+            AMRHierarchy.load(path)
+
+
+@pytest.mark.parametrize("placement", ["all", "balanced", "morton", "hilbert"])
+def test_a_placement_given_places_the_patches_again(path, placement: str) -> None:
+    build(COMM).save(path)
+    mesh = AMRHierarchy.load(path, placement=placement)
+    assert mesh.placement == placement
+    assert differences(mesh) == []
+    if placement == "all":
+        assert all(len(patch.ranks) == SIZE for patch in mesh.patches)
+    else:
+        assert all(len(patch.ranks) == 1 for patch in mesh.patches)
+
+
+def test_some_fields_are_read(path) -> None:
+    build(COMM).save(path)
+    assert AMRHierarchy.load(path, fields=["phi"]).field_names == ("phi",)
+    assert AMRHierarchy.load(path, fields=[]).field_names == ()
+    with pytest.raises(KeyError, match="no field 'psi', it has .*'phi'"):
+        AMRHierarchy.load(path, fields=["psi"])
+
+
+def test_field_names_with_the_signs_of_hdf5_paths(path) -> None:
+    mesh = AMRHierarchy((4, 4), comm=COMM)
+    names = ("a/b", "a", ".", "..", "a%2Fb", "/", "n e", "φ")
+    for name in names:
+        mesh.allocate_field(name)
+    fill(mesh)
+    for number, name in enumerate(names):
+        mesh.patches[0].field(name).local[...] += number
+    mesh.save(path)
+    new = AMRHierarchy.load(path)
+    assert new.field_names == names
+    assert_same(new, mesh)
+
+
+def test_a_hierarchy_without_fields(path) -> None:
+    mesh = AMRHierarchy((4, 4), comm=COMM)
+    mesh.save(path)
+    assert_same(AMRHierarchy.load(path), mesh)
+
+
+def test_files_that_cannot_be_read(path) -> None:
+    """Another file, another version and missing or wrong values name the reason."""
+    with pytest.raises(FileNotFoundError):
+        AMRHierarchy.load(path)
+    mesh = build(COMM)
+    mesh.save(path)
+    edit(path, lambda handle: handle.attrs.modify("format_version", 2))
+    with pytest.raises(ValueError, match="version 2 .* reads version 1"):
+        AMRHierarchy.load(path)
+    mesh.save(path)
+
+    def shorten(handle):
+        del handle["patches/000000/phi"]
+        handle["patches/000000/phi"] = np.zeros((3, 3))
+
+    edit(path, shorten)
+    message = r"\(3, 3\) values of field 'phi' on the level-0 patch"
+    with pytest.raises(ValueError, match=message):
+        AMRHierarchy.load(path)
+
+    def remove(handle):
+        del handle["patches/000002/n"]
+
+    mesh.save(path)
+    edit(path, remove)
+    # only the rank of this patch misses the values, and every rank raises
+    with pytest.raises((KeyError, RuntimeError), match="no values of field 'n' on"):
+        AMRHierarchy.load(path)
+    assert AMRHierarchy.load(path, fields=["phi"]).field_names == ("phi",)
+    edit(path, lambda handle: handle.attrs.__delitem__("format"))
+    with pytest.raises(ValueError, match="not a file written by AMRHierarchy.save"):
+        AMRHierarchy.load(path)
+
+
+def test_a_failed_save_keeps_the_older_file(path) -> None:
+    mesh = build(COMM)
+    mesh.save(path)
+    mesh.attrs["bad"] = {"a": 1}
+    with pytest.raises((TypeError, RuntimeError), match=r"attrs\['bad'\]"):
+        mesh.save(path)
+    assert differences(AMRHierarchy.load(path)) == []
+    if SIZE > 1:
+        COMM.Barrier()
+    assert [file.name for file in path.parent.iterdir()] == ["mesh.h5"]
+    with pytest.raises((OSError, RuntimeError)):
+        mesh.save(path.parent / "missing" / "mesh.h5")
+
+
+def ordinary_h5py(monkeypatch) -> None:
+    """Take h5py for a build without MPI: rank 0 writes the file."""
+    config = SimpleNamespace(mpi=False)
+    monkeypatch.setattr(h5py, "get_config", lambda: config)
+
+
+def test_rank_zero_writes_the_same_file(path, monkeypatch) -> None:
+    """Both ways to write give the same datasets (they differ with an MPI h5py)."""
+
+    def content(file):
+        found = {}
+        with h5py.File(file, "r", locking=False) as handle:
+            handle.visititems(
+                lambda name, item: (
+                    found.update({name: item[()]})
+                    if isinstance(item, h5py.Dataset)
+                    else None
+                )
+            )
+        return found
+
+    mesh = build(COMM)
+    mesh.save(path)
+    ordinary_h5py(monkeypatch)
+    other = path.with_name("other.h5")
+    mesh.save(other)
+    assert differences(AMRHierarchy.load(other)) == []
+    first, second = content(path), content(other)
+    assert first.keys() == second.keys()
+    for name, values in first.items():
+        assert values.dtype == second[name].dtype
+        np.testing.assert_array_equal(values, second[name])
+
+
+def test_a_write_that_fails_raises_on_every_rank(path, monkeypatch) -> None:
+    """A full disk, say: rank 0 cannot write a field, and no rank waits for it."""
+    ordinary_h5py(monkeypatch)
+    write = h5py.Group.__setitem__
+
+    def full(self, name, value):
+        if str(name).endswith("/phi"):
+            raise OSError("No space left on device")
+        write(self, name, value)
+
+    monkeypatch.setattr(h5py.Group, "__setitem__", full)
+    with pytest.raises((OSError, RuntimeError), match="No space left"):
+        build(COMM).save(path)
+    assert not path.exists()
+
+
+def test_a_patch_as_a_dataset() -> None:
+    mesh = build(COMM)
+    patch = mesh.patches_at_level(2)[0]
+    data = mesh.to_xarray(patch=patch, length_units="m")
+    assert set(data.data_vars) == {"n", "phi", "flux/x", "a", "count"}
+    assert data["n"].dims == ("x", "y")
+    assert data["phi"].dims == ("x_node", "y_node")
+    assert data["flux/x"].dims == ("x_node", "y")
+    assert data["a"].dims == ("x", "y_node")
+    for name in data.data_vars:
+        np.testing.assert_array_equal(data[name], mesh.gather(patch, name))
+        assert data[name].dtype == mesh.gather(patch, name).dtype
+    assert data["n"].attrs["units"] == "m^-3"
+    assert data["n"].attrs["long_name"] == "Density"
+    assert data["phi"].attrs["long_name"] == "phi"
+    assert "units" not in data["phi"].attrs
+    x, y = patch.node_coordinates(mesh)
+    np.testing.assert_array_equal(data["x_node"], x)
+    np.testing.assert_array_equal(data["y"], 0.5 * (y[1:] + y[:-1]))
+    assert data["y"].attrs == {"long_name": "y", "units": "m"}
+    assert data.attrs["time"] == 0.1
+    assert data.attrs["level"] == 2
+    assert data.attrs["box"].tolist() == [20, 44, 20, 36]
+    only = mesh.to_xarray(patch=patch, fields=["n"], root=0)
+    assert (only is None) == (RANK != 0)
+    if only is not None:
+        assert list(only.data_vars) == ["n"]
+        assert "units" not in only["x"].attrs
+
+
+def test_a_level_as_a_dataset() -> None:
+    """The patches side by side in one array, NaN where the level has none."""
+    mesh = build(COMM)
+    data = mesh.to_xarray(level=0)
+    # an L: the box around it is the base, without the corner
+    assert data["n"].shape == (16, 16)
+    outside = np.zeros((16, 16), dtype=bool)
+    outside[8:, 12:] = True
+    np.testing.assert_array_equal(np.isnan(data["n"]), outside)
+    assert data["count"].dtype == float  # integers have no NaN
+    assert data["phi"].dtype == np.float32
+    first, second = mesh.patches_at_level(0)
+    np.testing.assert_array_equal(data["n"][:8], mesh.gather(first, "n"))
+    np.testing.assert_array_equal(data["n"][8:, :12], mesh.gather(second, "n"))
+    # the nodes that both have: those of the first patch
+    np.testing.assert_array_equal(data["phi"][:9], mesh.gather(first, "phi"))
+    np.testing.assert_array_equal(data["phi"][9:, :13], mesh.gather(second, "phi")[1:])
+    assert np.isnan(data["phi"][9:, 13:]).all()
+    # one patch over its box keeps the integers
+    assert mesh.to_xarray(level=2)["count"].dtype == np.int64
+    data = mesh.to_xarray(level=1)
+    assert data.attrs["box"].tolist() == [8, 28, 8, 24]
+    np.testing.assert_allclose(
+        data["x"], -0.1 + (np.arange(8, 28) + 0.5) * 0.8 / 32, rtol=1e-13
+    )
+
+
+def test_datasets_of_other_geometries() -> None:
+    mesh = AMRHierarchy(**GEOMETRIES["rz"], comm=COMM)
+    mesh.allocate_field("n")
+    data = mesh.to_xarray(level=0, length_units="m")
+    assert data["n"].dims == ("r", "z")
+    assert data.attrs["geometry"] == "cylindrical"
+
+    nodes = np.linspace(0.0, 1.0, 9) ** 2
+    mesh = AMRHierarchy((8,), axis_nodes=(nodes,), comm=COMM)
+    mesh.allocate_field("phi", centering="node")
+    np.testing.assert_array_equal(mesh.to_xarray(level=0)["x_node"], nodes)
+
+    mesh = AMRHierarchy(**GEOMETRIES["annulus"], comm=COMM)
+    mesh.allocate_field("n")
+    mesh.allocate_field("phi", centering="node")
+    data = mesh.to_xarray(level=0, length_units="m")
+    assert data["n"].dims == ("xi", "eta")
+    assert "units" not in data["xi"].attrs
+    assert data["x"].attrs == {"long_name": "x", "units": "m"}
+    assert data.attrs["geometry"] == "mapped"
+    np.testing.assert_allclose(
+        data["y_node"], np.outer(data["xi_node"], np.sin(data["eta_node"])), atol=1e-15
+    )
+    radius = np.hypot(data["x"].values, data["y"].values)
+    np.testing.assert_allclose(radius[:, 0], data["xi"])
+
+
+def test_what_a_dataset_is_made_of() -> None:
+    mesh = build(COMM)
+    for wrong in ({}, {"level": 0, "patch": mesh.patches[0]}):
+        with pytest.raises(ValueError, match="either a level or a patch"):
+            mesh.to_xarray(**wrong)
+    with pytest.raises(ValueError, match="no level 3"):
+        mesh.to_xarray(level=3)
+    with pytest.raises(KeyError, match="no field 'psi'"):
+        mesh.to_xarray(level=0, fields=["psi"])
+
+
+@pytest.mark.parametrize("missing", ["h5py", "xarray"])
+def test_a_missing_package_is_named(path, monkeypatch, missing: str) -> None:
+    real = builtins.__import__
+
+    def without(name, *args, **kwargs):
+        if name == missing:
+            raise ImportError(name)
+        return real(name, *args, **kwargs)
+
+    mesh = build(COMM)
+    monkeypatch.setattr(builtins, "__import__", without)
+    with pytest.raises(ImportError, match="uv add"):
+        mesh.save(path) if missing == "h5py" else mesh.to_xarray(level=0)
