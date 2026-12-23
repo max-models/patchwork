@@ -7,6 +7,17 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `DistributedMultigridBackend` (`backend="distributed-multigrid"`): the geometric multigrid of
+  `MultigridBackend` with its rows split over the MPI ranks, without PETSc. The unknowns are split
+  by recursive bisection into blocks of nearly equal size, whatever ranks the patches are on; the
+  Gauss-Seidel sweeps exchange their ghosts after every colour, so a V-cycle is the serial one to
+  round-off on any number of ranks; levels of at most `gathered_unknowns` unknowns run on every
+  rank. Refined patches, bodies (GMRES), periodic and singular operators, `set_coefficient`,
+  `set_reaction`, `update_reaction` and `solve_owned`. On the host.
+  `benchmarks/scaling/bench_multigrid.py` times it.
+- `coarser_hierarchies` halves a base level whose boxes fill the rectangle also when their bounds
+  are odd (a grid split over ranks), so its multigrid coarsens as that of one box does.
+- Kernels `csr_apply` and `csr_relax` (products with, and Gauss-Seidel over, some rows of a matrix).
 - `FFTBackend` takes embedded bodies (Dirichlet or Neumann, 2D and 3D, one rank, a Dirichlet axis):
   `CapacitanceSolver` solves the box by FFT and corrects the rows next to the bodies by Woodbury's
   identity, two transforms and a dense solve of the corrected rows; the capacitance matrix comes

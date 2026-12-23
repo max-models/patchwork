@@ -37,7 +37,8 @@ field storage, plotting, and composite linear solves:
   implicit particle step’s permittivity plus susceptibility), and
   `backend="multigrid"` solves it by geometric multigrid over the
   patches, in a number of iterations that does not grow with the
-  refinement levels or the cell count.
+  refinement levels or the cell count; `backend="distributed-multigrid"` splits
+  that multigrid over the MPI ranks, without PETSc.
 - `CellOperator`: cell-centered, `-div(a grad u) + c u = f` with a
   variable diffusion coefficient and a real or complex reaction (a skin
   layer, an inductive field), the same faces, periodic axes and bodies,
