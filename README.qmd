@@ -15,7 +15,7 @@ format:
 [![PyPI](https://img.shields.io/pypi/v/patchwork-amr)](https://pypi.org/project/patchwork-amr/)
 [![Python](https://img.shields.io/pypi/pyversions/patchwork-amr)](https://pypi.org/project/patchwork-amr/)
 
-Patchwork is a small 1D and 2D block-structured adaptive mesh library. It stores
+Patchwork is a small block-structured adaptive mesh library in 1D, 2D and 3D. It stores
 cell-centered or node-centered fields on nested rectangular patches using
 [`mpiarray`](https://github.com/max-models/mpiarray). The same API works
 without MPI installed or launched; under `mpiexec`, after installing the
@@ -40,12 +40,13 @@ storage, plotting, and composite linear solves:
   tensor per leaf cell (the implicit particle step's permittivity plus
   susceptibility), and `backend="multigrid"` solves it by geometric multigrid
   over the patches, in a number of iterations that does not grow with the
-  refinement levels or the cell count.
+  refinement levels or the cell count; `backend="distributed-multigrid"` splits
+  that multigrid over the MPI ranks, without PETSc.
 - `CellOperator`: cell-centered, `-div(a grad u) + c u = f` with a variable
   diffusion coefficient and a real or complex reaction (a skin layer, an
   inductive field), the same faces, periodic axes and bodies, quadratic
-  interpolation along coarse-fine faces (symmetric, or conservative face by
-  face), factorized once; fixed and floating bodies (`EmbeddedFloating`, one
+  interpolation along coarse-fine faces (conservative face by face, or
+  symmetric), factorized once; fixed and floating bodies (`EmbeddedFloating`, one
   unknown with a given net flux), bodies made of cells (`cell_body`), and the
   gradient and curl of a solution from the operator's own faces.
 
@@ -76,7 +77,9 @@ weighting on each patch block. `regrid` can fill the halos afterwards
 seam) and off one-cell-wide shapes (`min_patch_size`); a patch can be placed by a
 function (`placement`) and a large one split over ranks (`max_cells_per_rank`).
 
-A distributed composite solve is planned next.
+The composite solve is distributed too: with `backend="petsc"` no rank holds the whole matrix,
+and the ranks solve the refined mesh together, in 2D and 3D (see the
+[distributed solve](https://max-models.github.io/patchwork/numerics/solvers-distributed/)).
 
 ## Quick example
 
@@ -171,6 +174,47 @@ uniform mesh, which also needs 0.9 s to factorize; the two potentials agree to
 0.13%.
 
 ![The potential of a moving charge, with the patches that follow it](docs/public/figures/regrid_moving_charge.png)
+
+## Output and restart
+
+One HDF5 file holds a hierarchy with its fields, and loads on any number of ranks (with the
+`hdf5` extra); a level or a patch is an xarray dataset for plots (with the `xarray` extra):
+
+```python
+mesh.attrs["time"] = 2.5e-7
+mesh.save("state.h5")
+mesh = AMRHierarchy.load("state.h5")
+data = mesh.to_xarray(level=0, length_units="m")  # coordinates, units and names
+```
+
+[`tutorials/17_output_and_restart.ipynb`](tutorials/17_output_and_restart.ipynb) shows both.
+
+## Compared with AMReX
+
+[`benchmarks/amrex`](benchmarks/amrex) runs the same problems in patchwork and in
+[AMReX](https://amrex-codes.github.io/amrex/). The numbers below are from
+[`RESULTS.md`](benchmarks/amrex/RESULTS.md) (November and December 2026, one core of an Intel
+Xeon at 2.10 GHz unless ranks are given; differences under about 20% are within the noise):
+
+| case | patchwork | AMReX |
+|---|---|---|
+| 2D Poisson, 657k unknowns, one more solve (LU) | 0.12 s | 1.15 s |
+| the same, building the solver (LU) | 6.5 s | 0.01 s |
+| 3D Poisson, 752k unknowns, one more solve (`multigrid`) | 1.37 s | 1.44 s |
+| the same, building the solver | 6.3 s | 0.008 s |
+| the same, peak memory | 1.9 GB | 0.14 GB |
+| 3D Poisson on 4 ranks, one solve (`petsc`) | 2.4 s | 0.53 s |
+| fill the halos of 1024 fine patches, 2D | 0.08 ms | 0.91 ms |
+| fill the halos of 8 fine patches, 3D | 0.26 ms | 0.10 ms |
+| tag and regrid a moving charge, one step | 12 ms | 0.25 ms |
+| deposit 10 million markers, 2D | 1.5 s | 0.20 s |
+
+Patchwork is faster where one mesh is solved many times in 2D (the LU is ahead from about the
+seventh solve) and where a level has many small patches. AMReX is faster at building a solver,
+regridding, depositing and gathering markers, and on a few large patches, and it needed 5 to 14
+times less memory on the largest Poisson problems. Only the halo rows were measured again in
+December: patchwork's solvers have needed less memory since (757 MB in the 3D case, see the
+[changelog](CHANGELOG.md)). The runs stop at 4 ranks and leave out GPUs.
 
 ## Profiling
 

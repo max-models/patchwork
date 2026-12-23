@@ -3,7 +3,8 @@
 `hierarchy` (`AMRHierarchy`, `Patch`, `IndexBox`: patches, fields, marker location
 and migration), `halos` (halo exchange and restriction), `regrid` (tagging,
 clustering, regridding), `accumulate` (deposit accumulation across patch edges),
-`reflux` (flux registers), `grading` (the nodes of graded axes) and `plotting`. It knows nothing of the spaces
+`reflux` (flux registers), `grading` (the nodes of graded axes), `output` (HDF5 files and
+xarray datasets) and `plotting`. It knows nothing of the spaces
 (`patchwork.spaces`) or the solvers (`patchwork.solvers`) built on it.
 """
 

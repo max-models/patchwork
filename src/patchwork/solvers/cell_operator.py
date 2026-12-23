@@ -9,8 +9,9 @@ curl-curl of an azimuthal vector component, $\nabla\times(a\nabla\times
 A_\phi\hat\phi) = -a(\nabla^2 - 1/r^2)A_\phi$ for constant ``a``, the operator of a
 magnetoquasistatic field driven by azimuthal currents (``component="azimuthal"``).
 
-The operator is assembled from an energy, so it is symmetric (complex
-symmetric, not Hermitian, for a complex ``c``):
+Away from coarse–fine faces, and with ``coarse_fine="symmetric"`` everywhere,
+the operator is assembled from an energy, so it is symmetric (complex symmetric,
+not Hermitian, for a complex ``c``):
 
 $$
 E(u) = \sum_\text{faces} a_f\,c_f\,(v_f^\top u)^2 + \sum_\text{cells} c_i V_i u_i^2,
@@ -18,11 +19,13 @@ $$
 
 where across a face between two cells of one size $v_f^\top u = w_+u_+ -
 w_-u_-$ and $c_f$ is the face area over the distance of the centres.
-Across a coarse–fine face the coarse value is interpolated along the face to
+Two treatments of a coarse–fine face are there; both interpolate the coarse
+value along the face. ``coarse_fine="symmetric"``, the only one on a mapped
+hierarchy and its default, keeps the energy: the value is interpolated to
 the middle of the fine face, quadratically from the coarse cell and its two
 neighbours along the face (linearly or not at all where they are missing), so
 the face difference is consistent; the coarse cells then share that face's
-coupling by the interpolation weights. This keeps the operator symmetric, which
+coupling by the interpolation weights. The operator stays symmetric, which
 makes an energy balance (power absorbed equals power delivered) hold to
 round-off, and is second order in the mean; next to a coarse–fine edge the
 error is first order, since the difference of the fine centre and the coarse
@@ -30,11 +33,11 @@ value is centred a quarter cell off the face. In 1D a face is a point, and the
 coarse value is that of the coarse cell itself. In 3D a face has two directions
 along it: the coarse value is the coarse cell's plus the quadratic corrections
 along each of them (five coarse cells), exact for fields quadratic along each
-direction separately and second order otherwise. ``coarse_fine="conservative"``
-instead builds a fine ghost value beyond the face, quadratic through the two
-fine cells and the interpolated coarse value, and adds that face flux to the
-fine cell and takes it from the coarse one: second order everywhere and
-conservative face by face, but not symmetric. The weights are $w = 1$ for a
+direction separately and second order otherwise. ``coarse_fine="conservative"``,
+the default elsewhere, instead builds a fine ghost value beyond the face,
+quadratic through the two fine cells and the interpolated coarse value, and adds
+that face flux to the fine cell and takes it from the coarse one: second order
+everywhere and conservative face by face, but not symmetric. The weights are $w = 1$ for a
 scalar, and for an azimuthal component across a radial face $w = r$ (the
 axial field is $(1/r)\,\partial_r(rA)$) with $c_f$ divided by
 $r_f r_m$, the face's radius times the mean radius of the two values (which is
@@ -55,7 +58,7 @@ the surface value at its distance. A floating body (`EmbeddedFloating`)
 is one more unknown, its uniform value ``U``: its surface couplings enter the
 energy as $s\,(w\,u - w_s U)^2$, so its row is the net flux into it, set to
 the body's ``source`` (the integral of ``f`` over it; zero for an isolated
-conductor), and the operator stays symmetric. `cell_body` makes a body of
+conductor), and its couplings are symmetric. `cell_body` makes a body of
 leaf cells given by a mask, with its surface on their faces.
 
 `CellOperator.gradient` and `CellOperator.curl` differentiate a
@@ -238,7 +241,7 @@ def _gradient_problem() -> ConvergenceProblem:
         r"symmetric coarse-fine faces: second order in the mean, first order in the maximum norm next to a coarse-fine edge; linear or no interpolation where a neighbour along the face is missing, the mirror image beyond a `Neumann(0.0)` wall or the axis",
         "conservative coarse-fine faces: one flux, into the fine cell and out of the coarse one; linear ghost without the next fine cell",
         "bodies: a two-point flux to the surface (not Shortley-Weller), about first order in the maximum norm",
-        'the order is in the volume-weighted $L_2$ norm, for `coarse_fine="symmetric"` (the default)',
+        'the order is in the volume-weighted $L_2$ norm, for both coarse-fine treatments; `coarse_fine` is "conservative" by default, "symmetric" on a mapped hierarchy (the only one it takes)',
         "SuperLU on every rank; variable $a$ with the azimuthal component is assembled but only constant $a$ is tested",
     ),
     references=(
@@ -255,9 +258,12 @@ class CellOperator:
     without assembling the faces again. ``diffusion`` (``a``, real and positive)
     and ``reaction`` (``c``, real or complex) are `CellValue`s; the face
     coefficient is the harmonic mean of its two cells (``mean="arithmetic"``
-    for the plain mean). ``coarse_fine`` is ``"symmetric"`` or
-    ``"conservative"``, the two treatments of coarse–fine faces of the module
-    docstring. ``component`` is ``"scalar"``, or in r–z
+    for the plain mean). ``coarse_fine`` is ``"conservative"`` or
+    ``"symmetric"``, the two treatments of coarse–fine faces of the module
+    docstring. Not given, it is ``"conservative"``, and ``"symmetric"`` on a
+    mapped hierarchy, which takes no other. A solver or an energy balance that
+    needs a symmetric matrix (conjugate gradients, a Cholesky factorization) has
+    to ask for ``"symmetric"``. ``component`` is ``"scalar"``, or in r–z
     ``"azimuthal"`` for the curl-curl of an azimuthal vector component (see the
     module docstring).
 
@@ -1098,7 +1104,7 @@ class CellOperator:
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         embedded: Sequence[Body] = (),
         mean: str = "harmonic",
-        coarse_fine: str = "symmetric",
+        coarse_fine: str | None = None,
         min_fraction: float = 1.0e-3,
         cells: CompositeCells | None = None,
         factorize: bool = True,
@@ -1106,6 +1112,8 @@ class CellOperator:
         rtol: float = 1.0e-12,
     ) -> None:
         """Assemble and factorize the operator."""
+        if coarse_fine is None:
+            coarse_fine = "symmetric" if hierarchy.mapped else "conservative"
         if coarse_fine not in ("symmetric", "conservative"):
             raise ValueError(
                 f"coarse_fine must be 'symmetric' or 'conservative', got {coarse_fine!r}"

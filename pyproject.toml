@@ -8,7 +8,7 @@ requires = [ "setuptools", "wheel" ]
 # `import patchwork`.
 name = "patchwork-amr"
 version = "0.2.0"
-description = "Block-structured adaptive meshes backed by mpiarray."
+description = "Block-structured adaptive meshes in 1D, 2D and 3D, backed by mpiarray."
 readme = "README.md"
 keywords = [ "python" ]
 authors = [ { name = "Max" } ]
@@ -44,6 +44,10 @@ amg = [ "pyamg" ]
 # NodalPoisson(backend="petsc"): the solve distributed by rows over the ranks
 petsc = [ "petsc4py" ]
 plot = [ "matplotlib" ]
+# AMRHierarchy.save and load
+hdf5 = [ "h5py" ]
+# AMRHierarchy.to_xarray
+xarray = [ "xarray" ]
 # the compiled kernels (locate); without it their NumPy versions run
 pyccel = [ "pyccel>2.0" ]
 dev = [
@@ -56,14 +60,14 @@ dev = [
 ]
 docs = [
   "griffe",
-  "patchwork-amr[plot]",  # the tutorials draw figures
+  "patchwork-amr[plot,hdf5,xarray]",  # the tutorials draw figures
   "ipykernel",
   "nbclient>=0.11.0",
   "nbformat>=5.11.1",
   # the Profiling section (make profiling)
   "scope-profiler[pproc,site]",
 ]
-test = [ "hypothesis", "methodcard[symbolic]", "pytest", "pytest-cov", "patchwork-amr[pyccel,amg]" ]
+test = [ "hypothesis", "methodcard[symbolic]", "pytest", "pytest-cov", "patchwork-amr[pyccel,amg,hdf5,xarray]" ]
 
 [project.urls]
 Source = "https://github.com/max-models/patchwork"

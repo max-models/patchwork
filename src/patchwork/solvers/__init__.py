@@ -3,7 +3,9 @@
 `nodal_poisson` (`NodalPoisson` on the node space), `cell_operator`
 (`CellOperator` on the cell space), `curl_curl` (`CurlCurl` on the edge space,
 with hypre's AMS), `backends` (the linear solvers behind them:
-LU, PETSc, FFT, AMG), `multigrid` (geometric multigrid over the patches), `distributed` (the PETSc system distributed by rows) and
+LU, PETSc, FFT, AMG), `multigrid` (geometric multigrid over the patches),
+`distributed_multigrid` (the same with its rows split over the ranks),
+`distributed` (the PETSc system distributed by rows) and
 `block_poisson` (`BlockPoisson`: a uniform grid split into blocks over the ranks,
 solved by PETSc, by `block_multigrid` or, for a box without bodies, by the
 distributed transforms of `block_fft`) and
@@ -26,6 +28,10 @@ from patchwork.solvers.block_poisson import BlockPoisson
 from patchwork.solvers.cell_operator import CellOperator
 from patchwork.solvers.curl_curl import CurlCurl
 from patchwork.solvers.distributed import PetscSystem
+from patchwork.solvers.distributed_multigrid import (
+    DistributedMultigrid,
+    DistributedMultigridBackend,
+)
 from patchwork.solvers.multigrid import CompositeMultigrid, MultigridBackend
 from patchwork.solvers.nodal_poisson import NodalPoisson, solve_nodal_poisson
 from patchwork.solvers.poisson import solve_poisson
@@ -43,6 +49,8 @@ __all__ = [
     "CellOperator",
     "CompositeMultigrid",
     "CurlCurl",
+    "DistributedMultigrid",
+    "DistributedMultigridBackend",
     "FFTBackend",
     "LUBackend",
     "LinearSystem",

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from cunumpy import kernel_testing
 
 from patchwork import (
     AMGBackend,
@@ -331,3 +332,56 @@ def test_edge_and_face_transports_check_their_inputs() -> None:
         edges.edge_sum([0, 1])(np.zeros(3))
     with pytest.raises(TypeError, match="CompositeNodes"):
         view(edges.nodes.hierarchy)
+
+
+def test_a_sum_of_nothing_is_a_float_zero() -> None:
+    nodes = CompositeNodes(_mesh(2))
+
+    owned = nodes.node_sum([]).to_owned([])
+
+    assert owned.dtype == np.float64
+    assert owned.shape == nodes.owned.shape
+    assert not owned.any()
+
+
+DEVICE_CHECK = """
+import cunumpy as xp
+import numpy as np
+
+from patchwork import CompositeEdges, CompositeFaces, CompositeNodes
+from patchwork.tests.unit.test_owned import _markers, _mesh
+
+assert xp.get_backend() == "cupy"
+nodes = CompositeNodes(_mesh(2))
+rng = np.random.default_rng(0)
+points, charges = _markers(2)
+reduced = nodes.reduction.T @ xp.to_numpy(nodes.deposit(points, charges))
+assert np.allclose(nodes.deposit_owned(points, charges), reduced[nodes.owned])
+edges = CompositeEdges(nodes)
+faces = CompositeFaces(edges)
+for space, total in (
+    (nodes, nodes.node_sum), (edges, edges.edge_sum), (faces, faces.face_sum)
+):
+    count = space.reduction.shape[0]
+    values = rng.normal(size=space.owned.size)
+    whole = np.zeros(count)
+    whole[space.owned] = values
+    whole = space.reduction @ whole
+    # a device array as well as a host one
+    for given in (values, xp.asarray(values)):
+        found = space.fetch(np.arange(count))(given)
+        assert isinstance(found, np.ndarray)
+        assert np.allclose(found, whole)
+    support = rng.permutation(count)
+    summed = total(support)
+    assert np.allclose(summed(whole[support]), whole[support])
+    expected = (space.reduction.T @ whole)[space.owned]
+    assert np.allclose(summed.to_owned(whole[support]), expected)
+"""
+
+
+def test_the_transports_with_cupy_as_the_active_backend() -> None:
+    """The values stay on the host, whatever arrays the plans pack."""
+    kernel_testing.run_in_fake_cupy_subprocess(
+        DEVICE_CHECK, env={"CUNUMPY_BACKEND": "cupy"}, timeout=300
+    )

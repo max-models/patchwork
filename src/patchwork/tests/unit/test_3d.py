@@ -319,7 +319,11 @@ def test_the_conservative_cell_operator_is_exact_for_linear_fields_in_3d() -> No
 
 
 def test_the_symmetric_cell_operator_is_symmetric_in_3d() -> None:
-    solver = CellOperator(_refined_cube(4), diffusion=lambda x, y, z: 1.0 + x * y)
+    solver = CellOperator(
+        _refined_cube(4),
+        diffusion=lambda x, y, z: 1.0 + x * y,
+        coarse_fine="symmetric",
+    )
     difference = solver.stiffness - solver.stiffness.T
     assert abs(difference).max() < 1e-12
     # the interpolation along a coarse face reproduces linear fields

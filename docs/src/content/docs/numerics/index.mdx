@@ -45,8 +45,9 @@ module by module; this one shows how they fit together.
 <MethodCard name="patchwork.solvers.nodal_poisson.NodalPoisson" headingLevel={3} />
 
 5. **[Cell operator](/patchwork/numerics/solvers-cell-operator/).** $-\nabla\cdot(a\nabla u) + c\,u = f$ on the
-   leaf cells, assembled from an energy so that it stays symmetric (or, with conservative
-   coarse-fine faces, conservative face by face), with the curl-curl of an azimuthal vector
+   leaf cells, conservative face by face and second order next to coarse-fine edges too (or, with
+   `coarse_fine="symmetric"`, assembled from an energy so that the matrix is symmetric, for conjugate
+   gradients or an exact energy balance), with the curl-curl of an azimuthal vector
    potential in $(r, z)$ and fixed or floating bodies.
 6. **[Edge space](/patchwork/numerics/spaces-edges/).** The lowest-order (Whitney) edge interpolant on
    the leaf cells, whose lumped (consistent) mass matrix gives back the nodal operator's
@@ -68,7 +69,8 @@ module by module; this one shows how they fit together.
 The assembled operators go to a **[solver backend](/patchwork/numerics/solvers-backends/)**: a direct LU
 on every rank, fast transforms on a uniform mesh, or the
 [distributed solve](/patchwork/numerics/solvers-distributed/) with PETSc's Krylov methods and algebraic
-multigrid; the geometric multigrid with Gauss–Seidel smoothing also solves a CuPy right-hand
+multigrid, or with the
+[split geometric multigrid](/patchwork/numerics/solvers-distributed-multigrid/); the geometric multigrid with Gauss–Seidel smoothing also solves a CuPy right-hand
 side on the GPU. A uniform grid split into blocks over many ranks has the
 [block-split solve](/patchwork/numerics/solvers-block-poisson/), in which no rank holds an array
 of the whole grid, by a [multigrid split as the grid is](/patchwork/numerics/solvers-block-multigrid/)
@@ -86,7 +88,7 @@ fill its rectangle); an unlisted face is grounded.
 ## Not in the model
 
 - No time integration or particle push: the fluxes of refluxing and the markers are the caller's.
-- The cell operator has the LU only, on every rank, and is 1D and 2D only.
+- The cell operator has the LU only, on every rank.
 - No per-axis or per-level refinement ratios, no non-rectangular patches.
 - The edge space is Cartesian only (1D, 2D, 3D); the nodal Poisson solve uses Cartesian control
   volumes also on an $(r, z)$ hierarchy.

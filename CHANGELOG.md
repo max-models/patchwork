@@ -7,6 +7,31 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Tutorials 18 to 21: the solver backends, floating conductors and bodies made of cells,
+  `CellOperator` in r–z, and the flux register, each against an analytic solution.
+- `AMRHierarchy.save` and `AMRHierarchy.load`: a hierarchy with its fields in one HDF5 file (the
+  `hdf5` extra), for output and for a restart on any number of ranks, with the values exactly as
+  saved. Every rank writes its blocks with an MPI build of h5py, rank 0 otherwise.
+- `AMRHierarchy.to_xarray`: the fields of a level or of a patch as an `xarray.Dataset` (the
+  `xarray` extra), with the physical positions on mapped hierarchies.
+- `allocate_field` takes `units` and `long_name`, and `AMRHierarchy.attrs` holds free attributes
+  (the time, the step), which `regrid`, `save` and `to_xarray` keep.
+- `FluxRegister.update` takes several fields in one call (a list of names, with `fluxes(patch)`
+  returning one tuple of face fluxes per field): the areas, volumes and coarse-fine faces of a
+  patch are found once. The fields and records equal those of separate calls exactly. Six fields
+  on 25 patches: 3.2 ms per step instead of 9.4 (one core).
+- `DistributedMultigridBackend` (`backend="distributed-multigrid"`): the geometric multigrid of
+  `MultigridBackend` with its rows split over the MPI ranks, without PETSc. The unknowns are split
+  by recursive bisection into blocks of nearly equal size, whatever ranks the patches are on; the
+  Gauss-Seidel sweeps exchange their ghosts after every colour, so a V-cycle is the serial one to
+  round-off on any number of ranks; levels of at most `gathered_unknowns` unknowns run on every
+  rank. Refined patches, bodies (GMRES), periodic and singular operators, `set_coefficient`,
+  `set_reaction`, `update_reaction` and `solve_owned`. On the host, also with CuPy as
+  the active backend.
+  `benchmarks/scaling/bench_multigrid.py` times it.
+- `coarser_hierarchies` halves a base level whose boxes fill the rectangle also when their bounds
+  are odd (a grid split over ranks), so its multigrid coarsens as that of one box does.
+- Kernels `csr_apply` and `csr_relax` (products with, and Gauss-Seidel over, some rows of a matrix).
 - `FFTBackend` takes embedded bodies (Dirichlet or Neumann, 2D and 3D, one rank, a Dirichlet axis):
   `CapacitanceSolver` solves the box by FFT and corrects the rows next to the bodies by Woodbury's
   identity, two transforms and a dense solve of the corrected rows; the capacitance matrix comes
@@ -93,6 +118,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `CellOperator` takes `coarse_fine="conservative"` when it is not given (it was `"symmetric"`):
+  second order in the maximum norm next to coarse-fine edges too, at the same cost. The matrix is
+  then not symmetric; ask for `"symmetric"` where conjugate gradients or an energy balance need
+  it. A mapped hierarchy takes only `"symmetric"` and uses that.
+- The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
+  (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
+- The first new diagonal of the multigrid (`set_reaction`, `update_diagonal`) looks the pairs
+  of the interpolations up in the coarse matrix instead of sorting them all: 0.66 s instead of
+  2.7 with 419 000 unknowns, the same matrices bit for bit.
 - `locate_points` has a C version (`locate_points_c.c`), bit for bit the Pyccel one and 1.7
   times faster per point (12 ns against 20 on a 2D two-level spoke case): `locate` and the
   owner of a marker on split patches, once per marker and step in a migration.
@@ -539,6 +573,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- With CuPy as cunumpy's active backend `CompositeNodes.fetch`, `deposit_owned` and `node_sum` (also of
+  the edges and faces) no longer fail: the exchange packs arrays of that backend and the sums are
+  added on the host (`HostExchange`).
 - `FFTSolver` transforms the axes of one kind in one call: a 511^2 solve 9.4 -> 5.7 ms on one
   thread. It stays on one thread unless given `workers`: after a compiled kernel the OpenMP
   threads spin for tens of milliseconds (cunumpy's `GOMP_SPINCOUNT`) and the transforms' threads

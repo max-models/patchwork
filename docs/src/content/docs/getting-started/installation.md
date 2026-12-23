@@ -28,6 +28,8 @@ patchwork
 | ------ | ------------------------------------------------------- |
 | `mpi`  | mpi4py, for runs under `mpiexec`                         |
 | `petsc` | petsc4py, for `NodalPoisson(backend="petsc")`: the solve distributed over the ranks |
+| `hdf5` | h5py, for `AMRHierarchy.save` and `load`: output and restart |
+| `xarray` | xarray, for `AMRHierarchy.to_xarray` |
 | `pyccel` | Pyccel, which compiles the kernels (`locate`) on their first call; without it their NumPy versions run |
 | `test` | `pytest`, `coverage` and the `pyccel` extra            |
 | `docs` | the notebook runner and griffe for the API reference    |

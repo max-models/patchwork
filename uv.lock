@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -3303,6 +3303,7 @@ amg = [
 ]
 dev = [
     { name = "griffe" },
+    { name = "h5py" },
     { name = "hypothesis", version = "6.168.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "hypothesis", version = "6.173.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "ipykernel", version = "7.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -3322,9 +3323,12 @@ dev = [
     { name = "pytest-cov" },
     { name = "ruff" },
     { name = "scope-profiler", extra = ["pproc", "site"] },
+    { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 docs = [
     { name = "griffe" },
+    { name = "h5py" },
     { name = "ipykernel", version = "7.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "ipykernel", version = "7.4.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -3332,6 +3336,11 @@ docs = [
     { name = "nbclient" },
     { name = "nbformat" },
     { name = "scope-profiler", extra = ["pproc", "site"] },
+    { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+]
+hdf5 = [
+    { name = "h5py" },
 ]
 mpi = [
     { name = "mpiarray", extra = ["mpi"] },
@@ -3347,6 +3356,7 @@ pyccel = [
     { name = "pyccel" },
 ]
 test = [
+    { name = "h5py" },
     { name = "hypothesis", version = "6.168.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "hypothesis", version = "6.173.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "methodcard", extra = ["symbolic"] },
@@ -3354,12 +3364,19 @@ test = [
     { name = "pyccel" },
     { name = "pytest" },
     { name = "pytest-cov" },
+    { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+]
+xarray = [
+    { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "cunumpy", git = "https://github.com/max-models/cunumpy?branch=devel" },
     { name = "griffe", marker = "extra == 'docs'" },
+    { name = "h5py", marker = "extra == 'hdf5'" },
     { name = "hypothesis", marker = "extra == 'test'" },
     { name = "ipykernel", marker = "extra == 'docs'" },
     { name = "jupyterlab", marker = "extra == 'dev'" },
@@ -3373,8 +3390,8 @@ requires-dist = [
     { name = "nbclient", marker = "extra == 'docs'", specifier = ">=0.11.0" },
     { name = "nbformat", marker = "extra == 'docs'", specifier = ">=5.11.1" },
     { name = "numpy" },
-    { name = "patchwork-amr", extras = ["plot"], marker = "extra == 'docs'" },
-    { name = "patchwork-amr", extras = ["pyccel", "amg"], marker = "extra == 'test'" },
+    { name = "patchwork-amr", extras = ["plot", "hdf5", "xarray"], marker = "extra == 'docs'" },
+    { name = "patchwork-amr", extras = ["pyccel", "amg", "hdf5", "xarray"], marker = "extra == 'test'" },
     { name = "patchwork-amr", extras = ["test", "docs", "plot"], marker = "extra == 'dev'" },
     { name = "petsc4py", marker = "extra == 'petsc'" },
     { name = "pre-commit", marker = "extra == 'dev'" },
@@ -3389,8 +3406,9 @@ requires-dist = [
     { name = "scope-profiler", git = "https://github.com/max-models/scope-profiler?branch=devel" },
     { name = "scope-profiler", extras = ["pproc", "site"], marker = "extra == 'docs'", git = "https://github.com/max-models/scope-profiler?branch=devel" },
     { name = "threadpoolctl", specifier = ">=3.1" },
+    { name = "xarray", marker = "extra == 'xarray'" },
 ]
-provides-extras = ["mpi", "amg", "petsc", "plot", "pyccel", "dev", "docs", "test"]
+provides-extras = ["mpi", "amg", "petsc", "plot", "hdf5", "xarray", "pyccel", "dev", "docs", "test"]
 
 [[package]]
 name = "petsc"
