@@ -1367,15 +1367,15 @@ class NodalPoisson:
         solution on the unknowns among them and the prescribed values on the
         fixed ones. Nothing is gathered: `CompositeNodes.fetch` hands any rank
         the values it needs from their owners. Collective with a distributed
-        backend; on more than one rank only a distributed backend (``"petsc"``)
-        can solve it, the others need the whole right-hand side on every rank.
+        backend; on more than one rank only a distributed backend (``"petsc"``,
+        ``"distributed-multigrid"``) can solve it, the others need the whole right-hand side on every rank.
         """
         nodes = self.nodes
         comm = nodes.hierarchy.comm
         if comm.Get_size() > 1 and not self.backend.distributed:
             raise ValueError(
                 f"solve_owned on {comm.Get_size()} ranks needs a distributed backend "
-                f"('petsc'), not {self.backend.name!r}: the others solve the whole "
+                f"('petsc', 'distributed-multigrid'), not {self.backend.name!r}: the others solve the whole "
                 "system on every rank (use solve)"
             )
         owned = nodes.owned
