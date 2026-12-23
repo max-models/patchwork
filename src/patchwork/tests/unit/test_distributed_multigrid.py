@@ -32,15 +32,37 @@ def test_one_rank_gives_what_the_serial_multigrid_gives(capsys) -> None:
     assert "MPI_JOB_OK" in capsys.readouterr().out
 
 
+def test_with_cupy_as_the_active_backend() -> None:
+    """The solver stays on the host (cunumpy's stand-in for CuPy, in a new process)."""
+    env = os.environ | {
+        "CUNUMPY_BACKEND": "cupy", "CUNUMPY_FAKE_CUPY": "1", "OMP_NUM_THREADS": "1"
+    }  # fmt: skip
+    result = subprocess.run(
+        [sys.executable, str(JOB)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=env,
+    )
+    assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
+
+
 @pytest.mark.skipif(
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
-@pytest.mark.parametrize("ranks", [2, 3, 5])
-def test_the_ranks_give_what_the_serial_multigrid_gives(ranks: int) -> None:
+@pytest.mark.parametrize(
+    ("ranks", "backend"), [(2, "numpy"), (3, "numpy"), (5, "numpy"), (2, "cupy")]
+)
+def test_the_ranks_give_what_the_serial_multigrid_gives(
+    ranks: int, backend: str
+) -> None:
     """The same cycle on any number of ranks; see the job's docstring."""
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
+    if backend == "cupy":
+        env.update(CUNUMPY_BACKEND="cupy", CUNUMPY_FAKE_CUPY="1")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
     result = subprocess.run(
