@@ -32,6 +32,7 @@ from patchwork.kernels import (
     multigrid_vcycle,
     scatter_blocks,
 )
+from patchwork.mesh import hierarchy
 from patchwork.spaces.nodes import CompositeNodes, _deposit_kernel
 from patchwork.tests.unit.test_kernels import _meshes, _points
 
@@ -87,18 +88,19 @@ def test_the_cuda_locate_gives_what_the_host_one_gives(name: str) -> None:
         assert np.allclose(wrapped[axis], wrapped_d[axis], atol=1e-14, equal_nan=True)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("name", MESHES)
-def test_the_cuda_deposit_gives_what_the_host_one_gives(name: str) -> None:
+def test_the_cuda_deposit_gives_what_the_host_one_gives(name: str, dtype: type) -> None:
     mesh = _meshes()[name]
     nodes = CompositeNodes(mesh)
-    points = np.stack(_points(mesh))
-    charges = np.linspace(0.5, 1.5, points.shape[1])
+    points = np.stack(_points(mesh)).astype(dtype)
+    charges = np.linspace(0.5, 1.5, points.shape[1], dtype=dtype)
     patches = np.empty(charges.size, dtype=np.int64)
     charge = nodes.deposit(points, charges, patches=patches)
     patches_d = np.empty_like(patches)
     charge_d = np.zeros_like(charge)
     kernel_testing.emulate_cuda_kernel(
-        _deposit_kernel(mesh.ndim).cuda_kernel,
+        _deposit_kernel(mesh.ndim).cuda_kernel.instantiate(Real=dtype, Charge=dtype),
         points,
         charges,
         *nodes._deposit_maps(on_device=False),
@@ -109,6 +111,24 @@ def test_the_cuda_deposit_gives_what_the_host_one_gives(name: str) -> None:
     assert np.array_equal(patches, patches_d)
     assert np.allclose(charge, charge_d, rtol=1e-12, atol=1e-12)
     assert charge.sum() > 0
+
+
+@pytest.mark.parametrize("name", MESHES)
+def test_many_points_are_located_a_part_at_a_time(name: str, monkeypatch) -> None:
+    mesh = _meshes()[name]
+    coordinates = _points(mesh)
+    whole = mesh.locate(*coordinates)
+    sizes = []
+    cells = mesh._cells
+    monkeypatch.setattr(hierarchy, "LOCATE_CHUNK", 7)
+    monkeypatch.setattr(
+        mesh, "_cells", lambda points: (sizes.append(points[0].size), cells(points))[1]
+    )
+    found = mesh.locate(*coordinates)
+    assert np.array_equal(found, whole)
+    assert found.dtype == whole.dtype
+    assert max(sizes) == 7
+    assert sum(sizes) == whole.size
 
 
 DEVICE_CHECK = """
@@ -148,6 +168,15 @@ for name, mesh in meshes.items():
         assert np.array_equal(patches, xp.to_numpy(patches_d)), name
         assert np.allclose(charge, xp.to_numpy(charge_d), rtol=1e-12, atol=1e-12), name
         assert np.allclose(wrapped, xp.to_numpy(wrapped_d), equal_nan=True), name
+
+    # float32 markers: read as they are, the same charge as of their float64 copies
+    single = points.astype(np.float32), charges.astype(np.float32)
+    charge = nodes.deposit(*(each.astype(float) for each in single))
+    with kernel_testing.fake_cupy_session(), \\
+            xp.kernels.use_device_kernel_implementation("cuda"):
+        charge_d = nodes.deposit(*(xp.asarray(each) for each in single))
+        assert np.allclose(charge, xp.to_numpy(charge_d), rtol=1e-12, atol=1e-12), name
+        assert mesh.wrapped(xp.asarray(single[0])).dtype == np.float32, name
 """
 
 

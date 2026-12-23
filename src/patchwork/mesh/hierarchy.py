@@ -162,6 +162,9 @@ def _gather_blocks(
 #: The placements a hierarchy takes by name (besides a function of the patch).
 _PLACEMENTS = ("all", "balanced", "morton", "hilbert")
 
+#: The points `AMRHierarchy.locate` takes at once: more are located a part at a time.
+LOCATE_CHUNK = 2**20
+
 #: Tag of the messages that carry a gathered patch field to another rank.
 _GATHER_TAG = 7311
 
@@ -1871,8 +1874,19 @@ class AMRHierarchy:
         it first. Local to every rank (every rank holds the whole hierarchy); no
         communication.
         """
-        points, shape = self._points(coordinates)
-        return self._cells(points)[0].reshape(shape)
+        arrays = [xp.get_array_module(*coordinates).asarray(c) for c in coordinates]
+        size = arrays[0].size
+        if size <= LOCATE_CHUNK or any(a.shape != (size,) for a in arrays):
+            points, shape = self._points(coordinates)
+            return self._cells(points)[0].reshape(shape)
+        # a part at a time: the float64 points, cells and wrapped coordinates of a part take
+        # about 100 bytes per point, several times what the points themselves do
+        module = xp.get_array_module(*arrays)
+        found = module.empty(size, dtype=np.int64)
+        for start in range(0, size, LOCATE_CHUNK):
+            part = slice(start, start + LOCATE_CHUNK)
+            found[part] = self._cells(self._points([a[part] for a in arrays])[0])[0]
+        return found
 
     def wrap(self, points: Any) -> None:
         """Move ``points`` ``(ndim, k)`` beyond a periodic face back into the domain, in place.
@@ -1901,7 +1915,9 @@ class AMRHierarchy:
         ):
             row = points[axis]
             if periodic and bool(((row < lower) | (row >= upper)).any()):
-                points = module.array(points, dtype=float)
+                # a copy in the type of the points (float64 for integers)
+                kept = points.dtype in (np.float32, np.float64)
+                points = module.array(points, dtype=points.dtype if kept else float)
                 self.wrap(points)
                 break
         return points

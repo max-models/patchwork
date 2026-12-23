@@ -83,6 +83,11 @@ def _c_order(array: np.ndarray) -> np.ndarray:
     return xp.get_array_module(array).array(array, order="C")
 
 
+def _real(array: Any) -> Any:
+    """``array`` as it is if it is float32 or float64, else a float64 copy."""
+    return array if array.dtype in (np.float32, np.float64) else array.astype(float)
+
+
 def _metal_takes(points: int, nodes: int) -> bool:
     """Whether the Metal deposit takes ``points`` on ``nodes``.
 
@@ -1020,7 +1025,8 @@ class CompositeNodes:
         domain), without a second pass over the points.
 
         CuPy ``points`` and ``charges`` are deposited on the GPU by the kernel's CUDA
-        version (atomic additions), and the charge and ``patches`` are CuPy arrays:
+        version (atomic additions; float32 ones are read as they are, not copied to
+        float64), and the charge and ``patches`` are CuPy arrays:
         the maps of the mesh are copied to the device once. After
         ``cunumpy.kernels.use_metal()``, float32 NumPy ``points`` of a 2D mesh with
         uniform axes go to the Metal version as they are (float32, atomic additions in
@@ -1046,8 +1052,13 @@ class CompositeNodes:
                 ),
             )
         )
-        points = module.asarray(points, dtype=float)
-        charges = module.asarray(charges, dtype=float).reshape(-1)
+        if on_gpu:
+            # the CUDA kernel reads float32 as well: no float64 copy of the markers
+            points, charges = (_real(module.asarray(a)) for a in (points, charges))
+        else:
+            points = module.asarray(points, dtype=float)
+            charges = module.asarray(charges, dtype=float)
+        charges = charges.reshape(-1)
         count = charges.shape[0]
         if count > points.shape[1]:
             raise ValueError(f"{points.shape[1]} points but {count} charges")
