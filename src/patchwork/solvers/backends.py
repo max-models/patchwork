@@ -31,6 +31,9 @@ give the same answer to round-off (or to the tolerance of an iterative one).
   multigrid over the refinement levels and a coarsened base level, preconditioning
   CG, on every rank. Any mesh and conditions, also the singular operators;
   the preconditioner of a variable-coefficient operator (`NodalPoisson.set_coefficient`).
+- ``"distributed-multigrid"``
+  (`patchwork.solvers.distributed_multigrid.DistributedMultigridBackend`): the same
+  multigrid with its rows split over the ranks, without PETSc.
 
 A backend states what it cannot solve (`Backend.unsupported`), and the
 solve refuses such a system with that reason. A new backend subclasses

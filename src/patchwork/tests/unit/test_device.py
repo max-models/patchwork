@@ -22,6 +22,8 @@ from patchwork.kernels import (
     block_prolong,
     block_restrict,
     block_stencil,
+    csr_apply,
+    csr_relax,
     deposit_nodes,
     deposit_nodes_1d,
     deposit_nodes_3d,
@@ -52,6 +54,8 @@ def test_every_kernel_has_a_cuda_version() -> None:
         block_chebyshev,
         block_prolong,
         block_restrict,
+        csr_apply,
+        csr_relax,
     ):
         assert module.kernel.has_cuda, module.__name__
 
