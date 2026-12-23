@@ -9,6 +9,7 @@ import sympy
 from patchwork import (
     AMRHierarchy,
     CompositeEdges,
+    Dirichlet,
     EmbeddedDirichlet,
     Neumann,
     NodalPoisson,
@@ -227,3 +228,85 @@ def test_cell_centers_are_the_means_of_the_corners() -> None:
     nodes = NodalPoisson(_mesh(bounds=((-1.0, 2.0), (0.5, 1.5)))).nodes
     corners = nodes.coordinates[nodes.cell_corners].mean(axis=1)
     assert np.allclose(nodes.cell_centers, corners)
+
+
+def _ring_mesh(n: int, lower: float, refine: bool = True) -> AMRHierarchy:
+    mesh = AMRHierarchy(
+        base_shape=(n, n),
+        bounds=((lower, lower + 1.0), (0.0, 1.0)),
+        geometry="cylindrical",
+    )
+    if refine:
+        mesh.add_patch(level=1, box=((0, n), (n // 2, 3 * n // 2)))
+    return mesh
+
+
+@pytest.mark.parametrize("backend", ["lu", "multigrid"])
+@pytest.mark.parametrize("lower", [0.0, 0.5])
+def test_a_uniform_coefficient_scales_the_ring_operator(lower, backend) -> None:
+    """Rings keep their weight: twice the coefficient is half the source and gradient."""
+
+    def build(gradient: float, **kwargs) -> NodalPoisson:
+        return NodalPoisson(
+            _ring_mesh(16, lower),
+            metric="cylindrical",
+            faces={"y_lower": Neumann(gradient), "y_upper": Dirichlet(1.0)},
+            backend=backend,
+            **kwargs,
+        )
+
+    plain, halved = build(2.0), build(1.0)
+    before = plain.matrix.copy()
+    source = np.cos(plain.nodes.coordinates.sum(axis=1))
+    expected = halved.solve(0.5 * source)
+    edges = CompositeEdges(plain.nodes)
+    for coefficient in (
+        {"coefficient": 2.0},
+        {"coefficient": np.full((plain.nodes.cell_size.shape[0], 2), 2.0)},
+        {"edge_coefficient": np.full(edges.num_edges, 2.0)},
+    ):
+        plain.set_coefficient(**coefficient)
+        assert abs(plain.matrix - 2.0 * before).max() < 1e-12
+        np.testing.assert_allclose(plain.solve(source), expected, atol=1e-8)
+        built = build(2.0, **coefficient)
+        assert abs(built.matrix - plain.matrix).max() < 1e-12
+    plain.set_coefficient()
+    assert abs(plain.matrix - before).max() < 1e-12
+
+
+@pytest.mark.parametrize("lower", [0.0, 0.5])
+def test_a_ring_coefficient_converges_at_second_order(lower) -> None:
+    r, z = sympy.symbols("r z", positive=True)
+    exact = sympy.cos(r**2) * sympy.sin(2 * z + 1)
+    weights = (1 + r**2 + z, 2 + r * z)
+    source = (
+        -sympy.diff(r * weights[0] * sympy.diff(exact, r), r) / r
+        - sympy.diff(weights[1] * sympy.diff(exact, z), z)
+    ).simplify()
+    phi, f, k_r, k_z, flux = (
+        sympy.lambdify((r, z), e, "numpy")
+        for e in (exact, source, *weights, -weights[1] * sympy.diff(exact, z))
+    )
+    errors = []
+    for n in (16, 32, 64):
+        faces = {"x_upper": Dirichlet(phi), "y_upper": Dirichlet(phi)}
+        faces["y_lower"] = Neumann(flux)
+        if lower:
+            faces["x_lower"] = Dirichlet(phi)
+        mesh = _ring_mesh(n, lower, refine=False)
+        solver = NodalPoisson(mesh, metric="cylindrical", faces=faces)
+        centers = _centers(solver)
+        solver.set_coefficient(np.stack([k_r(*centers), k_z(*centers)], axis=1))
+        nodes = solver.nodes.coordinates.T
+        # the limit on the axis, where the source divides by r
+        source_nodes = f(np.maximum(nodes[0], 1e-6), nodes[1])
+        errors.append(np.abs(solver.solve(source_nodes) - phi(*nodes)).max())
+    rates = np.log2(np.divide(errors[:-1], errors[1:]))
+    assert (rates > 1.7).all(), (errors, rates)
+
+
+def test_a_ring_coefficient_has_no_off_diagonal_entries() -> None:
+    solver = NodalPoisson(_ring_mesh(8, 0.0), metric="cylindrical")
+    tensor = np.tile([[2.0, 0.5], [0.5, 2.0]], (solver.nodes.cell_size.shape[0], 1, 1))
+    with pytest.raises(ValueError, match="off-diagonal"):
+        solver.set_coefficient(tensor)

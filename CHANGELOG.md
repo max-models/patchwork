@@ -573,6 +573,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `NodalPoisson(metric="cylindrical")` keeps the weight of the rings with a coefficient:
+  `set_coefficient` assembled the Cartesian operator without a word. The constructor takes a
+  coefficient with this metric too (a number, per cell, diagonal, or per edge).
+- A `Neumann` value on a z face of a cylindrical problem is shared by the corners of each piece
+  by their rings: the potential on the axis was first order (`phi = z` off by 3% on 16 cells),
+  and is now exact there.
 - With CuPy as cunumpy's active backend `CompositeNodes.fetch`, `deposit_owned` and `node_sum` (also of
   the edges and faces) no longer fail: the exchange packs arrays of that backend and the sums are
   added on the host (`HostExchange`).

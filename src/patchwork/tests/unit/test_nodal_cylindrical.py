@@ -173,7 +173,6 @@ def test_a_reaction_rules_out_the_fft() -> None:
         ({"metric": "polar"}, "metric"),
         ({"metric": "cylindrical", "faces": {"x_lower": Dirichlet(0.0)}}, "axis"),
         ({"metric": "cylindrical", "mass": "consistent"}, "lumped"),
-        ({"metric": "cylindrical", "coefficient": 2.0}, "coefficient"),
         ({"reaction": np.ones(3)}, "reaction"),
     ],
 )
@@ -183,3 +182,19 @@ def test_bad_settings_are_rejected(kwargs, match) -> None:
         NodalPoisson(mesh, **kwargs)
     with pytest.raises(ValueError, match="r-z"):
         NodalPoisson(AMRHierarchy(base_shape=(4, 4)), metric="cylindrical")
+
+
+@pytest.mark.parametrize("lower", [0.0, 0.5])
+def test_a_uniform_axial_gradient_is_exact(lower) -> None:
+    """phi = z between a prescribed gradient and a potential, also on the axis."""
+    mesh = AMRHierarchy(
+        base_shape=(8, 8),
+        bounds=((lower, lower + 1.0), (0.0, 1.0)),
+        geometry="cylindrical",
+    )
+    faces = {"y_lower": Neumann(-1.0), "y_upper": Dirichlet(1.0), "x_upper": Neumann()}
+    if lower:
+        faces["x_lower"] = Neumann()
+    solver = NodalPoisson(mesh, metric="cylindrical", faces=faces)
+    found = solver.solve(np.zeros(solver.nodes.num_nodes))
+    np.testing.assert_allclose(found, solver.nodes.coordinates[:, 1], atol=1e-12)
