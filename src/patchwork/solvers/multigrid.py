@@ -378,16 +378,30 @@ def _galerkin_of_diagonal(
     coarse.sum_duplicates()
     coarse_rows = np.repeat(np.arange(size), np.diff(coarse.indptr))
     coarse_keys = coarse_rows.astype(np.int64) * size + coarse.indices
-    keys = np.union1d(coarse_keys, pair_keys)
-    values = np.zeros(keys.size)
-    values[np.searchsorted(keys, coarse_keys)] = coarse.data
-    indptr = np.concatenate([[0], np.cumsum(np.bincount(keys // size, minlength=size))])
-    pattern = sparse.csr_matrix(
-        (values, (keys % size).astype(np.int64), indptr), shape=(size, size)
-    )
+    # `coarse` is sorted, and as a Galerkin product it nearly always holds every pair:
+    # look them up there instead of sorting them all
+    positions = np.searchsorted(coarse_keys, pair_keys)
+    held = np.zeros(pair_keys.size, dtype=bool)
+    inside = positions < coarse_keys.size
+    held[inside] = coarse_keys[positions[inside]] == pair_keys[inside]
+    if held.all():
+        pattern = coarse
+        entries = coarse_keys.size
+    else:
+        keys = np.union1d(coarse_keys, pair_keys[~held])
+        values = np.zeros(keys.size)
+        values[np.searchsorted(keys, coarse_keys)] = coarse.data
+        indptr = np.concatenate(
+            [[0], np.cumsum(np.bincount(keys // size, minlength=size))]
+        )
+        pattern = sparse.csr_matrix(
+            (values, (keys % size).astype(np.int64), indptr), shape=(size, size)
+        )
+        positions = np.searchsorted(keys, pair_keys)
+        entries = keys.size
     mapping = sparse.csr_matrix(
-        (p.data[first] * p.data[second], (np.searchsorted(keys, pair_keys), row_of)),
-        shape=(keys.size, fine),
+        (p.data[first] * p.data[second], (positions, row_of)),
+        shape=(entries, fine),
     )
     return pattern, mapping
 

@@ -93,6 +93,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The first new diagonal of the multigrid (`set_reaction`, `update_diagonal`) looks the pairs
+  of the interpolations up in the coarse matrix instead of sorting them all: 0.66 s instead of
+  2.7 with 419 000 unknowns, the same matrices bit for bit.
 - `locate_points` has a C version (`locate_points_c.c`), bit for bit the Pyccel one and 1.7
   times faster per point (12 ns against 20 on a 2D two-level spoke case): `locate` and the
   owner of a marker on split patches, once per marker and step in a migration.
