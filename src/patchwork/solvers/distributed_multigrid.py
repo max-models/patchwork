@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import numpy as np
 import scipy.sparse as sparse
 import scope_profiler as sp
@@ -271,6 +272,16 @@ class _RowSum:
         size = self.pattern[0].size
         total = np.bincount(self._places.ravel(), weights=values, minlength=size)
         return sparse.csr_matrix((total, *self.pattern), shape=self.shape)
+
+
+def _move(plan: IndexPlan, values: np.ndarray, size: int) -> np.ndarray:
+    """The ``size`` host values that ``plan`` brings here from the ranks' ``values``.
+
+    The plan packs on the active backend, which may be CuPy.
+    """
+    target = xp.empty(size, dtype=float)
+    plan.execute([xp.asarray(values)], [target])
+    return xp.to_numpy(target)
 
 
 def _requests(
@@ -1159,16 +1170,14 @@ class DistributedMultigrid:
 
     def _own(self, right_hand_side: np.ndarray) -> np.ndarray:
         """This rank's part of a right-hand side given on the system's rows."""
-        b = np.ascontiguousarray(right_hand_side, dtype=float)
+        b = np.ascontiguousarray(xp.to_numpy(right_hand_side), dtype=float)
         if b.shape != (self._num_rows,):
             raise ValueError(
                 f"expected a right-hand side of this rank's {self._num_rows} rows, "
                 f"got {b.shape}"
             )
         level = self.levels[0]
-        part = np.empty(level.size)
-        self._to_parts.execute([b], [part])
-        return part[level.order]
+        return _move(self._to_parts, b, level.size)[level.order]
 
     def _by_number(self, x: np.ndarray) -> np.ndarray:
         """The own values ``x`` in the order of their numbers."""
@@ -1227,9 +1236,7 @@ class DistributedMultigrid:
     ) -> np.ndarray:
         """As `solve`, but only this rank's rows of the solution: nothing is gathered."""
         part = self._by_number(self._solve(right_hand_side, rtol))
-        result = np.empty(self._num_rows)
-        self._from_parts.execute([part], [result])
-        return result
+        return _move(self._from_parts, part, self._num_rows)
 
 
 class DistributedMultigridBackend(Backend):

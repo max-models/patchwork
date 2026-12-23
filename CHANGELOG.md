@@ -13,7 +13,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Gauss-Seidel sweeps exchange their ghosts after every colour, so a V-cycle is the serial one to
   round-off on any number of ranks; levels of at most `gathered_unknowns` unknowns run on every
   rank. Refined patches, bodies (GMRES), periodic and singular operators, `set_coefficient`,
-  `set_reaction`, `update_reaction` and `solve_owned`. On the host.
+  `set_reaction`, `update_reaction` and `solve_owned`. On the host, also with CuPy as
+  the active backend.
   `benchmarks/scaling/bench_multigrid.py` times it.
 - `coarser_hierarchies` halves a base level whose boxes fill the rectangle also when their bounds
   are odd (a grid split over ranks), so its multigrid coarsens as that of one box does.
