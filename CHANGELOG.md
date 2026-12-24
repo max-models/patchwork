@@ -7,7 +7,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-<<<<<<< HEAD
 - `patchwork.time.TimeStepper` and `patchwork.time.AmrLevel`: an AMR time-stepping driver without
   physics, matching AMReX's `Amr`/`AmrLevel` loop. A user callback `advance(level, dt)` takes the
   fields and step on each level; the driver fills each level's halos at its time from the level
@@ -20,8 +19,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `benchmarks/time/` compares the driver's final field and step table with an AMReX `AmrLevel`
   subcycling run and measures its overhead against the hand-written loop (`tests/unit/test_time.py`,
   also under `mpirun`).
-||||||| e67b994
-=======
 - `CutCellGeometry` (`spaces/cut_cells.py`) and `EmbeddedBody` (`mesh/embedded.py`):
   embedded bodies on the leaf cells of a Cartesian hierarchy from simgeometry shapes
   (`from_simgeometry`), signed level-set callbacks (`implicit_body`) or Boolean membership
@@ -34,7 +31,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   coarse-fine faces, periodic axes and `base_boxes` domains. Mapped and cylindrical
   hierarchies are refused with a message. Tests in `src/patchwork/tests/unit/test_embedded.py`;
   Tutorial 23.
->>>>>>> origin/devel
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
