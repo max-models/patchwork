@@ -286,7 +286,7 @@ def test_the_uncompiled_fallback_gives_the_same_halos(implementation):
 
 @pytest.mark.parametrize(
     ("ndim", "centering"),
-    [(1, "node"), (2, "cell"), (2, "node"), (3, "cell")],
+    [(1, "node"), (2, "cell"), (2, "node"), (2, "x-face"), (3, "cell"), (3, "x-edge")],
 )
 def test_the_fast_compact_schedule_matches_the_general_path(
     ndim, centering, monkeypatch
@@ -299,7 +299,7 @@ def test_the_fast_compact_schedule_matches_the_general_path(
         )
         for box in tiles(2, 6, 4, ndim):
             mesh.add_patch(level=1, box=box)
-        mesh.allocate_field("u", halo=1, centering=centering)
+        mesh.allocate_field("u", halo=2, centering=centering)
         for patch in mesh.patches:
             shape = patch.field("u").local_with_halos.shape
             axes = [np.arange(shape[k]) + patch.box[k][0] - 1 for k in range(ndim)]
@@ -321,7 +321,7 @@ def test_the_fast_compact_schedule_matches_the_general_path(
         context.setattr(halos, "fast_capable", lambda hierarchy: False)
         general = run()
     for one, other in zip(fast, general, strict=True):
-        np.testing.assert_allclose(one, other, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(one, other, rtol=0, atol=1e-14)
 
 
 def test_the_fast_compact_path_works_on_a_fake_cupy_device():
