@@ -25,6 +25,7 @@ src/patchwork/
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
     accumulate.py        Accumulation: summing a deposit's halo and duplicate nodes
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
+    embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes
     grading.py           graded_nodes: base nodes of a non-uniform axis
     mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap and CoreDiscMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
@@ -34,6 +35,7 @@ src/patchwork/
     faces.py             CompositeFaces (H(div), Raviart-Thomas), curl, divergence
     cells.py             CompositeCells (L2, Q0), cell_body
     projections.py       interpolate (de Rham interpolants), project (L2 projection)
+    cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, markers
     transfer.py          StaggeredTransfer: edge and face values to and from patch fields
     owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
@@ -86,6 +88,9 @@ Mesh (`src/patchwork/mesh/`):
 - `Accumulation` (`mesh/accumulate.py`): behind `AMRHierarchy.accumulate_halos`.
 - `FluxRegister` (`mesh/reflux.py`): `update`, `reflux`, `reset`.
 - `graded_nodes` (`mesh/grading.py`), `plot_patches` (`mesh/plotting.py`).
+- `EmbeddedBody`, `from_simgeometry`, `implicit_body`, `membership_body`, `embedded_body`,
+  `measure_boxes` (`mesh/embedded.py`): embedded bodies (simgeometry shapes, signed level-set
+  callbacks, membership callbacks) and Gauss/root-integrated box measures.
 
 Spaces (`src/patchwork/spaces/`), all built from a hierarchy, numbering unknowns on
 the leaf cells (cells not covered by a finer patch):
@@ -110,6 +115,9 @@ the leaf cells (cells not covered by a finer patch):
   `to_patches`; `cell_body` makes a body out of leaf cells.
 - `Dirichlet`, `Neumann`, `EmbeddedDirichlet`, `EmbeddedFloating`
   (`spaces/boundaries.py`).
+- `CutCellGeometry` (`spaces/cut_cells.py`): per-leaf-cell fluid volume fractions and volumes,
+  fluid centroids, face apertures/open areas/centroids, cut-face lists, body normals and
+  marker fluid/body membership; Cartesian hierarchies only (mapped and cylindrical refused).
 
 Solvers (`src/patchwork/solvers/`):
 

@@ -7,6 +7,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `CutCellGeometry` (`spaces/cut_cells.py`) and `EmbeddedBody` (`mesh/embedded.py`):
+  embedded bodies on the leaf cells of a Cartesian hierarchy from simgeometry shapes
+  (`from_simgeometry`), signed level-set callbacks (`implicit_body`) or Boolean membership
+  callbacks (`membership_body`), selected by `embedded_body`. Per leaf cell: fluid volume
+  fraction and volume, fluid centroid, outward body normal on cut cells and fluid/body
+  marker membership; per internal and boundary face: fluid aperture, open area and open-area
+  centroid; `cut_faces` lists the partly covered faces. `measure_boxes` integrates the body
+  over arbitrary axis-aligned boxes by Gauss-Legendre quadrature plus exact line roots, exact
+  for grid-aligned shapes and second-order or better for curved boundaries; works across
+  coarse-fine faces, periodic axes and `base_boxes` domains. Mapped and cylindrical
+  hierarchies are refused with a message. Tests in `src/patchwork/tests/unit/test_embedded.py`;
+  Tutorial 23.
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
