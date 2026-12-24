@@ -162,6 +162,26 @@ def _gather_blocks(
     return result
 
 
+def _grid_meta(hierarchy: AMRHierarchy) -> tuple[np.ndarray, np.ndarray]:
+    """The boxes ``(n, 4)`` and levels ``(n,)`` of the hierarchy's patches, kept."""
+    cached = getattr(hierarchy, "_fast_transfer_meta", None)
+    patches = hierarchy.patches
+    if cached is not None and cached[2] == len(patches):
+        return cached[0], cached[1]
+    count = len(patches)
+    boxes = np.empty((count, 4), dtype=np.int64)
+    levels = np.empty(count, dtype=np.int64)
+    for number, patch in enumerate(patches):
+        (x0, x1), (y0, y1) = patch.box
+        boxes[number] = (x0, x1, y0, y1)
+        levels[number] = patch.level
+    hierarchy._fast_transfer_meta = (boxes, levels, count)  # type: ignore[attr-defined]
+    return boxes, levels
+
+
+#: The compiled transfer kernel of the single-rank 2D fast regrid, loaded on first use.
+_FAST_TRANSFER_KERNEL: Any = None
+
 #: The placements a hierarchy takes by name (besides a function of the patch).
 _PLACEMENTS = ("all", "balanced", "morton", "hilbert")
 
@@ -216,7 +236,7 @@ def _by_patch(found: Any) -> Iterator[tuple[int, Any]]:
             yield int(number), order[start:end]
 
 
-@dataclass
+@dataclass(slots=True)
 class Patch:
     """One rectangular patch; its box uses level-local, half-open cell indices.
 
@@ -756,6 +776,9 @@ class AMRHierarchy:
         self._schedules: dict[tuple[str, str], Any] = {}
         # each field's storage on this rank in one flat array (schedules.flat_field)
         self._flats: dict[str, Any] = {}
+        # the leaf-cell tables of the fast marker deposit and gather (single rank)
+        self._marker_nodes: Any = None
+        self._marker_cache: dict[str, Any] = {}
         # which patch owns each cell of every level, rebuilt after add_patch (locate)
         self._locators: tuple[Any, ...] | None = None
         # their device copies, and those of the node maps, for points on a GPU
@@ -1175,9 +1198,13 @@ class AMRHierarchy:
 
     def _near(self, level: int, box: IndexBox) -> list[IndexBox]:
         """The boxes of the patches of ``level`` that may overlap ``box``."""
-        if level not in self._boxes:
+        entry = self._boxes.get(level)
+        if entry is None:
             return []
-        boxes, index = self._boxes[level]
+        boxes, index = entry
+        if index is None:
+            index = BoxIndex(boxes)
+            self._boxes[level] = (boxes, index)
         return [boxes[number] for number in index.candidates(box)]
 
     def add_patch(
@@ -1227,12 +1254,21 @@ class AMRHierarchy:
         patch = self._new_patch(level, normalized, ranks)
         self._schedules.clear()
         self._flats.clear()
+        self._marker_nodes = None
+        self._marker_cache.clear()
         self._locators = None
         if patch.is_local:
             for name, spec in self._field_specs.items():
                 patch._fields[name] = self._zeros(patch, spec)
         self._patches.append(patch)
-        boxes, index = self._boxes.setdefault(level, ([], BoxIndex()))
+        entry = self._boxes.get(level)
+        if entry is None:
+            entry = ([], BoxIndex())
+            self._boxes[level] = entry
+        boxes, index = entry
+        if index is None:
+            index = BoxIndex(boxes)
+            self._boxes[level] = (boxes, index)
         boxes.append(normalized)
         index.add(normalized)
         return patch
@@ -1505,6 +1541,228 @@ class AMRHierarchy:
             root=root,
         )
 
+    def _fast_rebuilt_2d(
+        self,
+        boxes: Mapping[int, Sequence[IndexBox]],
+        placement: Any,
+        cost: Mapping[Any, Any] | None,
+        fill_halos: bool,
+        fields: Sequence[str] | None,
+    ) -> AMRHierarchy | None:
+        """The single-rank 2D cell-centered fast construction, or None to fall back.
+
+        Allocates every field as one flat array already sliced into the patches
+        (the layout of a shape is kept along the chain), and moves the fields with
+        the compiled 2D cell transfer.
+        """
+        if (
+            self.comm.Get_size() != 1
+            or self.ndim != 2
+            or self.mapped
+            or self.graded
+            or self.cylindrical
+            or any(self.periodic)
+            or fill_halos
+            or cost is not None
+            or (self.placement if placement is None else placement)
+            not in ("all", "balanced")
+        ):
+            return None
+        for spec in self._field_specs.values():
+            if (
+                spec["centering"] != "cell"
+                or spec["conservative"]
+                or np.dtype(spec["dtype"]) != np.dtype(np.float64)
+            ):
+                return None
+        from patchwork.mesh.schedules import FlatField, flat_field
+
+        if fields is not None:
+            unknown = set(fields) - set(self._field_specs)
+            if unknown:
+                raise KeyError(f"hierarchy has no field {sorted(unknown)[0]!r}")
+        new = AMRHierarchy.__new__(AMRHierarchy)
+        new.base_shape = self.base_shape
+        new.bounds = self.bounds
+        new.axis_nodes = self.axis_nodes
+        new._positions = {}
+        new.refinement_ratio = self.refinement_ratio
+        new.periodic = self.periodic
+        new.geometry = self.geometry
+        new.map = self.map
+        new.comm = self.comm
+        new.placement = self.placement
+        new.max_cells_per_rank = self.max_cells_per_rank
+        new._communicators = self._communicators
+        new._schedules = {}
+        new._flats = {}
+        new._marker_nodes = None
+        new._marker_cache = {}
+        new._locators = None
+        new._device_copies = xp.memory.DeviceCopies()
+        new._field_specs = {}
+        new.attrs = dict(self.attrs)
+        new._full_domain_2d = getattr(self, "_full_domain_2d", None)
+        new._layout_cache = getattr(self, "_layout_cache", None)
+        if new._layout_cache is None:
+            new._layout_cache = {}
+            self._layout_cache = new._layout_cache
+        # the base patches and the refined boxes, in the order _add_patches adds them;
+        # keeping them sorted by (level, box) avoids a later sort of the patches tuple
+        comm = self.comm
+        base_boxes = sorted(self._boxes[0][0])
+        patch_type = Patch
+        new._patches = [patch_type(0, box, (0,), comm) for box in base_boxes]
+        # the box index is only needed if patches are added or tested later: lazy
+        new._boxes = {0: (base_boxes, None)}
+        box_rows = []
+        level_rows = []
+        shape_rows = []
+        total_cells = 0
+        for box in base_boxes:
+            (x0, x1), (y0, y1) = box
+            box_rows.append((x0, x1, y0, y1))
+            level_rows.append(0)
+            shape_rows.append((x1 - x0, y1 - y0))
+            total_cells += (x1 - x0) * (y1 - y0)
+        for level in sorted(boxes):
+            level_boxes = sorted(boxes[level])
+            for box in level_boxes:
+                (x0, x1), (y0, y1) = box
+                new._patches.append(patch_type(level, box, (0,), comm))
+                box_rows.append((x0, x1, y0, y1))
+                level_rows.append(level)
+                shape_rows.append((x1 - x0, y1 - y0))
+                total_cells += (x1 - x0) * (y1 - y0)
+            new._boxes[level] = (level_boxes, None)
+        patches = tuple(new._patches)
+        new._ordered = patches
+        boxes_meta = np.array(box_rows, dtype=np.int64)
+        levels_meta = np.array(level_rows, dtype=np.int64)
+        new._fast_transfer_meta = (boxes_meta, levels_meta, len(patches))
+        new._cells_on_rank = [float(total_cells)]
+        # one flat array per field, split into each patch's storage without a copy
+        cache = new._layout_cache
+        halos: dict[str, tuple[int, int]] = {}
+        array_cls = mpa.DistributedArray
+        array_new = array_cls.__new__
+        for name, spec in self._field_specs.items():
+            new._field_specs[name] = dict(spec)
+            layouts = []
+            total = 0
+            offsets = np.empty(len(patches), dtype=np.int64)
+            split = spec["split"]
+            halo = spec["halo"]
+            split_key = split if isinstance(split, (int, type(None), tuple)) else repr(split)
+            halo_key = halo if isinstance(halo, (int, tuple)) else repr(halo)
+            spec_key = (split_key, halo_key)
+            shape_cache = cache.get(spec_key)
+            if shape_cache is None:
+                shape_cache = {}
+                cache[spec_key] = shape_cache
+            template = cache.get(("template", spec_key))
+            halo_xy = None
+            for number, (patch, shape) in enumerate(zip(patches, shape_rows, strict=True)):
+                found = shape_cache.get(shape)
+                if found is None:
+                    if template is None:
+                        template = mpa.Layout(shape, comm=comm, split=split, halo=halo)
+                        cache[("template", spec_key)] = template
+                    if template._shape == shape:
+                        layout = template
+                    else:
+                        # single rank: the same process grid, shifts and halo;
+                        # only the shape, cuts and owned bounds change
+                        layout = mpa.Layout.__new__(mpa.Layout)
+                        attrs = template.__dict__.copy()
+                        attrs["_shape"] = shape
+                        attrs["_cuts"] = tuple((0, n) for n in shape)
+                        attrs["_index_bounds"] = attrs["_cuts"]
+                        layout.__dict__.update(attrs)
+                    storage_shape = tuple(
+                        n + 2 * h for n, h in zip(shape, template._halo, strict=True)
+                    )
+                    size = storage_shape[0] * storage_shape[1]
+                    found = (layout, storage_shape, size)
+                    shape_cache[shape] = found
+                layout, storage_shape, size = found
+                if halo_xy is None:
+                    halo = layout.halo
+                    halo_xy = (int(halo[0]), int(halo[1]))
+                offsets[number] = total
+                total += size
+                layouts.append((layout, storage_shape, size))
+            halos[name] = halo_xy if halo_xy is not None else (0, 0)
+            flat = xp.zeros(max(total, 1), dtype=spec["dtype"])
+            offset = 0
+            for patch, (layout, storage_shape, size) in zip(
+                patches, layouts, strict=True
+            ):
+                storage = flat[offset : offset + size].reshape(storage_shape)
+                array = array_new(array_cls)
+                array._layout = layout
+                array._data = storage
+                array._halo_buffers = {}
+                array._dims = None
+                array._unit = None
+                patch._fields[name] = array
+                offset += size
+            new._flats[name] = FlatField(flat, offsets)
+        new._fast_halos = halos
+        names = [name for name in self._field_specs if fields is None or name in fields]
+        if names:
+            moved = False
+            try:
+                global _FAST_TRANSFER_KERNEL
+                raw = _FAST_TRANSFER_KERNEL
+                if raw is None:
+                    from patchwork.kernels.transfer_cells_2d import kernel
+
+                    raw = kernel.host_kernel.kernel.get("cpp")
+                    _FAST_TRANSFER_KERNEL = raw
+                old_boxes, old_levels = _grid_meta(self)
+                ratio = int(new.refinement_ratio)
+                base_x, base_y = int(new.base_shape[0]), int(new.base_shape[1])
+                old_halos = getattr(self, "_fast_halos", None)
+                for name in names:
+                    old_flat = flat_field(self, name)
+                    new_flat = new._flats[name]
+                    old_data, new_data = old_flat.data, new_flat.data
+                    if not isinstance(old_data, np.ndarray) or not isinstance(
+                        new_data, np.ndarray
+                    ):
+                        break
+                    if old_halos is not None and name in old_halos:
+                        halo = old_halos[name]
+                    else:
+                        halo = self.patches[0].field(name).layout.halo
+                    raw(
+                        old_data,
+                        new_data,
+                        old_boxes,
+                        old_levels,
+                        old_flat.offsets,
+                        int(halo[0]),
+                        int(halo[1]),
+                        boxes_meta,
+                        levels_meta,
+                        new_flat.offsets,
+                        halos[name][0],
+                        halos[name][1],
+                        base_x,
+                        base_y,
+                        ratio,
+                    )
+                else:
+                    moved = True
+            except Exception:  # noqa: BLE001 -- fall back to the general transfer
+                moved = False
+            if not moved:
+                from patchwork.mesh.transfer import transfer
+
+                transfer(self, new, names)
+        return new
+
     def _rebuilt(
         self,
         boxes: Mapping[int, Sequence[IndexBox]],
@@ -1514,6 +1772,9 @@ class AMRHierarchy:
         fields: Sequence[str] | None = None,
     ) -> AMRHierarchy:
         """A hierarchy with this base and the refined ``boxes``, with the fields moved over."""
+        fast = self._fast_rebuilt_2d(boxes, placement, cost, fill_halos, fields)
+        if fast is not None:
+            return fast
         from patchwork.mesh.transfer import transfer
 
         base = self.patches_at_level(0)
@@ -1545,7 +1806,11 @@ class AMRHierarchy:
                 continue  # allocated, zero
             if spec["conservative"]:
                 self.restrict(name)
-        transfer(self, new, [name for name in self._field_specs if name in moved])
+        names = [name for name in self._field_specs if name in moved]
+        from patchwork.mesh.transfer import transfer_cells_2d
+
+        if not transfer_cells_2d(self, new, names):
+            transfer(self, new, names)
         if fill_halos:
             for name in new.field_names:
                 new.exchange_halos(name)
@@ -2088,6 +2353,95 @@ class AMRHierarchy:
         )
         return tuple(np.asarray(array) for array in received)
 
+    def _point_matrix(self, flat: tuple) -> Any:
+        """The coordinates as one contiguous ``(ndim, k)`` array, without a copy when possible."""
+        if flat and isinstance(flat[0].base, np.ndarray):
+            base = flat[0].base
+            if (
+                base.ndim == 2
+                and base.shape[0] == len(flat)
+                and base.shape[1] == flat[0].size
+                and base.flags.c_contiguous
+                and all(
+                    array.base is base
+                    and array.ndim == 1
+                    and array.size == base.shape[1]
+                    for array in flat
+                )
+            ):
+                return base
+        return np.ascontiguousarray(
+            np.stack([np.asarray(array, dtype=float) for array in flat])
+        )
+
+    def _marker_tables(self, name: str) -> tuple | None:
+        """The leaf-cell maps of the fast single-rank deposit and gather of field ``name``.
+
+        Returns ``(origin, spacing, cells, periodic, leaf_map, cell_corners,
+        cell_lower, cell_span, cell_patch, flat)`` where ``cell_corners`` holds the
+        corners' flat indices in the field's flat storage on this rank (the same
+        arrays as ``CompositeNodes._deposit_maps``, with the corners pointing into
+        `flat_field` instead of the composite node numbers). Cached until a patch
+        is added; None unless one rank and a uniform Cartesian hierarchy.
+        """
+        if (
+            self.comm.Get_size() != 1
+            or self.mapped
+            or self.graded
+            or self.cylindrical
+        ):
+            return None
+        cached = self._marker_cache.get(name)
+        if cached is not None:
+            return cached
+        from patchwork.mesh.schedules import flat_field
+        from patchwork.spaces.nodes import CompositeNodes, _corner_offsets
+
+        if self._marker_nodes is None:
+            self._marker_nodes = CompositeNodes(self)
+        nodes = self._marker_nodes
+        flat = flat_field(self, name)
+        ndim = self.ndim
+        corners = np.empty((nodes.cell_lower.shape[0], 2**ndim), dtype=np.int64)
+        offsets = _corner_offsets(ndim)
+        for number, patch in enumerate(self.patches):
+            chosen = nodes.cell_patch == number
+            if not chosen.any():
+                continue
+            span = nodes.cell_span[chosen]
+            box_lo = np.array([lo for lo, _ in patch.box], dtype=np.int64)
+            local = nodes.cell_lower[chosen] // span[:, None] - box_lo[None, :]
+            array = patch.field(name)
+            storage = array.local_with_halos
+            shape = storage.shape
+            strides = np.array(
+                [int(np.prod(shape[axis + 1 :])) for axis in range(ndim)],
+                dtype=np.int64,
+            )
+            halo = np.asarray(array.layout.halo, dtype=np.int64)
+            base = int(flat.offsets[number]) + (
+                (local + halo[None, :]) * strides[None, :]
+            ).sum(axis=1)
+            for k, offset in enumerate(offsets):
+                corners[chosen, k] = base + (offset * strides).sum()
+        origin, spacing, cells, periodic, leaf_map, _, cell_lower, cell_span, cell_patch = (
+            nodes._deposit_maps(on_device=False)
+        )
+        result = (
+            origin,
+            spacing,
+            cells,
+            periodic,
+            np.ascontiguousarray(leaf_map, dtype=np.int64),
+            corners,
+            np.ascontiguousarray(cell_lower, dtype=np.int64),
+            np.ascontiguousarray(cell_span, dtype=np.int64),
+            np.ascontiguousarray(cell_patch, dtype=np.int64),
+            flat,
+        )
+        self._marker_cache[name] = result
+        return result
+
     def _grid(self, patch: Patch, first: Sequence[int], shape: Sequence[int]) -> Any:
         """The `mpifield.BlockGrid` of ``shape`` nodes of ``patch`` from node ``first`` on."""
         from mpifield import BlockGrid
@@ -2404,6 +2758,71 @@ class AMRHierarchy:
         charge = module.asarray(charge, dtype=float).reshape(-1)
         if charge.size != size:
             raise ValueError(f"{size} points but {charge.size} charges")
+        if (
+            times is None
+            and not any(map(xp.is_gpu, (*flat, charge)))
+            and self.ndim in (2, 3)
+            and _built_in(shape)
+            and shape.degree == 1
+            and np.dtype(spec["dtype"]) == np.dtype(float)
+        ):
+            tables = self._marker_tables(name)
+            if tables is not None:
+                from patchwork.kernels.deposit_nodes import kernel as deposit_nodes
+                from patchwork.kernels.deposit_nodes_3d import kernel as deposit_nodes_3d
+
+                (
+                    origin,
+                    spacing,
+                    cells,
+                    periodic,
+                    leaf_map,
+                    corners,
+                    cell_lower,
+                    cell_span,
+                    cell_patch,
+                    flat_data,
+                ) = tables
+                if flat_data.data.dtype == np.float64:
+                    if reset:
+                        flat_data.data[...] = 0.0
+                    if size:
+                        points = self._point_matrix(flat)
+                        found = np.empty(size, dtype=np.int64)
+                        values = np.ascontiguousarray(charge, dtype=float)
+                        if self.ndim == 2:
+                            deposit_nodes(
+                                points,
+                                values,
+                                origin,
+                                spacing,
+                                cells,
+                                periodic,
+                                leaf_map,
+                                corners,
+                                cell_lower,
+                                cell_span,
+                                cell_patch,
+                                found,
+                                flat_data.data,
+                            )
+                        else:
+                            deposit_nodes_3d(
+                                points,
+                                values,
+                                origin,
+                                spacing,
+                                cells,
+                                periodic,
+                                leaf_map,
+                                corners,
+                                cell_lower,
+                                cell_span,
+                                cell_patch,
+                                found,
+                                flat_data.data,
+                            )
+                    return
         found, cell, wrapped = self._cells(flat)
         wrong = (found >= 0) & (self._owners(found, cell, name) != self.comm.Get_rank())
         if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):
@@ -2498,13 +2917,70 @@ class AMRHierarchy:
             raise ValueError("interpolate is for node-centered fields")
         weights = self._shape(name, splines, "interpolate")
         flat, shape = self._points(coordinates)
+        module = xp.get_array_module(*flat)
+        if (
+            not any(map(xp.is_gpu, flat))
+            and self.ndim in (2, 3)
+            and _built_in(weights)
+            and weights.degree == 1
+            and np.dtype(self._field_specs[name]["dtype"]) == np.dtype(float)
+        ):
+            tables = self._marker_tables(name)
+            if tables is not None:
+                from patchwork.kernels.gather_nodes import kernel as gather_nodes
+                from patchwork.kernels.gather_nodes_3d import kernel as gather_nodes_3d
+
+                (
+                    origin,
+                    spacing,
+                    cells,
+                    periodic,
+                    leaf_map,
+                    corners,
+                    cell_lower,
+                    cell_span,
+                    cell_patch,
+                    flat_data,
+                ) = tables
+                if flat_data.data.dtype == np.float64:
+                    values = np.zeros(flat[0].size)
+                    if flat[0].size:
+                        points = self._point_matrix(flat)
+                        if self.ndim == 2:
+                            gather_nodes(
+                                points,
+                                origin,
+                                spacing,
+                                cells,
+                                periodic,
+                                leaf_map,
+                                corners,
+                                cell_lower,
+                                cell_span,
+                                flat_data.data,
+                                values,
+                            )
+                        else:
+                            gather_nodes_3d(
+                                points,
+                                origin,
+                                spacing,
+                                cells,
+                                periodic,
+                                leaf_map,
+                                corners,
+                                cell_lower,
+                                cell_span,
+                                flat_data.data,
+                                values,
+                            )
+                    return values.reshape(shape)
         found, cell, wrapped = self._cells(flat)
         wrong = (found >= 0) & (self._owners(found, cell, name) != self.comm.Get_rank())
         if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):
             raise ValueError(
                 "markers must be on the rank that owns them (see owner and migrate)"
             )
-        module = xp.get_array_module(*flat)
         values = module.zeros(flat[0].size)
         patches = self.patches
         if _built_in(weights) and weights.degree == 1:  # all patches in one pass
