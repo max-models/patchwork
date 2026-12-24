@@ -2595,9 +2595,10 @@ class AMRHierarchy:
 
         ``owner_mask(x, y, name=...)`` returns a bool array of the shape of the
         points: True where ``owner(x, y, name=...) == rank``, False outside the
-        domain or in a gap. ``rank`` defaults to this rank. One compiled
-        ``owner_masks`` kernel over all points (chunks of `LOCATE_CHUNK` on
-        mapped or graded axes), local to every rank, no communication.
+        domain or in a gap. ``rank`` defaults to this rank. The first call for a
+        field is collective, as the rank blocks are gathered for `owner`; after
+        that one compiled ``owner_masks`` kernel over all points gives the mask.
+        Mapped, cylindrical and graded hierarchies fall back to `owner`.
 
         Parameters
         ----------
@@ -2617,9 +2618,11 @@ class AMRHierarchy:
 
         Raises:
         ------
-        ValueError
+        TypeError
             If the number of coordinate arrays is not the dimension of the
-            hierarchy or their shapes differ.
+            hierarchy.
+        ValueError
+            If the coordinate arrays do not have the same shape.
         """
         coordinates, _, name = self._split(points, name, 0, "owner_mask")
         wanted = int(self.comm.Get_rank()) if rank is None else int(rank)

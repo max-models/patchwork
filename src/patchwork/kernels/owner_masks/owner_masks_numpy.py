@@ -50,4 +50,4 @@ def owner_masks(
         (fine[0][chosen] >> block_shift) * map_y + (fine[1][chosen] >> block_shift)
     ) * map_z + (fine[2][chosen] >> block_shift)
     owner = np.asarray(owner_map, dtype=np.int32)[at]
-    owned[chosen] = owner == np.int32(rank)
+    owned[chosen] = (owner >= 0) & (owner == np.int32(rank))

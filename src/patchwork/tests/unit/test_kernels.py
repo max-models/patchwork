@@ -824,3 +824,39 @@ def test_owner_kernels_use_the_compiled_version_when_pyccel_is_installed() -> No
     mesh.owner_mask(*points, name="u")
     assert owner_points.selected() in ("c", "pyccel")
     assert owner_masks.selected() in ("c", "pyccel")
+
+
+@pytest.mark.parametrize("name", ["nested", "periodic", "box"])
+def test_owners_accept_non_contiguous_coordinates(name: str) -> None:
+    from patchwork.kernels.owner_masks import kernel as owner_masks
+    from patchwork.kernels.owner_points import kernel as owner_points
+
+    mesh = _meshes()[name]
+    mesh.allocate_field("u", centering="node")
+    points = _points(mesh)
+    stacked = np.asfortranarray(np.stack(points, axis=0))
+    noncontiguous = tuple(stacked[axis] for axis in range(mesh.ndim))
+    assert not noncontiguous[0].flags.c_contiguous
+    expected = mesh.owner(*points, name="u")
+    expected_mask = (expected >= 0) & (expected == mesh.comm.Get_rank())
+    assert np.array_equal(mesh.owner(*noncontiguous, name="u"), expected)
+    assert np.array_equal(mesh.owner_mask(*noncontiguous, name="u"), expected_mask)
+    for implementation in ("numpy", "c", "pyccel"):
+        if implementation == "pyccel" and not _pyccel_available():
+            continue
+        if not owner_points.host_kernel.kernel.available(implementation):
+            continue
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            assert np.array_equal(mesh.owner(*noncontiguous, name="u"), expected)
+            assert np.array_equal(
+                mesh.owner_mask(*noncontiguous, name="u"), expected_mask
+            )
+    assert not mesh.owner_mask(*points, name="u", rank=-1).any()
+    # the negative rank stays false in every implementation
+    for implementation in ("numpy", "c", "pyccel"):
+        if implementation == "pyccel" and not _pyccel_available():
+            continue
+        if not owner_masks.host_kernel.kernel.available(implementation):
+            continue
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            assert not mesh.owner_mask(*points, name="u", rank=-1).any()
