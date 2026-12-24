@@ -1147,6 +1147,15 @@ class DistributedNodes:
         return cached
 
     @property
+    def node_ranks(self) -> np.ndarray:
+        """Owner rank of every node, in global node order (collective, cached)."""
+        cached = getattr(self, "_global_node_ranks", None)
+        if cached is None:
+            cached = self.gather_owned_field(self.owner_ranks[self._owned_local])
+            self._global_node_ranks = cached
+        return cached
+
+    @property
     def owned(self) -> np.ndarray:
         """Global numbers of this rank's non-hanging owned nodes, in node order."""
         mask = ~self.local_hanging[self._owned_local]
