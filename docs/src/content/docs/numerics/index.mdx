@@ -55,7 +55,7 @@ module by module; this one shows how they fit together.
    conditions on the embedded boundary, second-order gradient-corrected curved/cut and
    coarse-fine fluxes, and conservative merging of sliver cut cells (`redistribution="merge"`)
    so the condition number stays bounded down to 1e-12 volume fractions. Mapped/cylindrical
-   hierarchies and disconnected fluid pieces in one cell are refused.
+   hierarchies and disconnected fluid pieces in one cell are refused ([cut-cell diffusion tutorial](/patchwork/examples/24-cut-cell-operator/)).
 6. **[Edge space](/patchwork/numerics/spaces-edges/).** The lowest-order (Whitney) edge interpolant on
    the leaf cells, whose lumped (consistent) mass matrix gives back the nodal operator's
    five-point stencil (its Q1 stiffness), and the current

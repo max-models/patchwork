@@ -34,11 +34,11 @@ import cunumpy as xp
 import numpy as np
 
 #: Tolerance of a normalized line parameter in root finding.
-_ROOT_TOL = 1e-13
+_ROOT_TOL = 1e-15
 #: Most root-finding steps (Illinois/secant while the bracket narrows, then bisection).
 _MAX_ROOT_STEPS = 60
 #: Fraction near zero or one snapped after integration (tiny slivers down to 1e-12 stay).
-_SNAP = 1e-12
+_SNAP = 1e-14
 
 
 def _bounds(
@@ -1046,6 +1046,7 @@ def _box_surface(
     *,
     collect: bool,
     refine: bool = True,
+    candidates: np.ndarray | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -1166,33 +1167,48 @@ def _box_surface(
         flat_points = np.zeros((0, ndim))
         flat_normals = np.zeros((0, ndim))
         flat_weights = np.zeros(0)
-    # Axis-aligned surface pieces can end inside a box at a sharp corner,
-    # where a fixed tensor Gauss rule in the transverse directions is not
-    # accurate.  Refine those boxes at the edge-crossing breakpoints.
-    if refine and flat_cells.size:
-        boxes, inverse = np.unique(flat_cells, return_inverse=True)
-        aligned = np.max(np.abs(flat_normals), axis=1) > 1.0 - 1e-5
-        box_aligned = np.ones(boxes.size, dtype=bool)
-        np.logical_and.at(box_aligned, inverse, aligned)
-        refined_boxes: list[int] = []
-        new_cells: list[np.ndarray] = []
-        new_points: list[np.ndarray] = []
-        new_normals: list[np.ndarray] = []
-        new_weights: list[np.ndarray] = []
-        for box in boxes[box_aligned]:
+    # Surface patches that end inside a box (sharp corners, truncated arcs,
+    # bodies wholly inside a cell) need the transverse Gauss rule split at
+    # the edge crossings of the interface.
+    if refine and (flat_cells.size or candidates is not None):
+        active = np.zeros(count, dtype=bool)
+        if flat_cells.size:
+            active[flat_cells] = True
+        if candidates is not None:
+            candidate_array = np.asarray(candidates, dtype=bool)
+            if candidate_array.shape != (count,):
+                raise ValueError(
+                    f"candidates must have shape ({count},), got {candidate_array.shape}"
+                )
+            active |= candidate_array
+        boxes = np.flatnonzero(active)
+        raw_breaks = _subbox_edges(
+            body,
+            lower[boxes],
+            upper[boxes],
+            tuple(range(ndim)),
+            {},
+            samples,
+        )
+        body_lower = np.asarray(body.lower_bound, dtype=float)
+        body_upper = np.asarray(body.upper_bound, dtype=float)
+        sub_lower_parts: list[np.ndarray] = []
+        sub_upper_parts: list[np.ndarray] = []
+        owner_parts: list[np.ndarray] = []
+        for position, box in enumerate(boxes):
             lo = lower[box]
             hi = upper[box]
-            raw_breaks = _subbox_edges(
-                body, lo[None, :], hi[None, :], tuple(range(ndim)), {}, samples
-            )
             interior: list[np.ndarray] = []
             for j in range(ndim):
                 tolerance = 1e-8 * max(hi[j] - lo[j], 1e-300)
+                values = np.concatenate(
+                    (
+                        raw_breaks[j][position],
+                        np.asarray([body_lower[j], body_upper[j]], dtype=float),
+                    )
+                )
                 values = np.sort(
-                    raw_breaks[j][0][
-                        (raw_breaks[j][0] > lo[j] + tolerance)
-                        & (raw_breaks[j][0] < hi[j] - tolerance)
-                    ]
+                    values[(values > lo[j] + tolerance) & (values < hi[j] - tolerance)]
                 )
                 if values.size > 1:
                     keep = np.concatenate(([True], np.diff(values) > tolerance))
@@ -1202,49 +1218,54 @@ def _box_surface(
                 interior.append(values)
             if not any(values.size for values in interior):
                 continue
-            refined_boxes.append(int(box))
-            area[box] = 0.0
-            moment[box] = 0.0
             intervals = [
                 np.concatenate(([lo[j]], interior[j], [hi[j]])) for j in range(ndim)
             ]
-            for choice in itertools.product(
-                *[range(values.size - 1) for values in intervals]
-            ):
-                sub_lower = np.asarray([intervals[j][choice[j]] for j in range(ndim)])[
-                    None, :
-                ]
-                sub_upper = np.asarray(
-                    [intervals[j][choice[j] + 1] for j in range(ndim)]
-                )[None, :]
-                sub_area, sub_moment, sub_quad = _box_surface(
-                    body,
-                    sub_lower,
-                    sub_upper,
-                    order,
-                    samples,
-                    collect=True,
-                    refine=False,
-                )
-                area[box] += float(sub_area[0])
-                moment[box] += sub_moment[0]
-                assert sub_quad is not None
-                if sub_quad[0].size:
-                    new_cells.append(np.full(sub_quad[0].size, box, dtype=np.int64))
-                    new_points.append(sub_quad[1])
-                    new_normals.append(sub_quad[2])
-                    new_weights.append(sub_quad[3])
-        if refined_boxes:
-            keep = ~np.isin(flat_cells, np.asarray(refined_boxes, dtype=np.int64))
+            choices = np.asarray(
+                list(
+                    itertools.product(*[range(values.size - 1) for values in intervals])
+                ),
+                dtype=np.int64,
+            )
+            lowers = np.column_stack([intervals[j][choices[:, j]] for j in range(ndim)])
+            uppers = np.column_stack(
+                [intervals[j][choices[:, j] + 1] for j in range(ndim)]
+            )
+            sub_lower_parts.append(lowers)
+            sub_upper_parts.append(uppers)
+            owner_parts.append(np.full(choices.shape[0], box, dtype=np.int64))
+        if owner_parts:
+            sub_lower = np.concatenate(sub_lower_parts)
+            sub_upper = np.concatenate(sub_upper_parts)
+            owner = np.concatenate(owner_parts)
+            refined_boxes = np.unique(owner)
+            sub_area, sub_moment, sub_quad = _box_surface(
+                body,
+                sub_lower,
+                sub_upper,
+                order,
+                samples,
+                collect=True,
+                refine=False,
+                candidates=None,
+            )
+            assert sub_quad is not None
+            area[refined_boxes] = 0.0
+            moment[refined_boxes] = 0.0
+            np.add.at(area, owner, sub_area)
+            for comp in range(ndim):
+                np.add.at(moment[:, comp], owner, sub_moment[:, comp])
+            keep = ~np.isin(flat_cells, refined_boxes)
             flat_cells = flat_cells[keep]
             flat_points = flat_points[keep]
             flat_normals = flat_normals[keep]
             flat_weights = flat_weights[keep]
-            if new_cells:
-                flat_cells = np.concatenate([flat_cells, *new_cells])
-                flat_points = np.concatenate([flat_points, *new_points])
-                flat_normals = np.concatenate([flat_normals, *new_normals])
-                flat_weights = np.concatenate([flat_weights, *new_weights])
+            if sub_quad[0].size:
+                new_cells = owner[sub_quad[0]]
+                flat_cells = np.concatenate([flat_cells, new_cells])
+                flat_points = np.concatenate([flat_points, sub_quad[1]])
+                flat_normals = np.concatenate([flat_normals, sub_quad[2]])
+                flat_weights = np.concatenate([flat_weights, sub_quad[3]])
     quadrature: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     if collect:
         quadrature = (flat_cells, flat_points, flat_normals, flat_weights)
@@ -1258,6 +1279,7 @@ def box_surface_measures(
     *,
     order: int = 6,
     samples: int = 8,
+    candidates: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Surface area and first moment of the body interface inside boxes.
 
@@ -1268,9 +1290,12 @@ def box_surface_measures(
     surface patch is counted once; roots at box boundaries catch interfaces
     lying on grid faces). Returns ``(area, moment)`` with ``moment =
     int x dA``, both ``(N,)`` and ``(N, ndim)``. Boxes without a level set get
-    zero area.
+    zero area.  ``candidates`` optionally marks boxes that should be refined at
+    their edge crossings even when the initial sampling found no crossing.
     """
-    area, moment, _ = _box_surface(body, lower, upper, order, samples, collect=False)
+    area, moment, _ = _box_surface(
+        body, lower, upper, order, samples, collect=False, candidates=candidates
+    )
     return area, moment
 
 
@@ -1281,6 +1306,7 @@ def box_surface_quadrature(
     *,
     order: int = 6,
     samples: int = 8,
+    candidates: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Quadrature samples of the body interface inside boxes.
 
@@ -1288,9 +1314,13 @@ def box_surface_quadrature(
     box index, the surface point in full coordinates, the outward body unit
     normal (into the fluid) and the positive area weight, so a smooth ``f``
     has ``sum(weight * f(point)) = int_interface f dA`` up to the quadrature
-    error. Boxes without a level set give empty arrays.
+    error. Boxes without a level set give empty arrays.  ``candidates``
+    optionally marks boxes to refine at their edge crossings even if the
+    initial sampling found no crossing.
     """
-    _, _, quadrature = _box_surface(body, lower, upper, order, samples, collect=True)
+    _, _, quadrature = _box_surface(
+        body, lower, upper, order, samples, collect=True, candidates=candidates
+    )
     assert quadrature is not None
     return quadrature
 

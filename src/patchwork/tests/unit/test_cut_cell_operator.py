@@ -91,6 +91,33 @@ def test_interface_measures_and_quadrature_are_consistent() -> None:
         geometry.interface_area[:, None] * geometry.interface_centroid,
         atol=1e-13,
     )
+    # Independent per-cell arc: circle R=0.25 in [0.3125, 0.375]^2.
+    radius = 0.25
+    low_x, low_y = 0.3125, 0.3125
+    cross = 0.5 - np.sqrt(radius**2 - (0.5 - low_x) ** 2)
+    angle_left = np.arctan2(cross - 0.5, low_x - 0.5)
+    angle_bottom = np.arctan2(low_y - 0.5, cross - 0.5)
+    if angle_bottom < angle_left:
+        angle_bottom += 2.0 * np.pi
+    arc = radius * (angle_bottom - angle_left)
+    vector = radius * np.array(
+        [
+            np.sin(angle_bottom) - np.sin(angle_left),
+            -np.cos(angle_bottom) + np.cos(angle_left),
+        ]
+    )
+    cell = 85
+    assert geometry.interface_area[cell] == pytest.approx(arc, rel=1e-3)
+    mask = geometry.interface_sample_cell == cell
+    quad_vector = np.sum(
+        geometry.interface_sample_weight[mask, None]
+        * geometry.interface_sample_normal[mask],
+        axis=0,
+    )
+    np.testing.assert_allclose(quad_vector, vector, rtol=1e-3, atol=1e-12)
+    np.testing.assert_allclose(
+        geometry.interface_vector[cell], vector, rtol=1e-3, atol=1e-12
+    )
     aligned = CutCellGeometry(
         AMRHierarchy(base_shape=(4, 4)), Rectangle((0.5, 0.5), (0.5, 0.5))
     )
@@ -258,7 +285,7 @@ def test_2d_cut_face_neumann_and_touching_body_boundary() -> None:
         return (x - 0.5) ** 2 + (y - 0.5) ** 2
 
     previous = None
-    for n in (8, 16, 32):
+    for n in (8, 16, 32, 64):
         operator = CutCellOperator(
             AMRHierarchy(base_shape=(n, n)),
             body=Circle((0.5, 0.5), 0.25),
@@ -274,6 +301,34 @@ def test_2d_cut_face_neumann_and_touching_body_boundary() -> None:
         previous = l2
         balance = operator.energy_balance(solution, lambda x, y: -4.0 + 0.0 * x)
         assert abs(balance["source"] + balance["boundary_flux"]) < 1e-12
+
+    # Linear manufactured solution with a variable normal derivative on the
+    # curved body: the interface quadrature must converge, not stall.
+    def body_normal_derivative(x, y):
+        return (x - 0.3) / 0.12 + 0.2 * (y - 0.5) / 0.12
+
+    errors = []
+    for n in (8, 16, 32):
+        operator = CutCellOperator(
+            AMRHierarchy(base_shape=(n, n)),
+            body=Circle((0.3, 0.5), 0.12),
+            boundary=Neumann(body_normal_derivative),
+            faces={face: Dirichlet(_linear) for face in FACES2},
+        )
+        solution = operator.solve(lambda x, y: 0.0 * x)
+        fluid = operator.fluid
+        errors.append(
+            float(
+                np.max(
+                    np.abs(
+                        solution[fluid] - _linear(*operator.geometry.centroids[fluid].T)
+                    )
+                )
+            )
+        )
+    assert errors[1] < errors[0]
+    assert errors[2] < errors[1]
+    assert errors[2] < 1e-5
 
     # A body touching the lower domain boundary still converges second order.
     previous = None
@@ -409,26 +464,35 @@ def _two_d_sliver(n: int, theta: float):
 
 def test_sliver_redistribution_and_condition_numbers() -> None:
     n = 32
-    reference_solutions = {}
+    merged_solutions: dict[float, np.ndarray] = {}
+    volumes: dict[float, np.ndarray] = {}
     for theta in (1e-6, 1e-9, 1e-12):
         body, _xb = _one_d_sliver(n, theta)
         mesh = AMRHierarchy(base_shape=(n,))
+        geometry = CutCellGeometry(mesh, body)
+        assert geometry.volume_fraction[-1] > 0.0  # a real sliver, not snapped
+        assert np.sum(geometry.volume_fraction > 0.0) == n
         operator = CutCellOperator(
             mesh,
             body=body,
             boundary=Dirichlet(0.0),
             faces={"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(0.0)},
+            min_fraction=1e-3,
         )
+        assert operator.num_groups == n - 1
         solution = operator.solve(lambda x: np.ones_like(x))
         assert (
             np.max(np.abs(operator.residual(solution, lambda x: np.ones_like(x))))
             < 1e-12
         )
         assert np.linalg.cond(operator.matrix.toarray()) < 1e4
-        reference_solutions[theta] = solution[operator.fluid].copy()
-    assert (
-        abs(reference_solutions[1e-6].max() - reference_solutions[1e-12].max()) < 1e-7
-    )
+        fluid = operator.fluid
+        assert solution[fluid].size == n
+        merged_solutions[theta] = solution[fluid].copy()
+        volumes[theta] = geometry.fluid_volume[fluid]
+    difference = merged_solutions[1e-9] - merged_solutions[1e-12]
+    weighted = np.sqrt(np.sum(difference**2 * volumes[1e-12]) / np.sum(volumes[1e-12]))
+    assert weighted < 1e-8
 
     # The merged solution equals the unmerged sliver reference for a 1e-6 cell.
     body, _xb = _one_d_sliver(n, 1e-6)
@@ -460,6 +524,28 @@ def test_sliver_redistribution_and_condition_numbers() -> None:
     assert np.linalg.cond(merged.matrix.toarray()) < 1e4
     assert np.linalg.cond(unmerged.matrix.toarray()) > 1e6
 
+    # At 1e-12 the merge folds one more real fluid cell than the raw operator.
+    body, _xb = _one_d_sliver(n, 1e-12)
+    unmerged_12 = CutCellOperator(
+        AMRHierarchy(base_shape=(n,)),
+        body=body,
+        boundary=Dirichlet(0.0),
+        faces={"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(0.0)},
+        redistribution="none",
+    )
+    merged_12 = CutCellOperator(
+        AMRHierarchy(base_shape=(n,)),
+        body=body,
+        boundary=Dirichlet(0.0),
+        faces={"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(0.0)},
+        redistribution="merge",
+    )
+    assert unmerged_12.num_groups == n
+    assert merged_12.num_groups == n - 1
+    assert unmerged_12.geometry.volume_fraction[-1] > 0.0
+    assert np.linalg.cond(merged_12.matrix.toarray()) < 1e4
+    assert np.linalg.cond(unmerged_12.matrix.toarray()) > 1e4
+
     # A 2D sliver column: linear exactness, round-off residual and bounded
     # condition number after merging.
     for theta in (1e-6, 1e-9, 1e-12):
@@ -476,10 +562,41 @@ def test_sliver_redistribution_and_condition_numbers() -> None:
             np.max(
                 np.abs(solution[fluid] - _linear(*operator.geometry.centroids[fluid].T))
             )
-            < 1e-7
+            < 1e-12
         )
         assert np.max(np.abs(operator.residual(solution, lambda x, y: 0.0 * x))) < 1e-11
         assert np.linalg.cond(operator.matrix.toarray()) < 1e3
+
+
+def test_conservation_is_independent_and_perturbed_residual_is_known() -> None:
+    # Zero flux on every boundary, constant reaction and source: integration
+    # over the fluid must balance independently of the operator's own summary.
+    body = Rectangle((0.5, 0.5), (0.3, 0.3))  # fluid area 1 - 0.09 = 0.91
+    operator = CutCellOperator(
+        AMRHierarchy(base_shape=(8, 8)),
+        body=body,
+        boundary=Neumann(0.0),
+        faces={face: Neumann(0.0) for face in FACES2},
+        reaction=1.0,
+        min_fraction=0.0,
+    )
+    fluid = operator.fluid
+    volume = operator.geometry.fluid_volume[fluid]
+    solution = operator.solve(lambda x, y: 1.0 + 0.0 * x)
+    reaction_integral = float(np.sum(solution[fluid] * volume))
+    source_integral = float(np.sum(volume))
+    assert source_integral == pytest.approx(1.0 - 0.09, rel=1e-12)
+    assert abs(reaction_integral - source_integral) < 1e-12
+    assert np.max(np.abs(operator.constant)) == 0.0
+
+    # A known perturbation has a known integrated nonzero residual: c*delta*V.
+    delta = 0.25
+    perturbed = solution.copy()
+    perturbed[fluid] += delta
+    groups = operator.group_values(perturbed)
+    source_vector = volume  # f = 1 on each unmerged fluid cell
+    integrated = operator.matrix @ groups - operator.constant - source_vector
+    np.testing.assert_allclose(integrated, delta * volume, rtol=0.0, atol=1e-11)
 
 
 def test_variable_coefficients_complex_reaction_and_updates() -> None:

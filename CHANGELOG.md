@@ -36,7 +36,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   means), complex reaction and complex values fall back to complex LU;
   `coarse_fine="symmetric"` assembles a symmetric matrix for energy checks. 1D/2D/3D
   supported; mapped/cylindrical hierarchies and disconnected fluid pieces within one cell
-  are refused. Tests in `src/patchwork/tests/unit/test_cut_cell_operator.py`.
+  are refused. Tests in `src/patchwork/tests/unit/test_cut_cell_operator.py`; Tutorial 24.
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.

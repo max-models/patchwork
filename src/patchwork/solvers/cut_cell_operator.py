@@ -834,7 +834,7 @@ class CutCellOperator:
                     pb, distance = located
                 else:
                     fallback_distance = float(np.linalg.norm(X - centroid))
-                    if fallback_distance <= 1e-14 * max(cell_size, 1e-300):
+                    if fallback_distance <= 1e-6 * max(cell_size, 1e-300):
                         fallback_distance = 0.25 * cell_size
                     distance = fallback_distance
             else:
@@ -864,7 +864,7 @@ class CutCellOperator:
                                 pb, distance = located
                 if distance <= 0.0:
                     fallback_distance = float(np.linalg.norm(X - centroid))
-                    if fallback_distance <= 1e-14 * max(cell_size, 1e-300):
+                    if fallback_distance <= 1e-6 * max(cell_size, 1e-300):
                         fallback_distance = 0.25 * cell_size
                     distance = fallback_distance
                     pb = centroid.copy()

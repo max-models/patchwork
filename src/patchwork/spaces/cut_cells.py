@@ -135,6 +135,13 @@ class CutCellGeometry:
             order=self.order,
             samples=self.samples,
         )
+        self.body_fraction = body_fraction
+        self.volume_fraction = _clamp_inside_fraction(1.0 - body_fraction)
+        self.fluid_fraction = self.volume_fraction
+        self.fluid_volume = self.volume_fraction * self.cells.volumes
+        self.body_volume = self.body_fraction * self.cells.volumes
+        self.cell_centres = centre
+        candidates = (self.volume_fraction > 0.0) & (self.volume_fraction < 1.0)
         (
             sample_cell,
             sample_point,
@@ -146,6 +153,7 @@ class CutCellGeometry:
             upper,
             order=self.order,
             samples=self.samples,
+            candidates=candidates,
         )
         self.interface_sample_cell = sample_cell
         self.interface_sample_point = sample_point
@@ -169,12 +177,6 @@ class CutCellGeometry:
         )
         bad_interface = ~np.all(np.isfinite(self.interface_centroid), axis=1)
         self.interface_centroid[bad_interface] = centre[bad_interface]
-        self.body_fraction = body_fraction
-        self.volume_fraction = _clamp_inside_fraction(1.0 - body_fraction)
-        self.fluid_fraction = self.volume_fraction
-        self.fluid_volume = self.volume_fraction * self.cells.volumes
-        self.body_volume = self.body_fraction * self.cells.volumes
-        self.cell_centres = centre
         fluid = self.volume_fraction > 0.0
         centroid = centre.copy()
         centroid[fluid] = (
