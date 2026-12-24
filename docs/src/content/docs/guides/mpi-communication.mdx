@@ -295,7 +295,23 @@ the right-hand side, solves the gathered levels and prolongates back with a smoo
 `initial_guess="zero"` starts from zero and no solve warms its start from the previous answer. The
 levels of at most `gathered_unknowns` unknowns are gathered by one `Allgatherv` and run on every
 rank. The composite nodes of every level stay on every rank, as with PETSc; each rank assembles
-and keeps only its owned rows (`CompositeNodes.node_ranks`).
+and keeps only its owned rows (`CompositeNodes.node_ranks`). The smoother and starting guess are
+options of the backend:
+
+```python
+from patchwork import DistributedMultigridBackend, NodalPoisson
+solver = NodalPoisson(
+    hierarchy,
+    faces=faces,
+    backend=DistributedMultigridBackend(smoother="chebyshev", initial_guess="fmg"),
+)
+# the serial V-cycle to round-off, starting from zero:
+reference = NodalPoisson(
+    hierarchy,
+    faces=faces,
+    backend=DistributedMultigridBackend(smoother="gauss-seidel", initial_guess="zero"),
+)
+```
 
 **Refined patches with nothing gathered.** The PETSc solve above still brings the whole
 solution to every rank, and a right-hand side from `deposit` is a vector of all nodes on every

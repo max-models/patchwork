@@ -16,6 +16,7 @@ import pytest
 from patchwork import (
     AMRHierarchy,
     AutoBackend,
+    Neumann,
     NodalPoisson,
     PetscBackend,
 )
@@ -97,6 +98,27 @@ def test_auto_falls_back_and_says_so_when_geometric_multigrid_refuses(monkeypatc
     monkeypatch.setitem(sys.modules, "pyamg", None)
     with pytest.raises(ValueError, match="PETSc"):
         auto.resolve(system)
+
+
+def test_singular_loose_solve_keeps_the_zero_mean_gauge() -> None:
+    mesh = AMRHierarchy(base_shape=(8, 8))
+    faces = {
+        f"{axis}_{side}": Neumann(0.0) for axis in "xy" for side in ("lower", "upper")
+    }
+    solver = NodalPoisson(
+        mesh,
+        faces=faces,
+        backend=DistributedMultigridBackend(rtol=1e-4),
+    )
+    x, y = solver.nodes.coordinates.T
+    values = np.exp(-((x - 0.4) ** 2 + (y - 0.5) ** 2) / 0.05)
+    weights = np.asarray(solver.volumes, dtype=float)
+    values -= float(values @ weights) / float(weights.sum())
+    solution = solver.solve(values)
+    mean = float(solution[solver.unknowns] @ weights[solver.unknowns]) / float(
+        weights[solver.unknowns].sum()
+    )
+    assert abs(mean) < 1e-12
 
 
 def test_auto_on_device_arrays_says_it_solves_on_the_host(monkeypatch) -> None:

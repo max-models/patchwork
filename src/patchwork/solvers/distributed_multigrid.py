@@ -488,23 +488,25 @@ class _Level:
     """
 
     def _estimate(self, comm: Any, matrix: sparse.csr_matrix) -> None:
-        """The Chebyshev interval from the largest eigenvalue (power iteration)."""
-        if self.size == 0:
-            self.lower = self.upper = 1.0
-            return
+        """The Chebyshev interval from the largest eigenvalue (power iteration).
+
+        A rank with no unknowns takes part in every ``allreduce`` with an empty
+        vector, so the ranks stay in step and the same interval is used on all.
+        """
         vector = np.random.default_rng(1).standard_normal(self.size)
         largest = 1.0
         for _ in range(POWER_ITERATIONS):
             norm = float(np.sqrt(comm.allreduce(float(vector @ vector))))
             if norm == 0.0:
                 break
-            vector /= norm
-            self.x[: self.size] = vector
-            self.fill_x()
-            out = self.step
-            out[:] = 0.0
-            self.matrix.apply(self.x, out, 0.0, 1.0, 1)
-            vector = self.inverse_diagonal * out
+            if self.size:
+                vector /= norm
+                self.x[: self.size] = vector
+                self.fill_x()
+                out = self.step
+                out[:] = 0.0
+                self.matrix.apply(self.x, out, 0.0, 1.0, 1)
+                vector = self.inverse_diagonal * out
             largest = float(np.sqrt(comm.allreduce(float(vector @ vector))))
         self.lower, self.upper = 0.1 * largest, 1.1 * largest
 
@@ -1343,13 +1345,22 @@ class DistributedMultigrid:
         raise self._failed()
 
     def _own(self, right_hand_side: np.ndarray) -> np.ndarray:
-        """This rank's part of a right-hand side given on the system's rows."""
+        """This rank's part of a right-hand side given on the system's rows.
+
+        A wrong shape on any rank raises on every rank before the collectives.
+        """
         b = np.ascontiguousarray(xp.to_numpy(right_hand_side), dtype=float)
+        error = None
         if b.shape != (self._num_rows,):
-            raise ValueError(
+            error = (
                 f"expected a right-hand side of this rank's {self._num_rows} rows, "
                 f"got {b.shape}"
             )
+        if self._size > 1:
+            errors = self.comm.allgather(error)
+            error = next((item for item in errors if item is not None), None)
+        if error is not None:
+            raise ValueError(error)
         level = self.levels[0]
         return self._to_parts(b)[level.order]
 
@@ -1386,9 +1397,10 @@ class DistributedMultigrid:
                 return np.zeros_like(b)
             start, residual = self._initial(b, reference, rtol)
             if residual is None:
-                return start
-            krylov = self._conjugate_gradients if self.symmetric else self._gmres
-            x = krylov(b, reference, rtol, start, residual)
+                x = start
+            else:
+                krylov = self._conjugate_gradients if self.symmetric else self._gmres
+                x = krylov(b, reference, rtol, start, residual)
             if self.singular:
                 volumes = self._own_volumes
                 mean, volume = self._sum([volumes @ x, volumes.sum()])

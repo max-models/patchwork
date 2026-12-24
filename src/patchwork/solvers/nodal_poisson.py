@@ -78,6 +78,15 @@ MASSES = ("lumped", "consistent")
 METRICS = ("cartesian", "cylindrical")
 
 
+def _collective_error(comm: Any, error: str | None) -> None:
+    """Raise ``error`` on every rank when any rank reported one; collective."""
+    if comm is not None and comm.Get_size() > 1:
+        errors = comm.allgather(error)
+        error = next((item for item in errors if item is not None), None)
+    if error is not None:
+        raise ValueError(error)
+
+
 def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
     """``pinned`` as int64 node numbers of nodes that do not hang; raises otherwise."""
     pinned = np.asarray(pinned)
@@ -288,9 +297,17 @@ class NodalPoisson:
     method and an algebraic multigrid preconditioner (see
     `PetscSystem`). ``"fft"`` solves a uniform mesh without bodies
     with fast transforms, also when nothing fixes the potential (every axis
-    periodic or Neumann: the solution of zero mean); ``"auto"`` takes the LU
-    on a line, the FFT where it applies and the LU elsewhere. All give the
-    potential on all nodes on every rank.
+    periodic or Neumann: the solution of zero mean); ``"distributed-multigrid"``
+    is the geometric multigrid with its rows split over the ranks (Chebyshev
+    in single precision with an FMG starting guess by default, or
+    ``smoother="gauss-seidel"``/``initial_guess="zero"`` through
+    `DistributedMultigridBackend`). ``"auto"`` takes the tridiagonal LU on a
+    line, the FFT where it applies, the LU on a refined mesh up to
+    `AUTO_LU_UNKNOWNS` unknowns, else ``"distributed-multigrid"``; on several
+    ranks it takes the distributed path (PETSc only for mapped patches, and
+    when PETSc or pyamg is missing `AutoBackend.resolve` falls back with its
+    `reason`; CuPy arrays with ``"auto"`` solve on the host with a warning).
+    All give the potential on all nodes on every rank.
 
     ``mass`` chooses the scheme: ``"lumped"`` (the default) is the finite
     differences above, the five-point stencil with the control volumes;
@@ -1319,6 +1336,14 @@ class NodalPoisson:
         get it copied to the host and back.
         """
         nodes = self.nodes
+        error = None
+        shape = getattr(right_hand_side, "shape", None)
+        if shape != (self.rows.size,):
+            error = (
+                f"expected a right-hand side of this rank's {self.rows.size} rows, "
+                f"got {shape}"
+            )
+        _collective_error(nodes.hierarchy.comm, error)
         if xp.is_gpu(right_hand_side):
             return self._solve_on_device(right_hand_side)
         potential = self._values.copy()
@@ -1406,11 +1431,20 @@ class NodalPoisson:
                 "system on every rank (use solve)"
             )
         owned = nodes.owned
-        charge = np.asarray(xp.to_numpy(charge), dtype=float).reshape(-1)
-        if charge.size != owned.size:
-            raise ValueError(
-                f"expected a charge on the {owned.size} owned nodes, got {charge.size}"
+        error = None
+        try:
+            charge = np.asarray(xp.to_numpy(charge), dtype=float).reshape(-1)
+        except (TypeError, ValueError) as problem:
+            error = (
+                f"a charge on the {owned.size} owned nodes could not be read: {problem}"
             )
+        else:
+            if charge.size != owned.size:
+                error = (
+                    f"expected a charge on the {owned.size} owned nodes, "
+                    f"got {charge.size}"
+                )
+        _collective_error(comm, error)
         index = nodes.owned_index
         potential = self._values[owned]
         if self.solver is not None:
@@ -1449,21 +1483,33 @@ class NodalPoisson:
         A CuPy source or charge gives a CuPy potential (`solve_reduced`).
         """
         nodes = self.nodes
+        comm = nodes.hierarchy.comm
+        error = None
+        values = None
         if (source is None) == (charge is None):
-            raise ValueError("give either a source or a charge")
-        if charge is not None:
-            name, load, values = "integral_load", self._integral_load, charge
+            error = "give either a source or a charge"
         else:
-            if isinstance(source, str):
-                source = nodes.from_patches(source)
-            name, load, values = "load", self._load, source
-        module = xp.get_array_module(values)
-        values = module.asarray(values, dtype=float)
-        if values.shape != (nodes.num_nodes,):
-            what = "charge" if charge is not None else "source"
-            raise ValueError(
-                f"expected a {what} on the {nodes.num_nodes} nodes, got {values.shape}"
-            )
+            try:
+                if charge is not None:
+                    name, load, raw = "integral_load", self._integral_load, charge
+                    what = "charge"
+                else:
+                    if isinstance(source, str):
+                        source = nodes.from_patches(source)
+                    name, load, raw = "load", self._load, source
+                    what = "source"
+                module = xp.get_array_module(raw)
+                values = module.asarray(raw, dtype=float)
+            except (TypeError, ValueError) as problem:
+                error = f"could not read the {'charge' if charge is not None else 'source'}: {problem}"
+            else:
+                if values.shape != (nodes.num_nodes,):
+                    error = (
+                        f"expected a {what} on the {nodes.num_nodes} nodes, "
+                        f"got {values.shape}"
+                    )
+        _collective_error(comm, error)
+        assert values is not None
         if xp.is_gpu(values):
             right_hand_side = self._device.product(name, load, values)
             right_hand_side += self._device.array("constant", self._constant)

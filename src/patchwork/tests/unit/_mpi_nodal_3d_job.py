@@ -17,6 +17,7 @@ from maybempi import MPI
 from patchwork import (
     AMRHierarchy,
     Dirichlet,
+    DistributedMultigridBackend,
     EmbeddedDirichlet,
     Neumann,
     NodalPoisson,
@@ -205,23 +206,66 @@ def main() -> None:
         else:
             sys.modules["pyamg"] = saved
 
-    # a deliberately bad right-hand side raises on every rank, with no hang
+    # a rank with a zero-size level participates in the eigenvalue allreduce
+    tiny_mesh = AMRHierarchy(base_shape=(4, 2), comm=WORLD)
+    tiny = NodalPoisson(
+        tiny_mesh,
+        faces={"x_lower": Dirichlet(0.0), "y_lower": Neumann(0.0)},
+        backend=DistributedMultigridBackend(rtol=1e-10),
+    )
+    x, y = tiny.nodes.coordinates.T
+    tiny_value = tiny.solve(np.exp(-((x - 0.4) ** 2 + (y - 0.5) ** 2) / 0.05))
+    check(np.isfinite(tiny_value).all(), "a tiny mesh with a zero-size rank level")
+
+    # the singular FMG solve keeps the zero-mean gauge at a loose tolerance
+    singular = NodalPoisson(
+        one_patch(WORLD, True),
+        faces=neumann,
+        backend=DistributedMultigridBackend(rtol=1e-4),
+    )
+    pts = singular.nodes.coordinates.T
+    values = source(*pts)
+    weights = np.asarray(singular.volumes, dtype=float)
+    mean = all_sum(values @ weights) / all_sum(weights.sum())
+    values = values - mean
+    rhs = singular.load @ values + singular.constant
+    if singular.system.singular:
+        rhs = rhs - all_sum(rhs.sum()) / singular.free.size
+    solution = singular.solver.solve(rhs, rtol=1e-4)
+    potential = singular.values.copy()
+    potential[singular.unknowns] = solution
+    free = singular.free
+    volume_total = all_sum(weights[free].sum())
+    volume_mean = all_sum(float((potential[free] * weights[free]).sum())) / volume_total
+    check(abs(volume_mean) < 1e-10, f"singular loose solve mean {volume_mean:.2e}")
+
+    # a deliberately bad right-hand side on one rank raises on every rank
     mesh = three_patch(WORLD, True)
     solver = NodalPoisson(mesh, faces=faces, backend="auto")
+    x, y, z = solver.nodes.coordinates.T
+    good_source = source(x, y, z)
+    bad = np.zeros(solver.nodes.num_nodes + 1) if RANK == 0 else good_source
     try:
-        solver.solve(np.zeros(solver.nodes.num_nodes + 1))
+        solver.solve(bad)
     except ValueError as error:
-        check("expected a source" in str(error), f"bad source: {error}")
+        caught = "expected a source" in str(error)
     else:
-        check(False, "a bad source was accepted")
+        caught = False
+    check((WORLD.allreduce(int(caught), op=MPI.LAND) == 1), "a bad source on one rank")
+    if RANK == 0:
+        try:
+            solver.solve(good_source)
+        except ValueError as error:
+            check(False, f"valid source after bad input: {error}")
+    else:
+        solver.solve(good_source)
     try:
         solver.solver.solve(np.zeros(3))
     except ValueError as error:
         check("expected a right-hand side" in str(error), f"bad rhs: {error}")
     else:
         check(False, "a bad right-hand side was accepted")
-    points = solver.nodes.coordinates.T
-    good = solver.solve(source(*points))
+    good = solver.solve(good_source)
     check(np.isfinite(good).all(), "a valid solve after a bad input")
 
     if RANK == 0:
