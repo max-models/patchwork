@@ -7,6 +7,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `patchwork.time.TimeStepper` and `patchwork.time.AmrLevel`: an AMR time-stepping driver without
+  physics, matching AMReX's `Amr`/`AmrLevel` loop. A user callback `advance(level, dt)` takes the
+  fields and step on each level; the driver fills each level's halos at its time from the level
+  below interpolated bilinearly in space and linearly in time between old and new coarse states
+  (`fill_patch`), subcycles finer levels with an integer `ratio` (`subcycle=False` advances all
+  levels with the same `dt`), calls `FluxRegister.reflux` after the finer levels catch up, and
+  supports a regrid hook at level-0 steps (and `regrid` between synchronized steps). It works on
+  1D/2D/3D, periodic and notched domains, cylindrical and mapped hierarchies, multiple fields,
+  node- and cell-centered fields, and raises on every rank when a callback fails. Tutorial 23;
+  `benchmarks/time/` compares the driver's final field and step table with an AMReX `AmrLevel`
+  subcycling run and measures its overhead against the hand-written loop (`tests/unit/test_time.py`,
+  also under `mpirun`).
 - `CutCellGeometry` (`spaces/cut_cells.py`) and `EmbeddedBody` (`mesh/embedded.py`):
   embedded bodies on the leaf cells of a Cartesian hierarchy from simgeometry shapes
   (`from_simgeometry`), signed level-set callbacks (`implicit_body`) or Boolean membership
