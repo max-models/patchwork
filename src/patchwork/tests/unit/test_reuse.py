@@ -1,0 +1,453 @@
+"""Solver setup reuse on coefficient changes, invalidation and a new hierarchy."""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+import pytest
+
+from patchwork import (
+    AMRHierarchy,
+    CellOperator,
+    Dirichlet,
+    EmbeddedDirichlet,
+    Neumann,
+    NodalPoisson,
+)
+from patchwork.solvers.multigrid import MultigridBackend
+from patchwork.solvers.reuse import hierarchy_layout
+
+FACES = ("x_lower", "x_upper", "y_lower", "y_upper")
+
+
+def _nested(n: int = 24) -> AMRHierarchy:
+    mesh = AMRHierarchy(base_shape=(n, n))
+    mesh.add_patch(level=1, box=((n // 2, 3 * n // 2),) * 2)
+    mesh.add_patch(level=2, box=((3 * n // 2, 5 * n // 2),) * 2)
+    return mesh
+
+
+def _diffusion(x, y):
+    return 1.0 + 0.5 * np.sin(2.0 * np.pi * x) * np.sin(2.0 * np.pi * y)
+
+
+def _source(x, y):
+    return np.exp(-((x - 0.45) ** 2 + (y - 0.55) ** 2) / 0.02)
+
+
+def _relative(found: np.ndarray, expected: np.ndarray) -> float:
+    scale = max(float(np.abs(expected).max()), 1.0)
+    return float(np.abs(found - expected).max() / scale)
+
+
+def test_cell_operator_reuses_numbering_pattern_and_multigrid() -> None:
+    mesh = _nested(24)
+    faces = {
+        "x_lower": Dirichlet(0.0),
+        "x_upper": Dirichlet(0.0),
+        "y_lower": Neumann(0.0),
+        "y_upper": Neumann(0.0),
+    }
+    options = {
+        "faces": faces,
+        "reaction": 1.0,
+        "coarse_fine": "conservative",
+        "backend": "multigrid",
+        "rtol": 1.0e-11,
+    }
+    operator = CellOperator(mesh, diffusion=1.0, **options)
+    original_solver = operator.solver
+    original_pattern = operator._pattern
+    original_free = operator.free.copy()
+    assert operator.solver_setups == 1
+    assert operator.solver_updates == 0
+    operator.solve(_source)
+
+    operator.set_diffusion(_diffusion)
+    assert operator.solver_setups == 1
+    assert operator.solver_updates == 1
+    assert operator.solver is original_solver
+    assert operator._pattern is original_pattern
+    np.testing.assert_array_equal(operator.free, original_free)
+    expected = CellOperator(
+        mesh, diffusion=_diffusion, **(options | {"backend": "lu"})
+    ).solve(_source)
+    assert _relative(operator.solve(_source), expected) < 1.0e-10
+
+    operator.set_reaction(2.0)
+    assert operator.solver_setups == 1
+    assert operator.solver_updates == 2
+    assert operator.solver is original_solver
+    expected = CellOperator(
+        mesh,
+        diffusion=_diffusion,
+        **({**options, "reaction": 2.0, "backend": "lu"}),
+    ).solve(_source)
+    assert _relative(operator.solve(_source), expected) < 1.0e-10
+
+    operator.set_conditions(faces={"x_lower": Dirichlet(0.25)})
+    assert operator.condition_updates == 1
+    assert operator.solver_setups == 1 and operator.solver_updates == 2
+    assert operator.solver is original_solver
+    changed = {
+        **options,
+        "faces": {**faces, "x_lower": Dirichlet(0.25)},
+        "reaction": 2.0,
+        "backend": "lu",
+    }
+    expected = CellOperator(mesh, diffusion=_diffusion, **changed).solve(_source)
+    assert _relative(operator.solve(_source), expected) < 1.0e-10
+
+
+def test_cell_operator_reuses_a_moved_body_and_zero_diffusion_parts() -> None:
+    mesh = _nested(16)
+    body = EmbeddedDirichlet(
+        lambda p: (p[0] - 0.3) ** 2 + (p[1] - 0.6) ** 2 < 0.01, value=1.0
+    )
+    options = {
+        "embedded": [body],
+        "faces": {face: Dirichlet(0.0) for face in FACES},
+        "reaction": 1.0,
+        "coarse_fine": "symmetric",
+        "backend": "multigrid",
+        "rtol": 1.0e-12,
+    }
+    operator = CellOperator(mesh, diffusion=1.0, **options)
+    updates = operator.solver_updates
+    for _ in range(4):
+        operator.set_diffusion(_diffusion)
+        assert operator.solver_updates == updates + 1
+        updates = operator.solver_updates
+        # diffusion zero in a rectangle: the pattern stays, the values change
+        operator.set_diffusion(lambda x, y: np.where(x < 0.5, 1.0, 0.0))
+        updates = operator.solver_updates
+    assert operator.solver_setups == 1
+    expected = CellOperator(
+        mesh,
+        diffusion=lambda x, y: np.where(x < 0.5, 1.0, 0.0),
+        **(options | {"backend": "lu"}),
+    ).solve(_source)
+    assert _relative(operator.solve(_source), expected) < 1.0e-9
+
+
+@pytest.mark.parametrize("backend", ["lu", "multigrid"])
+def test_nodal_poisson_reuses_numbering_sparsity_and_multigrid(backend: str) -> None:
+    mesh = _nested(24)
+    faces = {face: Dirichlet(0.0) for face in FACES}
+    options = {
+        "faces": faces,
+        "coefficient": 1.0,
+        "backend": ("lu" if backend == "lu" else MultigridBackend(rtol=1.0e-12)),
+    }
+    solver = NodalPoisson(mesh, **options)
+    original_solver = solver.solver
+    original_nodes = solver.nodes
+    original_matrix = solver.matrix
+    interpolations = getattr(original_solver, "interpolations", None)
+    assert solver.solver_setups == 1 and solver.solver_updates == 0
+    cx, cy = original_nodes.cell_centers.T
+    coefficient = 1.0 + 0.5 * np.sin(2.0 * np.pi * cx) * np.sin(2.0 * np.pi * cy)
+    x, y = original_nodes.coordinates.T
+    source = np.cos(3.0 * x) * np.sin(2.0 * np.pi * y)
+    solver.solve(source)
+
+    solver.set_coefficient(coefficient)
+    assert solver.solver_setups == 1 and solver.solver_updates == 1
+    assert solver.solver is original_solver
+    assert solver.nodes is original_nodes
+    if interpolations is not None:
+        assert solver.solver.interpolations is interpolations
+    expected = NodalPoisson(
+        mesh, **({**options, "backend": "lu", "coefficient": coefficient})
+    )
+    assert _relative(solver.solve(source), expected.solve(source)) < 1.0e-10
+
+    solver.set_reaction(np.full(solver.nodes.num_nodes, 1.5))
+    assert solver.solver_setups == 1 and solver.solver_updates == 2
+    assert solver.solver is original_solver
+    expected = NodalPoisson(
+        mesh,
+        **(options | {"backend": "lu", "coefficient": coefficient, "reaction": 1.5}),
+    )
+    assert _relative(solver.solve(source), expected.solve(source)) < 1.0e-10
+    assert solver.matrix is not original_matrix
+
+    solver.set_conditions(faces={"x_lower": Dirichlet(0.25)})
+    assert solver.condition_updates == 1
+    assert solver.solver is original_solver
+    assert solver.solver_setups == 1 and solver.solver_updates == 2
+
+    # a coefficient shape change invalidates the cached coefficient maps
+    count = solver.nodes.cell_size.shape[0]
+    solver.set_coefficient(np.full(count, 2.0))
+    assert solver.cache_invalidations == 1
+    assert solver.solver is original_solver
+
+
+def test_layout_changes_invalidate_the_cached_solver() -> None:
+    mesh = _nested(16)
+    operator = CellOperator(
+        mesh, reaction=1.0, faces={f: Dirichlet(0.0) for f in FACES}
+    )
+    nodal = NodalPoisson(mesh, faces={f: Dirichlet(0.0) for f in FACES})
+    operator.solve(1.0)
+    nodal.solve(np.ones(nodal.nodes.num_nodes))
+    mesh.add_patch(level=1, box=((0, 8), (0, 8)))
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        operator.solve(1.0)
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        operator.set_diffusion(1.0)
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        nodal.solve(np.ones(operator.cells.num_cells))
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        nodal.set_coefficient(1.0)
+
+    removed_mesh = _nested(16)
+    removed = CellOperator(removed_mesh, reaction=1.0)
+    removed_mesh._patches.pop()
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        removed.solve(1.0)
+
+    periodic_mesh = AMRHierarchy(base_shape=(8, 8))
+    periodic = NodalPoisson(periodic_mesh, faces={f: Dirichlet(0.0) for f in FACES})
+    periodic_mesh.periodic = (True, False)
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        periodic.solve(1.0)
+
+    cylindrical = AMRHierarchy(
+        base_shape=(8, 8),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        geometry="cylindrical",
+    )
+    ring = CellOperator(cylindrical, reaction=1.0)
+    cylindrical.geometry = "cartesian"
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        ring.solve(1.0)
+
+    other = CellOperator(AMRHierarchy(base_shape=(8, 8)))
+    with pytest.raises(ValueError, match="kind"):
+        other.set_conditions(faces={"x_lower": Neumann(0.0)})
+
+    level_mesh = _nested(16)
+    level = NodalPoisson(level_mesh, faces={f: Dirichlet(0.0) for f in FACES})
+    level_mesh._patches[1].level = 2
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        level.solve(np.ones(level.nodes.num_nodes))
+
+    mapped = AMRHierarchy(
+        (4, 8),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    mapped_solver = CellOperator(
+        mapped,
+        reaction=1.0,
+        faces={"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(1.0)},
+    )
+    from patchwork.mesh.mapping import AnnulusMap
+
+    mapped.map = AnnulusMap(2)
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        mapped_solver.solve(1.0)
+
+    graded = AMRHierarchy(
+        base_shape=(8, 8),
+        axis_nodes=(
+            np.array([0.0, 1.0, 3.0, 6.0, 10.0, 15.0, 21.0, 28.0, 36.0]),
+            None,
+        ),
+    )
+    graded_solver = CellOperator(graded, reaction=1.0)
+    graded.bounds = ((0.0, 1.0), (0.0, 1.0))
+    with pytest.raises(ValueError, match="hierarchy changed"):
+        graded_solver.solve(1.0)
+
+
+def test_reaction_and_embedded_body_changes_reuse_or_invalidate() -> None:
+    mesh = _nested(16)
+    faces = {f: Dirichlet(0.0) for f in FACES}
+    body = EmbeddedDirichlet(
+        lambda p: (p[0] - 0.3) ** 2 + (p[1] - 0.6) ** 2 < 0.01, value=1.0
+    )
+    operator = CellOperator(
+        mesh,
+        reaction=0.0,
+        faces=faces,
+        embedded=[body],
+        backend="multigrid",
+        rtol=1.0e-11,
+    )
+    solver = operator.solver
+    source = lambda x, y: np.exp(-((x - 0.3) ** 2 + (y - 0.6) ** 2) / 0.02)  # noqa: E731
+    operator.solve(source)
+    for reaction in (1.0, -1.0):
+        operator.set_reaction(reaction)
+        assert operator.solver is solver
+        expected = CellOperator(
+            mesh,
+            reaction=reaction,
+            faces=faces,
+            embedded=[body],
+            backend="lu",
+        ).solve(source)
+        assert _relative(operator.solve(source), expected) < 1.0e-9
+    # embedded body value change changes only the values
+    operator.set_conditions(body_values=[2.0])
+    assert operator.condition_updates == 1 and operator.solver is solver
+    expected = CellOperator(
+        mesh,
+        reaction=-1.0,
+        faces=faces,
+        embedded=[
+            EmbeddedDirichlet(
+                lambda p: (p[0] - 0.3) ** 2 + (p[1] - 0.6) ** 2 < 0.01, value=2.0
+            )
+        ],
+        backend="lu",
+    ).solve(source)
+    assert _relative(operator.solve(source), expected) < 1.0e-9
+
+    # a complex reaction invalidates the real iterative solver and takes the LU
+    updates = operator.solver_updates
+    operator.set_reaction(1.0 + 2.0j)
+    assert operator._chosen_backend.name == "lu"
+    assert operator.solver is None and operator._factorization is not None
+    assert operator.solver_setups == 2
+    complex_solution = operator.solve(source)
+    assert np.iscomplexobj(complex_solution)
+    # and back to a real reaction takes the multigrid up again
+    operator.set_reaction(1.0)
+    assert operator._chosen_backend.name == "multigrid"
+    assert operator.solver is not None and operator.solver_setups == 3
+    expected = CellOperator(
+        mesh,
+        reaction=1.0,
+        faces=faces,
+        embedded=[
+            EmbeddedDirichlet(
+                lambda p: (p[0] - 0.3) ** 2 + (p[1] - 0.6) ** 2 < 0.01, value=2.0
+            )
+        ],
+        backend="lu",
+    ).solve(source)
+    assert _relative(operator.solve(source), expected) < 1.0e-9
+    assert operator.solver_updates == updates + 0
+
+
+def test_close_evicts_the_solver_and_later_solve_rebuilds_it() -> None:
+    mesh = _nested(16)
+    faces = {f: Dirichlet(0.0) for f in FACES}
+    operator = CellOperator(mesh, reaction=1.0, faces=faces, backend="multigrid")
+    operator.solve(1.0)
+    assert operator.solver is not None
+    operator.close()
+    assert operator.solver is None and operator._factorization is None
+    expected = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu").solve(1.0)
+    assert _relative(operator.solve(1.0), expected) < 1.0e-10
+    assert operator.solver_setups == 2
+
+    nodal = NodalPoisson(mesh, faces=faces, backend="multigrid")
+    nodal.solve(np.ones(nodal.nodes.num_nodes))
+    nodal.close()
+    assert nodal.solver is None
+    expected = NodalPoisson(mesh, faces=faces, backend="lu").solve(
+        np.ones(nodal.nodes.num_nodes)
+    )
+    assert _relative(nodal.solve(np.ones(nodal.nodes.num_nodes)), expected) < 1.0e-10
+    assert nodal.solver_setups == 2
+
+
+def test_repeated_set_calls_do_not_accumulate_solvers() -> None:
+    mesh = _nested(16)
+    faces = {f: Dirichlet(0.0) for f in FACES}
+    operator = CellOperator(mesh, reaction=1.0, faces=faces, backend="multigrid")
+    solver = operator.solver
+    for value in (1.1, 1.2, 1.3, 0.9, 1.0):
+        operator.set_diffusion(value)
+        operator.set_reaction(value)
+        operator.set_conditions(faces={})
+    assert operator.solver is solver
+    assert operator.solver_setups == 1
+    assert operator.solver_updates == 10
+    assert operator.condition_updates == 5
+
+    nodal = NodalPoisson(mesh, faces=faces, coefficient=1.0, backend="multigrid")
+    node_solver = nodal.solver
+    for value in (1.1, 1.2, 1.3, 0.9, 1.0):
+        nodal.set_coefficient(value)
+        nodal.set_reaction(value)
+        nodal.set_conditions(faces={})
+    assert nodal.solver is node_solver
+    assert nodal.solver_setups == 1
+    assert nodal.solver_updates == 10
+    assert nodal.condition_updates == 5
+
+
+def test_a_singular_update_raises_as_a_fresh_solve_would() -> None:
+    mesh = _nested(16)
+    faces = {f: Dirichlet(0.0) for f in FACES}
+    operator = CellOperator(mesh, reaction=1.0, faces=faces, backend="multigrid")
+    operator.solve(1.0)
+    operator.set_reaction(0.0)
+    with pytest.raises(ValueError, match="singular"):
+        operator.set_diffusion(0.0)
+    with pytest.raises(ValueError, match="singular"):
+        CellOperator(mesh, diffusion=0.0, faces=faces, reaction=0.0, backend="lu")
+
+
+def _quadtree_mesh(tags_extra: bool = False) -> AMRHierarchy:
+    base = AMRHierarchy(base_shape=(16, 16))
+    tags = {0: np.zeros((16, 16), dtype=bool)}
+    tags[0][4:12, 4:12] = True
+    if tags_extra:
+        tags[0][12:15, 4:8] = True
+    return base.regrid(tags, method="quadtree", block_size=4)
+
+
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+def test_regrid_rebuild_reuses_setup_for_unchanged_layout(kind: str) -> None:
+    mesh = _quadtree_mesh()
+    tags = {0: np.zeros((16, 16), dtype=bool)}
+    tags[0][4:12, 4:12] = True
+    new = mesh.regrid(tags, method="quadtree", block_size=4)
+    assert hierarchy_layout(new) == hierarchy_layout(mesh)
+    faces = {f: Dirichlet(0.0) for f in FACES}
+
+    if kind == "nodal":
+        solver = NodalPoisson(mesh, faces=faces, backend="multigrid")
+        fresh_start = time.perf_counter()
+        fresh = NodalPoisson(new, faces=faces, backend="multigrid")
+        fresh_time = time.perf_counter() - fresh_start
+        reuse_start = time.perf_counter()
+        rebuilt = solver.rebuild(new)
+        reuse_time = time.perf_counter() - reuse_start
+        source = np.random.default_rng(0).standard_normal(fresh.nodes.num_nodes)
+        expected = fresh.solve(source)
+        found = rebuilt.solve(source)
+    else:
+        solver = CellOperator(mesh, faces=faces, reaction=1.0, backend="multigrid")
+        fresh_start = time.perf_counter()
+        fresh = CellOperator(new, faces=faces, reaction=1.0, backend="multigrid")
+        fresh_time = time.perf_counter() - fresh_start
+        reuse_start = time.perf_counter()
+        rebuilt = solver.rebuild(new)
+        reuse_time = time.perf_counter() - reuse_start
+        source = np.random.default_rng(0).standard_normal(fresh.cells.num_cells)
+        expected = fresh.solve(source)
+        found = rebuilt.solve(source)
+    assert reuse_time <= fresh_time / 3.0, (reuse_time, fresh_time)
+    assert _relative(found, expected) < 1.0e-10
+
+
+def test_regrid_rebuild_of_a_changed_layout_gives_a_fresh_answer() -> None:
+    mesh = _quadtree_mesh()
+    moved = _quadtree_mesh(tags_extra=True)
+    assert hierarchy_layout(moved) != hierarchy_layout(mesh)
+    faces = {f: Dirichlet(0.0) for f in FACES}
+    solver = NodalPoisson(mesh, faces=faces, backend="multigrid")
+    fresh = NodalPoisson(moved, faces=faces, backend="multigrid")
+    rebuilt = solver.rebuild(moved)
+    source = np.random.default_rng(1).standard_normal(fresh.nodes.num_nodes)
+    assert _relative(rebuilt.solve(source), fresh.solve(source)) < 1.0e-10

@@ -7,6 +7,21 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Solver setup reuse on the same mesh: `CellOperator.set_diffusion`/`set_reaction` and
+  `NodalPoisson.set_coefficient`/`set_reaction` keep the numbering, sparsity pattern and the
+  geometric multigrid (`CellMultigrid`/`CompositeMultigrid`), updating the operator and the
+  finest smoother instead of rebuilding; LU backends keep their factors (`LaggedLU`/defect
+  correction). `set_conditions` only updates the right-hand side's prescribed values.
+  `solver_setups`, `solver_updates`, `condition_updates` and `cache_invalidations` count fresh
+  setups, reused updates, value-only updates and coefficient-shape invalidations; `close()`
+  evicts the cached solver state (a later solve sets it up again) and `rebuild(hierarchy)`
+  builds a solver for a new hierarchy, reusing the whole setup when the patch layout is
+  unchanged. Any change of patches, levels, bounds, periodic axes, metric, map or graded axes
+  raises `ValueError` instead of using stale numbering (`solvers/reuse.py`).
+  `stiffness_blocks` uses a fast diagonal path for lumped isotropic coefficients (15x faster on
+  a 40k-cell patch hierarchy); `NodalPoisson.set_coefficient` falls from 0.15-0.22x to
+  0.05-0.08x of a fresh setup with LU, and multigrid updates reuse the V-cycle bounds and are
+  about 2-3x faster. Tutorial 18 shows the reuse.
 - `CellOperator(backend=...)`: `"auto"` (the default) takes the direct LU when the operator
   has at most `AUTO_LU_UNKNOWNS` unknowns and `CellMultigrid` (bilinear cell-centred
   coarsening over the hierarchy, Galerkin coarse operators, Chebyshev--Jacobi smoothing, CG

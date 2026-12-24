@@ -43,6 +43,11 @@ from patchwork.solvers.backends import (
     LinearSystem,
     backend_of,
 )
+from patchwork.solvers.reuse import (
+    coefficient_shape_key,
+    hierarchy_layout,
+    require_layout,
+)
 from patchwork.spaces.boundaries import (
     INNER,
     Dirichlet,
@@ -780,6 +785,10 @@ class NodalPoisson:
             operator = operator + self._consistent_couplings(corners, size, n)
         return operator, wall
 
+    def _check_layout(self) -> None:
+        """Raise if the hierarchy changed since the solver was built."""
+        require_layout(self.nodes.hierarchy, self._layout, "NodalPoisson")
+
     def _react(self) -> None:
         """`matrix` and the lift: `stiffness` plus the reaction, if any; set up the backend."""
         fixed = self._fixed_nodes
@@ -814,12 +823,17 @@ class NodalPoisson:
         reason = self.backend.unsupported(self.system)
         if reason is not None:
             raise ValueError(reason)
+        self._check_layout()
         if not self.free.size:
             self.solver = None
-        elif callable(update := getattr(self.solver, "update", None)):
+        elif self.solver is not None and callable(
+            update := getattr(self.solver, "update", None)
+        ):
             update(self.system)
+            self.solver_updates += 1
         else:
             self.solver = self.backend.setup(self.system)
+            self.solver_setups += 1
 
     def _reduce(self) -> None:
         """Reduce the assembled operator to this rank's rows; add the reaction, set up the backend.
@@ -1136,6 +1150,12 @@ class NodalPoisson:
         self.backend = backend_of(backend)
         self._device = DeviceOperators()  # the maps on the GPU, for CuPy sources
         self.nodes = CompositeNodes(hierarchy) if nodes is None else nodes
+        self._layout = hierarchy_layout(hierarchy)
+        self.solver_setups = 0
+        self.solver_updates = 0
+        self.condition_updates = 0
+        self._coefficient_shape = coefficient_shape_key(coefficient, edge_coefficient)
+        self.cache_invalidations = 0
         self._pinned = _pinned_nodes(self.nodes, pinned)
         self._embedded = tuple(embedded)
         self._min_fraction = float(min_fraction)
@@ -1185,6 +1205,7 @@ class NodalPoisson:
         reaction. ``None`` removes it. The mesh and the conditions are kept, and
         nothing is assembled or reduced again.
         """
+        self._check_layout()
         self._reaction = self._reaction_of(reaction)
         self._react()
         self._update_values()
@@ -1224,11 +1245,55 @@ class NodalPoisson:
         mesh, the conditions and what the backend built from the mesh (the
         multigrid's interpolations) are kept.
         """
+        self._check_layout()
+        shape = coefficient_shape_key(coefficient, edge_coefficient)
         self._tensor, self._edge_scale = self._coefficients(
             coefficient, edge_coefficient
         )
+        if shape != self._coefficient_shape:
+            self.cache_invalidations += 1
+        self._coefficient_shape = shape
         self._assemble_matrix()
         self._update_values()
+
+    def close(self) -> None:
+        """Release the cached backend solver; a later solve sets it up again."""
+        if self.solver is not None:
+            free = getattr(self.solver, "free", None)
+            if callable(free):
+                free()
+        self.solver = None
+
+    def rebuild(self, hierarchy: Any, **options: Any) -> NodalPoisson:
+        """Build a solver for ``hierarchy``, reusing the setup when the layout is unchanged.
+
+        For the same patch layout the nodes, matrices and backend solver are
+        shared (only the hierarchy binding is replaced), so the setup is a
+        shallow copy; for a changed layout a fresh solver is assembled with the
+        same configuration and ``options`` (the coefficients must be given
+        again if the cell count changed).
+        """
+        self._check_layout()
+        if not options and hierarchy_layout(hierarchy) == self._layout:
+            from copy import copy  # noqa: PLC0415
+
+            new = copy(self)
+            nodes = copy(self.nodes)
+            nodes.hierarchy = hierarchy
+            new.nodes = nodes
+            if self.solver is not None:
+                new.solver = copy(self.solver)
+            return new
+        defaults: dict[str, Any] = {
+            "faces": dict(self._faces),
+            "embedded": self._embedded,
+            "backend": self.backend,
+            "mass": self.mass,
+            "metric": self.metric,
+            "pinned": self._pinned,
+        }
+        defaults.update(options)
+        return NodalPoisson(hierarchy, **defaults)
 
     def set_conditions(
         self,
@@ -1242,6 +1307,7 @@ class NodalPoisson:
         the embedded bodies, in their order (the normal derivative of an
         `EmbeddedNeumann` body).
         """
+        self._check_layout()
         for face, condition in (faces or {}).items():
             if face not in self._faces:
                 raise ValueError(f"{face} takes no condition")
@@ -1258,6 +1324,7 @@ class NodalPoisson:
                 for body, value in zip(self._embedded, body_values, strict=True)
             )
         self._update_values()
+        self.condition_updates += 1
 
     # Solving -------------------------------------------------------------------#
     @property
@@ -1310,9 +1377,12 @@ class NodalPoisson:
         (``Backend.device``: the multigrid) solves it on the GPU; the others
         get it copied to the host and back.
         """
+        self._check_layout()
         nodes = self.nodes
         if xp.is_gpu(right_hand_side):
             return self._solve_on_device(right_hand_side)
+        if self.solver is None and self.free.size:
+            self._react()
         potential = self._values.copy()
         if self.solver is not None:
             solution = self.solver.solve(right_hand_side)
@@ -1389,6 +1459,7 @@ class NodalPoisson:
         backend; on more than one rank only a distributed backend (``"petsc"``,
         ``"distributed-multigrid"``) can solve it, the others need the whole right-hand side on every rank.
         """
+        self._check_layout()
         nodes = self.nodes
         comm = nodes.hierarchy.comm
         if comm.Get_size() > 1 and not self.backend.distributed:
@@ -1440,6 +1511,7 @@ class NodalPoisson:
         written to the node-centered field of that name (allocated if needed).
         A CuPy source or charge gives a CuPy potential (`solve_reduced`).
         """
+        self._check_layout()
         nodes = self.nodes
         if (source is None) == (charge is None):
             raise ValueError("give either a source or a charge")

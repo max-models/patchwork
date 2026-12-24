@@ -44,6 +44,7 @@ src/patchwork/
                          CellMultigrid, CellMultigridBackend, CellAutoBackend (backend="auto")
     curl_curl.py         CurlCurl on the edges (LU or hypre AMS via PETSc)
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
+    reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG
     poisson.py           solve_poisson: the older cell-centred 2D solve
@@ -126,7 +127,10 @@ Solvers (`src/patchwork/solvers/`):
   default, on a mapped hierarchy), `backend` `auto` (default; LU up to
   `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid` (`CellMultigrid`),
   `amg` or `petsc`. Methods `solve`, `apply`, `set_diffusion`, `set_reaction`,
-  `set_conditions`, `floating_values`, `face_gradients`, `gradient`, `curl`.
+  `set_conditions`, `floating_values`, `face_gradients`, `gradient`, `curl`,
+  `close`, `rebuild`; reuse counters `solver_setups`, `solver_updates`,
+  `condition_updates`. The layout signature and invalidation helpers are in
+  `solvers/reuse.py`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
   `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
   (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.

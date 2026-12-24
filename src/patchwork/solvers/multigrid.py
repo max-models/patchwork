@@ -538,6 +538,7 @@ class _Level:
         seed: int,
         estimate: bool = True,
         groups: list[np.ndarray] | None = None,
+        bounds: tuple[float, float] | None = None,
     ) -> None:
         """Estimate the largest eigenvalue of the Jacobi-preconditioned operator."""
         size = int(np.shape(matrix)[0])
@@ -548,6 +549,9 @@ class _Level:
         self.groups = groups
         if not estimate:
             self.lower = self.upper = 0.0
+            return
+        if bounds is not None:
+            self.lower, self.upper = bounds
             return
         vector = np.random.default_rng(seed).standard_normal(size)
         largest = 1.0
@@ -748,6 +752,7 @@ class VCycle:
             self._transfer = None
         else:
             structures = None
+        previous_levels = getattr(self, "levels", None)
         self.levels = [
             _Level(
                 matrix,
@@ -755,6 +760,13 @@ class VCycle:
                 depth,
                 estimate=not gauss_seidel,
                 groups=self._groups[depth] if gauss_seidel else None,
+                bounds=(
+                    (previous_levels[depth].lower, previous_levels[depth].upper)
+                    if same
+                    and previous_levels is not None
+                    and depth < len(previous_levels)
+                    else None
+                ),
             )
             for depth, matrix in enumerate(operators[:-1])
         ]

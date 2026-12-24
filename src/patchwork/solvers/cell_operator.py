@@ -91,6 +91,7 @@ from patchwork.solvers.backends import (
     PetscBackend,
     one_blas_thread,
 )
+from patchwork.solvers.reuse import hierarchy_layout, require_layout
 from patchwork.spaces.boundaries import (
     FACES,
     INNER,
@@ -329,6 +330,7 @@ class CellMultigrid:
         self.matrix = sparse.csr_matrix(system.matrix, dtype=float)
         self.symmetric = bool(system.symmetric)
         self.iterations = 0
+        self.updates = 0
         self.residuals: list[float] = []
         self.last_residual = 0.0
         floating = int(system.floating)
@@ -369,10 +371,24 @@ class CellMultigrid:
         self.vcycle.take_levels([self.matrix])
 
     def update(self, system: CellSystem) -> None:
-        """Take a new operator on the same unknowns, keeping the interpolations."""
+        """Take a new operator on the same unknowns, keeping the multigrid.
+
+        The interpolations and the V-cycle levels stay; the new finest operator
+        and the finest Chebyshev smoother's diagonal are updated. The kept
+        coarse levels remain a preconditioner for the new operator, and the
+        Krylov iteration solves the new matrix to ``rtol``.
+        """
         self.symmetric = bool(system.symmetric)
         self.matrix = sparse.csr_matrix(system.matrix, dtype=float)
-        self.vcycle.take_levels([self.matrix])
+        self.vcycle.matrix = self.matrix  # pyright: ignore[reportAttributeAccessIssue]
+        levels = getattr(self.vcycle, "levels", ())
+        if levels and getattr(self.vcycle, "smoother", "") == "chebyshev":
+            finest = levels[0]
+            finest.matrix = self.matrix
+            finest.inverse_diagonal = 1.0 / np.asarray(
+                self.matrix.diagonal(), dtype=float
+            )
+        self.updates += 1
 
     def _conjugate_gradients(self, b: np.ndarray, norm: float) -> np.ndarray:
         """Preconditioned CG from zero."""
@@ -1264,6 +1280,30 @@ class CellOperator:
     ) -> None:
         """The faces normal to ``axis`` between two cells: stencils, or surfaces."""
         cells = self.cells
+        recipe = None
+        if not self.solid.any():
+            recipe = self._geometry.get(("interior", axis))
+        if recipe is not None:
+            low, high, geom = recipe["low"], recipe["high"], recipe["geom"]
+            strength_all = (
+                self._face_mean(self.diffusion[low], self.diffusion[high]) * geom
+            )
+            if recipe["conservative"] is not None:
+                fine, coarse, low_fine, start, count = recipe["conservative"]
+                self._conservative_fluxes(
+                    axis,
+                    fine,
+                    coarse,
+                    low_fine,
+                    start,
+                    count,
+                    strength_all[recipe["fc_faces"]] * recipe["fc_distance"],
+                    recipe["fc_position"],
+                )
+            stencil_cells.append(recipe["index"])
+            stencil_weights.append(recipe["weight"])
+            strengths.append(strength_all[recipe["keep_faces"]])
+            return
         faces, (area, position, _) = self._memo(
             ("faces", axis),
             lambda: (
@@ -1276,21 +1316,22 @@ class CellOperator:
                 ),
             ),
         )
-        low, high = faces["low"], faces["high"]
-        distance = 0.5 * (cells.sizes[low, axis] + cells.sizes[high, axis])
-        kappa = self._face_mean(self.diffusion[low], self.diffusion[high])
-        middle = 0.5 * (cells.centers[low, axis] + cells.centers[high, axis])
-        strength = kappa * self._conductance(axis, area, position, distance, middle)
+        low_all, high_all = faces["low"], faces["high"]
+        distance = 0.5 * (cells.sizes[low_all, axis] + cells.sizes[high_all, axis])
+        kappa = self._face_mean(self.diffusion[low_all], self.diffusion[high_all])
+        middle = 0.5 * (cells.centers[low_all, axis] + cells.centers[high_all, axis])
+        geometry = self._conductance(axis, area, position, distance, middle)
+        strength_all = kappa * geometry
 
-        solid_low, solid_high = self.solid[low], self.solid[high]
+        solid_low, solid_high = self.solid[low_all], self.solid[high_all]
         regular = ~solid_low & ~solid_high
         cut = solid_low ^ solid_high
         if cut.any():
             self._surfaces(axis, faces, cut, area, position, distance, diagonal)
 
-        strength_all = strength
-        low, high = low[regular], high[regular]
+        low, high = low_all[regular], high_all[regular]
         strength = strength_all[regular]
+        regular_indices = np.flatnonzero(regular)
         start, count = faces["start"][regular], faces["count"][regular]
         width = (
             6 if cells.hierarchy.ndim == 3 else 4
@@ -1304,20 +1345,37 @@ class CellOperator:
         index[same, 1] = low[same]
         weight[same, 1] = -self._weight(axis, low[same])
         fine_coarse = ~same
+        conservative_recipe = None
+        fc_faces = fc_distance = fc_position = None
+        keep_faces = regular_indices
         if fine_coarse.any() and self.coarse_fine == "conservative":
             low_fine = span_low < span_high
+            fine = np.where(low_fine, low, high)[fine_coarse]
+            coarse = np.where(low_fine, high, low)[fine_coarse]
+            start_fc, count_fc = start[fine_coarse], count[fine_coarse]
+            conservative_recipe = (
+                fine,
+                coarse,
+                low_fine[fine_coarse],
+                start_fc,
+                count_fc,
+            )
+            fc_faces = regular_indices[fine_coarse]
+            fc_distance = distance[regular][fine_coarse]
+            fc_position = position[regular][fine_coarse]
             self._conservative_fluxes(
                 axis,
-                np.where(low_fine, low, high)[fine_coarse],
-                np.where(low_fine, high, low)[fine_coarse],
+                fine,
+                coarse,
                 low_fine[fine_coarse],
-                start[fine_coarse],
-                count[fine_coarse],
+                start_fc,
+                count_fc,
                 (strength * distance[regular])[fine_coarse],
-                position[regular][fine_coarse],
+                fc_position,
             )
             keep = same
             index, weight, strength = index[keep], weight[keep], strength[keep]
+            keep_faces = regular_indices[keep]
         elif fine_coarse.any():
             # the finer cell's value against the coarse one interpolated to the
             # middle of the face, along it
@@ -1339,6 +1397,19 @@ class CellOperator:
         stencil_cells.append(index)
         stencil_weights.append(weight)
         strengths.append(strength)
+        if not self.solid.any():
+            self._geometry[("interior", axis)] = {
+                "low": low_all,
+                "high": high_all,
+                "geom": geometry,
+                "index": index,
+                "weight": weight,
+                "keep_faces": keep_faces,
+                "conservative": conservative_recipe,
+                "fc_faces": fc_faces,
+                "fc_distance": fc_distance,
+                "fc_position": fc_position,
+            }
 
     @staticmethod
     def _face_names(axis: int, boundary: dict[str, np.ndarray]) -> np.ndarray:
@@ -1660,6 +1731,10 @@ class CellOperator:
         if mean not in ("harmonic", "arithmetic"):
             raise ValueError(f"mean must be 'harmonic' or 'arithmetic', got {mean!r}")
         self.cells = CompositeCells(hierarchy) if cells is None else cells
+        self._layout = hierarchy_layout(hierarchy)
+        self.solver_setups = 0
+        self.solver_updates = 0
+        self.condition_updates = 0
         self.component = component
         self._azimuthal = component == "azimuthal"
         self._mean = mean
@@ -1667,7 +1742,7 @@ class CellOperator:
         self._factorize = bool(factorize)
         self.reuse_factorization = bool(reuse_factorization)
         self.rtol = float(rtol)
-        self.backend = cell_backend_of(backend, max(self.rtol, 1.0e-10))
+        self.backend = cell_backend_of(backend, max(self.rtol, 1.0e-11))
         self._pattern: dict[str, Any] | None = None
         self._stiffness: sparse.csr_matrix | None = None
         self._geometry: dict[tuple, Any] = {}
@@ -1675,6 +1750,7 @@ class CellOperator:
         self._factorization: Any = None
         self.solver: Any = None
         self._solver_matrix: Any = None
+        self._solver_backend_name: str | None = None
         self._chosen_backend: Any = None
         self._system: CellSystem | None = None
         #: How the last `solve` went: ``"direct"`` (LU), an integer (the
@@ -1725,6 +1801,10 @@ class CellOperator:
             dtype=complex,
         )
 
+    def _check_layout(self) -> None:
+        """Raise if the hierarchy changed since the operator was assembled."""
+        require_layout(self.cells.hierarchy, self._layout, "CellOperator")
+
     def set_conditions(
         self,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
@@ -1736,6 +1816,7 @@ class CellOperator:
         kind. ``body_values`` are the new values of the embedded bodies: the
         value of a fixed one, the ``source`` of a floating one.
         """
+        self._check_layout()
         for face, condition in (faces or {}).items():
             if face not in self._faces:
                 raise ValueError(f"{face} takes no condition")
@@ -1754,6 +1835,7 @@ class CellOperator:
                 for body, value in zip(self._embedded, body_values, strict=True)
             )
         self._update_values()
+        self.condition_updates += 1
 
     @property
     def _num_unknowns(self) -> int:
@@ -1830,6 +1912,7 @@ class CellOperator:
             self._factorization = scipy.sparse.linalg.splu(
                 self.matrix, permc_spec="MMD_AT_PLUS_A"
             )
+            self.solver_setups += 1
 
     def _setup_iterative(self) -> None:
         """Set up the iterative solver of the current matrix."""
@@ -1837,6 +1920,7 @@ class CellOperator:
         if not self._num_unknowns:
             self.solver = None
             self._solver_matrix = None
+            self._solver_backend_name = None
             return
         system = self._system
         backend = self._chosen_backend
@@ -1846,19 +1930,25 @@ class CellOperator:
             raise ValueError(reason)
         self.solver = backend.setup(system)
         self._solver_matrix = system.matrix
+        self._solver_backend_name = backend.name
+        self.solver_setups += 1
 
     def _new_matrix(self) -> None:
-        """The matrix changed: select its backend and set it up (or keep the LU factors)."""
+        """The matrix changed: select its backend and update or set it up."""
         system = self._cell_system()
         self._system = system
         chosen = self._resolve_backend(system)
         self._chosen_backend = chosen
         old_factors = self._factorization or self._preconditioner
+        old_solver = self.solver
+        old_solver_backend = self._solver_backend_name
         self._factorization = None
         self._preconditioner = None
         self.solver = None
         self._solver_matrix = None
+        self._solver_backend_name = None
         if self._is_lu(chosen):
+            del old_solver
             reuse = (
                 self.reuse_factorization
                 and old_factors is not None
@@ -1867,13 +1957,77 @@ class CellOperator:
             self._preconditioner = old_factors if reuse else None
             # the old factors go before the new ones are computed: never two at once
             del old_factors
-            if self._factorize and not reuse:
+            if reuse:
+                self.solver_updates += 1
+            elif self._factorize:
                 self._factorize_matrix()
         else:
             # iterative backends keep no LU
             del old_factors
-            if self._factorize:
-                self._setup_iterative()
+            reusable = (
+                old_solver is not None
+                and old_solver_backend == chosen.name
+                and callable(getattr(old_solver, "update", None))
+            )
+            if reusable:
+                self.solver = old_solver
+                self._solver_backend_name = old_solver_backend
+                if self._factorize:
+                    self._check_anchored(self.reaction)
+                    self.solver.update(system)
+                    self._solver_matrix = system.matrix
+                    self.solver_updates += 1
+            else:
+                del old_solver
+                if self._factorize:
+                    self._setup_iterative()
+
+    def close(self) -> None:
+        """Release the cached solver state; a later solve sets it up again.
+
+        The assembled operator and its pattern stay; only the factorization or
+        iterative solver is evicted, which is what bounds the memory kept by a
+        solver that is no longer needed.
+        """
+        self._factorization = None
+        self._preconditioner = None
+        self.solver = None
+        self._solver_matrix = None
+        self._solver_backend_name = None
+
+    def rebuild(self, hierarchy: AMRHierarchy, **options: Any) -> CellOperator:
+        """Build an operator for ``hierarchy``, reusing the setup if the layout is unchanged.
+
+        With the same patch layout the cells, pattern and solver are shared
+        (only the hierarchy binding is replaced), so the setup is a shallow
+        copy; a changed layout is assembled fresh with the same configuration,
+        taking the coefficients from ``options``.
+        """
+        self._check_layout()
+        if not options and hierarchy_layout(hierarchy) == self._layout:
+            from copy import copy  # noqa: PLC0415
+
+            new = copy(self)
+            cells = copy(self.cells)
+            cells.hierarchy = hierarchy
+            new.cells = cells
+            if self.solver is not None:
+                new.solver = copy(self.solver)
+            return new
+        defaults: dict[str, Any] = {
+            "faces": dict(self._faces),
+            "embedded": self._embedded,
+            "mean": self._mean,
+            "coarse_fine": self.coarse_fine,
+            "component": self.component,
+            "min_fraction": self._min_fraction,
+            "factorize": self._factorize,
+            "reuse_factorization": self.reuse_factorization,
+            "backend": self.backend,
+            "rtol": self.rtol,
+        }
+        defaults.update(options)
+        return CellOperator(hierarchy, **defaults)
 
     @sp.profile("patchwork.cell_operator_factorize", tags=PROFILE_TAGS)
     def set_reaction(self, reaction: CellValue) -> None:
@@ -1882,6 +2036,7 @@ class CellOperator:
         A complex ``c`` makes the operator complex symmetric and takes the LU
         (the iterative backends are real).
         """
+        self._check_layout()
         c = self.cells.evaluate(reaction, dtype=complex)
         if np.all(np.imag(c) == 0.0):
             c = np.real(c)
@@ -1918,6 +2073,7 @@ class CellOperator:
         The faces, their stencils and the sparsity pattern are those of the
         first assembly; only the coefficients change. The reaction stays.
         """
+        self._check_layout()
         values = self.cells.evaluate(diffusion)
         if np.any(values < 0.0):
             raise ValueError("the diffusion coefficient must not be negative")
@@ -1990,6 +2146,7 @@ class CellOperator:
         if needed, on first use).
         """
         cells = self.cells
+        self._check_layout()
         if (source is None) == (integrated is None):
             raise ValueError("give either a source or an integrated source")
         if integrated is not None:
@@ -2013,6 +2170,15 @@ class CellOperator:
         if self._num_unknowns and not self._is_lu(self._chosen_backend):
             if self.solver is None:
                 self._setup_iterative()
+            elif self._solver_matrix is not self.matrix:
+                update = getattr(self.solver, "update", None)
+                if callable(update):
+                    self._check_anchored(self.reaction)
+                    update(self._system)
+                    self._solver_matrix = self.matrix
+                    self.solver_updates += 1
+                else:
+                    self._setup_iterative()
             try:
                 unknowns = self._solve_iterative(right_hand_side)
             finally:
@@ -2046,6 +2212,7 @@ class CellOperator:
         With the prescribed values in ``u``'s body cells; the residual of a
         solution is ``apply(u) - V f - constant``.
         """
+        self._check_layout()
         u = np.asarray(u)
         free = self.free
         coupled = self.stiffness[free] @ u
