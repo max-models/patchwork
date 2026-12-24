@@ -33,7 +33,7 @@ src/patchwork/
     nodes.py             CompositeNodes (H1, Q1), hanging nodes, deposit, evaluation
     edges.py             CompositeEdges (H(curl), Whitney edges), gradient, mass
     faces.py             CompositeFaces (H(div), Raviart-Thomas), curl, divergence
-    cells.py             CompositeCells (L2, Q0), cell_body
+    cells.py             CompositeCells (L2, Q0), cell_body, deposit/gather (Q0, cut_cells=)
     projections.py       interpolate (de Rham interpolants), project (L2 projection)
     cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, interface measures/quadrature, markers
     transfer.py          StaggeredTransfer: edge and face values to and from patch fields
@@ -43,7 +43,7 @@ src/patchwork/
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
     cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells
-    cut_cell_operator.py CutCellOperator: conservative cut-cell diffusion with small-cell redistribution
+    cut_cell_operator.py CutCellOperator: conservative cut-cell diffusion, floating conductors, LU/GMRES/PETSc/AMG/distributed, small-cell redistribution
     curl_curl.py         CurlCurl on the edges (LU or hypre AMS via PETSc)
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
@@ -113,36 +113,43 @@ the leaf cells (cells not covered by a finer patch):
   (`spaces/projections.py`): given fields onto any of the four spaces.
 - `CompositeCells` (`spaces/cells.py`): leaf cells, volumes, `faces(axis)`,
   `boundary(axis)`, `face_metric`, `locate`, `evaluate`, `from_patches`,
-  `to_patches`; `cell_body` makes a body out of leaf cells.
+  `to_patches`, `deposit` / `gather` (Q0 markers, with `cut_cells=` and MPI `comm`);
+  `cell_body` makes a body out of leaf cells.
 - `Dirichlet`, `Neumann`, `EmbeddedDirichlet`, `EmbeddedFloating`
   (`spaces/boundaries.py`).
 - `CutCellGeometry` (`spaces/cut_cells.py`): per-leaf-cell fluid volume fractions and volumes,
   fluid centroids, face apertures/open areas/centroids, cut-face lists, body normals,
-  body-interface area/centroid/vector area/quadrature samples and marker fluid/body
-  membership; Cartesian hierarchies only (mapped and cylindrical refused).
+  body-interface area/centroid/vector area/quadrature samples, marker fluid/body
+  membership, and `deposit` / `gather` (fluid-only Q0 marker field, optional MPI sum);
+  Cartesian hierarchies only (mapped and cylindrical refused).
 
 Solvers (`src/patchwork/solvers/`):
 
 - `NodalPoisson` (`solvers/nodal_poisson.py`): `-div(K grad phi) (+ reaction) = f`
-  on `CompositeNodes`. Options `faces`, `embedded`, `backend`, `mass`
-  (`lumped`/`consistent`), `coefficient` (scalar or tensor per leaf cell),
-  `metric` (`cartesian`/`cylindrical`). Methods `solve(source | charge=...)`,
-  `set_coefficient`, `set_reaction`, `set_conditions`, `solve_reduced`.
-  `solve_nodal_poisson` is the one-call wrapper.
+  on `CompositeNodes`. Options `faces`, `embedded`, `cut_cells`/`cut_boundary`,
+  `backend`, `mass` (`lumped`/`consistent`), `coefficient` (scalar or tensor per
+  leaf cell), `metric` (`cartesian`/`cylindrical`). Methods
+  `solve(source | charge=...)`, `set_coefficient`, `set_reaction`, `set_conditions`,
+  `solve_reduced`. `solve_nodal_poisson` is the one-call wrapper.
 - `CellOperator` (`solvers/cell_operator.py`): `-div(a grad u) + c u = f` per leaf
   cell, real or complex `c`, `component="azimuthal"` for the r-z curl-curl,
   `coarse_fine` `conservative` (default) or `symmetric` (the only one, and the
-  default, on a mapped hierarchy). Methods `solve`, `apply`,
+  default, on a mapped hierarchy). Options `cut_cells=`/`cut_boundary=` (and the
+  cut-cell backend options) delegate to `CutCellOperator`. Methods `solve`, `apply`,
   `set_diffusion`, `set_reaction`, `set_conditions`, `floating_values`,
   `face_gradients`, `gradient`, `curl`.
 - `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
   fluid leaf cells of a Cartesian hierarchy with `CutCellGeometry`, Dirichlet/Neumann
-  domain and embedded conditions, second-order gradient-corrected cut/coarse-fine fluxes,
-  conservative small-cell merging (`redistribution="merge"`, sliver conditioning),
+  domain and embedded conditions (`EmbeddedFloating` adds one conductor unknown whose
+  row is the net flux set to its `source`), second-order gradient-corrected cut/coarse-fine
+  fluxes, conservative small-cell merging (`redistribution="merge"`, sliver conditioning),
   variable real/complex coefficients, 1D/2D/3D, `coarse_fine` conservative/symmetric;
-  methods `solve`, `apply`, `residual`, `boundary_flux`, `energy_balance`, `set_reaction`,
-  `set_diffusion`, `set_conditions`, `group_values`, `group_to_cells`; mapped/cylindrical
-  hierarchies and disconnected fluid pieces in a cell are refused.
+  backends `lu`, `gmres`/`iterative`, `petsc`, `amg`/`multigrid` (PETSc GAMG),
+  `auto`, `distributed` (row-split GMRES) with GMRES fallback; methods `solve`
+  (`source`/`integrated`/`charge`), `apply`, `residual`, `boundary_flux`,
+  `energy_balance`, `set_reaction`, `set_diffusion`, `set_conditions`, `group_values`,
+  `group_to_cells`, `gradient`, `floating_values`; mapped/cylindrical hierarchies and
+  disconnected fluid pieces in a cell are refused.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
   `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
   (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.

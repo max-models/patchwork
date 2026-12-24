@@ -449,6 +449,32 @@ class CutCellGeometry:
             mask[inside] = ~self.body.contains_points(wrapped[:, inside])
         return mask
 
+    # Marker field ----------------------------------------------------------#
+    def deposit(
+        self,
+        points: Any,
+        charges: Any,
+        *,
+        patches: np.ndarray | None = None,
+        comm: Any | None = None,
+    ) -> np.ndarray:
+        """Deposit marker charges only in the fluid leaf cells (Q0 weights one).
+
+        Points in the body (closed membership rule, including its surface) or
+        outside the domain deposit nothing; the rest get their full charge on
+        their fluid leaf cell. A point on a leaf face or shared patch seam
+        belongs to exactly one leaf cell, following `CompositeCells.locate`
+        (the cell on the upper side of the face). With ``comm`` the global cell
+        values are the sum over the ranks.
+        """
+        return self.cells.deposit(
+            points, charges, cut_cells=self, patches=patches, comm=comm
+        )
+
+    def gather(self, points: Any, values: Any) -> np.ndarray:
+        """Read a cell field at markers in the fluid, zero in the body/outside."""
+        return self.cells.gather(points, values, cut_cells=self)
+
     # Summary --------------------------------------------------------------#
     @property
     def total_fluid_volume(self) -> float:

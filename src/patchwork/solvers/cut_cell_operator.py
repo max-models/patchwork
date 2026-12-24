@@ -52,6 +52,7 @@ zero), `matrix` and `apply` act on the group unknowns, and
 
 from __future__ import annotations
 
+import importlib.util
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -68,16 +69,264 @@ from patchwork.spaces.boundaries import (
     FACES,
     INNER,
     Dirichlet,
+    EmbeddedDirichlet,
+    EmbeddedFloating,
+    EmbeddedNeumann,
     Neumann,
     faces_of,
 )
 from patchwork.spaces.cells import CellValue
 from patchwork.spaces.cut_cells import CutCellGeometry
 
+_HAS_PETSC = importlib.util.find_spec("petsc4py") is not None
+
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
 
-Condition = Dirichlet | Neumann
+Condition = Dirichlet | Neumann | EmbeddedDirichlet | EmbeddedNeumann | EmbeddedFloating
+
+
+def _condition_is_floating(condition: Condition) -> bool:
+    return isinstance(condition, EmbeddedFloating)
+
+
+def _condition_is_fixed_dirichlet(condition: Condition) -> bool:
+    return isinstance(condition, (Dirichlet, EmbeddedDirichlet))
+
+
+def _condition_is_dirichlet(condition: Condition) -> bool:
+    return isinstance(condition, (Dirichlet, EmbeddedDirichlet, EmbeddedFloating))
+
+
+def _condition_is_neumann(condition: Condition) -> bool:
+    return isinstance(condition, (Neumann, EmbeddedNeumann))
+
+
+def _condition_value_field(condition: Condition) -> Any:
+    if isinstance(condition, (Dirichlet, EmbeddedDirichlet)):
+        return condition.value
+    return 0.0
+
+
+def _condition_gradient_field(condition: Condition) -> Any:
+    if isinstance(condition, (Neumann, EmbeddedNeumann)):
+        return condition.gradient
+    raise TypeError(f"{type(condition).__name__} has no gradient field")
+
+
+_BACKENDS = (
+    "lu",
+    "gmres",
+    "iterative",
+    "petsc",
+    "amg",
+    "multigrid",
+    "auto",
+    "distributed",
+)
+
+
+class _GmresSolver:
+    """SciPy GMRES with an ILU (or diagonal) preconditioner."""
+
+    def __init__(self, matrix: sparse.spmatrix, rtol: float, maxiter: int) -> None:
+        matrix = sparse.csc_matrix(matrix)
+        self.matrix = matrix
+        self.rtol = float(rtol)
+        self.maxiter = int(maxiter)
+        self.iterations = 0
+        self.residual = 0.0
+        shape = matrix.shape
+        try:
+            ilu = scipy.sparse.linalg.spilu(matrix, drop_tol=1e-4, fill_factor=10.0)
+            self.preconditioner = scipy.sparse.linalg.LinearOperator(
+                shape, matvec=ilu.solve, dtype=matrix.dtype
+            )
+        except Exception:
+            diagonal = matrix.diagonal()
+            safe = np.where(np.abs(diagonal) > 0.0, diagonal, 1.0)
+            inverse = np.where(np.abs(diagonal) > 0.0, 1.0 / safe, 0.0)
+
+            def apply(vector: np.ndarray) -> np.ndarray:
+                return inverse * vector
+
+            self.preconditioner = scipy.sparse.linalg.LinearOperator(
+                shape, matvec=apply, dtype=matrix.dtype
+            )
+
+    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
+        right = np.asarray(right_hand_side)
+        count = 0
+
+        def counter(_: Any) -> None:
+            nonlocal count
+            count += 1
+
+        solution, info = scipy.sparse.linalg.gmres(
+            self.matrix,
+            right,
+            rtol=self.rtol,
+            atol=0.0,
+            restart=min(100, max(1, self.matrix.shape[0])),
+            maxiter=self.maxiter,
+            M=self.preconditioner,
+            callback=counter,
+            callback_type="pr_norm",
+        )
+        self.iterations = count
+        residual = self.matrix @ solution - right
+        self.residual = float(
+            np.linalg.norm(residual) / max(np.linalg.norm(right), 1e-300)
+        )
+        if info != 0 and self.residual > 10.0 * self.rtol:
+            raise RuntimeError(
+                f"GMRES did not converge: info={info}, relative residual={self.residual:.3e}"
+            )
+        return solution
+
+
+class _PetscSolver:
+    """PETSc Krylov solver on a serial AIJ matrix (GAMG for amg/multigrid)."""
+
+    def __init__(
+        self, matrix: sparse.spmatrix, kind: str, rtol: float, maxiter: int
+    ) -> None:
+        from petsc4py import PETSc
+
+        self._petsc = PETSc
+        matrix = sparse.csr_matrix(matrix)
+        if np.iscomplexobj(matrix.data):
+            raise TypeError("PETSc backend is real-valued; use backend='gmres'")
+        self.matrix = matrix
+        self.kind = kind
+        self.rtol = float(rtol)
+        self.maxiter = int(maxiter)
+        self.iterations = 0
+        self.residual = 0.0
+        A = PETSc.Mat().createAIJ(
+            size=matrix.shape,
+            csr=(
+                matrix.indptr.astype(PETSc.IntType),
+                matrix.indices.astype(PETSc.IntType),
+                matrix.data.astype(float),
+            ),
+        )
+        A.assemble()
+        self._matrix = A
+        ksp = PETSc.KSP().create()
+        ksp.setOperators(A)
+        ksp.setType("gmres")
+        ksp.setTolerances(rtol=self.rtol, atol=0.0, max_it=self.maxiter)
+        pc = ksp.getPC()
+        pc.setType("gamg" if kind in ("amg", "multigrid") else "ilu")
+        ksp.setFromOptions()
+        self._ksp = ksp
+
+    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
+        PETSc = self._petsc
+        right = np.asarray(right_hand_side, dtype=float)
+        b = PETSc.Vec().createWithArray(right.copy())
+        x = b.duplicate()
+        self._ksp.solve(b, x)
+        solution = x.array.copy()
+        self.iterations = int(self._ksp.getIterationNumber())
+        residual = self.matrix @ solution - right
+        self.residual = float(
+            np.linalg.norm(residual) / max(np.linalg.norm(right), 1e-300)
+        )
+        b.destroy()
+        x.destroy()
+        return solution
+
+
+class _DistributedGMRES:
+    """Row-distributed GMRES: each rank multiplies its row block and allgathers."""
+
+    def __init__(
+        self,
+        matrix: sparse.spmatrix,
+        comm: Any,
+        rtol: float,
+        maxiter: int,
+    ) -> None:
+        matrix = sparse.csr_matrix(matrix)
+        self.matrix = matrix
+        self.comm = comm
+        self.rank = comm.Get_rank()
+        self.size = comm.Get_size()
+        count = matrix.shape[0]
+        self.local_rows = np.arange(
+            self.rank * count // self.size,
+            (self.rank + 1) * count // self.size,
+        )
+        self.local_matrix = matrix[self.local_rows]
+        self.rtol = float(rtol)
+        self.maxiter = int(maxiter)
+        self.iterations = 0
+        self.residual = 0.0
+        diagonal = matrix.diagonal()
+        safe = np.where(np.abs(diagonal) > 0.0, diagonal, 1.0)
+        inverse = np.where(np.abs(diagonal) > 0.0, 1.0 / safe, 0.0)
+        dtype = matrix.dtype
+        self._preconditioner = scipy.sparse.linalg.LinearOperator(
+            matrix.shape,
+            matvec=lambda vector: inverse * vector,
+            dtype=dtype,
+        )
+
+    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
+        count = self.matrix.shape[0]
+        if count == 0:
+            return np.zeros(0)
+        if self.size == 1:
+            solver = _GmresSolver(self.matrix, self.rtol, self.maxiter)
+            solution = solver.solve(right_hand_side)
+            self.iterations = solver.iterations
+            self.residual = solver.residual
+            return solution
+        right = np.asarray(right_hand_side)
+        if np.iscomplexobj(right) or np.iscomplexobj(self.matrix.data):
+            dtype = complex
+        else:
+            dtype = float
+        current = 0
+
+        def matvec(vector: np.ndarray) -> np.ndarray:
+            vector = np.asarray(vector)
+            local = self.local_matrix @ vector
+            pieces = self.comm.allgather(local)
+            return np.concatenate(pieces).astype(dtype, copy=False)
+
+        def counter(_: Any) -> None:
+            nonlocal current
+            current += 1
+
+        operator = scipy.sparse.linalg.LinearOperator(
+            self.matrix.shape, matvec=matvec, dtype=dtype
+        )
+        solution, info = scipy.sparse.linalg.gmres(
+            operator,
+            right,
+            rtol=self.rtol,
+            atol=0.0,
+            restart=min(50, max(1, count)),
+            maxiter=self.maxiter,
+            M=self._preconditioner,
+            callback=counter,
+            callback_type="pr_norm",
+        )
+        solution = self.comm.bcast(solution, root=0)
+        self.iterations = current
+        residual = matvec(solution) - right
+        self.residual = float(
+            np.linalg.norm(residual) / max(np.linalg.norm(right), 1e-300)
+        )
+        if info != 0 and self.residual > 10.0 * self.rtol:
+            raise RuntimeError(
+                "distributed GMRES did not converge: "
+                f"info={info}, relative residual={self.residual:.3e}"
+            )
+        return solution
 
 
 def _real_if_possible(values: np.ndarray) -> np.ndarray:
@@ -300,9 +549,13 @@ class CutCellOperator:
             one per body, and the last listed body's condition wins where
             bodies coincide or overlap.
         geometry: An existing `CutCellGeometry` to reuse (instead of ``body``).
-        boundary: The embedded boundary condition: `Dirichlet(value)` or
-            `Neumann(gradient)`.  The Neumann derivative is along the normal
-            pointing out of the body into the fluid.  Default
+        boundary: The embedded boundary condition: `Dirichlet(value)`,
+            `Neumann(gradient)`, `EmbeddedDirichlet`, `EmbeddedNeumann` or
+            `EmbeddedFloating(inside, source)` (one or one per body part).  The
+            Neumann derivative is along the normal pointing out of the body
+            into the fluid.  A floating body adds one uniform-potential
+            unknown; its row is the net diffusive flux into the body, set to
+            ``source`` (zero for an isolated conductor).  Default
             ``Dirichlet(0.0)``.
         faces: Conditions on the domain faces and ``"inner"`` edges, as in
             `CellOperator`; an omitted face is grounded Dirichlet, periodic
@@ -324,6 +577,17 @@ class CutCellOperator:
             operator, one unknown per fluid cell).
         order, samples: Quadrature order and line samples for
             `CutCellGeometry` when it is built.
+        backend: Solver backend: ``"lu"`` (default, SuperLU on one rank),
+            ``"gmres"`` (SciPy GMRES with ILU/diagonal preconditioning),
+            ``"iterative"`` (alias of GMRES), ``"petsc"`` (PETSc GMRES with
+            ILU), ``"amg"``/``"multigrid"`` (PETSc GAMG, falling back to GMRES
+            when PETSc is absent), ``"auto"`` (LU up to 2048 unknowns, else
+            GMRES; distributed GMRES on more than one rank) or ``"distributed"``
+            (row-split GMRES with collective row products).  On more than one
+            rank ``"auto"`` and the non-LU backends use the row-split distributed
+            GMRES; ``"lu"`` repeats the global factorization on every rank.
+        rtol, maxiter: Relative tolerance and iteration cap of the iterative
+            backends.
         factorize: Factorize at construction; otherwise on first solve.
         check_connected: Refuse cut cells whose sampled fluid part has more
             than one connected component (not supported by the single-unknown
@@ -342,6 +606,13 @@ class CutCellOperator:
         constant: The boundary-value contribution to the right-hand side per
             group.
         reaction_weight: Integrated reaction ``sum(c_i V_i)`` per group.
+        num_groups, num_floating, num_unknowns: Group unknowns, floating-body
+            unknowns and their sum (the matrix order).
+        backend_requested, backend_used: Backend asked for and the one actually
+            used (``"gmres-fallback"`` when PETSc/GAMG was absent or refused a
+            complex matrix).
+        solver_info: Backend name, iteration count and relative residual of
+            the last solve (and the local row numbers for ``"distributed"``).
     """
 
     @staticmethod
@@ -882,7 +1153,9 @@ class CutCellOperator:
                     "distance": distance,
                     "k_geom": float(k_geom),
                     "use_gradient_flux": bool(
-                        self._ndim > 2 and Sn > threshold[record["cells"][0]]
+                        self._ndim > 2
+                        and Sn > threshold[record["cells"][0]]
+                        and not _condition_is_floating(self._body_conditions[cid])
                     )
                     and self.coarse_fine != "symmetric",
                 }
@@ -1025,7 +1298,7 @@ class CutCellOperator:
         for record in self._interface_records:
             g = int(record["g"])
             condition = self._body_conditions[record["cond_id"]]
-            if isinstance(condition, Dirichlet):
+            if _condition_is_dirichlet(condition):
                 key = ("body", record["cond_id"], "value")
                 points = record["sample_points"]
                 if points.shape[0] and record.get("use_gradient_flux", False):
@@ -1196,10 +1469,10 @@ class CutCellOperator:
                 if kind == "face"
                 else self._body_conditions[int(ident)]
             )
-            if isinstance(condition, Dirichlet):
-                field_value = condition.value
+            if _condition_is_dirichlet(condition):
+                field_value = _condition_value_field(condition)
             else:
-                field_value = condition.gradient
+                field_value = _condition_gradient_field(condition)
             points = np.asarray(bucket["points"], dtype=float)
             coeff = np.asarray(bucket["coef"], dtype=float)
             groups = np.asarray(bucket["groups"], dtype=np.int64)
@@ -1251,7 +1524,7 @@ class CutCellOperator:
             g = int(record["g"])
             condition = self._body_conditions[record["cond_id"]]
             coeff = float(record["coeff"])
-            if isinstance(condition, Dirichlet):
+            if isinstance(condition, (Dirichlet, EmbeddedDirichlet)):
                 if record.get("use_gradient_flux", False):
                     constant[g] -= coeff * np.dot(record["S"], gconst[g])
                 else:
@@ -1261,11 +1534,14 @@ class CutCellOperator:
                         "body Dirichlet",
                     )
                     constant[g] += coeff * value[0]
+            elif _condition_is_floating(condition):
+                continue
             else:
+                gradient_field = _condition_gradient_field(condition)
                 sample_points = record["sample_points"]
                 if sample_points.shape[0] and record["sample_weights"].size:
                     gradient = _evaluate_boundary(
-                        condition.gradient,
+                        gradient_field,
                         sample_points,
                         "body Neumann",
                     )
@@ -1273,7 +1549,7 @@ class CutCellOperator:
                     constant[g] -= float(record["a_iface"]) * integral
                 else:
                     gradient = _evaluate_boundary(
-                        condition.gradient,
+                        gradient_field,
                         record["centroid"][None, :],
                         "body Neumann",
                     )
@@ -1283,6 +1559,108 @@ class CutCellOperator:
         self._gconst = gconst
         self.gconst = gconst
         self._constant = constant
+
+    # Floating conductors --------------------------------------------------#
+    def _gconst_sensitivity(self, cond_id: int) -> np.ndarray:
+        """Derivative of the reconstructed gradient constants wrt a body value."""
+        gderiv = np.zeros((self.num_groups, self._ndim), dtype=float)
+        bucket = self._ls_const_obs.get(("body", cond_id, "value"))
+        if bucket and bucket["groups"]:
+            groups = np.asarray(bucket["groups"], dtype=np.int64)
+            coeff = np.asarray(bucket["coef"], dtype=float)
+            np.add.at(gderiv, groups, coeff)
+        return gderiv
+
+    def _constant_sensitivity(self, cond_id: int) -> np.ndarray:
+        """Derivative of the boundary constant rhs wrt one floating body value."""
+        gderiv = self._gconst_sensitivity(cond_id)
+        ng = self.num_groups
+        constant = np.zeros(ng, dtype=float)
+        nf = self._internal_gi.size
+        if nf:
+            gi = self._internal_gi
+            gj = self._internal_gj
+            gsum = gderiv[gi] + gderiv[gj]
+            contribution = np.sum(self._face_const_coeff * gsum, axis=1)
+            np.add.at(constant, gi, contribution)
+            np.add.at(constant, gj, -contribution)
+        if self.coarse_fine == "conservative":
+            for batch in self._domain_batches:
+                if not isinstance(batch["condition"], Dirichlet):
+                    continue
+                groups = batch["groups"]
+                cells = batch["cells"]
+                areas = batch["areas"]
+                a_cell = self.diffusion_cells[cells]
+                vec_coeff = a_cell[:, None] * areas[:, None] * batch["vec"]
+                contribution = np.sum(vec_coeff * gderiv[groups], axis=1)
+                np.add.at(constant, groups, contribution)
+        for record in self._interface_records:
+            g = int(record["g"])
+            condition = self._body_conditions[record["cond_id"]]
+            coeff = float(record["coeff"])
+            if record.get("use_gradient_flux", False):
+                constant[g] -= coeff * np.dot(record["S"], gderiv[g])
+            elif record["cond_id"] == cond_id and _condition_is_floating(condition):
+                constant[g] += coeff
+        return constant
+
+    def _build_floating_coupling(self) -> None:
+        """Attach floating-conductor unknowns to the group stiffness matrix."""
+        self._floating_ids = [
+            number
+            for number, condition in enumerate(self._body_conditions)
+            if _condition_is_floating(condition)
+        ]
+        self._floating_columns = {
+            cond_id: column for column, cond_id in enumerate(self._floating_ids)
+        }
+        count = len(self._floating_ids)
+        self.num_floating = count
+        self.num_unknowns = self.num_groups + count
+        if count == 0:
+            self._stiffness = self._group_stiffness
+            self._float_source = np.zeros(0)
+            self._floating_masks: list[np.ndarray] = []
+            self._last_floating_values = np.zeros(0)
+            return
+        ng = self.num_groups
+        B = np.zeros((ng, count), dtype=float)
+        C = sparse.lil_matrix((count, ng), dtype=float)
+        D = np.zeros(count, dtype=float)
+        sources: list[complex] = []
+        masks: list[np.ndarray] = []
+        centres = self.cells.centers.T
+        for column, cond_id in enumerate(self._floating_ids):
+            condition = self._body_conditions[cond_id]
+            assert isinstance(condition, EmbeddedFloating)
+            derivative = self._constant_sensitivity(cond_id)
+            B[:, column] = -derivative
+            sources.append(complex(condition.source))
+            mask = self.solid & np.asarray(condition.inside(centres), dtype=bool)
+            if not mask.any() and count == 1:
+                mask = self.solid.copy()
+            masks.append(mask)
+            for record in self._interface_records:
+                if record["cond_id"] != cond_id:
+                    continue
+                if record.get("use_gradient_flux", False):
+                    continue
+                coeff = float(record["coeff"])
+                g = int(record["g"])
+                C[column, g] -= coeff
+                D[column] += coeff
+        C_csr = sparse.csr_matrix(C)
+        B_csr = sparse.csr_matrix(B)
+        top = sparse.hstack([self._group_stiffness, B_csr], format="csr")
+        bottom = sparse.hstack([C_csr, sparse.diags(D)], format="csr")
+        stiffness = sparse.vstack([top, bottom], format="csr")
+        stiffness.sum_duplicates()
+        stiffness.sort_indices()
+        self._stiffness = stiffness
+        self._float_source = _real_if_possible(np.asarray(sources, dtype=complex))
+        self._floating_masks = masks
+        self._last_floating_values = np.zeros(count, dtype=complex)
 
     # Stiffness and matrix ------------------------------------------------#
     def _build_stiffness(self) -> None:
@@ -1380,7 +1758,7 @@ class CutCellOperator:
             )
             record["a_iface"] = a_iface
             condition = self._body_conditions[record["cond_id"]]
-            if isinstance(condition, Dirichlet):
+            if _condition_is_dirichlet(condition):
                 if record.get("use_gradient_flux", False):
                     g = int(record["g"])
                     interface_grad[g] += a_iface * record["S"]
@@ -1403,9 +1781,10 @@ class CutCellOperator:
         stiffness = sparse.csr_matrix(stiffness)
         stiffness.sum_duplicates()
         stiffness.sort_indices()
+        self._group_stiffness = stiffness
         self._stiffness = stiffness
         has_interface_dirichlet = any(
-            isinstance(self._body_conditions[record["cond_id"]], Dirichlet)
+            _condition_is_fixed_dirichlet(self._body_conditions[record["cond_id"]])
             for record in self._interface_records
         )
         self._dirichlet_present = bool(
@@ -1414,9 +1793,18 @@ class CutCellOperator:
         del X
 
     def _refresh_matrix(self) -> None:
-        reaction = sparse.diags(self.reaction_weight)
+        if getattr(self, "num_floating", 0):
+            if np.iscomplexobj(self.reaction_weight):
+                extra = np.zeros(self.num_floating, dtype=complex)
+            else:
+                extra = np.zeros(self.num_floating)
+            diagonal = np.concatenate([self.reaction_weight, extra])
+        else:
+            diagonal = self.reaction_weight
+        reaction = sparse.diags(diagonal)
         self._matrix = (self.stiffness + reaction).tocsc()
         self._factorization = None
+        self._solver_handle = None
 
     def _check_anchored(self) -> None:
         anchored = bool(self._dirichlet_present or np.any(self.reaction_weight != 0.0))
@@ -1426,20 +1814,74 @@ class CutCellOperator:
                 "condition or a reaction the solution is only known up to a "
                 "constant"
             )
-        if self.num_groups:
+        if self.matrix.shape[0]:
             empty = np.asarray(abs(self.matrix).sum(axis=1)).ravel() == 0.0
             if np.any(empty):
                 raise ValueError(
-                    f"the operator is singular: {int(np.sum(empty))} groups "
+                    f"the operator is singular: {int(np.sum(empty))} rows "
                     "have neither diffusion nor reaction"
                 )
 
     def _factorize_matrix(self) -> None:
         self._check_anchored()
-        if self.num_groups:
+        self._factorization = None
+        self._solver_handle = None
+        if self.matrix.shape[0] == 0:
+            self.backend_used = "lu"
+            return
+        comm = self.hierarchy.comm
+        size = comm.Get_size()
+        requested = self.backend_requested
+        if requested == "auto":
+            if size > 1:
+                selected = "distributed"
+            elif self.matrix.shape[0] <= 2048:
+                selected = "lu"
+            else:
+                selected = "gmres"
+        else:
+            selected = requested
+        if selected in ("lu", "direct"):
             self._factorization = scipy.sparse.linalg.splu(
                 self.matrix, permc_spec="MMD_AT_PLUS_A"
             )
+            self.backend_used = "lu"
+            self.solver_info = {"backend": "lu"}
+            return
+        if selected == "distributed" or size > 1:
+            self._solver_handle = _DistributedGMRES(
+                self.matrix, comm, self.rtol, self.maxiter
+            )
+            self.backend_used = "distributed-gmres"
+            self.solver_info = {
+                "backend": "distributed-gmres",
+                "rows": getattr(self._solver_handle, "local_rows", None),
+            }
+            return
+        if selected in ("gmres", "iterative"):
+            self._solver_handle = _GmresSolver(self.matrix, self.rtol, self.maxiter)
+            self.backend_used = "gmres"
+            self.solver_info = {"backend": "gmres"}
+            return
+        if selected in ("petsc", "amg", "multigrid"):
+            if _HAS_PETSC and not np.iscomplexobj(self.matrix.data):
+                try:
+                    self._solver_handle = _PetscSolver(
+                        self.matrix, selected, self.rtol, self.maxiter
+                    )
+                    self.backend_used = selected
+                    self.solver_info = {"backend": selected}
+                    return
+                except Exception:
+                    pass
+            self._solver_handle = _GmresSolver(self.matrix, self.rtol, self.maxiter)
+            self.backend_used = "gmres-fallback"
+            self.solver_info = {
+                "backend": "gmres-fallback",
+                "requested": selected,
+            }
+            return
+        raise ValueError(f"unknown solver backend {selected!r}")
 
     def __init__(
         self,
@@ -1459,6 +1901,9 @@ class CutCellOperator:
         samples: int = 8,
         factorize: bool = True,
         check_connected: bool = True,
+        backend: str = "lu",
+        rtol: float = 1.0e-10,
+        maxiter: int = 200,
     ) -> None:
         """Assemble the cut-cell operator and factorize it."""
         if hierarchy.mapped:
@@ -1493,21 +1938,48 @@ class CutCellOperator:
         self.redistribution = redistribution
         self._check_connected = bool(check_connected)
         self._factorize = bool(factorize)
+        if backend not in _BACKENDS:
+            raise ValueError(f"backend must be one of {_BACKENDS}, got {backend!r}")
+        self.backend_requested = backend
+        self.backend_used = backend
+        self.rtol = float(rtol)
+        self.maxiter = int(maxiter)
+        self.solver_info: dict[str, Any] = {}
         if boundary is None:
             conditions = [Dirichlet(0.0)]
-        elif isinstance(boundary, (Dirichlet, Neumann)):
+        elif isinstance(
+            boundary,
+            (Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedNeumann, EmbeddedFloating),
+        ):
             conditions = [boundary]
         else:
             conditions = list(boundary)
             if not conditions:
                 raise ValueError("at least one embedded boundary condition is needed")
-            if any(not isinstance(item, (Dirichlet, Neumann)) for item in conditions):
-                raise TypeError("boundary must contain Dirichlet or Neumann conditions")
+            if any(
+                not isinstance(
+                    item,
+                    (
+                        Dirichlet,
+                        Neumann,
+                        EmbeddedDirichlet,
+                        EmbeddedNeumann,
+                        EmbeddedFloating,
+                    ),
+                )
+                for item in conditions
+            ):
+                raise TypeError(
+                    "boundary must contain Dirichlet, Neumann or embedded conditions"
+                )
         if geometry is not None:
             if not isinstance(geometry, CutCellGeometry):
                 raise TypeError("geometry must be a CutCellGeometry")
             if geometry.hierarchy.ndim != hierarchy.ndim:
                 raise ValueError("geometry and hierarchy have different dimensions")
+            # The geometry carries its own hierarchy, cells and communicator;
+            # keep the operator on that hierarchy so fields and collectives agree.
+            self.hierarchy = geometry.hierarchy
             self.geometry = geometry
             adapted_parts = [geometry.body]
             body_conditions = [conditions[0]]
@@ -1600,12 +2072,23 @@ class CutCellOperator:
         self.reaction_cells = self._evaluate_reaction()
         self._set_reaction_values()
         self._update_values()
+        self._build_floating_coupling()
         self._matrix: sparse.csc_matrix | None = None
         self._factorization: Any = None
+        self._solver_handle: Any = None
         self.last_solve: str | int = "direct"
         self._refresh_matrix()
         if self._factorize:
             self._factorize_matrix()
+
+    def _update_floating_sources(self) -> None:
+        if not getattr(self, "num_floating", 0):
+            return
+        sources = [
+            complex(self._body_conditions[cond_id].source)  # type: ignore[union-attr]
+            for cond_id in self._floating_ids
+        ]
+        self._float_source = _real_if_possible(np.asarray(sources, dtype=complex))
 
     @property
     def stiffness(self) -> sparse.csr_matrix:
@@ -1625,14 +2108,23 @@ class CutCellOperator:
 
     def _solve_factorization(self, right_hand_side: np.ndarray) -> np.ndarray:
         factorization = self._factorization
-        assert factorization is not None
-        if not np.iscomplexobj(self.matrix) and np.iscomplexobj(right_hand_side):
-            real = factorization.solve(np.ascontiguousarray(np.real(right_hand_side)))
-            imag = factorization.solve(np.ascontiguousarray(np.imag(right_hand_side)))
-            return real + 1j * imag
-        if np.iscomplexobj(self.matrix) and not np.iscomplexobj(right_hand_side):
-            right_hand_side = right_hand_side.astype(complex)
-        return factorization.solve(right_hand_side)
+        if factorization is not None:
+            if not np.iscomplexobj(self.matrix) and np.iscomplexobj(right_hand_side):
+                real = factorization.solve(
+                    np.ascontiguousarray(np.real(right_hand_side))
+                )
+                imag = factorization.solve(
+                    np.ascontiguousarray(np.imag(right_hand_side))
+                )
+                return real + 1j * imag
+            if np.iscomplexobj(self.matrix) and not np.iscomplexobj(right_hand_side):
+                right_hand_side = right_hand_side.astype(complex)
+            return factorization.solve(right_hand_side)
+        assert self._solver_handle is not None
+        solution = self._solver_handle.solve(right_hand_side)
+        self.solver_info["iterations"] = self._solver_handle.iterations
+        self.solver_info["residual"] = self._solver_handle.residual
+        return solution
 
     # Updates -------------------------------------------------------------#
     def set_reaction(self, reaction: CellValue) -> None:
@@ -1650,6 +2142,7 @@ class CutCellOperator:
         self.diffusion_cells = self._evaluate_diffusion()
         self._build_stiffness()
         self._update_values()
+        self._build_floating_coupling()
         self._refresh_matrix()
         if self._factorize:
             self._factorize_matrix()
@@ -1672,7 +2165,16 @@ class CutCellOperator:
                 if batch["face"] in self._faces:
                     batch["condition"] = self._faces[batch["face"]]
         if boundary is not None:
-            if isinstance(boundary, (Dirichlet, Neumann)):
+            if isinstance(
+                boundary,
+                (
+                    Dirichlet,
+                    Neumann,
+                    EmbeddedDirichlet,
+                    EmbeddedNeumann,
+                    EmbeddedFloating,
+                ),
+            ):
                 conditions = [boundary] * len(self._body_conditions)
             else:
                 conditions = list(boundary)
@@ -1684,6 +2186,7 @@ class CutCellOperator:
                 if type(old) is not type(new):
                     raise ValueError("cannot change the kind of an embedded condition")
             self._body_conditions = conditions
+            self._update_floating_sources()
         self._update_values()
         # Matrix does not depend on prescribed values; LU stays valid.
 
@@ -1693,6 +2196,8 @@ class CutCellOperator:
         array = np.asarray(values)
         if array.shape == (self.num_groups,):
             return array
+        if array.shape == (self.num_unknowns,):
+            return array[: self.num_groups]
         if array.shape != (self.cells.num_cells,):
             raise ValueError(
                 f"expected values on {self.cells.num_cells} cells or "
@@ -1705,6 +2210,46 @@ class CutCellOperator:
         volumes = self.geometry.fluid_volume[fluid]
         np.add.at(result, groups, array[fluid] * volumes)
         return result / self.group_volumes
+
+    def floating_values(self, values: np.ndarray) -> np.ndarray:
+        """The values of the floating bodies in a solution ``values``."""
+        count = self.num_floating
+        if count == 0:
+            return np.zeros(0)
+        array = np.asarray(values)
+        if array.shape == (self.num_unknowns,):
+            return array[self.num_groups :]
+        if array.shape == (self.cells.num_cells,):
+            result = np.zeros(count, dtype=array.dtype)
+            for column, mask in enumerate(self._floating_masks):
+                if np.any(mask):
+                    result[column] = array[np.flatnonzero(mask)[0]]
+                else:
+                    result[column] = self._last_floating_values[column]
+            return result
+        raise ValueError(
+            f"expected values on {self.cells.num_cells} cells or the "
+            f"{self.num_unknowns} unknowns, got {array.shape}"
+        )
+
+    def gradient(self, values: np.ndarray) -> np.ndarray:
+        """Least-squares gradient of a cell field, ``(n_cells, ndim)``.
+
+        The group values are the fluid-weighted averages of the leaf cells;
+        the result is the reconstructed gradient at the leaf cell fluid
+        centroids (zero on body cells).
+        """
+        group_values = self.group_values(values)
+        dtype = np.result_type(group_values.dtype, self._gconst.dtype)
+        gradient = np.zeros((self.cells.num_cells, self._ndim), dtype=dtype)
+        fluid = self.fluid
+        groups = self._group_of_cell[fluid]
+        for comp in range(self._ndim):
+            group_gradient = (
+                self._G_components[comp] @ group_values + self._gconst[:, comp]
+            )
+            gradient[fluid, comp] = group_gradient[groups]
+        return gradient
 
     def group_to_cells(self, group_solution: np.ndarray) -> np.ndarray:
         """Linearly reconstruct cell values from group unknowns."""
@@ -1776,25 +2321,42 @@ class CutCellOperator:
         potential: str | None = None,
         *,
         integrated: np.ndarray | None = None,
+        charge: np.ndarray | None = None,
     ) -> np.ndarray:
         """Solve for a cell source ``f``; return values on all leaf cells.
 
         ``source`` is a `CellValue` (evaluated at the fluid centroids) or a
-        patch field name, or ``integrated`` is the source already integrated
-        over the fluid part of each leaf cell.  Body cells are zero.  With
-        ``potential`` the result is also written to that cell-centred field.
+        patch field name; ``integrated`` is the source already integrated over
+        the fluid part of each leaf cell, and ``charge`` is the marker charge
+        deposited on the leaf cells (`CutCellGeometry.deposit`).  Body cells
+        are zero.  With ``potential`` the result is also written to that
+        cell-centred field.
         """
+        if charge is not None:
+            if source is not None or integrated is not None:
+                raise ValueError("give one of source, integrated or charge")
+            integrated = charge
         source_group = self._group_source(source, integrated)
-        right_hand_side = source_group + self._constant
-        if self._factorization is None:
+        if self.num_floating:
+            right_hand_side = np.concatenate(
+                [source_group + self._constant, self._float_source]
+            )
+        else:
+            right_hand_side = source_group + self._constant
+        if self._factorization is None and self._solver_handle is None:
             self._factorize_matrix()
-        if self.num_groups:
+        if self.matrix.shape[0]:
             solution = self._solve_factorization(right_hand_side)
         else:
             solution = np.zeros(0)
         if np.iscomplexobj(solution) and np.all(np.imag(solution) == 0.0):
             solution = np.real(solution)
-        result = self.group_to_cells(solution)
+        group_solution = solution[: self.num_groups]
+        result = self.group_to_cells(group_solution)
+        if self.num_floating:
+            self._last_floating_values = solution[self.num_groups :]
+            for column, mask in enumerate(self._floating_masks):
+                result[mask] = solution[self.num_groups + column]
         if np.iscomplexobj(result) and np.all(np.imag(result) == 0.0):
             result = np.real(result)
         if potential is not None:
@@ -1808,10 +2370,16 @@ class CutCellOperator:
         """The operator matrix applied to group unknowns.
 
         ``values`` may be values on all leaf cells (converted with
-        `group_values`) or group values; the result has one entry per group,
-        including reaction but without the right-hand-side ``constant``.
+        `group_values`) or group values (or the augmented vector including
+        floating-body values); the result has one entry per group, plus one
+        per floating body (its net flux row), including reaction but without
+        the right-hand-side ``constant``.
         """
         group_values = self.group_values(values)
+        if self.num_floating:
+            floating = self.floating_values(values)
+            augmented = np.concatenate([group_values, floating])
+            return self.matrix @ augmented
         return self.matrix @ group_values
 
     def residual(
@@ -1824,6 +2392,10 @@ class CutCellOperator:
         """The group equation residual ``A u - source - constant``."""
         group_values = self.group_values(values)
         rhs = self._group_source(source, integrated) + self._constant
+        if self.num_floating:
+            augmented = np.concatenate([group_values, self.floating_values(values)])
+            rhs = np.concatenate([rhs, self._float_source])
+            return self.matrix @ augmented - rhs
         return self.matrix @ group_values - rhs
 
     def boundary_flux(self, values: np.ndarray) -> complex:
@@ -1869,11 +2441,14 @@ class CutCellOperator:
                     condition.gradient, batch["points"], "domain Neumann"
                 )
                 flux += np.sum(a_cell * areas * grad_b)
+        floating_values = (
+            self.floating_values(values) if self.num_floating else np.zeros(0)
+        )
         for record in self._interface_records:
             g = int(record["g"])
             condition = self._body_conditions[record["cond_id"]]
             coeff = float(record["coeff"])
-            if isinstance(condition, Dirichlet):
+            if isinstance(condition, (Dirichlet, EmbeddedDirichlet)):
                 if record.get("use_gradient_flux", False):
                     flux += -coeff * np.dot(record["S"], gradient[g])
                 else:
@@ -1883,11 +2458,15 @@ class CutCellOperator:
                         "body Dirichlet",
                     )
                     flux += coeff * (value[0] - group_values[g])
+            elif _condition_is_floating(condition):
+                column = self._floating_columns[record["cond_id"]]
+                flux += coeff * (floating_values[column] - group_values[g])
             else:
+                gradient_field = _condition_gradient_field(condition)
                 sample_points = record["sample_points"]
                 if sample_points.shape[0] and record["sample_weights"].size:
                     grad_b = _evaluate_boundary(
-                        condition.gradient,
+                        gradient_field,
                         sample_points,
                         "body Neumann",
                     )
@@ -1895,7 +2474,7 @@ class CutCellOperator:
                     flux += -float(record["a_iface"]) * integral
                 else:
                     grad_b = _evaluate_boundary(
-                        condition.gradient,
+                        gradient_field,
                         record["centroid"][None, :],
                         "body Neumann",
                     )
@@ -1915,7 +2494,10 @@ class CutCellOperator:
         group_values = self.group_values(values)
         source_total = complex(np.sum(self._group_source(source, integrated)))
         reaction = complex(np.sum(self.reaction_weight * group_values))
-        residual = complex(np.sum(self.residual(values, source, integrated=integrated)))
+        residual_vector = self.residual(values, source, integrated=integrated)
+        if self.num_floating:
+            residual_vector = residual_vector[: self.num_groups]
+        residual = complex(np.sum(residual_vector))
         return {
             "source": source_total,
             "reaction": reaction,

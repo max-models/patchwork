@@ -68,6 +68,9 @@ Step by step, from a first hierarchy to stencils on patches:
     solves diffusion around a disc with cut-face boundary conditions and conservative
     sliver merging, showing second-order convergence, the conservation balance and the
     solution on the fluid cut cells.
+25. [Cut-cell solvers, conductors and markers](/patchwork/examples/25-cut-cell-solvers-markers/):
+    `CellOperator` with cut cells, a floating conductor with its flux source, the LU/GMRES/PETSc
+    backends and Q0 marker deposit/gather that keeps charge only in the fluid.
 
 Every notebook in `tutorials/` is executed when the site is built and published here with its
 outputs. Download a notebook from its page to run the steps yourself.

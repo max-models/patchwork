@@ -37,6 +37,23 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `coarse_fine="symmetric"` assembles a symmetric matrix for energy checks. 1D/2D/3D
   supported; mapped/cylindrical hierarchies and disconnected fluid pieces within one cell
   are refused. Tests in `src/patchwork/tests/unit/test_cut_cell_operator.py`; Tutorial 24.
+- Cut-cell solvers and markers (stream C step 6.3): `CutCellOperator` takes `backend=`
+  (`"lu"`, `"gmres"`/`"iterative"`, `"petsc"`, `"amg"`/`"multigrid"` via PETSc GAMG,
+  `"auto"`, `"distributed"` row-split GMRES), `rtol`, `maxiter`, `solver_info` and
+  `backend_used`; PETSc/pyamg absence and complex matrices fall back to GMRES, and a
+  distributed solve works on 1-4 ranks including a rank with zero rows. `EmbeddedFloating`
+  conductors add one unknown each with the body flux row equal to their `source` (zero for
+  an isolated body); `EmbeddedDirichlet`/`EmbeddedNeumann` are accepted on the cut boundary.
+  `CellOperator(cut_cells=, cut_boundary=, ...)` delegates `solve`/`apply`/`gradient`/
+  `curl`/`set_conditions`/`set_diffusion`/`set_reaction`/`floating_values` to the cut-cell
+  operator; `NodalPoisson(cut_cells=, cut_boundary=)` handles Dirichlet/Neumann embedded
+  bodies on the geometry's body (floating, callable body values and mapped/cylindrical
+  hierarchies are refused). `CutCellGeometry.deposit`/`gather` and
+  `CompositeCells.deposit`/`gather(cut_cells=)` place marker charge only in fluid leaf
+  cells with full Q0 weight, exact charge conservation and collective MPI summation.
+  Mapped/cylindrical hierarchies and non-scalar components are refused. Tests in
+  `src/patchwork/tests/unit/test_cut_cell_solvers.py` and `_mpi_cut_cell_job.py` (1-4
+  ranks); Tutorial 25; AMReX EB comparison in `benchmarks/amrex/eb_cut_cells/RESULTS.md`.
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
