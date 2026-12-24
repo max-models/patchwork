@@ -468,7 +468,8 @@ class HaloExchange:
                     try:
                         from patchwork.kernels.halo_fill import kernel as fill
 
-                        raw = fill.host_kernel.kernel.get("cpp")
+                        host: Any = fill.host_kernel.kernel
+                        raw = host.get("cpp")
                         empty_i = np.empty(0, dtype=np.int64)
                         from_index, to_index = self._serial_copy
                         from_index = np.ascontiguousarray(from_index, dtype=np.int64)
@@ -691,11 +692,7 @@ class Restriction:
         Collective over the hierarchy's communicator.
         """
         data = self._field.data
-        if (
-            level is None
-            and isinstance(data, np.ndarray)
-            and data.dtype == np.float64
-        ):
+        if level is None and isinstance(data, np.ndarray) and data.dtype == np.float64:
             fast = getattr(self, "_fast_restrict", False)
             if fast is False:
                 fast = None
@@ -709,11 +706,13 @@ class Restriction:
                             break
                         if local is not None:
                             places, samples, weights = local
-                            parts.append((
-                                places,
-                                samples,
-                                weights,
-                            ))
+                            parts.append(
+                                (
+                                    places,
+                                    samples,
+                                    weights,
+                                )
+                            )
                             width = samples.shape[1]
                             offsets.append(offsets[-1] + places.size)
                         else:
@@ -740,7 +739,8 @@ class Restriction:
                             weights = np.empty((0, 1), dtype=np.float64)
                         from patchwork.kernels.restrict_fill import kernel as fill
 
-                        raw = fill.host_kernel.kernel.get("cpp")
+                        host: Any = fill.host_kernel.kernel
+                        raw = host.get("cpp")
                         fast = (
                             raw,
                             places,

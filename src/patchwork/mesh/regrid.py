@@ -89,7 +89,8 @@ def _gradient_tags_2d(
         if raw is None:
             from patchwork.kernels.gradient_tags_2d import kernel
 
-            raw = kernel.host_kernel.kernel.get("cpp")
+            host: Any = kernel.host_kernel.kernel
+            raw = host.get("cpp")
             _GRADIENT_KERNEL = raw
         from patchwork.mesh.schedules import flat_field
 
@@ -107,7 +108,9 @@ def _gradient_tags_2d(
             halo = hierarchy.patches[0].field(name).layout.halo
             hx, hy = int(halo[0]), int(halo[1])
         nlevels = hierarchy.max_level + 1
-        cached = _TAG_LAYOUTS.get((hierarchy.base_shape, hierarchy.refinement_ratio, nlevels))
+        cached = _TAG_LAYOUTS.get(
+            (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+        )
         if cached is None:
             shapes = np.array(
                 [hierarchy.level_shape(level) for level in range(nlevels)],
@@ -120,11 +123,17 @@ def _gradient_tags_2d(
                 tag_offsets[level] = total
                 size = int(shapes[level, 0]) * int(shapes[level, 1])
                 spans.append(
-                    (total, total + size, (int(shapes[level, 0]), int(shapes[level, 1])))
+                    (
+                        total,
+                        total + size,
+                        (int(shapes[level, 0]), int(shapes[level, 1])),
+                    )
                 )
                 total += size
             cached = (shapes, tag_offsets, total, spans)
-            _TAG_LAYOUTS[(hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)] = cached
+            _TAG_LAYOUTS[
+                (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+            ] = cached
         shapes, tag_offsets, total, spans = cached
         buffer = np.zeros(total, dtype=bool)
         raw(
@@ -678,7 +687,9 @@ def combine_tags(
         hierarchy.comm.Allreduce(mine, everyone, op=MPI.MAX)
         combined[int(level)] = everyone.astype(bool)
     if serial and isinstance(tags, _PackedTags):
-        return _PackedTags(combined, tags.buffer, tags.offsets, tags.shapes, validated=True)
+        return _PackedTags(
+            combined, tags.buffer, tags.offsets, tags.shapes, validated=True
+        )
     return combined
 
 
@@ -759,7 +770,8 @@ def _new_boxes_2d(
         if raw is None:
             from patchwork.kernels.new_boxes_2d import kernel
 
-            raw = kernel.host_kernel.kernel.get("cpp")
+            host: Any = kernel.host_kernel.kernel
+            raw = host.get("cpp")
             _BOXES_KERNEL = raw
         ratio = hierarchy.refinement_ratio
         max_size = -1 if max_patch_size is None else max_patch_size // ratio
@@ -792,9 +804,7 @@ def _new_boxes_2d(
             if level == 0 or count <= 0:
                 continue
             rows = boxes_out[level, :count].tolist()
-            result[level] = [
-                ((row[0], row[1]), (row[2], row[3])) for row in rows
-            ]
+            result[level] = [((row[0], row[1]), (row[2], row[3])) for row in rows]
         return result
     except Exception:  # noqa: BLE001 -- no compiled kernel
         return None

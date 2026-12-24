@@ -812,7 +812,14 @@ class AMRHierarchy:
             None  # the patches sorted, see `patches`
         )
         # the boxes of each level in the order they were added, and their index
-        self._boxes: dict[int, tuple[list[IndexBox], BoxIndex]] = {0: (boxes, index)}
+        self._boxes: dict[int, tuple[list[IndexBox], BoxIndex | None]] = {
+            0: (boxes, index)
+        }
+        # cached by the single-rank fast regrid/marker paths
+        self._full_domain_2d: bool | None = None
+        self._fast_transfer_meta: tuple[np.ndarray, np.ndarray, int] | None = None
+        self._fast_halos: dict[str, tuple[int, int]] | None = None
+        self._layout_cache: dict[Any, Any] = {}
         for box, ranks in zip(boxes, base_ranks, strict=True):
             self._patches.append(self._new_patch(0, box, ranks))
 
@@ -1693,7 +1700,9 @@ class AMRHierarchy:
             offsets = np.empty(len(patches), dtype=np.int64)
             split = spec["split"]
             halo = spec["halo"]
-            split_key = split if isinstance(split, (int, type(None), tuple)) else repr(split)
+            split_key = (
+                split if isinstance(split, (int, type(None), tuple)) else repr(split)
+            )
             halo_key = halo if isinstance(halo, (int, tuple)) else repr(halo)
             spec_key = (split_key, halo_key)
             shape_cache = cache.get(spec_key)
@@ -1702,7 +1711,7 @@ class AMRHierarchy:
                 cache[spec_key] = shape_cache
             template = cache.get(("template", spec_key))
             halo_xy = None
-            for number, (patch, shape) in enumerate(zip(patches, shape_rows, strict=True)):
+            for number, shape in enumerate(shape_rows):
                 found = shape_cache.get(shape)
                 if found is None:
                     if template is None:
@@ -1758,7 +1767,8 @@ class AMRHierarchy:
                 if raw is None:
                     from patchwork.kernels.transfer_cells_2d import kernel
 
-                    raw = kernel.host_kernel.kernel.get("cpp")
+                    host: Any = kernel.host_kernel.kernel
+                    raw = host.get("cpp")
                     _FAST_TRANSFER_KERNEL = raw
                 old_boxes, old_levels = _grid_meta(self)
                 ratio = int(new.refinement_ratio)
@@ -2427,12 +2437,7 @@ class AMRHierarchy:
         `flat_field` instead of the composite node numbers). Cached until a patch
         is added; None unless one rank and a uniform Cartesian hierarchy.
         """
-        if (
-            self.comm.Get_size() != 1
-            or self.mapped
-            or self.graded
-            or self.cylindrical
-        ):
+        if self.comm.Get_size() != 1 or self.mapped or self.graded or self.cylindrical:
             return None
         cached = self._marker_cache.get(name)
         if cached is not None:
@@ -2467,9 +2472,17 @@ class AMRHierarchy:
             ).sum(axis=1)
             for k, offset in enumerate(offsets):
                 corners[chosen, k] = base + (offset * strides).sum()
-        origin, spacing, cells, periodic, leaf_map, _, cell_lower, cell_span, cell_patch = (
-            nodes._deposit_maps(on_device=False)
-        )
+        (
+            origin,
+            spacing,
+            cells,
+            periodic,
+            leaf_map,
+            _,
+            cell_lower,
+            cell_span,
+            cell_patch,
+        ) = nodes._deposit_maps(on_device=False)
         cell_span = np.ascontiguousarray(cell_span, dtype=np.int64)
         result = (
             origin,
@@ -2840,17 +2853,16 @@ class AMRHierarchy:
                             in (None, "cpp")
                         ):
                             try:
-                                from patchwork.kernels.deposit_nodes_fast import (
-                                    kernel as deposit_nodes_fast,
-                                )
                                 from patchwork.kernels.deposit_nodes_3d_fast import (
                                     kernel as deposit_nodes_3d_fast,
                                 )
-
-                                fast = (
-                                    deposit_nodes_fast.host_kernel.kernel.get("cpp"),
-                                    deposit_nodes_3d_fast.host_kernel.kernel.get("cpp"),
+                                from patchwork.kernels.deposit_nodes_fast import (
+                                    kernel as deposit_nodes_fast,
                                 )
+
+                                host2: Any = deposit_nodes_fast.host_kernel.kernel
+                                host3: Any = deposit_nodes_3d_fast.host_kernel.kernel
+                                fast = (host2.get("cpp"), host3.get("cpp"))
                                 _FAST_DEPOSIT_KERNELS = fast
                             except Exception:  # noqa: BLE001 -- use the general kernels
                                 fast = ()
@@ -2884,7 +2896,9 @@ class AMRHierarchy:
                                     flat_data.data,
                                 )
                             return
-                        from patchwork.kernels.deposit_nodes import kernel as deposit_nodes
+                        from patchwork.kernels.deposit_nodes import (
+                            kernel as deposit_nodes,
+                        )
                         from patchwork.kernels.deposit_nodes_3d import (
                             kernel as deposit_nodes_3d,
                         )
