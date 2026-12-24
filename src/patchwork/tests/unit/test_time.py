@@ -168,16 +168,28 @@ def test_time_fill_is_exact_for_a_field_linear_in_space_and_time() -> None:
         stepper.fill_patch(1, "u", time=t)
         error = halo_error(mesh, "u", 1, lambda x, y, t=t: linear(x, y) + t)
         assert error < 1e-12, (t, error)
-    # t0 == t1: a fresh stepper holds the same state at both times
-    fresh = periodic_mesh(8)
+    # t0 == t1 with unequal old and current states: the old state is used
+    fresh = AMRHierarchy(
+        (8, 8), periodic=(True, True), placement="balanced", comm=WORLD
+    )
+    fresh.add_patch(1, ((4, 12), (4, 12)))
+    fresh.allocate_field("u", halo=1)
     for patch in fresh.local_patches:
         patch.field("u").local[...] = 2.5
     still = TimeStepper(fresh, "u", lambda level, dt: None, dt=0.1)
+    for patch in fresh.local_patches:
+        patch.field("u").local[...] = 7.0  # current differs, time does not advance
     for t in (0.0, 123.0):
-        still.fill_patch(1, "u", time=t)  # t0 == t1: the old state
+        still.fill_patch(1, "u", time=t)
         for patch in fresh.local_patches:
             if patch.level == 1:
-                assert np.allclose(np.asarray(patch.field("u").local_with_halos), 2.5)
+                array = patch.field("u")
+                h = array.layout.halo[0]
+                values = np.asarray(array.local_with_halos)
+                assert np.allclose(values[h:-h, h:-h], 7.0)
+                halo = np.ones(values.shape, dtype=bool)
+                halo[h:-h, h:-h] = False
+                assert np.allclose(values[halo], 2.5)
 
 
 def test_time_fill_is_checked_inside_a_subcycled_step() -> None:
@@ -202,6 +214,29 @@ def test_time_fill_is_checked_inside_a_subcycled_step() -> None:
     stepper = TimeStepper(mesh, "u", advance, dt=1.0)
     stepper.advance(1.0)
     assert error < 1e-12
+
+
+def test_time_fill_preserves_constants_at_extreme_extrapolation() -> None:
+    mesh = AMRHierarchy((8, 8), periodic=(True, True), comm=WORLD)
+    mesh.add_patch(1, ((4, 12), (4, 12)))
+    mesh.allocate_field("u", halo=1)
+    for patch in mesh.local_patches:
+        patch.field("u").local[...] = 10.0
+
+    def advance(level, dt):
+        for patch in level.patches:
+            patch.field("u").local[...] += 0.0
+
+    stepper = TimeStepper(mesh, "u", advance, dt=1.0, reflux=False)
+    stepper.advance(1.0)
+    for t in (1.0e6, 1.0e16, 1.0e308, -1.0e308):
+        stepper.fill_patch(1, "u", time=t)
+        for patch in mesh.local_patches:
+            if patch.level == 1:
+                array = patch.field("u")
+                values = np.asarray(array.local_with_halos)
+                assert np.all(np.isfinite(values))
+                assert np.allclose(values, 10.0)
 
 
 def test_fill_patch_respects_quadratic_interpolation_and_no_level_is_a_noop() -> None:
@@ -529,9 +564,11 @@ def test_regrid_hook_can_create_and_drop_levels_during_a_run() -> None:
         return None
 
     counts = []
+    max_levels = []
 
     def advance(level, dt):
         counts.append((level.level, level.time, dt))
+        max_levels.append(level.hierarchy.max_level)
         level.update("u", upwind("u", (1.0, 0.5)), dt)
 
     stepper = TimeStepper(mesh, "u", advance, dt=0.01, regrid=hook)
@@ -541,6 +578,7 @@ def test_regrid_hook_can_create_and_drop_levels_during_a_run() -> None:
     assert abs(final.integral("u") - before) < 1e-13 * before
     assert stepper.max_level >= 1
     assert any(level == 2 for level, _, _ in counts)  # existed at some step
+    assert 0 in max_levels  # the empty tags dropped every finer level at step 4
     assert stepper.level(0).step_count == 8
     assert stepper.level(1).step_count > 0
 
@@ -564,7 +602,6 @@ def test_public_regrid_between_steps_and_during_a_step() -> None:
     mesh = AMRHierarchy(
         (16, 16), periodic=(True, True), placement="balanced", comm=WORLD
     )
-    mesh.add_patch(1, ((8, 24), (8, 24)))
     mesh.allocate_field("u", halo=1, conservative=True)
     fill(mesh, "u", blob)
     before = mesh.integral("u")
@@ -574,9 +611,15 @@ def test_public_regrid_between_steps_and_during_a_step() -> None:
         lambda level, dt: level.update("u", upwind("u", (1.0, 0.5)), dt),
         dt=0.01,
     )
-    tags = function_tags(mesh, lambda x, y: (x - 0.5) ** 2 + (y - 0.5) ** 2 < 0.05, 1)
+    assert stepper.max_level == 0
+    tags = function_tags(
+        stepper.hierarchy,
+        lambda x, y: (x - 0.5) ** 2 + (y - 0.5) ** 2 < 0.04,
+        1,
+    )
     stepper.regrid(tags)
-    assert stepper.max_level >= 1
+    assert stepper.max_level == 1
+    assert stepper.hierarchy.patches_at_level(1)
     assert abs(stepper.hierarchy.integral("u") - before) < 1e-13 * before
     stepper.run(2)
 
@@ -886,6 +929,23 @@ def test_an_advance_callback_by_level_is_supported() -> None:
     missing = TimeStepper(other, "u", {0: coarse}, dt=0.01)
     with pytest.raises(KeyError, match="callback for level 1"):
         missing.advance()
+
+
+def test_unsynchronized_levels_are_refused_after_a_failed_substep() -> None:
+    mesh = periodic_mesh(16)
+    fill(mesh, "u", blob)
+
+    def fail_in_fine(level, dt):
+        if level.level == 1:
+            raise RuntimeError("fine callback failed")
+
+    stepper = TimeStepper(mesh, "u", fail_in_fine, dt=0.01)
+    with pytest.raises(RuntimeError, match="fine callback failed"):
+        stepper.advance()
+    with pytest.raises(RuntimeError, match="not synchronized"):
+        stepper.advance()
+    with pytest.raises(RuntimeError, match="not synchronized"):
+        stepper.regrid({})
 
 
 def test_a_raising_callback_raises_on_every_rank() -> None:

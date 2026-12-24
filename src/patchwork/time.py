@@ -25,13 +25,15 @@ The time interpolation is AMReX's ``FillPatchSingleLevel``: the values at
 ``t``,
 
 $$
-u(t) = \\frac{t_1 - t}{t_1 - t_0} u(t_0) + \\frac{t - t_0}{t_1 - t_0} u(t_1),
+u(t) = u(t_0) + \\frac{t - t_0}{t_1 - t_0}\\bigl(u(t_1) - u(t_0)\\bigr),
 $$
 
 with the snapshots themselves at ``t == t0`` and ``t == t1``, and the old state
 when ``t0 == t1``. Outside ``[t0, t1]`` the same formula extrapolates linearly
 (AMReX does too); it is usually only the numerical round-off of a substep time
-that lies there.
+that lies there. The difference form keeps a constant field exact for finite
+extrapolation factors and raises `ValueError` when the factor itself overflows
+double precision.
 
 Fields
 ------
@@ -587,27 +589,39 @@ class TimeStepper:
         between_name = self._between_names[name]
         t0 = self._old_times[level]
         t1 = self._times[level]
-        if t0 == t1:
-            alpha, beta = 1.0, 0.0
-        elif time == t0:
-            alpha, beta = 1.0, 0.0
+        if t0 == t1 or time == t0:
+            mode, theta = "old", 0.0
         elif time == t1:
-            alpha, beta = 0.0, 1.0
+            mode, theta = "current", 1.0
         else:
-            alpha = (t1 - time) / (t1 - t0)
-            beta = (time - t0) / (t1 - t0)
+            span = t1 - t0
+            offset = time - t0
+            if not (math.isfinite(span) and math.isfinite(offset)):
+                raise ValueError(
+                    "the time extrapolation factor overflows double precision "
+                    f"(t0={t0!r}, t1={t1!r}, time={time!r})"
+                )
+            theta = offset / span
+            if not math.isfinite(theta):
+                raise ValueError(
+                    "the time extrapolation factor overflows double precision "
+                    f"(t0={t0!r}, t1={t1!r}, time={time!r})"
+                )
+            mode = "blend"
         for patch in self.hierarchy.local_patches:
             if patch.level != level:
                 continue
             current = patch.field(name).local
             old = patch.field(old_name).local
             between = patch.field(between_name).local
-            if alpha == 1.0 and beta == 0.0:
+            if mode == "old":
                 between[...] = old
-            elif alpha == 0.0 and beta == 1.0:
+            elif mode == "current":
                 between[...] = current
             else:
-                between[...] = alpha * old + beta * current
+                # old + theta * (current - old) keeps a constant field exact
+                # even when theta is far outside [0, 1]
+                between[...] = old + theta * (current - old)
 
     def fill_patch(
         self,
