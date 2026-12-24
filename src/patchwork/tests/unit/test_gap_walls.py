@@ -271,10 +271,11 @@ def test_points_that_are_not_finite_have_no_weight(ndim, implementation) -> None
 def test_the_patches_are_those_of_locate(ndim, implementation) -> None:
     """``deposit(patches=)`` stays with the half-open cells of `AMRHierarchy.locate`.
 
-    The compiled 2D kernels may round a point on a lattice line to its other side.
+    The compiled 2D kernels multiply by ``1 / h``, which can round a point on a lattice
+    line to its other side: they give the patch that `locate` finds there.
     """
+    multiplies = ndim == 2 and implementation != "numpy"
     outside = 0
-    exact = (ndim, implementation) not in ((2, "c"), (2, "pyccel"))
     for lower, length, n in BOXES if ndim < 3 else BOXES[::5]:
         mesh = gapped(ndim, lower, length, n)
         nodes = CompositeNodes(mesh)
@@ -282,18 +283,47 @@ def test_the_patches_are_those_of_locate(ndim, implementation) -> None:
         patches = np.empty(points.shape[1], dtype=np.int64)
         charges = np.ones(points.shape[1])
         deposit(nodes, implementation, points, charges, patches=patches)
-        same = patches == mesh.locate(*points)
-        if not exact:
-            for signs in itertools.product((-1e-6, 1e-6), repeat=ndim):
-                near = points + np.array(signs)[:, None] * length / n
-                near = np.clip(near, lower, lower + length)
-                same |= patches == mesh.locate(*near)
-        assert same.all()
+        expected = points.copy()
+        if multiplies:
+            h = nodes._spacing[:, None]
+            cell = np.floor((points - lower) * (1.0 / h))
+            other = cell != np.floor((points - lower) / h)
+            # the upper bound is in the last cell
+            expected[other] = (lower + (np.minimum(cell, n - 1) + 0.5) * h)[other]
+        np.testing.assert_array_equal(patches, mesh.locate(*expected))
         outside += np.count_nonzero(patches < 0)
-        # off the lattice lines the patches are the same in every version
-        centres = np.ascontiguousarray(nodes.cell_centers.T)
-        patches = np.empty(centres.shape[1], dtype=np.int64)
-        charges = np.ones(centres.shape[1])
-        deposit(nodes, implementation, centres, charges, patches=patches)
-        np.testing.assert_array_equal(patches, mesh.locate(*centres))
     assert outside > 0  # walls on the upper side of the cells below the gap
+    # a corner with the gap all around, at a position without rounding
+    nodes = CompositeNodes(AMRHierarchy((4,) * ndim, base_boxes=[((0, 2),) * ndim]))
+    corner, patches = np.full((ndim, 1), 0.5), np.zeros(1, dtype=np.int64)
+    charge = deposit(nodes, implementation, corner, np.ones(1), patches=patches)
+    assert charge.sum() == 1.0
+    assert patches[0] == nodes.hierarchy.locate(*corner)[0] == -1
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_sizes_in_a_cell_are_those_of_the_finest_lattice(ndim, periodic) -> None:
+    """To the last bit: a gather in a leaf cell does not depend on the rule for walls."""
+    s = np.linspace(0.0, 1.0, 8)
+    axis = 0.1 + 1.1 * (s + 2.0 * s**2) / 3.0
+    options = {"refinement_ratio": 3, "periodic": (periodic,) * ndim}
+    for graded in ({}, {"axis_nodes": (axis,) * ndim}):
+        mesh = gapped(ndim, 0.1, 1.1, 7, **options, **graded)
+        mesh.add_patch(level=1, box=((0, 6), *((0, 21),) * (ndim - 1)))
+        nodes = CompositeNodes(mesh)
+        points = np.random.default_rng(5).uniform(0.1, 1.2, (ndim, 2000))
+        points = points[:, mesh.locate(*points) >= 0]
+        _, lattice, sizes, inside = CompositeEdges(nodes)._places(points)
+        assert inside.all()
+        for a in range(ndim):
+            position = (nodes._logical(points)[a] - nodes._origin[a]) / nodes._spacing[
+                a
+            ]
+            np.testing.assert_array_equal(lattice[a], position)
+            expected = np.full(position.size, nodes._spacing[a])
+            if graded:
+                ends = mesh.node_positions(mesh.max_level, a)
+                cell = np.floor(position).astype(np.int64)
+                expected = ends[cell + 1] - ends[cell]
+            np.testing.assert_array_equal(sizes[a], expected)
