@@ -45,6 +45,7 @@ from patchwork.solvers.backends import (
 )
 from patchwork.solvers.reuse import (
     coefficient_shape_key,
+    copy_solver,
     hierarchy_layout,
     require_layout,
 )
@@ -1156,6 +1157,10 @@ class NodalPoisson:
         self.condition_updates = 0
         self._coefficient_shape = coefficient_shape_key(coefficient, edge_coefficient)
         self.cache_invalidations = 0
+        self._coefficient_arg = coefficient
+        self._edge_coefficient_arg = edge_coefficient
+        self._reaction_arg = reaction
+        self._pinned_arg = pinned
         self._pinned = _pinned_nodes(self.nodes, pinned)
         self._embedded = tuple(embedded)
         self._min_fraction = float(min_fraction)
@@ -1206,6 +1211,7 @@ class NodalPoisson:
         nothing is assembled or reduced again.
         """
         self._check_layout()
+        self._reaction_arg = reaction
         self._reaction = self._reaction_of(reaction)
         self._react()
         self._update_values()
@@ -1250,6 +1256,8 @@ class NodalPoisson:
         self._tensor, self._edge_scale = self._coefficients(
             coefficient, edge_coefficient
         )
+        self._coefficient_arg = coefficient
+        self._edge_coefficient_arg = edge_coefficient
         if shape != self._coefficient_shape:
             self.cache_invalidations += 1
         self._coefficient_shape = shape
@@ -1268,10 +1276,12 @@ class NodalPoisson:
         """Build a solver for ``hierarchy``, reusing the setup when the layout is unchanged.
 
         For the same patch layout the nodes, matrices and backend solver are
-        shared (only the hierarchy binding is replaced), so the setup is a
-        shallow copy; for a changed layout a fresh solver is assembled with the
-        same configuration and ``options`` (the coefficients must be given
-        again if the cell count changed).
+        reused with independent copies of the mutable conditions, values and
+        solver containers (only the hierarchy binding is replaced). For a
+        changed layout a fresh solver is assembled with the same configuration
+        (conditions, bodies, coefficient, reaction, mass, metric, ...), overridden
+        by ``options``; ``pinned`` node numbers and coefficient arrays whose shape
+        depends on the old layout must be given again in ``options``.
         """
         self._check_layout()
         if not options and hierarchy_layout(hierarchy) == self._layout:
@@ -1281,16 +1291,35 @@ class NodalPoisson:
             nodes = copy(self.nodes)
             nodes.hierarchy = hierarchy
             new.nodes = nodes
+            new._faces = dict(self._faces)
+            new._embedded = tuple(self._embedded)
+            new._values = self._values.copy()
+            new._constant = self._constant.copy()
+            new._reaction = None if self._reaction is None else self._reaction.copy()
+            new._tensor = None if self._tensor is None else self._tensor.copy()
+            new._edge_scale = (
+                None if self._edge_scale is None else self._edge_scale.copy()
+            )
+            new._device = DeviceOperators()
             if self.solver is not None:
-                new.solver = copy(self.solver)
+                new.solver = copy_solver(self.solver)
             return new
+        if self._pinned.size and "pinned" not in options:
+            raise ValueError(
+                "pinned node numbers belong to the old layout: pass pinned again "
+                "to rebuild on a changed layout"
+            )
         defaults: dict[str, Any] = {
             "faces": dict(self._faces),
             "embedded": self._embedded,
+            "min_fraction": self._min_fraction,
             "backend": self.backend,
             "mass": self.mass,
             "metric": self.metric,
-            "pinned": self._pinned,
+            "coefficient": self._coefficient_arg,
+            "edge_coefficient": self._edge_coefficient_arg,
+            "reaction": self._reaction_arg,
+            "pinned": (),
         }
         defaults.update(options)
         return NodalPoisson(hierarchy, **defaults)
@@ -1299,21 +1328,30 @@ class NodalPoisson:
         self,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         body_values: Sequence[float] | None = None,
+        *,
+        embedded: Sequence[EmbeddedDirichlet | EmbeddedNeumann] | None = None,
     ) -> None:
-        """Change prescribed values without assembling or factorizing again.
+        """Change prescribed values, or the conditions' rows, and update the solver.
 
-        ``faces`` replaces the values of the listed faces; each must keep its
-        kind (Dirichlet or Neumann). ``body_values`` are the new potentials of
-        the embedded bodies, in their order (the normal derivative of an
+        ``faces`` replaces the conditions of the listed faces; a change of kind
+        (Dirichlet to Neumann or back) and ``embedded`` (new bodies) change the
+        fixed nodes and rows and invalidate the assembled operator and solver,
+        which are rebuilt with a fresh setup. A value change on the same faces
+        and bodies only updates the right-hand side without assembling,
+        reducing or factorizing again. ``body_values`` are the new potentials
+        of the embedded bodies, in their order (the normal derivative of an
         `EmbeddedNeumann` body).
         """
         self._check_layout()
+        kind_changed = False
         for face, condition in (faces or {}).items():
             if face not in self._faces:
                 raise ValueError(f"{face} takes no condition")
-            if type(condition) is not type(self._faces[face]):
-                raise ValueError(f"{face} cannot change its kind of condition")
+            kind_changed |= type(condition) is not type(self._faces[face])
             self._faces[face] = condition
+        embedded_changed = embedded is not None
+        if embedded is not None:
+            self._embedded = tuple(embedded)
         if body_values is not None:
             if len(body_values) != len(self._embedded):
                 raise ValueError("one potential per embedded body is needed")
@@ -1323,7 +1361,13 @@ class NodalPoisson:
                 else replace(body, value=float(value))
                 for body, value in zip(self._embedded, body_values, strict=True)
             )
-        self._update_values()
+        if kind_changed or embedded_changed:
+            self.cache_invalidations += 1
+            self._device = DeviceOperators()
+            self._assemble()
+            self._update_values()
+        else:
+            self._update_values()
         self.condition_updates += 1
 
     # Solving -------------------------------------------------------------------#
@@ -1379,10 +1423,10 @@ class NodalPoisson:
         """
         self._check_layout()
         nodes = self.nodes
-        if xp.is_gpu(right_hand_side):
-            return self._solve_on_device(right_hand_side)
         if self.solver is None and self.free.size:
             self._react()
+        if xp.is_gpu(right_hand_side):
+            return self._solve_on_device(right_hand_side)
         potential = self._values.copy()
         if self.solver is not None:
             solution = self.solver.solve(right_hand_side)

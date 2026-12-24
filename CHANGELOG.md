@@ -9,15 +9,25 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Solver setup reuse on the same mesh: `CellOperator.set_diffusion`/`set_reaction` and
   `NodalPoisson.set_coefficient`/`set_reaction` keep the numbering, sparsity pattern and the
-  geometric multigrid (`CellMultigrid`/`CompositeMultigrid`), updating the operator and the
-  finest smoother instead of rebuilding; LU backends keep their factors (`LaggedLU`/defect
-  correction). `set_conditions` only updates the right-hand side's prescribed values.
+  geometric multigrid spaces (the multigrid operators are recomputed on those spaces so a
+  high-contrast coefficient change still solves like a fresh solver); LU backends keep their
+  factors (`LaggedLU` while a GMRES solve reaches `LAG_RTOL` within `LAG_MAX_ITERATIONS` = 10
+  iterations and refactorize otherwise; `CellOperator`'s `reuse_factorization` defect
+  correction keeps them while the residual falls tenfold and converges within
+  `MAX_REUSE_ITERATIONS` = 8 iterations, else factorizes again). `set_conditions` updates the
+  right-hand side for value changes; a face condition kind change or new embedded bodies
+  invalidates the pattern/fixed rows and rebuilds the solver.
   `solver_setups`, `solver_updates`, `condition_updates` and `cache_invalidations` count fresh
-  setups, reused updates, value-only updates and coefficient-shape invalidations; `close()`
-  evicts the cached solver state (a later solve sets it up again) and `rebuild(hierarchy)`
+  setups, reused updates, value-only updates and invalidations; `close()` evicts the cached
+  solver state (a later solve sets it up again, host or device) and `rebuild(hierarchy)`
   builds a solver for a new hierarchy, reusing the whole setup when the patch layout is
-  unchanged. Any change of patches, levels, bounds, periodic axes, metric, map or graded axes
-  raises `ValueError` instead of using stale numbering (`solvers/reuse.py`).
+  unchanged (with independent copies of conditions, values and solver containers, so the
+  rebuilt and original solvers do not share mutable state) and keeping the configuration
+  (diffusion, reaction, conditions, bodies, ...) when it changed. One solver is kept per
+  `CellOperator`/`NodalPoisson`; the old solver's state is released on `rebuild` and `close`.
+  Any change of patches, levels, bounds, periodic axes, metric (including map parameters
+  changed in place) or graded axes raises `ValueError` instead of using stale numbering
+  (`solvers/reuse.py`).
   `stiffness_blocks` uses a fast diagonal path for lumped isotropic coefficients (15x faster on
   a 40k-cell patch hierarchy); `NodalPoisson.set_coefficient` falls from 0.15-0.22x to
   0.05-0.08x of a fresh setup with LU, and multigrid updates reuse the V-cycle bounds and are

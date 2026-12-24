@@ -91,7 +91,11 @@ from patchwork.solvers.backends import (
     PetscBackend,
     one_blas_thread,
 )
-from patchwork.solvers.reuse import hierarchy_layout, require_layout
+from patchwork.solvers.reuse import (
+    copy_solver,
+    hierarchy_layout,
+    require_layout,
+)
 from patchwork.spaces.boundaries import (
     FACES,
     INNER,
@@ -371,23 +375,18 @@ class CellMultigrid:
         self.vcycle.take_levels([self.matrix])
 
     def update(self, system: CellSystem) -> None:
-        """Take a new operator on the same unknowns, keeping the multigrid.
+        """Take a new operator on the same unknowns, keeping the multigrid spaces.
 
-        The interpolations and the V-cycle levels stay; the new finest operator
-        and the finest Chebyshev smoother's diagonal are updated. The kept
-        coarse levels remain a preconditioner for the new operator, and the
-        Krylov iteration solves the new matrix to ``rtol``.
+        The interpolations stay; the finest operator and the coarse Galerkin
+        operators of the new matrix are rebuilt on the same spaces (the
+        smoother bounds, colouring and compiled layout are reused when the
+        pattern is unchanged). The Krylov iteration solves the new matrix to
+        ``rtol``.
         """
         self.symmetric = bool(system.symmetric)
         self.matrix = sparse.csr_matrix(system.matrix, dtype=float)
         self.vcycle.matrix = self.matrix  # pyright: ignore[reportAttributeAccessIssue]
-        levels = getattr(self.vcycle, "levels", ())
-        if levels and getattr(self.vcycle, "smoother", "") == "chebyshev":
-            finest = levels[0]
-            finest.matrix = self.matrix
-            finest.inverse_diagonal = 1.0 / np.asarray(
-                self.matrix.diagonal(), dtype=float
-            )
+        self.vcycle.take_levels([self.matrix])
         self.updates += 1
 
     def _conjugate_gradients(self, b: np.ndarray, norm: float) -> np.ndarray:
@@ -815,8 +814,8 @@ class CellOperator:
     iteratively to ``max(rtol, 1e-10)``, and an explicit backend object uses
     its own ``rtol`` and options. ``factorize=False`` sets the backends up on
     the first `solve`, and `set_diffusion` and `set_reaction` rebuild or update
-    the chosen solver; `set_conditions` only updates the right-hand side's
-    prescribed values.
+    the chosen solver; `set_conditions` updates the right-hand side's prescribed
+    values, and reassembles when a condition kind or the embedded bodies change.
 
     Attributes:
         cells: The `CompositeCells` of the hierarchy.
@@ -1258,11 +1257,7 @@ class CellOperator:
         self._wall_cells.append(outside[fixed])
         self._wall_strength.append((strength * weight)[fixed])
         self._wall_weight.append(wall_weight[fixed])
-        self._wall_value.append(
-            lambda bodies=bodies[fixed]: np.array(
-                [getattr(body, "value", 0.0) for body in self._embedded], dtype=complex
-            )[bodies]
-        )
+        self._wall_value.append(("body", bodies[fixed]))
         floating = ~fixed
         if floating.any():
             self._float_cells.append(outside[floating])
@@ -1484,12 +1479,7 @@ class CellOperator:
                     if (self._azimuthal and axis == 0)
                     else np.ones(int(mine.sum()))
                 )
-                self._wall_value.append(
-                    lambda face=face, points=points: _evaluate_complex(
-                        self._faces[face].value,  # type: ignore[union-attr]
-                        *points,
-                    )
-                )
+                self._wall_value.append(("face", face, points))
             else:
                 if self._azimuthal and axis == 0:
                     gradient = _evaluate_complex(condition.gradient, *points)
@@ -1500,16 +1490,7 @@ class CellOperator:
                         )
                     continue
                 self._flux_cells.append(cell[mine])
-                self._flux.append(
-                    lambda face=face, points=points, k=kappa[mine], a=area[mine]: (
-                        k
-                        * a
-                        * _evaluate_complex(
-                            self._faces[face].gradient,  # type: ignore[union-attr]
-                            *points,
-                        )
-                    )
-                )
+                self._flux.append((face, points, kappa[mine], area[mine]))
 
     # Assembly ------------------------------------------------------------------#
     def _entries(
@@ -1610,9 +1591,9 @@ class CellOperator:
         self._wall_cells: list[np.ndarray] = []
         self._wall_strength: list[np.ndarray] = []
         self._wall_weight: list[np.ndarray] = []
-        self._wall_value: list[Callable[[], np.ndarray]] = []
+        self._wall_value: list[tuple[Any, ...]] = []
         self._flux_cells: list[np.ndarray] = []
-        self._flux: list[Callable[[], np.ndarray]] = []
+        self._flux: list[tuple[Any, ...]] = []
         # floating surfaces: the free cells, s w w_s, s w_s^2 and the body's column
         self._float_cells: list[np.ndarray] = []
         self._float_cross: list[np.ndarray] = []
@@ -1759,6 +1740,8 @@ class CellOperator:
         #: Krylov iterations of the last iterative solve.
         self.iterations = 0
         self._embedded: tuple[Body, ...] = tuple(embedded)
+        self._diffusion_arg = diffusion
+        self._reaction_arg = reaction
         self._faces = self._face_conditions(hierarchy, faces)
         self.diffusion = self.cells.evaluate(diffusion)
         if np.any(self.diffusion < 0.0):
@@ -1785,9 +1768,25 @@ class CellOperator:
             self._wall_value,
             strict=True,
         ):
-            np.add.at(constant, cell, strength * weight * value())
-        for cell, flux in zip(self._flux_cells, self._flux, strict=True):
-            np.add.at(constant, cell, flux())
+            if value[0] == "face":
+                _, face, points = value
+                condition = self._faces[face]
+                assert isinstance(condition, Dirichlet)
+                prescribed = _evaluate_complex(condition.value, *points)
+            else:
+                _, bodies = value
+                prescribed = np.array(
+                    [getattr(body, "value", 0.0) for body in self._embedded],
+                    dtype=complex,
+                )[bodies]
+            np.add.at(constant, cell, strength * weight * prescribed)
+        for cell, (face, points, conductivity, area) in zip(
+            self._flux_cells, self._flux, strict=True
+        ):
+            condition = self._faces[face]
+            assert isinstance(condition, Neumann)
+            gradient = _evaluate_complex(condition.gradient, *points)
+            np.add.at(constant, cell, conductivity * area * gradient)
         self._constant = constant[self.free]
         values = np.zeros(n, dtype=complex)
         if self._embedded:
@@ -1809,20 +1808,29 @@ class CellOperator:
         self,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         body_values: Sequence[complex] | None = None,
+        *,
+        embedded: Sequence[Body] | None = None,
     ) -> None:
-        """Change prescribed values without assembling or factorizing again.
+        """Change prescribed values, or the conditions' rows, and update the solver.
 
-        ``faces`` replaces the values of the listed faces; each must keep its
-        kind. ``body_values`` are the new values of the embedded bodies: the
-        value of a fixed one, the ``source`` of a floating one.
+        ``faces`` replaces the conditions of the listed faces; a change of kind
+        (Dirichlet to Neumann or back) and ``embedded`` (new bodies) change the
+        rows and invalidate the cached pattern and solver, which are reassembled
+        with a fresh setup. A value change on the same faces and bodies only
+        updates the right-hand side without assembling or factorizing again.
+        ``body_values`` are the new values of the embedded bodies: the value of
+        a fixed one, the ``source`` of a floating one.
         """
         self._check_layout()
+        kind_changed = False
         for face, condition in (faces or {}).items():
             if face not in self._faces:
                 raise ValueError(f"{face} takes no condition")
-            if type(condition) is not type(self._faces[face]):
-                raise ValueError(f"{face} cannot change its kind of condition")
+            kind_changed |= type(condition) is not type(self._faces[face])
             self._faces[face] = condition
+        embedded_changed = embedded is not None
+        if embedded is not None:
+            self._embedded = tuple(embedded)
         if body_values is not None:
             if len(body_values) != len(self._embedded):
                 raise ValueError("one value per embedded body is needed")
@@ -1834,7 +1842,20 @@ class CellOperator:
                 )
                 for body, value in zip(self._embedded, body_values, strict=True)
             )
-        self._update_values()
+        if kind_changed or embedded_changed:
+            self._pattern = None
+            self._geometry = {}
+            self._factorization = None
+            self._preconditioner = None
+            self.solver = None
+            self._solver_matrix = None
+            self._solver_backend_name = None
+            self._chosen_backend = None
+            self._classify_bodies()
+            self._assemble()
+            self.set_reaction(self._reaction_arg)
+        else:
+            self._update_values()
         self.condition_updates += 1
 
     @property
@@ -1998,10 +2019,11 @@ class CellOperator:
     def rebuild(self, hierarchy: AMRHierarchy, **options: Any) -> CellOperator:
         """Build an operator for ``hierarchy``, reusing the setup if the layout is unchanged.
 
-        With the same patch layout the cells, pattern and solver are shared
-        (only the hierarchy binding is replaced), so the setup is a shallow
-        copy; a changed layout is assembled fresh with the same configuration,
-        taking the coefficients from ``options``.
+        With the same patch layout the cells, pattern and solver are reused,
+        with independent copies of the mutable conditions, values and solver
+        containers (only the hierarchy binding is replaced). A changed layout
+        is assembled fresh with the same configuration (diffusion, reaction,
+        faces, bodies, ...), overridden by ``options``.
         """
         self._check_layout()
         if not options and hierarchy_layout(hierarchy) == self._layout:
@@ -2011,10 +2033,18 @@ class CellOperator:
             cells = copy(self.cells)
             cells.hierarchy = hierarchy
             new.cells = cells
+            new._faces = dict(self._faces)
+            new._embedded = tuple(self._embedded)
+            new._geometry = dict(self._geometry)
+            new._values = self._values.copy()
+            new._constant = self._constant.copy()
+            new._float_source = self._float_source.copy()
             if self.solver is not None:
-                new.solver = copy(self.solver)
+                new.solver = copy_solver(self.solver)
             return new
         defaults: dict[str, Any] = {
+            "diffusion": self._diffusion_arg,
+            "reaction": self._reaction_arg,
             "faces": dict(self._faces),
             "embedded": self._embedded,
             "mean": self._mean,
@@ -2037,6 +2067,7 @@ class CellOperator:
         (the iterative backends are real).
         """
         self._check_layout()
+        self._reaction_arg = reaction
         c = self.cells.evaluate(reaction, dtype=complex)
         if np.all(np.imag(c) == 0.0):
             c = np.real(c)
@@ -2074,6 +2105,7 @@ class CellOperator:
         first assembly; only the coefficients change. The reaction stays.
         """
         self._check_layout()
+        self._diffusion_arg = diffusion
         values = self.cells.evaluate(diffusion)
         if np.any(values < 0.0):
             raise ValueError("the diffusion coefficient must not be negative")
