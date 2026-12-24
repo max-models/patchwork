@@ -1613,10 +1613,7 @@ class AMRHierarchy:
         new._field_specs = {}
         new.attrs = dict(self.attrs)
         new._full_domain_2d = getattr(self, "_full_domain_2d", None)
-        new._layout_cache = getattr(self, "_layout_cache", None)
-        if new._layout_cache is None:
-            new._layout_cache = {}
-            self._layout_cache = new._layout_cache
+        new._layout_cache = self._layout_cache
         # the base patches and the refined boxes, in the order _add_patches adds them;
         # keeping them sorted by (level, box) avoids a later sort of the patches tuple
         comm = self.comm

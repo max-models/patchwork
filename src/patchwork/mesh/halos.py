@@ -461,7 +461,7 @@ class HaloExchange:
         data = self._field.data
         source = self._source.data
         if self._serial_copy is not None and not xp.is_gpu(data) and not self._shared:
-            fast = getattr(self, "_fast_fill", False)
+            fast: Any = getattr(self, "_fast_fill", False)
             if fast is False:
                 fast = None
                 if isinstance(data, np.ndarray) and data.dtype == np.float64:
@@ -693,7 +693,7 @@ class Restriction:
         """
         data = self._field.data
         if level is None and isinstance(data, np.ndarray) and data.dtype == np.float64:
-            fast = getattr(self, "_fast_restrict", False)
+            fast: Any = getattr(self, "_fast_restrict", False)
             if fast is False:
                 fast = None
                 try:
