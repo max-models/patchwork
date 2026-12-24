@@ -151,6 +151,14 @@ def test_the_halos_are_those_of_the_repeated_box(
     assert checked or SIZE > 1
 
 
+@pytest.mark.parametrize("centering", ["cell", "node"])
+def test_a_halo_wider_than_the_stencil_of_the_level_above(centering) -> None:
+    """Eight points around one cell: the halo, not the interpolation, sets the images."""
+    test_the_halos_are_those_of_the_repeated_box(
+        (1,), [((0, 2),)], centering, 2, 8, "bilinear"
+    )
+
+
 def test_one_layer_of_cells_wraps_more_than_once() -> None:
     """The example of the bug: four cells by one, all equal, with a halo of two."""
     mesh = AMRHierarchy((4, 1), periodic=(True, True), comm=MPI.COMM_SELF)
