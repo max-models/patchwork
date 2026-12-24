@@ -276,6 +276,83 @@ def test_graded_and_cylindrical_hierarchies_match_the_composite_deposit() -> Non
 
 
 @SERIAL
+def test_one_compiled_call_per_gather(monkeypatch) -> None:
+    import mpifield.kernels.gather_patches_2d as kernel_module
+
+    original = kernel_module.kernel
+    spy = _scatter(original)
+    monkeypatch.setattr(kernel_module, "kernel", spy)
+    mesh = _hierarchy(2)
+    points, _ = _markers(2)
+    nodes = CompositeNodes(mesh)
+    nodes.to_patches(np.arange(1.0, nodes.num_nodes + 1.0), "q")
+    mesh.exchange_halos("q")
+    mesh.interpolate(*points, "q")
+    assert len(spy.calls) == 1
+    mesh.interpolate(*points, "q", times={})
+    assert len(spy.calls) == 1  # times falls back to the per-patch path
+
+
+@SERIAL
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_gather_matches_evaluation_is_the_transpose_and_falls_back(ndim: int) -> None:
+    mesh = _hierarchy(ndim)
+    nodes = CompositeNodes(mesh)
+    rng = np.random.default_rng(13)
+    values = rng.normal(size=nodes.num_nodes)
+    nodes.to_patches(values, "q")
+    mesh.exchange_halos("q")
+    points, charges = _markers(ndim)
+    got = mesh.interpolate(*points, "q")
+    expected = nodes.evaluation(points) @ values
+    np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12)
+
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        fallback = mesh.interpolate(*points, "q")
+    np.testing.assert_allclose(fallback, got, rtol=1e-12, atol=1e-12)
+
+    seconds: dict = {}
+    timed = mesh.interpolate(*points, "q", times=seconds)
+    assert seconds
+    np.testing.assert_allclose(timed, got, rtol=1e-12, atol=1e-12)
+
+    mesh.deposit(*points, charges, "q")
+    mesh.accumulate_halos("q")
+    deposited = nodes.from_patches("q")
+    assert float(charges @ got) == pytest.approx(
+        float(deposited @ values), rel=1e-12, abs=1e-12
+    )
+
+
+@SERIAL
+def test_gather_periodic_subnormal_and_huge_positions() -> None:
+    line = AMRHierarchy((4,), bounds=((0.0, 4.0),), periodic=(True,))
+    line.allocate_field("q", centering="node", halo=1)
+    nodes = CompositeNodes(line)
+    values = np.arange(1.0, nodes.num_nodes + 1.0)
+    nodes.to_patches(values, "q")
+    line.exchange_halos("q")
+    points = np.array(
+        [
+            np.nextafter(0.0, -1.0),
+            -1e-323,
+            -1e-16,
+            1e100,
+            1e300,
+            np.nan,
+        ]
+    )
+    got = line.interpolate(points, "q")
+    expected = nodes.evaluation(points[None, :4]) @ values
+    np.testing.assert_allclose(got[:4], expected, rtol=1e-12, atol=1e-12)
+    assert got[4] == 0.0  # outside the supported |position| < 1e300 range
+    assert got[5] == 0.0  # non-finite positions gather zero
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        fallback = line.interpolate(points, "q")
+    np.testing.assert_allclose(fallback, got, rtol=1e-12, atol=1e-12)
+
+
+@SERIAL
 def test_mapped_hierarchy_logical_deposit_still_works_and_hierarchy_refuses() -> None:
     mesh = AMRHierarchy(
         (4, 8),

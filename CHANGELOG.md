@@ -17,6 +17,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `AMRHierarchy.interpolate` gathers the linear field at all markers and patches in one
+  compiled call (`mpifield.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
+  the fused deposit: same finest-lattice patch map and flat node blocks, one pass after
+  `exchange_halos`, exact transpose to round-off, with the Pyccel/NumPy fallback and the
+  existing per-patch path for higher splines, device arrays and measured `times`.
+
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
