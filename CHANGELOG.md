@@ -573,6 +573,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `AMRHierarchy.exchange_halos` fills a halo that is wider than a periodic axis (one layer of cells
+  with `halo=2`), wrapping as many times as it takes: the outer points kept their old value, without
+  an error, and refined patches interpolated from them.
 - With CuPy as cunumpy's active backend `CompositeNodes.fetch`, `deposit_owned` and `node_sum` (also of
   the edges and faces) no longer fail: the exchange packs arrays of that backend and the sums are
   added on the host (`HostExchange`).

@@ -5,7 +5,8 @@ Each patch field is an mpiarray array on the patch's own ranks, with a halo of
 the rest of the hierarchy:
 
 1. from the patches of the same level that the halo overlaps, across periodic
-   faces too (a patch along a whole periodic axis from itself);
+   faces too (a patch along a whole periodic axis from itself, as many times around
+   as the halo is wide);
 2. where no patch of the same level is there, by linear (1D) or bilinear (2D)
    interpolation of the level below, or on request (bi)quadratic: three coarse
    points per axis, so that a second difference across the coarse-fine edge
