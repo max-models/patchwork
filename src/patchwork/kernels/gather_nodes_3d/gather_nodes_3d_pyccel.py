@@ -73,7 +73,12 @@ def gather_nodes_3d(
         if leaf < 0:
             for axis in range(3):
                 across[axis] = _across(
-                    local[axis], cell[axis], cells[axis], periodic[axis], origin[axis], spacing[axis]
+                    local[axis],
+                    cell[axis],
+                    cells[axis],
+                    periodic[axis],
+                    origin[axis],
+                    spacing[axis],
                 )
             for bits in (1, 2, 4, 3, 5, 6, 7):
                 if leaf < 0:
