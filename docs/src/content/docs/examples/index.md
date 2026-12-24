@@ -61,6 +61,10 @@ Step by step, from a first hierarchy to stencils on patches:
 22. [Graded lines](/patchwork/examples/22-graded-lines/): `Line`, a 1D mesh of sorted nodes, for a
     sheath resolved by cells that shrink toward the wall, and the line of a refined hierarchy.
 
+23. [Cut cells on patches](/patchwork/examples/23-cut-cells/): `CutCellGeometry`
+    gives leaf-cell fluid fractions, face apertures, centroids and marker membership
+    for a disc across a refined patch and a sphere in 3D.
+
 Every notebook in `tutorials/` is executed when the site is built and published here with its
 outputs. Download a notebook from its page to run the steps yourself.
 

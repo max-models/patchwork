@@ -17,7 +17,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   over arbitrary axis-aligned boxes by Gauss-Legendre quadrature plus exact line roots, exact
   for grid-aligned shapes and second-order or better for curved boundaries; works across
   coarse-fine faces, periodic axes and `base_boxes` domains. Mapped and cylindrical
-  hierarchies are refused with a message. Tests in `src/patchwork/tests/unit/test_embedded.py`.
+  hierarchies are refused with a message. Tests in `src/patchwork/tests/unit/test_embedded.py`;
+  Tutorial 23.
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
