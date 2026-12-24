@@ -11,6 +11,8 @@ mesh of sorted nodes), `embedded` (`EmbeddedBody` and the cut-cell box measures)
 
 from patchwork.mesh.embedded import (
     EmbeddedBody,
+    box_surface_measures,
+    box_surface_quadrature,
     embedded_body,
     from_simgeometry,
     implicit_body,
@@ -45,6 +47,8 @@ __all__ = [
     "AMRHierarchy",
     "AnnulusMap",
     "EmbeddedBody",
+    "box_surface_measures",
+    "box_surface_quadrature",
     "embedded_body",
     "from_simgeometry",
     "implicit_body",

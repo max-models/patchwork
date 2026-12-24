@@ -5,8 +5,8 @@
 and `cells` (L², Q0: `CompositeCells`), each numbering its
 unknowns on the leaf cells with the constraints across coarse–fine edges,
 `boundaries`, the conditions on the domain's faces and the bodies inside it, and
-`cut_cells` (`CutCellGeometry`: cut-cell volume fractions, face apertures and
-centroids of an embedded body);
+`cut_cells` (`CutCellGeometry`: cut-cell volume fractions, face apertures,
+centroids and body-interface measures of an embedded body);
 `projections` puts given fields on them (`interpolate`, the de Rham
 interpolants, and `project`, the L² projection), `transfer` moves edge and
 face values to and from the patch fields.

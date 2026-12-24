@@ -25,7 +25,7 @@ src/patchwork/
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
     accumulate.py        Accumulation: summing a deposit's halo and duplicate nodes
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
-    embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes
+    embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes, box_surface_measures/quadrature
     grading.py           graded_nodes: base nodes of a non-uniform axis
     mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap and CoreDiscMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
@@ -35,7 +35,7 @@ src/patchwork/
     faces.py             CompositeFaces (H(div), Raviart-Thomas), curl, divergence
     cells.py             CompositeCells (L2, Q0), cell_body
     projections.py       interpolate (de Rham interpolants), project (L2 projection)
-    cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, markers
+    cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, interface measures/quadrature, markers
     transfer.py          StaggeredTransfer: edge and face values to and from patch fields
     owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
@@ -43,6 +43,7 @@ src/patchwork/
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
     cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells
+    cut_cell_operator.py CutCellOperator: conservative cut-cell diffusion with small-cell redistribution
     curl_curl.py         CurlCurl on the edges (LU or hypre AMS via PETSc)
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
@@ -116,8 +117,9 @@ the leaf cells (cells not covered by a finer patch):
 - `Dirichlet`, `Neumann`, `EmbeddedDirichlet`, `EmbeddedFloating`
   (`spaces/boundaries.py`).
 - `CutCellGeometry` (`spaces/cut_cells.py`): per-leaf-cell fluid volume fractions and volumes,
-  fluid centroids, face apertures/open areas/centroids, cut-face lists, body normals and
-  marker fluid/body membership; Cartesian hierarchies only (mapped and cylindrical refused).
+  fluid centroids, face apertures/open areas/centroids, cut-face lists, body normals,
+  body-interface area/centroid/vector area/quadrature samples and marker fluid/body
+  membership; Cartesian hierarchies only (mapped and cylindrical refused).
 
 Solvers (`src/patchwork/solvers/`):
 
@@ -133,6 +135,14 @@ Solvers (`src/patchwork/solvers/`):
   default, on a mapped hierarchy). Methods `solve`, `apply`,
   `set_diffusion`, `set_reaction`, `set_conditions`, `floating_values`,
   `face_gradients`, `gradient`, `curl`.
+- `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
+  fluid leaf cells of a Cartesian hierarchy with `CutCellGeometry`, Dirichlet/Neumann
+  domain and embedded conditions, second-order gradient-corrected cut/coarse-fine fluxes,
+  conservative small-cell merging (`redistribution="merge"`, sliver conditioning),
+  variable real/complex coefficients, 1D/2D/3D, `coarse_fine` conservative/symmetric;
+  methods `solve`, `apply`, `residual`, `boundary_flux`, `energy_balance`, `set_reaction`,
+  `set_diffusion`, `set_conditions`, `group_values`, `group_to_cells`; mapped/cylindrical
+  hierarchies and disconnected fluid pieces in a cell are refused.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
   `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
   (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.
