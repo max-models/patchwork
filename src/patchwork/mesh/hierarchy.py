@@ -3127,7 +3127,8 @@ class AMRHierarchy:
                     gather_patches_3d,
                 )[self.ndim - 1]
                 size = flat[0].size
-                values = np.zeros(size)
+                # the kernel writes every entry, zeros included
+                values = np.empty(size)
                 status = np.zeros(1, dtype=np.int64)
                 if size:
                     if self.graded:

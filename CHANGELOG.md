@@ -21,7 +21,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   compiled call (`mpifield.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
   the fused deposit: same finest-lattice patch map and flat node blocks, one pass after
   `exchange_halos`, exact transpose to round-off, with the Pyccel/NumPy fallback and the
-  existing per-patch path for higher splines, device arrays and measured `times`.
+  existing per-patch path for higher splines, device arrays and measured `times`. Every
+  finite position matches the existing per-patch path; non-finite positions gather zero.
 
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
