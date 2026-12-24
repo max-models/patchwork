@@ -25,9 +25,10 @@ across it is the exact flux between the two cells.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
 import numpy as np
@@ -67,7 +68,6 @@ from patchwork.spaces.nodes import CompositeNodes
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
-    from patchwork.solvers.distributed import PetscSystem
     from patchwork.spaces.edges import CompositeEdges
 
 #: The mass matrices `NodalPoisson` assembles with: the finite-difference
@@ -1288,6 +1288,14 @@ class NodalPoisson:
             if self.backend.device or getattr(self.solver, "device", False):
                 solution = self.solver.solve(right_hand_side)
             else:
+                if self.backend.name == "auto":
+                    reason = getattr(self.backend, "reason", "the chosen backend")
+                    warnings.warn(
+                        f"backend='auto' solves on the host with {reason}: "
+                        "the device arrays are copied to and from the host",
+                        RuntimeWarning,
+                        stacklevel=3,
+                    )
                 solution = xp.to_cupy(self.solver.solve(xp.to_numpy(right_hand_side)))
             potential[device.array("unknowns", self._unknowns)] = solution
         if self._has_hanging:
@@ -1409,9 +1417,9 @@ class NodalPoisson:
             # the rows of this rank are its owned unknowns, in node order
             places = index[self.rows]
             right_hand_side = charge[places] + self._constant
-            if self.backend.distributed:
-                # a distributed solver keeps the solution on the rows (`PetscSystem`)
-                solve_local = cast("PetscSystem", self.solver).solve_local
+            solve_local = getattr(self.solver, "solve_local", None)
+            if callable(solve_local):
+                # a distributed solver keeps the solution on the rows
                 solution = solve_local(right_hand_side)
             else:
                 solution = self.solver.solve(right_hand_side)

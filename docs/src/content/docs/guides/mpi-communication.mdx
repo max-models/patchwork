@@ -282,13 +282,20 @@ matrix over the hierarchy's communicator, and PETSc's Krylov solve and multigrid
 preconditioner do the rest; a `Scatter.toAll` brings the solution to every rank at the end.
 
 **The geometric multigrid split over the ranks.** `NodalPoisson(backend="distributed-multigrid")`
-solves the same rows without PETSc. The unknowns are split anew by recursive bisection, so every
-rank smooths about as many of them, whatever ranks the patches and the bodies are on. The ghosts
-of a colour go to the neighbours after the rows of that colour are relaxed (persistent messages),
-and the V-cycle is the serial one to round-off on any number of ranks. The levels of at most
-`gathered_unknowns` unknowns are gathered by one `Allgatherv` and run on every rank. A box of
-406k unknowns with two electrodes takes 10 iterations on 1, 2 and 4 ranks, in 320, 160 and 90 ms
-on a 4-core machine. The composite nodes of every level stay on every rank, as with PETSc.
+solves the same rows without PETSc, and `backend="auto"` takes it for refined meshes above
+`AUTO_LU_UNKNOWNS` on one rank and on every system it supports on several ranks (PETSc only for
+mapped patches; when PETSc or pyamg is missing, `AutoBackend.resolve` returns the distributed path
+and its `reason` says so). The unknowns are split anew by recursive bisection, so every rank
+smooths about as many of them, whatever ranks the patches and the bodies are on. The default
+smoother is Chebyshev iteration with Jacobi preconditioning on a single-precision copy of each
+rank's rows (a preconditioner only: the outer Krylov residual and its operator stay in double),
+with one ghost exchange per step; `smoother="gauss-seidel"` gives the multicolour Gauss--Seidel of
+`CompositeMultigrid` to round-off. The starting guess is a nested iteration (FMG) that restricts
+the right-hand side, solves the gathered levels and prolongates back with a smooth at every level;
+`initial_guess="zero"` starts from zero and no solve warms its start from the previous answer. The
+levels of at most `gathered_unknowns` unknowns are gathered by one `Allgatherv` and run on every
+rank. The composite nodes of every level stay on every rank, as with PETSc; each rank assembles
+and keeps only its owned rows (`CompositeNodes.node_ranks`).
 
 **Refined patches with nothing gathered.** The PETSc solve above still brings the whole
 solution to every rank, and a right-hand side from `deposit` is a vector of all nodes on every
@@ -362,7 +369,7 @@ the potential, which stays a 64-bit array.
 | `integral`                         | none                                                 | `allreduce`                                                         |
 | `CompositeNodes.from_patches`      | none                                                 | `bcast` per patch                                                   |
 | `NodalPoisson(backend="petsc")`    | `allgather` of the row counts; PETSc's setup         | PETSc's solve; `Scatter.toAll`                                      |
-| `NodalPoisson(backend="distributed-multigrid")` | `alltoall`s of rows and requests per split level | per split level of a V-cycle: messages between neighbours after every colour; `Allgatherv` of the gathered level; `Allreduce`s of the dot products; `Allgatherv` of the solution |
+| `NodalPoisson(backend="distributed-multigrid")` | `alltoall`s of rows and requests per split level | per split level of a V-cycle: one ghost exchange per Chebyshev step (after every colour with `smoother="gauss-seidel"`); `Allgatherv` of the gathered level; `Allreduce`s of the dot products; `Allgatherv` of the solution |
 | `CompositeNodes.fetch`, `deposit_owned` | `alltoall` of the requested nodes (the plan)      | one `Alltoallv`; `deposit_owned` also an `allreduce` of a count     |
 | `CompositeNodes.node_sum`          | `alltoall` of the requested nodes (the plans)        | `Alltoallv` to the owners and back; `to_owned` one                  |
 | `NodalPoisson.solve_owned` (PETSc) | as `NodalPoisson(backend="petsc")`                   | PETSc's solve                                                       |
