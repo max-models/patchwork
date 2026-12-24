@@ -125,6 +125,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   second order in the maximum norm next to coarse-fine edges too, at the same cost. The matrix is
   then not symmetric; ask for `"symmetric"` where conjugate gradients or an energy balance need
   it. A mapped hierarchy takes only `"symmetric"` and uses that.
+- `add_patch` and the check of `base_boxes` look only at the patches near a new one, so building or
+  regridding a hierarchy is linear in the number of patches, not quadratic: 17 ms instead of 1.8 s
+  to add 2416 patches to 1024 (one core).
 - The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
   (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
 - The first new diagonal of the multigrid (`set_reaction`, `update_diagonal`) looks the pairs
@@ -582,6 +585,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   field, whatever the bounds and the number of cells: its position in cells could round to just
   outside. (In float64; not at the inner walls of a domain with gaps.)
 - `NodalPoisson` with one unknown on a line no longer fails in the tridiagonal factorization.
+- `AMRHierarchy.exchange_halos` fills a halo that is wider than a periodic axis (one layer of cells
+  with `halo=2`), wrapping as many times as it takes: the outer points kept their old value, without
+  an error, and refined patches interpolated from them.
 - With CuPy as cunumpy's active backend `CompositeNodes.fetch`, `deposit_owned` and `node_sum` (also of
   the edges and faces) no longer fail: the exchange packs arrays of that backend and the sums are
   added on the host (`HostExchange`).

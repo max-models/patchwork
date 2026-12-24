@@ -15,6 +15,7 @@ from maybempi import MPI
 from methodcard import Rule, method
 
 from patchwork._profiling import PROFILE_TAGS, markers, rank_cells
+from patchwork.mesh.box_index import BoxIndex
 from patchwork.mesh.mapping import (
     CoordinateMap,
     cell_measures,
@@ -769,11 +770,13 @@ class AMRHierarchy:
         )
         if not boxes:
             raise ValueError("base_boxes must hold at least one box")
-        for number, box in enumerate(boxes):
+        index = BoxIndex()
+        for box in boxes:
             if any(hi > n for (_, hi), n in zip(box, self.base_shape, strict=True)):
                 raise ValueError(f"base box {box} exceeds the base shape {base_shape}")
-            if any(_overlap(box, other) for other in boxes[:number]):
+            if any(_overlap(box, boxes[number]) for number in index.candidates(box)):
                 raise ValueError(f"base box {box} overlaps another base box")
+            index.add(box)
         if base_ranks is None:
             base_ranks = [None] * len(boxes)
         if len(base_ranks) != len(boxes):
@@ -782,6 +785,8 @@ class AMRHierarchy:
         self._ordered: tuple[Patch, ...] | None = (
             None  # the patches sorted, see `patches`
         )
+        # the boxes of each level in the order they were added, and their index
+        self._boxes: dict[int, tuple[list[IndexBox], BoxIndex]] = {0: (boxes, index)}
         for box, ranks in zip(boxes, base_ranks, strict=True):
             self._patches.append(self._new_patch(0, box, ranks))
 
@@ -1168,6 +1173,13 @@ class AMRHierarchy:
             comm=patch.comm,
         )
 
+    def _near(self, level: int, box: IndexBox) -> list[IndexBox]:
+        """The boxes of the patches of ``level`` that may overlap ``box``."""
+        if level not in self._boxes:
+            return []
+        boxes, index = self._boxes[level]
+        return [boxes[number] for number in index.candidates(box)]
+
     def add_patch(
         self,
         level: int,
@@ -1199,15 +1211,14 @@ class AMRHierarchy:
             raise ValueError(
                 f"level-{level} patch bounds must align to level-{level - 1} cells"
             )
-        if any(p.level == level and _overlap(normalized, p.box) for p in self._patches):
+        if any(_overlap(normalized, other) for other in self._near(level, normalized)):
             raise ValueError(
                 f"patch {normalized} overlaps an existing level-{level} patch"
             )
         # every cell of the level below that the patch refines is in a patch there
         coarse = _coarsen_box(normalized, ratio)
         covered = sum(
-            _shared_cells(coarse, parent.box)
-            for parent in self.patches_at_level(level - 1)
+            _shared_cells(coarse, parent) for parent in self._near(level - 1, coarse)
         )
         if covered != _shared_cells(coarse, coarse):
             raise ValueError(
@@ -1221,6 +1232,9 @@ class AMRHierarchy:
             for name, spec in self._field_specs.items():
                 patch._fields[name] = self._zeros(patch, spec)
         self._patches.append(patch)
+        boxes, index = self._boxes.setdefault(level, ([], BoxIndex()))
+        boxes.append(normalized)
+        index.add(normalized)
         return patch
 
     def centering(self, name: str) -> str:
@@ -1323,7 +1337,8 @@ class AMRHierarchy:
         between the ranks of each patch. Halo points outside the domain are
         left for the boundary conditions. Collective over ``comm``; the
         schedule is built at the first call and kept until a patch is added.
-        See `HaloExchange`.
+        The halo may be wider than a periodic axis (one layer of cells), but
+        not than the blocks of a patch split over ranks. See `HaloExchange`.
 
         With ``level``, only the halos of the patches of that level are filled.
         With ``below``, the values interpolated from the level below are those

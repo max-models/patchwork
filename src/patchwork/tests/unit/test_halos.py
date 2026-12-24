@@ -245,7 +245,8 @@ def test_a_field_without_halo_needs_no_exchange() -> None:
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 def test_the_box_index_finds_every_overlapping_box(ndim: int) -> None:
-    from patchwork.mesh.halos import _BoxIndex, _overlap
+    from patchwork.mesh.box_index import BoxIndex
+    from patchwork.mesh.halos import _overlap
 
     rng = np.random.default_rng(ndim)
     lower = rng.integers(0, 60, (80, ndim))
@@ -253,7 +254,7 @@ def test_the_box_index_finds_every_overlapping_box(ndim: int) -> None:
         tuple((int(lo), int(lo + n)) for lo, n in zip(row, size, strict=True))
         for row, size in zip(lower, rng.integers(1, 12, (80, ndim)), strict=True)
     ]
-    index = _BoxIndex(boxes)
+    index = BoxIndex(boxes)
     for _ in range(200):
         start = rng.integers(-10, 70, ndim)
         query = tuple(
