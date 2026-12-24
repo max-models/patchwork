@@ -25,8 +25,8 @@ import numpy as np
 
 from patchwork.mesh.embedded import (
     EmbeddedBody,
+    _clamp_inside_fraction,
     _periodic_body,
-    clamp_inside_fraction,
     embedded_body,
     measure_boxes,
 )
@@ -120,7 +120,7 @@ class CutCellGeometry:
             samples=self.samples,
         )
         self.body_fraction = body_fraction
-        self.volume_fraction = clamp_inside_fraction(1.0 - body_fraction)
+        self.volume_fraction = _clamp_inside_fraction(1.0 - body_fraction)
         self.fluid_fraction = self.volume_fraction
         self.fluid_volume = self.volume_fraction * self.cells.volumes
         self.body_volume = self.body_fraction * self.cells.volumes
@@ -182,7 +182,7 @@ class CutCellGeometry:
             face_centre[:, axis] = plane_position
             for column, other in enumerate(others):
                 face_centre[:, other] = 0.5 * (lower[:, column] + upper[:, column])
-        aperture = clamp_inside_fraction(1.0 - body_fraction)
+        aperture = _clamp_inside_fraction(1.0 - body_fraction)
         open_area = aperture * area
         centroid = face_centre.copy()
         has_open = aperture > 0.0

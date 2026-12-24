@@ -474,6 +474,9 @@ def test_mapped_and_cylindrical_are_refused() -> None:
     )
     with pytest.raises(ValueError, match="mapped"):
         CutCellGeometry(annular, Circle((0.5, 0.5), 0.2))
+    periodic = AMRHierarchy(base_shape=(8, 8), periodic=(True, True))
+    with pytest.raises(ValueError, match="inverted"):
+        CutCellGeometry(periodic, Circle((0.5, 0.5), 0.2, inverted=True))
 
 
 def test_measure_boxes_api_and_validation() -> None:
@@ -543,3 +546,150 @@ def test_notch_domain_and_body_touching_domain_face() -> None:
     assert boundary["aperture"][on_lower_face].tolist() == [1.0, 0.0, 0.0, 1.0]
     assert np.all(boundary["aperture"][~on_lower_face] == 1.0)
     assert np.all(np.isfinite(boundary["centroid"]))
+
+
+def test_fluid_and_cut_face_centroids_match_analytic_moments() -> None:
+    mesh = AMRHierarchy(base_shape=(4, 4))
+    body = Rectangle((0.0625, 0.5), (0.125, 1.0))
+    geometry = CutCellGeometry(mesh, body)
+    cells = geometry.cells
+    left = np.isclose(cells.centers[:, 0], 0.125)
+    assert int(left.sum()) == 4
+    assert np.allclose(geometry.volume_fraction[left], 0.5, atol=1e-12)
+    # the fluid in each left-column cell is x in [0.125, 0.25], centroid x = 0.1875
+    assert np.allclose(geometry.centroids[left, 0], 0.1875, atol=1e-12)
+    assert np.allclose(geometry.centroids[left, 1], cells.centers[left, 1], atol=1e-12)
+    # horizontal faces of the left column open on x in [0.125, 0.25]
+    faces = geometry.faces(1)
+    cut = (faces["aperture"] > 0.0) & (faces["aperture"] < 1.0)
+    assert int(cut.sum()) == 3
+    assert np.allclose(faces["aperture"][cut], 0.5, atol=1e-12)
+    assert np.allclose(faces["centroid"][cut, 0], 0.1875, atol=1e-12)
+    heights = np.asarray(mesh.node_positions(mesh.max_level, 1))
+    assert np.allclose(
+        faces["centroid"][cut, 1], heights[faces["plane"][cut]], atol=1e-12
+    )
+    listed = geometry.cut_faces(1)[1]
+    assert len(listed["aperture"]) == 3
+    assert np.allclose(listed["centroid"][:, 0], 0.1875, atol=1e-12)
+
+
+def test_embedded_body_inverted_constructor_applies_inversion_once() -> None:
+    def raw_level(points: np.ndarray) -> np.ndarray:
+        return np.hypot(points[0] - 0.5, points[1] - 0.5) - 0.2
+
+    def raw_contains(points: np.ndarray) -> np.ndarray:
+        return raw_level(points) <= 0.0
+
+    bounds = ((0.0, 0.0), (1.0, 1.0))
+    plain = EmbeddedBody(
+        2, bounds[0], bounds[1], raw_contains, level_set=raw_level, lipschitz=1.0
+    )
+    inverted = EmbeddedBody(
+        2,
+        bounds[0],
+        bounds[1],
+        raw_contains,
+        level_set=raw_level,
+        lipschitz=1.0,
+        inverted=True,
+    )
+    assert not plain.inverted and inverted.inverted
+    assert plain.contains_points(np.array([[0.5], [0.5]])).tolist() == [True]
+    assert inverted.contains_points(np.array([[0.5], [0.5]])).tolist() == [False]
+    assert inverted.contains_points(np.array([[0.05], [0.05]])).tolist() == [True]
+    assert inverted.level_set(np.array([[0.5], [0.5]]))[0] > 0.0
+    assert inverted.level_set(np.array([[0.05], [0.05]]))[0] < 0.0
+    disc = np.pi * 0.2**2
+    plain_geometry = CutCellGeometry(AMRHierarchy(base_shape=(8, 8)), plain)
+    inverted_geometry = CutCellGeometry(AMRHierarchy(base_shape=(8, 8)), inverted)
+    assert plain_geometry.total_body_volume == pytest.approx(disc, rel=2e-3)
+    assert inverted_geometry.total_body_volume == pytest.approx(1.0 - disc, rel=2e-3)
+    member_inverted = EmbeddedBody(2, bounds[0], bounds[1], raw_contains, inverted=True)
+    assert not member_inverted.contains_points(np.array([[0.5], [0.5]]))[0]
+    assert member_inverted.contains_points(np.array([[0.05], [0.05]]))[0]
+
+
+def test_marker_membership_is_closed_on_cut_surfaces() -> None:
+    mesh = AMRHierarchy(base_shape=(4, 4))
+    rectangle = Rectangle((0.5, 0.5), (0.5, 0.5))
+    polygon = Polygon([(0.25, 0.25), (0.75, 0.25), (0.75, 0.75), (0.25, 0.75)])
+    surface = np.array(
+        [
+            [0.5, 0.5, 0.25, 0.75, 0.5, 0.25, 0.75],
+            [0.5, 0.25, 0.5, 0.5, 0.75, 0.25, 0.75],
+        ]
+    )
+    outside = np.array([[0.5, 0.2, 0.8], [0.8, 0.5, 0.8]])
+    for shape in (rectangle, polygon):
+        geometry = CutCellGeometry(mesh, shape)
+        assert geometry.in_body(surface).all()
+        assert not geometry.in_fluid(surface).any()
+        assert geometry.body_mask(surface).all()
+        assert not geometry.in_body(outside).any()
+        assert geometry.in_fluid(outside).all()
+        mixed = np.hstack((surface, outside))
+        assert (
+            geometry.in_body(mixed).tolist()
+            == [True] * surface.shape[1] + [False] * outside.shape[1]
+        )
+
+
+def test_boolean_and_inverted_shape_face_apertures() -> None:
+    mesh = AMRHierarchy(base_shape=(4, 4))
+    frame = Rectangle((0.5, 0.5), (1.0, 1.0)) - Rectangle((0.5, 0.5), (0.5, 0.5))
+    geometry = CutCellGeometry(mesh, frame)
+    assert geometry.total_body_volume == pytest.approx(0.75, abs=1e-14)
+    assert np.all(np.isin(geometry.body_fraction, (0.0, 1.0)))
+    for axis in (0, 1):
+        assert np.all(geometry.boundary(axis)["aperture"] == 0.0)
+        faces = geometry.faces(axis)
+        assert np.all(np.isin(faces["aperture"], (0.0, 1.0)))
+        assert int(np.sum(faces["aperture"] == 1.0)) >= 2
+        assert int(np.sum(faces["aperture"] == 0.0)) > int(
+            np.sum(faces["aperture"] == 1.0)
+        )
+
+    islands = Rectangle((0.125, 0.5), (0.25, 1.0)) | Rectangle(
+        (0.875, 0.5), (0.25, 1.0)
+    )
+    union = CutCellGeometry(mesh, islands)
+    assert union.total_body_volume == pytest.approx(0.5, abs=1e-14)
+    assert np.all(np.isin(union.body_fraction, (0.0, 1.0)))
+    for axis in (0, 1):
+        faces = union.faces(axis)
+        assert np.all(np.isin(faces["aperture"], (0.0, 1.0)))
+        assert np.any(faces["aperture"] == 0.0)
+        assert np.any(faces["aperture"] == 1.0)
+    assert np.all(union.boundary(0)["aperture"] == 0.0)
+    assert np.any(union.boundary(1)["aperture"] == 0.0)
+    assert np.any(union.boundary(1)["aperture"] == 1.0)
+
+    inverted = CutCellGeometry(
+        AMRHierarchy(base_shape=(8, 8)), Circle((0.5, 0.5), 0.25, inverted=True)
+    )
+    assert inverted.total_body_volume == pytest.approx(1.0 - np.pi * 0.25**2, rel=1e-4)
+    for axis in (0, 1):
+        assert np.all(inverted.boundary(axis)["aperture"] == 0.0)
+        aperture = inverted.faces(axis)["aperture"]
+        assert aperture.min() == 0.0
+        assert aperture.max() == 1.0
+        assert np.any((aperture > 0.0) & (aperture < 1.0))
+
+
+def test_3d_face_measures_and_cut_faces() -> None:
+    geometry = CutCellGeometry(
+        AMRHierarchy(base_shape=(8, 8, 8)), Sphere((0.5, 0.5, 0.5), 0.3)
+    )
+    for axis in range(3):
+        faces = geometry.faces(axis)
+        assert faces["aperture"].size > 0
+        assert np.all((faces["aperture"] >= 0.0) & (faces["aperture"] <= 1.0))
+        assert np.all(faces["open_area"] <= faces["area"] + 1e-14)
+        assert np.all(np.isfinite(faces["centroid"]))
+        boundary = geometry.boundary(axis)
+        assert np.all(np.isfinite(boundary["centroid"]))
+        assert boundary["area"].sum() == pytest.approx(2.0, rel=1e-13)
+        cuts = geometry.cut_faces(axis)[axis]
+        assert cuts["aperture"].size > 0
+        assert np.all(np.isfinite(cuts["centroid"]))

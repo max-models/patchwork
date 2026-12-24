@@ -73,7 +73,10 @@ class EmbeddedBody:
         lipschitz: Known Lipschitz constant of ``level_set`` (``1.0`` for
             simgeometry level sets), or ``None`` when unknown. Used only for
             quick full/outside classification.
-        inverted: Whether the body is the complement of its geometry.
+        inverted: Whether the body is the complement of its geometry. The
+            constructor applies it to both callbacks exactly once: membership
+            is closed by a non-positive level set when one is given, otherwise
+            it is the ``contains`` callback, negated for an inverted body.
     """
 
     def __init__(
@@ -122,17 +125,24 @@ class EmbeddedBody:
         return points
 
     def contains_points(self, points: Any) -> np.ndarray:
-        """Body membership at the ``(ndim, n)`` host points (boundary closed)."""
+        """Body membership at the ``(ndim, n)`` host points.
+
+        With a level set the body is closed at its non-positive set, including
+        the boundary; without one the ``contains`` callback decides (negated
+        when inverted).
+        """
         points = self._check_points(points)
         if points.shape[1] == 0:
             return np.zeros(0, dtype=bool)
+        if self._level_set_callback is not None:
+            return self.level_set(points) <= 0.0
         mask = np.asarray(self._contains_callback(points), dtype=bool)
         if mask.shape != (points.shape[1],):
             raise ValueError(
                 f"contains callback must return ({points.shape[1]},) values, "
                 f"got {mask.shape}"
             )
-        return mask
+        return ~mask if self.inverted else mask
 
     def level_set(self, points: Any) -> np.ndarray:
         """Signed level-set values (negative inside), ``(n,)``."""
@@ -148,7 +158,7 @@ class EmbeddedBody:
                 f"level_set callback must return ({points.shape[1]},) values, "
                 f"got {values.shape}"
             )
-        return values
+        return -values if self.inverted else values
 
     def contains(self, coords: Sequence[float]) -> bool:
         """Whether one coordinate tuple is inside the body."""
@@ -266,18 +276,24 @@ def from_simgeometry(shape: Any, *, ndim: int | None = None) -> EmbeddedBody:
     def _contains(points: np.ndarray) -> np.ndarray:
         if vectorized:
             result = shape.contains_points(points)
-            return np.asarray(xp.to_numpy(result), dtype=bool)
-        return np.array(
-            [bool(shape.contains(tuple(points[:, i]))) for i in range(points.shape[1])],
-            dtype=bool,
-        )
+            mask = np.asarray(xp.to_numpy(result), dtype=bool)
+        else:
+            mask = np.array(
+                [
+                    bool(shape.contains(tuple(points[:, i])))
+                    for i in range(points.shape[1])
+                ],
+                dtype=bool,
+            )
+        return ~mask if inverted else mask
 
     level_callback: Callable[[np.ndarray], np.ndarray] | None = None
     if has_level:
 
         def _shape_level(points: np.ndarray) -> np.ndarray:
             result = xp.to_numpy(shape.level_set(points))
-            return np.asarray(result, dtype=float)
+            values = np.asarray(result, dtype=float)
+            return -values if inverted else values
 
         level_callback = _shape_level
 
@@ -319,7 +335,6 @@ def implicit_body(
         raise ValueError("an embedded body needs 1, 2 or 3 dimensions")
     dim = int(ndim)
     lower, upper = _bounds(dim, lower_bound, upper_bound)
-    sign = -1.0 if inverted else 1.0
 
     def _level(points: np.ndarray) -> np.ndarray:
         raw = np.asarray(level_set(points), dtype=float)
@@ -328,7 +343,7 @@ def implicit_body(
                 f"level_set callback must return ({points.shape[1]},) values, "
                 f"got {raw.shape}"
             )
-        return sign * raw
+        return raw
 
     def _contains(points: np.ndarray) -> np.ndarray:
         return _level(points) <= 0.0
@@ -375,7 +390,7 @@ def membership_body(
                 f"inside callback must return ({points.shape[1]},) values, "
                 f"got {mask.shape}"
             )
-        return ~mask if inverted else mask
+        return mask
 
     return EmbeddedBody(
         dim,
@@ -1269,7 +1284,7 @@ def measure_boxes(
     return fractions, centroids
 
 
-def clamp_inside_fraction(fraction: np.ndarray) -> np.ndarray:
+def _clamp_inside_fraction(fraction: np.ndarray) -> np.ndarray:
     """Clip fractions to ``[0, 1]`` and snap within ``1e-12`` of zero or one."""
     values = np.clip(np.asarray(fraction, dtype=float), 0.0, 1.0)
     values = np.where(values < _SNAP, 0.0, values)
