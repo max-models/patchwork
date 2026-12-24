@@ -709,25 +709,6 @@ class HaloExchange:
                     )
                     self._fill_mode = "rows"
                 self._host_execution = host
-                if host:
-                    self._apply_kernel = _fast_halo_apply_kernel.resolve()
-                    if self._copy_count:
-                        self._copy_scratch = _halo_scratch(self._copy_count)
-                    if self._fill_mode == "compact":
-                        assert self._compact is not None
-                        target, base, fractions, strides = self._compact
-                        self._fill_target = target
-                        self._fill_base = base
-                        self._fill_fractions = fractions.reshape(-1)
-                        self._fill_strides = strides
-                        self._fill_ndim = int(fractions.shape[1])
-                    else:
-                        assert self._interpolated is not None
-                        target, stencil, weights = self._interpolated
-                        self._fill_target = target
-                        self._fill_slots = stencil.reshape(-1)
-                        self._fill_weights = weights.reshape(-1)
-                        self._fill_columns = int(stencil.shape[1])
                 return
             assert same is not None
             target = rows["interp_target"]
@@ -844,10 +825,6 @@ class HaloExchange:
             )
             self._copy_count = int(source_flat.size)
             self._host_execution = host
-            if host:
-                self._apply_kernel = _fast_halo_apply_kernel.resolve()
-                if self._copy_count:
-                    self._copy_scratch = _halo_scratch(self._copy_count)
         else:
             count = max(slots.shape[0], 1)
             needed = np.unique(
@@ -889,6 +866,27 @@ class HaloExchange:
             if len(patch.ranks) > 1 and (level is None or patch.level == level)
         ]
 
+    def _prepare_fill(self) -> None:
+        """Resolve the compile halo kernel and flatten its schedule arrays once."""
+        self._apply_kernel = _fast_halo_apply_kernel.resolve()
+        if self._copy_count:
+            self._copy_scratch = _halo_scratch(self._copy_count)
+        if self._fill_mode == "compact":
+            assert self._compact is not None
+            target, base, fractions, strides = self._compact
+            self._fill_target = target
+            self._fill_base = base
+            self._fill_fractions = fractions.reshape(-1)
+            self._fill_strides = strides
+            self._fill_ndim = int(fractions.shape[1])
+        else:
+            assert self._interpolated is not None
+            target, stencil, weights = self._interpolated
+            self._fill_target = target
+            self._fill_slots = stencil.reshape(-1)
+            self._fill_weights = weights.reshape(-1)
+            self._fill_columns = int(stencil.shape[1])
+
     def execute(self, name: str | None = None, below: str | None = None) -> None:
         """Fill the halos. Collective over the hierarchy's communicator."""
         field_name = self._name if name is None else name
@@ -916,6 +914,8 @@ class HaloExchange:
             and data.dtype == np.float64
             and source.dtype == np.float64
         ):
+            if self._apply_kernel is None:
+                self._prepare_fill()
             copy_to = copy_from = _NO_INDEX
             copy_count = 0
             if self._serial_copy is not None:
@@ -1079,6 +1079,7 @@ class Restriction:
         self._name = name
         self._steps: list[tuple] = []
         self._direct: tuple | None = None
+        self._restrict_apply: Any = None
         if hierarchy.max_level == 0:
             return  # no finer patch to restrict from
         comm = hierarchy.comm
@@ -1092,7 +1093,6 @@ class Restriction:
             and _fast_restrict_kernel.selected() == "cpp"
         ):
             self._direct = ()
-            self._restrict_apply = _fast_restrict_kernel.resolve()
             return
         me = comm.Get_rank()
         _, _, levels, first_ranks, _, _ = _patch_meta(hierarchy)
@@ -1336,6 +1336,8 @@ class Restriction:
             ndim, levels, boxes_flat, ratio, base_shape, nodal, width, offsets = (
                 self._direct
             )
+            if self._restrict_apply is None:
+                self._restrict_apply = _fast_restrict_kernel.resolve()
             self._restrict_apply(
                 ndim,
                 levels,
