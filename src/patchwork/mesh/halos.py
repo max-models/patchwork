@@ -36,7 +36,22 @@ import mpiarray as mpa
 import numpy as np
 from methodcard import ConvergenceProblem, method
 
+from patchwork.kernels.row_sum import kernel as _row_sum_kernel
 from patchwork.mesh.hierarchy import staggering
+from patchwork.mesh.schedules import flat_field, geometry, placement
+
+# Load and warm the compiled row-sum kernel once, with the module, not in the first halo.
+try:
+    _row_sum_kernel.selected()
+    _warm = np.zeros(1, dtype=np.float64)
+    _row_sum_kernel(
+        _warm,
+        np.zeros((1, 1), dtype=np.int64),
+        np.ones((1, 1), dtype=np.float64),
+        _warm,
+    )
+except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy/Python fallback runs
+    pass
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -260,11 +275,9 @@ def _weighted_rows(source: Any, samples: Any, weights: Any) -> Any:
         and not xp.is_gpu(weights)
     ):
         try:
-            from patchwork.kernels.row_sum import kernel as row_sum
-
             result = np.empty(samples.shape[0], dtype=np.float64)
             if samples.shape[0]:
-                row_sum(source, samples, weights, result)
+                _row_sum_kernel(source, samples, weights, result)
             return result
         except Exception:  # noqa: BLE001 -- no compiled kernel: fall back
             pass
@@ -352,8 +365,6 @@ class HaloExchange:
         points, those it shares with the level below included, are not
         touched.
         """
-        from patchwork.mesh.schedules import Placement, flat_field, geometry
-
         if interpolation not in INTERPOLATIONS:
             raise ValueError(
                 f"interpolation must be one of {INTERPOLATIONS}, got {interpolation!r}"
@@ -382,8 +393,8 @@ class HaloExchange:
             quadratic=interpolation == "quadratic",
             level=level,
         )
-        places = Placement(hierarchy, name)
-        sources = places if below == name else Placement(hierarchy, below)
+        places = placement(hierarchy, name)
+        sources = places if below == name else placement(hierarchy, below)
         comm = hierarchy.comm
         me = comm.Get_rank()
         # the copies within a level: from the block that has the point to every writer
@@ -530,12 +541,17 @@ class Restriction:
 
     def __init__(self, hierarchy: AMRHierarchy, name: str) -> None:
         """Find the fine points of every coarse point under a finer patch."""
-        from patchwork.mesh.schedules import Placement, flat_field, geometry
-
         spec = hierarchy._field_specs[name]
         self._field = flat_field(hierarchy, name)
+        self._steps: list[tuple] = []
+        if hierarchy.max_level == 0:
+            return  # no finer patch to restrict from
         rows = geometry(
-            hierarchy, spec["centering"], int(spec["halo"]), restriction=True
+            hierarchy,
+            spec["centering"],
+            int(spec["halo"]),
+            source_width=int(spec["halo"]),
+            restriction=True,
         )
         targets, samples = rows["restrict_target"], rows["restrict_samples"]
         patches = hierarchy.patches
@@ -576,10 +592,9 @@ class Restriction:
                 )
                 volumes = hierarchy.cell_volumes(patch.level, *index)
                 weights[chosen] = volumes / volumes.sum(axis=1, keepdims=True)
-        places = Placement(hierarchy, name)
+        places = placement(hierarchy, name)
         comm = hierarchy.comm
         me = comm.Get_rank()
-        self._steps: list[tuple] = []
         # one step per fine level, finest first: a level gets its finer values
         # before it gives them to the one below
         for level in sorted(np.unique(levels[targets[:, 2]]).tolist(), reverse=True):
@@ -649,6 +664,8 @@ class Restriction:
 
         Collective over the hierarchy's communicator.
         """
+        if not self._steps:
+            return
         data = self._field.data
         for fine_level, plan, (means, mean), local, (scratch, remote) in self._steps:
             if level is not None and fine_level != level + 1:

@@ -774,8 +774,13 @@ class AMRHierarchy:
         self._cells_on_rank = [0.0] * self.comm.Get_size()
         # halo exchanges and restrictions, by kind and field; rebuilt after add_patch
         self._schedules: dict[tuple[str, str], Any] = {}
+        self._schedule_signatures: dict[tuple[str, str], tuple] = {}
         # each field's storage on this rank in one flat array (schedules.flat_field)
         self._flats: dict[str, Any] = {}
+        # the schedule geometry rows and point placements, by geometry; rebuilt after add_patch
+        self._geometries: dict[Any, Any] = {}
+        self._placements: dict[Any, Any] = {}
+        self._patch_meta: Any = None
         # the leaf-cell tables of the fast marker deposit and gather (single rank)
         self._marker_nodes: Any = None
         self._marker_cache: dict[str, Any] = {}
@@ -1253,7 +1258,11 @@ class AMRHierarchy:
             )
         patch = self._new_patch(level, normalized, ranks)
         self._schedules.clear()
+        self._schedule_signatures.clear()
         self._flats.clear()
+        self._geometries.clear()
+        self._placements.clear()
+        self._patch_meta = None
         self._marker_nodes = None
         self._marker_cache.clear()
         self._locators = None
@@ -1345,15 +1354,31 @@ class AMRHierarchy:
         for patch in self._patches:
             if patch.is_local:
                 patch._fields[name] = arrays[id(patch)]
+        if spec["halo"]:
+            # build the default exchange and restriction schedules now, so the
+            # first exchange/restriction does not pay for loading or geometry
+            from patchwork.mesh.halos import HaloExchange, Restriction
+
+            self._schedule("halo", name, HaloExchange)
+            self._schedule("restrict", name, Restriction)
 
     def _schedule(self, kind: str, name: str, build: Any) -> Any:
         if name not in self._field_specs:
             raise KeyError(f"hierarchy has no field {name!r}")
         key = (kind, name)
-        if key not in self._schedules:
-            with sp.region("patchwork.build_schedule", tags=PROFILE_TAGS):
-                self._schedules[key] = build(self, name)
-        return self._schedules[key]
+        signature = (
+            self.periodic,
+            self.base_shape,
+            self.refinement_ratio,
+            len(self._patches),
+        )
+        if key in self._schedules and self._schedule_signatures.get(key) == signature:
+            return self._schedules[key]
+        with sp.region("patchwork.build_schedule", tags=PROFILE_TAGS):
+            found = build(self, name)
+        self._schedules[key] = found
+        self._schedule_signatures[key] = signature
+        return found
 
     @sp.profile(
         "patchwork.exchange_halos", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"
@@ -1595,7 +1620,11 @@ class AMRHierarchy:
         new.max_cells_per_rank = self.max_cells_per_rank
         new._communicators = self._communicators
         new._schedules = {}
+        new._schedule_signatures = {}
         new._flats = {}
+        new._geometries = {}
+        new._placements = {}
+        new._patch_meta = None
         new._marker_nodes = None
         new._marker_cache = {}
         new._locators = None

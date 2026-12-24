@@ -290,12 +290,31 @@ void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
                     image.hi[k] += shift[k];
                 }
                 if (!overlap(store, image, part)) continue;
-                each_point(part, [&](const i64* x) {
-                    i64 y[D3] = {x[0] - shift[0], x[1] - shift[1], x[2] - shift[2]};
-                    i64 t = index_in(store, x);
-                    from_patch[t] = q;
-                    from_index[t] = index_in(their_store, y);
-                });
+                const i64 sy = store.hi[1] - store.lo[1];
+                const i64 sz = store.hi[2] - store.lo[2];
+                const i64 ty = their_store.hi[1] - their_store.lo[1];
+                const i64 tz = their_store.hi[2] - their_store.lo[2];
+                i64 t_col =
+                    ((part.lo[0] - store.lo[0]) * sy + (part.lo[1] - store.lo[1])) * sz +
+                    (part.lo[2] - store.lo[2]);
+                i64 u_col = ((part.lo[0] - shift[0] - their_store.lo[0]) * ty +
+                             (part.lo[1] - shift[1] - their_store.lo[1])) *
+                                tz +
+                            (part.lo[2] - shift[2] - their_store.lo[2]);
+                for (i64 x0 = part.lo[0]; x0 < part.hi[0]; ++x0) {
+                    i64 t_row = t_col, u_row = u_col;
+                    for (i64 x1 = part.lo[1]; x1 < part.hi[1]; ++x1) {
+                        i64 t = t_row, u = u_row;
+                        for (i64 x2 = part.lo[2]; x2 < part.hi[2]; ++x2, ++t, ++u) {
+                            from_patch[t] = q;
+                            from_index[t] = u;
+                        }
+                        t_row += sz;
+                        u_row += tz;
+                    }
+                    t_col += sy * sz;
+                    u_col += ty * tz;
+                }
             }
         }
         // the coarse points the interpolation may need, found on first use
@@ -328,12 +347,31 @@ void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
                         image.hi[k] += shift[k];
                     }
                     if (!overlap(buffer, image, part)) continue;
-                    each_point(part, [&](const i64* y) {
-                        i64 z[D3] = {y[0] - shift[0], y[1] - shift[1], y[2] - shift[2]};
-                        i64 b = index_in(buffer, y);
-                        coarse_patch[b] = c;
-                        coarse_index[b] = index_in(their_store, z);
-                    });
+                    const i64 by = buffer.hi[1] - buffer.lo[1];
+                    const i64 bz = buffer.hi[2] - buffer.lo[2];
+                    const i64 ty = their_store.hi[1] - their_store.lo[1];
+                    const i64 tz = their_store.hi[2] - their_store.lo[2];
+                    i64 b_col =
+                        ((part.lo[0] - buffer.lo[0]) * by + (part.lo[1] - buffer.lo[1])) * bz +
+                        (part.lo[2] - buffer.lo[2]);
+                    i64 u_col = ((part.lo[0] - shift[0] - their_store.lo[0]) * ty +
+                                 (part.lo[1] - shift[1] - their_store.lo[1])) *
+                                    tz +
+                                (part.lo[2] - shift[2] - their_store.lo[2]);
+                    for (i64 y0 = part.lo[0]; y0 < part.hi[0]; ++y0) {
+                        i64 b_row = b_col, u_row = u_col;
+                        for (i64 y1 = part.lo[1]; y1 < part.hi[1]; ++y1) {
+                            i64 b = b_row, u = u_row;
+                            for (i64 y2 = part.lo[2]; y2 < part.hi[2]; ++y2, ++b, ++u) {
+                                coarse_patch[b] = c;
+                                coarse_index[b] = u;
+                            }
+                            b_row += bz;
+                            u_row += tz;
+                        }
+                        b_col += by * bz;
+                        u_col += ty * tz;
+                    }
                 }
             }
         };
@@ -349,11 +387,13 @@ void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
             }
             return slot_of[b];
         };
+        i64 point_index = 0;
         each_point(store, [&](const i64* x) {
+            const i64 t_here = point_index++;
             bool inside = true;
             for (int k = 0; k < D; ++k) inside = inside && x[k] >= own.lo[k] && x[k] < own.hi[k];
             if (inside) return;
-            const i64 t = index_in(store, x);
+            const i64 t = t_here;
             if (from_patch[t] >= 0) {
                 i64 n = out.counts[0]++;
                 if (n < out.same_capacity) {
@@ -379,10 +419,12 @@ void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
                 i64 f = (at - static_cast<double>(low) <= 0.5) ? low - 1 : low;
                 if (!mesh.periodic[k] && count >= 3) f = std::min(std::max(f, i64{0}), count - 3);
                 first[k] = f;
-                double u = at - static_cast<double>(f);
-                lagrange[k][0] = 0.5 * (u - 1.0) * (u - 2.0);
-                lagrange[k][1] = -u * (u - 2.0);
-                lagrange[k][2] = 0.5 * u * (u - 1.0);
+                if (quadratic) {
+                    double u = at - static_cast<double>(f);
+                    lagrange[k][0] = 0.5 * (u - 1.0) * (u - 2.0);
+                    lagrange[k][1] = -u * (u - 2.0);
+                    lagrange[k][2] = 0.5 * u * (u - 1.0);
+                }
             }
             const i64 row = out.counts[1];
             i64 cols[27];

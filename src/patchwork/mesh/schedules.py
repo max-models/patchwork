@@ -19,12 +19,20 @@ Moving values between ranks is `mpiarray.IndexPlan`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
 import numpy as np
 
+from patchwork.kernels import mesh_schedules as _mesh_schedules
 from patchwork.mesh.hierarchy import staggering
+
+# Load the compiled kernel once, at module import, not at the first halo.
+try:
+    _mesh_schedules.kernel.selected()
+except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy/Python fallback runs
+    pass
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
@@ -54,21 +62,25 @@ def flat_field(hierarchy: AMRHierarchy, name: str) -> FlatField:
         return found
     patches = hierarchy.patches
     offsets = np.full(len(patches), -1, dtype=np.int64)
-    arrays = []
+    arrays: list[tuple[int, Any, Any, tuple[int, ...], int]] = []
     total = 0
     for number, patch in enumerate(patches):
         if patch.is_local:
             array = patch.field(name)
+            storage = array.local_with_halos
+            shape = storage.shape
+            size = prod(shape)
             offsets[number] = total
-            total += int(np.prod(array.local_with_halos.shape))
-            arrays.append((number, array))
+            total += size
+            arrays.append((number, array, storage, shape, size))
     dtype = hierarchy._field_specs[name]["dtype"]
     data = xp.zeros(max(total, 1), dtype=dtype)
-    for number, array in arrays:
-        storage = array.local_with_halos
+    for number, array, storage, shape, size in arrays:
         start = int(offsets[number])
-        size = int(np.prod(storage.shape))
-        array.use_storage(data[start : start + size].reshape(storage.shape))
+        view = data[start : start + size].reshape(shape)
+        view[...] = storage
+        array._data = view
+        array._halo_buffers.clear()
     found = FlatField(data, offsets)
     hierarchy._flats[name] = found
     return found
@@ -76,6 +88,36 @@ def flat_field(hierarchy: AMRHierarchy, name: str) -> FlatField:
 
 def _padded(values: tuple, fill: int) -> np.ndarray:
     return np.array(tuple(values) + (fill,) * (3 - len(values)), dtype=np.int64)
+
+
+def _patch_meta(hierarchy: AMRHierarchy) -> tuple:
+    """The hierarchy's patches, boxes, levels, first ranks and shared patches, kept.
+
+    Rebuilt after a patch is added (`AMRHierarchy._patch_meta` is cleared then);
+    the arrays are read-only inputs for the schedules.
+    """
+    patches = hierarchy.patches
+    meta = getattr(hierarchy, "_patch_meta", None)
+    if meta is not None and meta[0] is patches:
+        return meta
+    count = len(patches)
+    ndim = hierarchy.ndim
+    boxes = np.zeros((count, 3, 2), dtype=np.int64)
+    boxes[:, :, 1] = 1
+    if count:
+        boxes[:, :ndim] = np.asarray(
+            [patch.box for patch in patches], dtype=np.int64
+        ).reshape(count, ndim, 2)
+    levels = np.fromiter(
+        (patch.level for patch in patches), dtype=np.int64, count=count
+    )
+    first_ranks = np.fromiter(
+        (patch.ranks[0] for patch in patches), dtype=np.int64, count=count
+    )
+    shared = [number for number, patch in enumerate(patches) if len(patch.ranks) > 1]
+    meta = (patches, boxes, levels, first_ranks, shared)
+    hierarchy._patch_meta = meta
+    return meta
 
 
 def geometry(
@@ -97,36 +139,43 @@ def geometry(
     ``slots``, ``restrict_target`` and ``restrict_samples``, and ``patches``: the
     patches as the kernel numbers them.
     """
-    from patchwork.kernels.mesh_schedules import kernel
-
     ndim = hierarchy.ndim
-    patches = hierarchy.patches
     nodal = staggering(centering, ndim)
-    boxes = np.zeros((len(patches), 3, 2), dtype=np.int64)
-    boxes[:, :, 1] = 1
-    if patches:
-        boxes[:, :ndim] = np.array([patch.box for patch in patches]).reshape(
-            len(patches), ndim, 2
-        )
-    levels = np.array([patch.level for patch in patches], dtype=np.int64)
+    columns = (3 if quadratic else 2) ** ndim
+    ratio = hierarchy.refinement_ratio
+    samples = ratio ** (ndim - sum(nodal))
+    if not halos and not restriction:
+        return _empty_geometry(columns, samples)
+    key = (
+        centering,
+        int(width),
+        int(source_width),
+        bool(quadratic),
+        None if level is None else int(level),
+        hierarchy.periodic,
+        hierarchy.base_shape,
+        hierarchy.refinement_ratio,
+        ndim,
+    )
+    cache = getattr(hierarchy, "_geometries", None)
+    if cache is None:
+        cache = {}
+        hierarchy._geometries = cache
+    found = cache.get(key)
+    if found is not None:
+        return _select_geometry(found, halos, restriction, columns, samples)
+
+    patches, boxes, levels, _, _ = _patch_meta(hierarchy)
     own = boxes[:, :, 1] - boxes[:, :, 0] + _padded(nodal, 0)
     store = own + np.where(np.arange(3) < ndim, 2 * width, 0)
     chosen = np.ones(len(patches), dtype=bool) if level is None else levels == level
     halo_points = int(np.sum((np.prod(store, axis=1) - np.prod(own, axis=1))[chosen]))
-    columns = (3 if quadratic else 2) ** ndim
-    ratio = hierarchy.refinement_ratio
-    samples = ratio ** (ndim - sum(nodal))
     nodal_axes = sum(nodal)
     under = np.prod(boxes[:, :, 1] - boxes[:, :, 0], axis=1) // ratio**ndim
     restricted = int(np.sum(under[levels > 0])) * 2 ** (nodal_axes + 1) + 1
-    capacity = [
-        halo_points if halos else 0,
-        halo_points if halos else 0,
-        halo_points * columns if halos else 0,
-        restricted if restriction else 0,
-    ]
+    capacity = [halo_points, halo_points, halo_points * columns, restricted]
     arguments = (
-        int(halos) + 2 * int(restriction),
+        3,
         ndim,
         levels,
         boxes,
@@ -139,16 +188,17 @@ def geometry(
         int(quadratic),
         -1 if level is None else int(level),
     )
+    kernel = _mesh_schedules.kernel
     while True:
         counts = np.zeros(4, dtype=np.int64)
         outputs = {
-            "same": np.zeros((max(capacity[0], 1), 4), dtype=np.int64),
-            "interp_target": np.zeros((max(capacity[1], 1), 2), dtype=np.int64),
-            "interp_slots": np.zeros((max(capacity[1], 1), columns), dtype=np.int64),
-            "interp_weights": np.zeros((max(capacity[1], 1), columns)),
-            "slots": np.zeros((max(capacity[2], 1), 3), dtype=np.int64),
-            "restrict_target": np.zeros((max(capacity[3], 1), 3), dtype=np.int64),
-            "restrict_samples": np.zeros(
+            "same": np.empty((max(capacity[0], 1), 4), dtype=np.int64),
+            "interp_target": np.empty((max(capacity[1], 1), 2), dtype=np.int64),
+            "interp_slots": np.empty((max(capacity[1], 1), columns), dtype=np.int64),
+            "interp_weights": np.empty((max(capacity[1], 1), columns)),
+            "slots": np.empty((max(capacity[2], 1), 3), dtype=np.int64),
+            "restrict_target": np.empty((max(capacity[3], 1), 3), dtype=np.int64),
+            "restrict_samples": np.empty(
                 (max(capacity[3], 1), samples), dtype=np.int64
             ),
         }
@@ -160,15 +210,48 @@ def geometry(
         zip(("same", "interp", "slots", "restrict"), counts.tolist(), strict=True)
     )
     result = {
-        "same": outputs["same"][: used["same"]],
-        "interp_target": outputs["interp_target"][: used["interp"]],
-        "interp_slots": outputs["interp_slots"][: used["interp"]],
-        "interp_weights": outputs["interp_weights"][: used["interp"]],
-        "slots": outputs["slots"][: used["slots"]],
-        "restrict_target": outputs["restrict_target"][: used["restrict"]],
-        "restrict_samples": outputs["restrict_samples"][: used["restrict"]],
+        "same": outputs["same"][: used["same"]].copy(),
+        "interp_target": outputs["interp_target"][: used["interp"]].copy(),
+        "interp_slots": outputs["interp_slots"][: used["interp"]].copy(),
+        "interp_weights": outputs["interp_weights"][: used["interp"]].copy(),
+        "slots": outputs["slots"][: used["slots"]].copy(),
+        "restrict_target": outputs["restrict_target"][: used["restrict"]].copy(),
+        "restrict_samples": outputs["restrict_samples"][: used["restrict"]].copy(),
     }
     result["storage_shapes"] = store
+    cache[key] = result
+    return _select_geometry(result, halos, restriction, columns, samples)
+
+
+def _empty_geometry(columns: int, samples: int) -> dict[str, np.ndarray]:
+    """The geometry of a call that asks for neither halos nor restriction."""
+    return {
+        "same": np.empty((0, 4), dtype=np.int64),
+        "interp_target": np.empty((0, 2), dtype=np.int64),
+        "interp_slots": np.empty((0, columns), dtype=np.int64),
+        "interp_weights": np.empty((0, columns)),
+        "slots": np.empty((0, 3), dtype=np.int64),
+        "restrict_target": np.empty((0, 3), dtype=np.int64),
+        "restrict_samples": np.empty((0, samples), dtype=np.int64),
+        "storage_shapes": np.ones((0, 3), dtype=np.int64),
+    }
+
+
+def _select_geometry(
+    full: dict[str, np.ndarray],
+    halos: bool,
+    restriction: bool,
+    columns: int,
+    samples: int,
+) -> dict[str, np.ndarray]:
+    """The rows of ``full`` for the bits a caller asked for (others empty)."""
+    result: dict[str, np.ndarray] = {}
+    empty = _empty_geometry(columns, samples)
+    for key in ("same", "interp_target", "interp_slots", "interp_weights", "slots"):
+        result[key] = full[key] if halos else empty[key]
+    for key in ("restrict_target", "restrict_samples"):
+        result[key] = full[key] if restriction else empty[key]
+    result["storage_shapes"] = full["storage_shapes"]
     return result
 
 
@@ -188,23 +271,17 @@ class Placement:
     def __init__(self, hierarchy: AMRHierarchy, name: str) -> None:
         """Find the blocks of the field's patches."""
         spec = hierarchy._field_specs[name]
+        _, boxes, _, first_ranks, shared = _patch_meta(hierarchy)
         patches = hierarchy.patches
         self.rank = hierarchy.comm.Get_rank()
         self.halo = int(spec["halo"])
         ndim = hierarchy.ndim
-        nodal = staggering(spec["centering"], ndim)
-        self.shapes = np.array(
-            [
-                [hi - lo + on for (lo, hi), on in zip(patch.box, nodal, strict=True)]
-                for patch in patches
-            ],
-            dtype=np.int64,
-        ).reshape(len(patches), ndim)
+        nodal = np.asarray(staggering(spec["centering"], ndim), dtype=np.int64)
+        self.shapes = boxes[:, :ndim, 1] - boxes[:, :ndim, 0] + nodal
         self.offsets = flat_field(hierarchy, name).offsets
-        self.first_rank = np.array(
-            [patch.ranks[0] for patch in patches], dtype=np.int64
-        )
-        self.shared = [n for n, patch in enumerate(patches) if len(patch.ranks) > 1]
+        self.first_rank = first_ranks
+        self.shared = shared
+        self.all_local = bool(np.all(self.offsets >= 0))
         # the blocks of the shared patches: (rank, replicated, index bounds), per patch
         self.blocks: dict[int, list[tuple[int, bool, int, np.ndarray]]] = {}
         if self.shared:
@@ -270,11 +347,17 @@ class Placement:
         """
         patch = np.asarray(patch, dtype=np.int64)
         index = np.asarray(index, dtype=np.int64)
+        if not patch.size:
+            empty = np.zeros(0, dtype=np.int64)
+            return empty, empty, empty
         rows = np.arange(patch.size, dtype=np.int64)
-        rank = self.first_rank[patch] if patch.size else np.zeros(0, dtype=np.int64)
-        offset = self.offsets[patch] if patch.size else np.zeros(0, dtype=np.int64)
-        flat = np.where(offset >= 0, offset + index, 0)
-        if not self.shared or not patch.size:
+        rank = self.first_rank[patch]
+        offset = self.offsets[patch]
+        if self.all_local:
+            flat = offset + index
+        else:
+            flat = np.where(offset >= 0, offset + index, 0)
+        if not self.shared:
             return rows, rank, flat
         shared = np.isin(patch, self.shared)
         alone = ~shared
@@ -322,3 +405,35 @@ class Placement:
         row, rank, flat = (np.concatenate(parts) for parts in zip(*found, strict=True))
         order = np.argsort(row, kind="stable")  # in the order of the points
         return row[order], rank[order], flat[order]
+
+
+def _hashable(value: Any) -> Any:
+    try:
+        hash(value)
+    except TypeError:
+        return repr(value)
+    return value
+
+
+def placement(hierarchy: AMRHierarchy, name: str) -> Placement:
+    """The placement of field ``name``'s points, cached on the hierarchy per geometry.
+
+    Fields with the same centering, halo and split share one `Placement`: their
+    patches have the same local block shapes and flat-array offsets. Cleared with
+    the other schedules when a patch is added.
+    """
+    spec = hierarchy._field_specs[name]
+    key = (
+        spec["centering"],
+        _hashable(spec["halo"]),
+        _hashable(spec["split"]),
+    )
+    cache = getattr(hierarchy, "_placements", None)
+    if cache is None:
+        cache = {}
+        hierarchy._placements = cache
+    found = cache.get(key)
+    if found is None:
+        found = Placement(hierarchy, name)
+        cache[key] = found
+    return found
