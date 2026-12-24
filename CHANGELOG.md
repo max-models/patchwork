@@ -583,6 +583,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A marker on the wall of a gap or on a re-entrant corner of the domain (`base_boxes` that do not
+  fill the rectangle) keeps its charge in `CompositeNodes.deposit`, and a point there its value in
+  `evaluation` and in the edge and face gathers: rounding could put it in the gap, where it had
+  neither. Also at a gap that ends at a periodic seam, and with the right cell size on a graded
+  axis. Beyond a gap one cell wide at an outer face the bound has no weight; it extrapolated.
 - The base nodes of a graded axis are at the given positions to the last bit in `node_positions` and
   `CompositeNodes.coordinates`.
 - A marker exactly on the upper bound of an axis keeps its charge, and a point there its value and

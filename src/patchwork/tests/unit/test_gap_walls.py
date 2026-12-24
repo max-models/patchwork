@@ -1,0 +1,252 @@
+"""Points on the walls of a gap in the domain: their charge, value and field are kept."""
+
+from __future__ import annotations
+
+import itertools
+
+import cunumpy as xp
+import numpy as np
+import pytest
+from mpi4py import MPI
+
+from patchwork import AMRHierarchy
+from patchwork.spaces.edges import CompositeEdges
+from patchwork.spaces.faces import CompositeFaces
+from patchwork.spaces.nodes import CompositeNodes, _deposit_kernel
+
+#: The number of axes with the kernel version: C, which only 2D has, is the default there.
+CASES = pytest.mark.parametrize(
+    ("ndim", "implementation"),
+    [
+        *itertools.product((1, 2, 3), ("numpy", "pyccel")),
+        (2, "c"),
+    ],
+)
+
+
+def deposit(nodes: CompositeNodes, implementation: str, *arguments, **options):
+    """`CompositeNodes.deposit` with one version of the kernel, skipped without it."""
+    host = _deposit_kernel(nodes.ndim).host_kernel.kernel
+    if implementation != "numpy" and not host.available(implementation):
+        pytest.skip(f"no {implementation} version: {host.errors.get(implementation)}")
+    with xp.kernels.use_host_kernel_implementation(implementation):
+        return nodes.deposit(*arguments, **options)
+
+
+#: Lower bounds, lengths and cell counts: ``(x - lower) / h`` rounds to either side.
+BOXES = [
+    (lower, length, n)
+    for lower in (-1.0, -0.4, 0.0, 0.1, 0.7, 1000.0)
+    for length in (0.3, 0.7, 1.1, 2.3)
+    for n in (7, 9)
+]
+
+
+def gapped(ndim: int, lower: float, length: float, n: int, **options) -> AMRHierarchy:
+    """A box without the cells 2 to 4 of every axis at once: a hole with corners in 2D, 3D."""
+    parts = ((0, 2), (2, 5), (5, n))
+    boxes = [
+        box
+        for box in itertools.product(parts, repeat=ndim)
+        if any(part != (2, 5) for part in box)
+    ]
+    if "axis_nodes" not in options:
+        options["bounds"] = ((lower, lower + length),) * ndim
+    return AMRHierarchy((n,) * ndim, base_boxes=boxes, comm=MPI.COMM_SELF, **options)
+
+
+def wall_points(nodes: CompositeNodes) -> np.ndarray:
+    """The nodes on the walls of the gap, as coordinates and as ``lower + i h``."""
+    base = nodes.hierarchy.refinement_ratio**nodes.hierarchy.max_level
+    index = nodes.lattice / base
+    on_wall = np.all((index >= 2) & (index <= 5), axis=1)
+    lower = np.array([low for low, _ in nodes.hierarchy.bounds])
+    step = np.array(nodes.hierarchy.spacing(nodes.hierarchy.max_level))
+    return np.hstack(
+        [nodes.coordinates[on_wall].T, (lower + nodes.lattice[on_wall] * step).T]
+    )
+
+
+def check(nodes: CompositeNodes, points: np.ndarray, implementation: str) -> None:
+    """The charge of every point is on the nodes around it, as the evaluation has it."""
+    linear = 1.0 + nodes.coordinates @ np.arange(1.0, nodes.ndim + 1.0)
+    expected = 1.0 + np.arange(1.0, nodes.ndim + 1.0) @ points
+    evaluation = nodes.evaluation(points)
+    np.testing.assert_allclose(evaluation.sum(axis=1), 1.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(evaluation @ linear, expected, atol=1e-10, rtol=1e-10)
+    assert evaluation.data.min() > -1e-10  # no extrapolation
+    charges = np.random.default_rng(3).random(points.shape[1])
+    charge = deposit(nodes, implementation, points, charges)
+    each = [
+        deposit(nodes, implementation, point[:, None], np.ones(1)).sum()
+        for point in points.T
+    ]
+    np.testing.assert_allclose(each, 1.0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(charge, evaluation.T @ charges, rtol=0, atol=1e-10)
+
+
+@CASES
+def test_a_point_on_a_wall_keeps_its_charge_and_value(ndim, implementation) -> None:
+    for lower, length, n in BOXES if ndim < 3 else BOXES[::5]:
+        nodes = CompositeNodes(gapped(ndim, lower, length, n))
+        check(nodes, wall_points(nodes), implementation)
+
+
+@CASES
+def test_either_side_of_a_wall_by_rounding(ndim, implementation) -> None:
+    """Every wall and corner, with each coordinate moved by one rounding error."""
+    nodes = CompositeNodes(gapped(ndim, 0.1, 1.1, 7))
+    points = wall_points(nodes)
+    for signs in itertools.product((-1.0, 0.0, 1.0), repeat=ndim):
+        moved = np.nextafter(points, points + np.array(signs)[:, None])
+        check(nodes, moved, implementation)
+
+
+@CASES
+def test_a_point_in_the_gap_has_no_weight(ndim, implementation) -> None:
+    nodes = CompositeNodes(gapped(ndim, 0.1, 1.1, 7))
+    h = 1.1 / 7
+    inside = [0.1 + (2 + 1e-6) * h, 0.1 + 3.5 * h, 0.1 + 4 * h, 0.1 + (5 - 1e-6) * h]
+    points = np.array(list(itertools.product(inside, repeat=ndim))).T
+    assert nodes.evaluation(points).nnz == 0
+    assert not deposit(nodes, implementation, points, np.ones(points.shape[1])).any()
+
+
+@CASES
+def test_finer_patches_at_the_wall(ndim, implementation) -> None:
+    """A level-1 patch that ends at one wall of the gap, coarse cells at the others."""
+    for lower, length, n in BOXES[::7]:
+        mesh = gapped(ndim, lower, length, n)
+        mesh.add_patch(level=1, box=((0, 4), *((0, 2 * n),) * (ndim - 1)))
+        nodes = CompositeNodes(mesh)
+        check(nodes, wall_points(nodes), implementation)
+
+
+@CASES
+def test_a_gap_on_a_graded_axis(ndim, implementation) -> None:
+    s = np.linspace(0.0, 1.0, 8)
+    graded = (-0.4 + 1.7 * (s + 2.0 * s**2) / 3.0, None, None)
+    mesh = gapped(ndim, 0.1, 1.1, 7, axis_nodes=graded[:ndim])
+    nodes = CompositeNodes(mesh)
+    points = wall_points(nodes)[:, : wall_points(nodes).shape[1] // 2]
+    for towards in (-10.0, 10.0):
+        check(nodes, np.nextafter(points, towards), implementation)
+
+
+def check_gathers(nodes: CompositeNodes, points: np.ndarray) -> None:
+    """The compiled edge and face gathers give the field of `evaluation`."""
+    edges = CompositeEdges(nodes)
+    spaces = [(edges, edges.num_edges)]
+    if nodes.ndim > 1:
+        faces = CompositeFaces(edges)
+        spaces.append((faces, faces.num_faces))
+    for space, size in spaces:
+        values = np.random.default_rng(1).random(size) + 1.0
+        expected = np.array([matrix @ values for matrix in space.evaluation(points)])
+        assert np.all(expected > 0.0)
+        np.testing.assert_allclose(space.gather(points, values), expected, rtol=1e-10)
+
+
+@CASES
+@pytest.mark.parametrize("corner", [False, True])
+@pytest.mark.parametrize("cells", [(0, 5), (2, 7)])
+def test_a_gap_that_ends_at_a_periodic_seam(
+    cells, corner, ndim, implementation
+) -> None:
+    """The domain is on one side of the seam only: a point on it, or a period on, counts."""
+    others = (cells if corner else (0, 7),) * (ndim - 1)
+    mesh = AMRHierarchy(
+        (7,) * ndim,
+        ((0.1, 1.2),) * ndim,
+        base_boxes=[(cells, *others)],
+        periodic=(True,) * ndim,
+        comm=MPI.COMM_SELF,
+    )
+    nodes = CompositeNodes(mesh)
+    seam = int(np.flatnonzero((nodes.lattice == 0).all(axis=1))[0])
+    for x in (0.1, 1.2, 1.2 + 1.1, np.nextafter(0.1, 0), np.nextafter(1.2, 0)):
+        # on the seam of every axis: at a corner it crosses them all
+        point = np.array([[x], *[[0.1]] * (ndim - 1)])
+        for values in (
+            nodes.evaluation(point).toarray()[0],
+            deposit(nodes, implementation, point, np.ones(1)),
+        ):
+            assert values[seam] == pytest.approx(1.0, abs=1e-12)
+            assert np.abs(values).sum() == pytest.approx(1.0, abs=1e-12)
+    # half a cell inside along the others: the gathers read the block at the seam
+    middle = 0.1 + (cells[0] + 0.5) * 1.1 / 7
+    for x in (0.1, 1.2, np.nextafter(0.1, 0), np.nextafter(1.2, 0)):
+        check_gathers(nodes, np.array([[x], *[[middle]] * (ndim - 1)]))
+
+
+@CASES
+def test_the_outer_bound_beyond_a_gap_has_no_weight(ndim, implementation) -> None:
+    """A gap one cell wide at the outer face: no extrapolation from the cell before it."""
+    mesh = AMRHierarchy(
+        (4,) * ndim,
+        ((0.0, 1.0),) * ndim,
+        base_boxes=[((0, 3), *((0, 4),) * (ndim - 1))],
+        comm=MPI.COMM_SELF,
+    )
+    nodes = CompositeNodes(mesh)
+    point = np.array([[1.0], *[[0.4]] * (ndim - 1)])
+    assert nodes.evaluation(point).nnz == 0
+    assert not deposit(nodes, implementation, point, np.ones(1)).any()
+    point[0] = 0.75
+    assert deposit(nodes, implementation, point, np.ones(1)).sum() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("refined", [False, True])
+@pytest.mark.parametrize("graded", [False, True])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_compiled_gathers_at_the_walls(ndim, graded, refined) -> None:
+    s = np.linspace(0.0, 1.0, 8)
+    axis = 0.1 + 1.1 * (s + 2.0 * s**2) / 3.0
+    options = {"axis_nodes": (axis,) * ndim} if graded else {}
+    mesh = gapped(ndim, 0.1, 1.1, 7, **options)
+    if refined:
+        mesh.add_patch(level=1, box=((0, 4), *((0, 14),) * (ndim - 1)))
+    nodes = CompositeNodes(mesh)
+    points = wall_points(nodes)
+    points = points[:, : points.shape[1] // 2]  # the coordinates
+    for towards in (-10.0, 10.0):
+        check_gathers(nodes, np.nextafter(points, towards))
+
+
+@CASES
+def test_a_corner_with_the_gap_all_around(ndim, implementation) -> None:
+    """The edges and corners of a box in a larger rectangle: two or three planes to cross."""
+    for box in itertools.product(((0, 2), (2, 4), (0, 4)), repeat=ndim):
+        mesh = AMRHierarchy(
+            (4,) * ndim, ((0.1, 1.2),) * ndim, base_boxes=[box], comm=MPI.COMM_SELF
+        )
+        nodes = CompositeNodes(mesh)
+        # the middle of the rectangle, off the lattice where the box goes all the way
+        cell = [1.3 if part == (0, 4) else 2.0 for part in box]
+        point = 0.1 + 1.1 / 4 * np.array(cell)[:, None]
+        for signs in itertools.product((-1.0, 0.0, 1.0), repeat=ndim):
+            moved = np.nextafter(point, point + np.array(signs)[:, None])
+            check(nodes, moved, implementation)
+
+
+@CASES
+def test_points_that_are_not_finite_have_no_weight(ndim, implementation) -> None:
+    box = ((2, 7),) * ndim  # the first cell is in the gap
+    nodes = CompositeNodes(AMRHierarchy((7,) * ndim, base_boxes=[box]))
+    points = np.full((ndim, 3), 2 / 7)
+    points[0] = np.nan, np.inf, -np.inf
+    with np.errstate(invalid="raise"):
+        assert not deposit(nodes, implementation, points, np.ones(3)).any()
+
+
+@CASES
+def test_the_patches_are_those_of_locate(ndim, implementation) -> None:
+    """``deposit(patches=)`` stays with the half-open cells of `AMRHierarchy.locate`."""
+    mesh = gapped(ndim, 0.1, 1.1, 7)
+    nodes = CompositeNodes(mesh)
+    points = nodes.coordinates.T.copy()
+    patches = np.empty(points.shape[1], dtype=np.int64)
+    charges = np.ones(points.shape[1])
+    deposit(nodes, implementation, points, charges, patches=patches)
+    np.testing.assert_array_equal(patches, mesh.locate(*points))
+    assert (patches < 0).any()  # the upper side of the cells below the gap
