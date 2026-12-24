@@ -592,11 +592,22 @@ class NodalPoisson:
         n = nodes.num_nodes
         pick = slice(None) if cells is None else cells
         corners = nodes.cell_corners[pick]
+        edge_scale = None if self._edge_scale is None else self._edge_scale[pick]
+        if self.metric == "cylindrical":
+            # the rings' weight of each edge, 2 pi times the mean radius of its half
+            # cell: on the (lumped) diagonal of the edge mass, as in `_operator`
+            radius = nodes.coordinates[corners, 0]
+            ends = np.array(
+                [pair for axis in range(nodes.ndim) for pair in edge_corners(2, axis)]
+            )
+            edge_radius = 0.5 * (radius[:, ends[:, 0]] + radius[:, ends[:, 1]])
+            ring = np.sqrt(np.pi * (edge_radius + nodes.cell_centers[pick, 0, None]))
+            edge_scale = ring if edge_scale is None else edge_scale * ring
         blocks = stiffness_blocks(
             nodes.cell_size[pick],
             self.mass == "lumped",
             None if self._tensor is None else self._tensor[pick],
-            None if self._edge_scale is None else self._edge_scale[pick],
+            edge_scale,
         )
         # the pattern stays while the mesh does (`_assemble` forgets it)
         if self._weighted_scatter is None:
@@ -930,13 +941,16 @@ class NodalPoisson:
                 decided[on_face] = True
             else:
                 # the gradient at the middle of every boundary piece (an edge in
-                # 2D, a face in 3D), shared equally by its corners
+                # 2D, a face in 3D), shared equally by its corners; on rings each
+                # takes the half next to it, as its control volume does
                 corners, measure, midpoint = nodes.face_pieces(face)
                 share = corners.shape[1]
-                if self.metric == "cylindrical":
-                    measure = 2.0 * np.pi * midpoint[:, 0] * measure
                 through = measure * _evaluate(condition.gradient, *midpoint.T) / share
-                np.add.at(flux, corners.reshape(-1), np.repeat(through, share))
+                shares = np.repeat(through[:, None], share, axis=1)
+                if self.metric == "cylindrical":
+                    radius = nodes.coordinates[corners, 0] + midpoint[:, 0, None]
+                    shares = shares * np.pi * radius
+                np.add.at(flux, corners.reshape(-1), shares.reshape(-1))
         # a body's potential, and what its surface couplings multiply: the
         # potential, or a Neumann body's normal derivative
         potentials = np.array(
@@ -989,6 +1003,12 @@ class NodalPoisson:
                 tensor = value.copy()
                 if not np.allclose(tensor, np.swapaxes(tensor, 1, 2)):
                     raise ValueError("the coefficient tensor must be symmetric")
+                if self.metric == "cylindrical" and np.any(
+                    tensor * (1.0 - np.eye(ndim))
+                ):
+                    raise ValueError(
+                        "metric='cylindrical' takes no off-diagonal coefficient"
+                    )
             else:
                 raise ValueError(
                     f"expected a coefficient per leaf cell: a number, ({count},), "
@@ -1106,8 +1126,6 @@ class NodalPoisson:
                 )
             if mass != "lumped":
                 raise ValueError("metric='cylindrical' takes mass='lumped'")
-            if coefficient is not None or edge_coefficient is not None:
-                raise ValueError("metric='cylindrical' takes no coefficient")
         self.metric = metric
         if mass == "consistent" and embedded:
             raise ValueError(
@@ -1197,7 +1215,8 @@ class NodalPoisson:
         `CompositeEdges` (per leaf cell in 1D), e.g. a susceptibility
         deposited on the edges: it multiplies the edge's conductance (rows and
         columns of the edge mass by its square root). Given both, they
-        multiply; given neither, the operator is the Laplacian again. For the
+        multiply; given neither, the operator is the Laplacian again. The
+        cylindrical metric takes a coefficient without off-diagonal entries. For the
         implicit PIC step $\mathsf{K} = \varepsilon_0 + \Delta t\,\chi$.
 
         The operator is $T^\top G^\top M_1(\mathsf{K})\, G\, T$ (`stiffness_blocks`); a
