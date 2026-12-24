@@ -916,6 +916,7 @@ class HaloExchange:
         ):
             if self._apply_kernel is None:
                 self._prepare_fill()
+            assert self._apply_kernel is not None
             copy_to = copy_from = _NO_INDEX
             copy_count = 0
             if self._serial_copy is not None:
