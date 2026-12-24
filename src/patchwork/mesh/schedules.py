@@ -26,6 +26,7 @@ import cunumpy as xp
 import numpy as np
 
 from patchwork.kernels import fast_restrict as _fast_restrict
+from patchwork.kernels import fast_schedule_sizes as _fast_schedule_sizes
 from patchwork.kernels import fast_schedules as _fast_schedules
 from patchwork.kernels import mesh_schedules as _mesh_schedules
 from patchwork.mesh.hierarchy import staggering
@@ -35,6 +36,19 @@ try:
     _mesh_schedules.kernel.selected()
     _fast_schedules.kernel.selected()
     _fast_restrict.kernel.selected()
+    _fast_schedule_sizes.kernel.selected()
+    _size_out = np.zeros(6, dtype=np.int64)
+    _fast_schedule_sizes.kernel(
+        1,
+        np.array([0], dtype=np.int64),
+        np.array([0, 2, 0, 1, 0, 1], dtype=np.int64),
+        2,
+        np.zeros(3, dtype=np.int64),
+        1,
+        1,
+        0,
+        _size_out,
+    )
     if _fast_schedules.kernel.selected() == "cpp":
         for _dim in (1, 2, 3):
             _levels = np.array([0, 1, 1], dtype=np.int64)
@@ -104,6 +118,7 @@ try:
 except Exception:  # noqa: BLE001
     _SCHEDULE_POOL_INT = None
     _SCHEDULE_POOL_FLOAT = None
+_NO_SIZES = np.zeros(6, dtype=np.int64)
 
 
 @dataclass
@@ -592,30 +607,33 @@ def fast_geometry(
     if source_nodal_tuple != nodal_tuple:
         raise ValueError("fields of different centerings cannot share halo geometry")
     nodal_padded = _padded(nodal_tuple, 0)
-    extent = boxes[:, :, 1] - boxes[:, :, 0]
-    own = extent + nodal_padded
-    own_vol = own[:, 0] * own[:, 1] * own[:, 2]
-    store = own.copy()
-    store[:, :ndim] += 2 * width
-    store_vol = store[:, 0] * store[:, 1] * store[:, 2]
-    halo_points = int(np.sum(store_vol - own_vol))
     columns = 2**ndim
     samples = ratio ** (ndim - int(sum(nodal_tuple)))
-    under = (extent[:, 0] * extent[:, 1] * extent[:, 2]) // ratio**ndim
-    restricted = (
-        int(under[levels_per_patch != 0].sum()) * 2 ** (int(sum(nodal_tuple)) + 1) + 1
-    )
     field_flat = flat_field(hierarchy, name)
     offsets = field_flat.offsets
     source_offsets = flat_field(hierarchy, below).offsets
     boxes_flat = boxes.reshape(-1)
     base_shape = _padded(hierarchy.base_shape, 1)
+    single = hierarchy.comm.Get_size() == 1
+    sizes = _NO_SIZES.copy()
+    _fast_schedule_sizes.kernel.resolve()(
+        ndim,
+        levels_per_patch,
+        boxes_flat,
+        ratio,
+        nodal_padded,
+        width,
+        source_width,
+        int(single),
+        sizes,
+    )
+    halo_points = int(sizes[0])
+    restricted = int(sizes[1])
     same_capacity = max(halo_points, 1)
     interp_capacity = max(halo_points // 4, 1)
     slot_capacity = max(interp_capacity, 1)
     restrict_capacity = max(restricted, 1)
     kernel = _fast_schedules.kernel.resolve()
-    single = hierarchy.comm.Get_size() == 1
     direct_restrict = (
         single
         and str(np.dtype(spec["dtype"])) == "float64"
@@ -711,16 +729,7 @@ def fast_geometry(
         result["interp_weights"] = interp_weights[: interp_n * ndim].reshape(
             interp_n, ndim
         )
-        level0 = 0
-        while levels_per_patch[level0] != 0:
-            level0 += 1
-        base_extent = extent[level0, :ndim] + nodal_padded[:ndim] + 2 * source_width
-        strides = np.empty(ndim, dtype=np.int64)
-        running = 1
-        for k in range(ndim - 1, -1, -1):
-            strides[k] = running
-            running *= int(base_extent[k])
-        result["interp_strides"] = strides
+        result["interp_strides"] = sizes[3 : 3 + ndim].copy()
     else:
         result["interp_slots"] = interp_slots[: interp_n * columns].reshape(
             interp_n, columns

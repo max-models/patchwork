@@ -624,23 +624,42 @@ class HaloExchange:
             stencil = rows["interp_slots"]
             weights = rows["interp_weights"]
             if rows["single"]:
-                self._serial_copy = (
-                    xp.asarray(rows["same_source"]),
-                    xp.asarray(rows["same_target"]),
-                )
-                self._copy_count = int(rows["same_target"].size)
+                host = xp.get_backend() == "numpy"
+                if not rows.get("compact_same"):
+                    same_source = rows["same_source"]
+                    same_target = rows["same_target"]
+                    self._serial_copy = (
+                        (same_source, same_target)
+                        if host
+                        else (xp.asarray(same_source), xp.asarray(same_target))
+                    )
+                    self._copy_count = int(same_target.size)
+                target = rows["interp_target"]
                 if rows.get("compact"):
                     self._compact = (
-                        xp.asarray(rows["interp_target"]),
-                        xp.asarray(rows["interp_slots"]),
-                        xp.asarray(rows["interp_weights"]),
-                        xp.asarray(rows["interp_strides"]),
+                        (
+                            target,
+                            rows["interp_slots"],
+                            rows["interp_weights"],
+                            rows["interp_strides"],
+                        )
+                        if host
+                        else (
+                            xp.asarray(target),
+                            xp.asarray(rows["interp_slots"]),
+                            xp.asarray(rows["interp_weights"]),
+                            xp.asarray(rows["interp_strides"]),
+                        )
                     )
                 else:
                     self._interpolated = (
-                        xp.asarray(rows["interp_target"]),
-                        xp.asarray(stencil),
-                        xp.asarray(weights),
+                        (target, stencil, weights)
+                        if host
+                        else (
+                            xp.asarray(target),
+                            xp.asarray(stencil),
+                            xp.asarray(weights),
+                        )
                     )
                 return
             assert same is not None
@@ -946,8 +965,18 @@ class Restriction:
         if hierarchy.max_level == 0:
             return  # no finer patch to restrict from
         comm = hierarchy.comm
-        me = comm.Get_rank()
         fast = fast_capable(hierarchy)
+        if (
+            fast
+            and comm.Get_size() == 1
+            and np.dtype(spec["dtype"]) == np.float64
+            and xp.get_backend() == "numpy"
+            and not xp.is_gpu(flat_field(hierarchy, name).data)
+            and _fast_restrict_kernel.selected() == "cpp"
+        ):
+            self._direct = ()
+            return
+        me = comm.Get_rank()
         _, _, levels, first_ranks, _, _ = _patch_meta(hierarchy)
         patches = hierarchy.patches
         rows = None
@@ -1160,6 +1189,27 @@ class Restriction:
         if self._direct is not None:
             field_name = self._name if name is None else name
             data = flat_field(self._hierarchy, field_name).data
+            if not self._direct:
+                spec = self._hierarchy._field_specs[self._name]
+                _, meta_boxes, meta_levels, _, _, _ = _patch_meta(self._hierarchy)
+                self._direct = (
+                    self._hierarchy.ndim,
+                    meta_levels,
+                    meta_boxes.reshape(-1),
+                    self._hierarchy.refinement_ratio,
+                    _padded(self._hierarchy.base_shape, 1),
+                    _padded(
+                        tuple(
+                            int(on)
+                            for on in staggering(
+                                spec["centering"], self._hierarchy.ndim
+                            )
+                        ),
+                        0,
+                    ),
+                    int(spec["halo"]),
+                    flat_field(self._hierarchy, self._name).offsets,
+                )
             ndim, levels, boxes_flat, ratio, base_shape, nodal, width, offsets = (
                 self._direct
             )

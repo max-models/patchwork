@@ -308,16 +308,13 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                             tz +
                         (part.lo[2] - their_store.lo[2]);
             const i64 run = part.hi[2] - part.lo[2];
-            const bool fast4 = single_rank && run == 4 && off_p >= 0 && off_q >= 0;
-            const bool fast1 = single_rank && run == 1 && off_p >= 0 && off_q >= 0;
-            for (i64 x0 = part.lo[0]; x0 < part.hi[0]; ++x0) {
-                i64 t_row = t_col, u_row = u_col;
-                for (i64 x1 = part.lo[1]; x1 < part.hi[1]; ++x1) {
-                    i64 t = t_row, u = u_row;
-                    i64 start = 0;
-                    if (fast4) {
-                        const i64 n = counts[0];
-                        if (n + 4 <= same_capacity) {
+            if (single_rank && run == 4 && off_p >= 0 && off_q >= 0) {
+                for (i64 x0 = part.lo[0]; x0 < part.hi[0]; ++x0) {
+                    i64 t_row = t_col, u_row = u_col;
+                    for (i64 x1 = part.lo[1]; x1 < part.hi[1]; ++x1) {
+                        const i64 t = t_row, u = u_row;
+                        if (counts[0] + 4 <= same_capacity) {
+                            const i64 n = counts[0];
                             counts[0] = n + 4;
                             covered[t] = 1;
                             covered[t + 1] = 1;
@@ -331,23 +328,48 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                             same[same_capacity + n + 1] = off_q + u + 1;
                             same[same_capacity + n + 2] = off_q + u + 2;
                             same[same_capacity + n + 3] = off_q + u + 3;
-                            t += 4;
-                            u += 4;
-                            start = 4;
+                        } else {
+                            for (i64 i = 0; i < 4; ++i) {
+                                covered[t + i] = 1;
+                                i64 n = counts[0]++;
+                                if (n < same_capacity) {
+                                    same[n] = off_p + t + i;
+                                    same[same_capacity + n] = off_q + u + i;
+                                }
+                            }
                         }
-                    } else if (fast1) {
-                        const i64 n = counts[0];
+                        t_row += sz;
+                        u_row += tz;
+                    }
+                    t_col += sy * sz;
+                    u_col += ty * tz;
+                }
+                continue;
+            }
+            if (single_rank && run == 1 && off_p >= 0 && off_q >= 0) {
+                for (i64 x0 = part.lo[0]; x0 < part.hi[0]; ++x0) {
+                    i64 t_row = t_col, u_row = u_col;
+                    for (i64 x1 = part.lo[1]; x1 < part.hi[1]; ++x1) {
+                        const i64 t = t_row, u = u_row;
+                        covered[t] = 1;
+                        const i64 n = counts[0]++;
                         if (n < same_capacity) {
-                            counts[0] = n + 1;
-                            covered[t] = 1;
                             same[n] = off_p + t;
                             same[same_capacity + n] = off_q + u;
-                            t += 1;
-                            u += 1;
-                            start = 1;
                         }
+                        t_row += sz;
+                        u_row += tz;
                     }
-                    for (i64 x2 = part.lo[2] + start; x2 < part.hi[2]; ++x2, ++t, ++u) {
+                    t_col += sy * sz;
+                    u_col += ty * tz;
+                }
+                continue;
+            }
+            for (i64 x0 = part.lo[0]; x0 < part.hi[0]; ++x0) {
+                i64 t_row = t_col, u_row = u_col;
+                for (i64 x1 = part.lo[1]; x1 < part.hi[1]; ++x1) {
+                    i64 t = t_row, u = u_row;
+                    for (i64 x2 = part.lo[2]; x2 < part.hi[2]; ++x2, ++t, ++u) {
                         covered[t] = 1;
                         i64 n = counts[0]++;
                         if (n < same_capacity) {
