@@ -16,7 +16,10 @@ import numpy as np
 
 
 def cell_keys(
-    points: "float[:,:]",
+    x: "float[:]",
+    y: "float[:]",
+    z: "float[:]",
+    ndim: int,
     lower: "float[:]",
     upper: "float[:]",
     periodic: "int[:]",
@@ -27,22 +30,38 @@ def cell_keys(
     keys: "int[:]",
 ) -> None:
     """Write the cell key of every point to ``keys`` (see the module)."""
-    count = points.shape[1]
-    ndim = points.shape[0]
+    count = x.shape[0]
     # fmt: off
-    #$ omp parallel for private(axis, value, low, high, length, shifted, quotient, whole, fine, fine_x, fine_y, fine_z, inside, owner)
+    #$ omp parallel for private(value, low, high, length, shifted, quotient, whole, fine_x, fine_y, fine_z, inside, map_y, map_z, owner)
     # fmt: on
     for point in range(count):
         fine_x = 0
         fine_y = 0
         fine_z = 0
         inside = True
-        for axis in range(ndim):
-            value = points[axis, point]
-            low = lower[axis]
-            high = upper[axis]
+        value = x[point]
+        low = lower[0]
+        high = upper[0]
+        length = high - low
+        if periodic[0] == 1 and not (value >= low and value < high):
+            shifted = value - low
+            quotient = shifted / length
+            whole = np.floor(quotient)
+            if whole * length > shifted:
+                whole = whole - 1.0
+            value = low + (shifted - length * whole)
+        if not (value >= low and value <= high):
+            inside = False
+        else:
+            fine_x = int((value - low) / finest_spacing[0])
+            if fine_x > finest_cells[0] - 1:
+                fine_x = finest_cells[0] - 1
+        if inside and ndim > 1:
+            value = y[point]
+            low = lower[1]
+            high = upper[1]
             length = high - low
-            if periodic[axis] == 1 and not (value >= low and value < high):
+            if periodic[1] == 1 and not (value >= low and value < high):
                 shifted = value - low
                 quotient = shifted / length
                 whole = np.floor(quotient)
@@ -51,17 +70,28 @@ def cell_keys(
                 value = low + (shifted - length * whole)
             if not (value >= low and value <= high):
                 inside = False
-                break
-            fine = int((value - low) / finest_spacing[axis])
-            if fine > finest_cells[axis] - 1:
-                fine = finest_cells[axis] - 1
-            if axis == 0:
-                fine_x = fine
-            elif axis == 1:
-                fine_y = fine
             else:
-                fine_z = fine
-        owner = -1
+                fine_y = int((value - low) / finest_spacing[1])
+                if fine_y > finest_cells[1] - 1:
+                    fine_y = finest_cells[1] - 1
+        if inside and ndim > 2:
+            value = z[point]
+            low = lower[2]
+            high = upper[2]
+            length = high - low
+            if periodic[2] == 1 and not (value >= low and value < high):
+                shifted = value - low
+                quotient = shifted / length
+                whole = np.floor(quotient)
+                if whole * length > shifted:
+                    whole = whole - 1.0
+                value = low + (shifted - length * whole)
+            if not (value >= low and value <= high):
+                inside = False
+            else:
+                fine_z = int((value - low) / finest_spacing[2])
+                if fine_z > finest_cells[2] - 1:
+                    fine_z = finest_cells[2] - 1
         if inside:
             map_y = finest_cells[1] >> block_shift
             if map_y < 1:
@@ -73,9 +103,11 @@ def cell_keys(
                 ((fine_x >> block_shift) * map_y + (fine_y >> block_shift)) * map_z
                 + (fine_z >> block_shift)
             ]
-        if owner >= 0:
-            keys[point] = (
-                (owner * finest_cells[0] + fine_x) * finest_cells[1] + fine_y
-            ) * finest_cells[2] + fine_z
+            if owner >= 0:
+                keys[point] = (
+                    (owner * finest_cells[0] + fine_x) * finest_cells[1] + fine_y
+                ) * finest_cells[2] + fine_z
+            else:
+                keys[point] = -1
         else:
             keys[point] = -1

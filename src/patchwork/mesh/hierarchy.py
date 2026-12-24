@@ -2312,10 +2312,10 @@ class AMRHierarchy:
                 stop = min(start + LOCATE_CHUNK, size)
                 part = slice(start, stop)
                 logical = self.logical_points(tuple(a[part] for a in flat))
-                points = module.empty((self.ndim, stop - start), dtype=float)
-                for axis, values in enumerate(logical):
-                    points[axis] = values
-                cell_keys(points, *tables, keys[part])
+                x = logical[0]
+                y = logical[1] if self.ndim > 1 else x
+                z = logical[2] if self.ndim > 2 else x
+                cell_keys(x, y, z, self.ndim, *tables, keys[part])
         return keys.reshape(shape)
 
     def wrap(self, points: Any) -> None:

@@ -9,7 +9,10 @@ __device__ __forceinline__ double cell_keys_wrap(double x, double low, double le
 }
 
 extern "C" __global__ void cell_keys(
-    Array2D<double> points,
+    Array1D<double> x,
+    Array1D<double> y,
+    Array1D<double> z,
+    long long ndim,
     Array1D<double> lower,
     Array1D<double> upper,
     Array1D<long long> periodic,
@@ -19,37 +22,40 @@ extern "C" __global__ void cell_keys(
     Array1D<int> key_map,
     Array1D<long long> keys
 ) {
-    long long count = points.shape[1];
-    long long ndim = points.shape[0];
+    long long count = x.shape[0];
     CUNUMPY_THREAD_1D(point, count);
     long long cells0 = finest_cells(0), cells1 = finest_cells(1), cells2 = finest_cells(2);
-    bool inside = true;
     long long fine_x = 0, fine_y = 0, fine_z = 0;
-    double x = points(0, point);
-    if (periodic(0) == 1 && !(x >= lower(0) && x < upper(0)))
-        x = cell_keys_wrap(x, lower(0), upper(0) - lower(0));
-    inside = (x >= lower(0) && x <= upper(0));
+    double value = x(point);
+    double low = lower(0), high = upper(0);
+    if (periodic(0) == 1 && !(value >= low && value < high))
+        value = cell_keys_wrap(value, low, high - low);
+    bool inside = (value >= low && value <= high);
     if (inside) {
-        fine_x = (long long)((x - lower(0)) / finest_spacing(0));
+        fine_x = (long long)((value - low) / finest_spacing(0));
         if (fine_x > cells0 - 1) fine_x = cells0 - 1;
     }
     if (inside && ndim > 1) {
-        double y = points(1, point);
-        if (periodic(1) == 1 && !(y >= lower(1) && y < upper(1)))
-            y = cell_keys_wrap(y, lower(1), upper(1) - lower(1));
-        inside = (y >= lower(1) && y <= upper(1));
+        value = y(point);
+        low = lower(1);
+        high = upper(1);
+        if (periodic(1) == 1 && !(value >= low && value < high))
+            value = cell_keys_wrap(value, low, high - low);
+        inside = (value >= low && value <= high);
         if (inside) {
-            fine_y = (long long)((y - lower(1)) / finest_spacing(1));
+            fine_y = (long long)((value - low) / finest_spacing(1));
             if (fine_y > cells1 - 1) fine_y = cells1 - 1;
         }
     }
     if (inside && ndim > 2) {
-        double z = points(2, point);
-        if (periodic(2) == 1 && !(z >= lower(2) && z < upper(2)))
-            z = cell_keys_wrap(z, lower(2), upper(2) - lower(2));
-        inside = (z >= lower(2) && z <= upper(2));
+        value = z(point);
+        low = lower(2);
+        high = upper(2);
+        if (periodic(2) == 1 && !(value >= low && value < high))
+            value = cell_keys_wrap(value, low, high - low);
+        inside = (value >= low && value <= high);
         if (inside) {
-            fine_z = (long long)((z - lower(2)) / finest_spacing(2));
+            fine_z = (long long)((value - low) / finest_spacing(2));
             if (fine_z > cells2 - 1) fine_z = cells2 - 1;
         }
     }

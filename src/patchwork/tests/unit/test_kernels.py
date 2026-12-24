@@ -549,16 +549,22 @@ def test_the_cuda_cell_keys_give_what_the_host_one_gives(name: str) -> None:
     coordinates = _points(mesh)
     expected = mesh.cell_key(*coordinates)
     logical = mesh.logical_points(tuple(np.asarray(c) for c in coordinates))
-    points = np.ascontiguousarray(
-        np.stack([np.asarray(c, dtype=float).reshape(-1) for c in logical])
-    )
-    keys = np.empty(points.shape[1], dtype=np.int64)
+    rows = [
+        np.ascontiguousarray(np.asarray(c, dtype=float).reshape(-1)) for c in logical
+    ]
+    x = rows[0]
+    y = rows[1] if mesh.ndim > 1 else x
+    z = rows[2] if mesh.ndim > 2 else x
+    keys = np.empty(x.size, dtype=np.int64)
     kernel_testing.emulate_cuda_kernel(
         cell_keys.cuda_kernel,
-        points,
+        x,
+        y,
+        z,
+        mesh.ndim,
         *mesh._key_tables(),
         keys,
-        n_threads=points.shape[1],
+        n_threads=x.size,
     )
     assert np.array_equal(keys, expected)
 

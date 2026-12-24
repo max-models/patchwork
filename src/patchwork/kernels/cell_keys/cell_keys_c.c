@@ -25,7 +25,30 @@ static inline double wrap(double x, double low, double high, double length) {
     return low + (shifted - length * floor_divide(shifted, length));
 }
 
-void cell_keys(double *points, const int64_t *points_shape,
+/* A binary power-of-two spacing divides exactly by multiplying its reciprocal. */
+static inline double reciprocal(double spacing) {
+    const double inv = 1.0 / spacing;
+    const int64_t whole = (int64_t)inv;
+    if (whole > 0 && (whole & (whole - 1)) == 0 && (double)whole == inv) return inv;
+    return 0.0;
+}
+
+static inline int64_t fine_index(double value, double low, double high,
+                                 double spacing, double inv, int64_t last,
+                                 int periodic, int64_t* out) {
+    if (periodic) value = wrap(value, low, high, high - low);
+    if (!(value >= low && value <= high)) return -1;
+    int64_t index = inv != 0.0 ? (int64_t)((value - low) * inv)
+                               : (int64_t)((value - low) / spacing);
+    if (index > last) index = last;
+    *out = index;
+    return index;
+}
+
+void cell_keys(double *x, const int64_t *x_shape,
+               double *y, const int64_t *y_shape,
+               double *z, const int64_t *z_shape,
+               int64_t ndim,
                double *lower, const int64_t *lower_shape,
                double *upper, const int64_t *upper_shape,
                int64_t *periodic, const int64_t *periodic_shape,
@@ -34,49 +57,28 @@ void cell_keys(double *points, const int64_t *points_shape,
                int64_t block_shift,
                int32_t *key_map, const int64_t *key_map_shape,
                int64_t *keys, const int64_t *keys_shape) {
-    (void)lower_shape; (void)upper_shape; (void)periodic_shape;
-    (void)finest_spacing_shape; (void)finest_cells_shape; (void)key_map_shape;
-    (void)keys_shape;
-    const int64_t count = points_shape[1];
-    const int ndim = (int)points_shape[0];
+    (void)y_shape; (void)z_shape; (void)lower_shape; (void)upper_shape;
+    (void)periodic_shape; (void)finest_spacing_shape; (void)finest_cells_shape;
+    (void)key_map_shape; (void)keys_shape;
+    const int64_t count = x_shape[0];
     const int64_t cells0 = finest_cells[0], cells1 = finest_cells[1],
                   cells2 = finest_cells[2];
-    const double low_x = lower[0], low_y = lower[1], low_z = lower[2];
-    const double high_x = upper[0], high_y = upper[1], high_z = upper[2];
-    const int per_x = periodic[0] == 1, per_y = periodic[1] == 1,
-              per_z = periodic[2] == 1;
+    const double inv_x = reciprocal(finest_spacing[0]);
+    const double inv_y = reciprocal(finest_spacing[1]);
+    const double inv_z = reciprocal(finest_spacing[2]);
     const int64_t map_y = (cells1 >> block_shift) > 0 ? (cells1 >> block_shift) : 1;
     const int64_t map_z = (cells2 >> block_shift) > 0 ? (cells2 >> block_shift) : 1;
-    const double *restrict px = points, *restrict py = points + count,
-                         *restrict pz = points + 2 * count;
 #pragma omp parallel for schedule(static)
     for (int64_t point = 0; point < count; ++point) {
-        double x = px[point], y = 0.0, z = 0.0;
-        if (per_x) x = wrap(x, low_x, high_x, high_x - low_x);
-        int inside = (x >= low_x && x <= high_x);
         int64_t fine_x = 0, fine_y = 0, fine_z = 0;
-        if (inside) {
-            fine_x = (int64_t)((x - low_x) / finest_spacing[0]);
-            if (fine_x > cells0 - 1) fine_x = cells0 - 1;
-        }
-        if (inside && ndim > 1) {
-            y = py[point];
-            if (per_y) y = wrap(y, low_y, high_y, high_y - low_y);
-            inside = (y >= low_y && y <= high_y);
-            if (inside) {
-                fine_y = (int64_t)((y - low_y) / finest_spacing[1]);
-                if (fine_y > cells1 - 1) fine_y = cells1 - 1;
-            }
-        }
-        if (inside && ndim > 2) {
-            z = pz[point];
-            if (per_z) z = wrap(z, low_z, high_z, high_z - low_z);
-            inside = (z >= low_z && z <= high_z);
-            if (inside) {
-                fine_z = (int64_t)((z - low_z) / finest_spacing[2]);
-                if (fine_z > cells2 - 1) fine_z = cells2 - 1;
-            }
-        }
+        int inside = fine_index(x[point], lower[0], upper[0], finest_spacing[0],
+                                inv_x, cells0 - 1, periodic[0] == 1, &fine_x) >= 0;
+        if (inside && ndim > 1)
+            inside = fine_index(y[point], lower[1], upper[1], finest_spacing[1],
+                                inv_y, cells1 - 1, periodic[1] == 1, &fine_y) >= 0;
+        if (inside && ndim > 2)
+            inside = fine_index(z[point], lower[2], upper[2], finest_spacing[2],
+                                inv_z, cells2 - 1, periodic[2] == 1, &fine_z) >= 0;
         int64_t key = -1;
         if (inside) {
             const int64_t owner =

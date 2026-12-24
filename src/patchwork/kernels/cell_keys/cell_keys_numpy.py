@@ -4,7 +4,10 @@ import numpy as np
 
 
 def cell_keys(
-    points,
+    x,
+    y,
+    z,
+    ndim,
     lower,
     upper,
     periodic,
@@ -15,21 +18,22 @@ def cell_keys(
     keys,
 ) -> None:
     """Write the cell key of every point to ``keys``."""
-    ndim, count = points.shape
+    count = x.shape[0]
     inside = np.ones(count, dtype=bool)
     fine = [np.zeros(count, dtype=np.int64) for _ in range(3)]
-    for axis in range(ndim):
-        values = np.asarray(points[axis], dtype=float)
+    for axis, values in enumerate((x, y, z)[:ndim]):
+        values = np.asarray(values, dtype=float)
         low, high = lower[axis], upper[axis]
         length = high - low
         if periodic[axis] == 1:
             out = ~((values >= low) & (values < high))
             if out.any():
-                shifted = values[out] - low
-                whole = np.floor(shifted / length)
-                whole = np.where(whole * length > shifted, whole - 1.0, whole)
-                values = np.array(values, copy=True)
-                values[out] = low + (shifted - length * whole)
+                with np.errstate(invalid="ignore", over="ignore"):
+                    shifted = values[out] - low
+                    whole = np.floor(shifted / length)
+                    whole = np.where(whole * length > shifted, whole - 1.0, whole)
+                    values = np.array(values, copy=True)
+                    values[out] = low + (shifted - length * whole)
         good = (values >= low) & (values <= high)
         inside &= good
         if good.any():
