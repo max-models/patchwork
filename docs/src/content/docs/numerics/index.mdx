@@ -50,6 +50,12 @@ module by module; this one shows how they fit together.
    `coarse_fine="symmetric"`, assembled from an energy so that the matrix is symmetric, for conjugate
    gradients or an exact energy balance), with the curl-curl of an azimuthal vector
    potential in $(r, z)$ and fixed or floating bodies.
+   **Cut cells.** `CutCellOperator` (`solvers/cut_cell_operator.py`) solves the same
+   equation on the fluid part of cut leaf cells from `CutCellGeometry`, with Dirichlet/Neumann
+   conditions on the embedded boundary, second-order gradient-corrected curved/cut and
+   coarse-fine fluxes, and conservative merging of sliver cut cells (`redistribution="merge"`)
+   so the condition number stays bounded down to 1e-12 volume fractions. Mapped/cylindrical
+   hierarchies and disconnected fluid pieces in one cell are refused ([cut-cell diffusion tutorial](/patchwork/examples/24-cut-cell-operator/)).
 6. **[Edge space](/patchwork/numerics/spaces-edges/).** The lowest-order (Whitney) edge interpolant on
    the leaf cells, whose lumped (consistent) mass matrix gives back the nodal operator's
    five-point stencil (its Q1 stiffness), and the current
@@ -94,7 +100,9 @@ fill its rectangle); an unlisted face is grounded.
 - The edge space is Cartesian only (1D, 2D, 3D); the nodal Poisson solve uses Cartesian control
   volumes also on an $(r, z)$ hierarchy.
 - The Shortley-Weller rows are used only at regular nodes; elsewhere, and for the cell operator,
-  an embedded surface is a two-point flux (about first order in the maximum norm).
+  an embedded surface is a two-point flux (about first order in the maximum norm). Cut-cell
+  geometry and `CutCellOperator` are Cartesian only; cut cells with disconnected fluid pieces
+  are refused rather than split.
 
 ## Verification
 

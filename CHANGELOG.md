@@ -28,9 +28,27 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   centroid; `cut_faces` lists the partly covered faces. `measure_boxes` integrates the body
   over arbitrary axis-aligned boxes by Gauss-Legendre quadrature plus exact line roots, exact
   for grid-aligned shapes and second-order or better for curved boundaries; works across
-  coarse-fine faces, periodic axes and `base_boxes` domains. Mapped and cylindrical
+  coarse-fine faces, periodic axes and `base_boxes` domains. `box_surface_measures` and
+  `box_surface_quadrature` give the body-interface area, first moment and surface samples;
+  `CutCellGeometry` exposes them per leaf cell as `interface_area`, `interface_centroid`,
+  `interface_vector` and the `interface_sample_*` arrays. Mapped and cylindrical
   hierarchies are refused with a message. Tests in `src/patchwork/tests/unit/test_embedded.py`;
   Tutorial 23.
+- `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
+  fluid leaf cells of a Cartesian hierarchy, built on `CutCellGeometry`. Conservative
+  face fluxes with least-squares gradient corrections give second order on curved cut
+  cells (2D disc L2 order 1.9–2.1, max 1.6–1.8; 3D sphere L2 order 1.81–1.87, max 1.7–2.1)
+  and on coarse-fine cut edges; Dirichlet and Neumann conditions on the embedded boundary
+  and domain faces, including bodies touching the domain boundary and corner, multiple
+  bodies (last listed condition wins on overlap), disconnected fluid regions and periodic
+  seams. Sliver cut cells (volume fraction <= `min_fraction`, including 1e-6..1e-12) are
+  merged conservatively into their best-connected neighbour (`redistribution="merge"`),
+  with bounded condition numbers and round-off conservation; `redistribution="none"` keeps
+  the raw operator. Variable real diffusion (with abrupt-jump resistance/harmonic face
+  means), complex reaction and complex values fall back to complex LU;
+  `coarse_fine="symmetric"` assembles a symmetric matrix for energy checks. 1D/2D/3D
+  supported; mapped/cylindrical hierarchies and disconnected fluid pieces within one cell
+  are refused. Tests in `src/patchwork/tests/unit/test_cut_cell_operator.py`; Tutorial 24.
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.

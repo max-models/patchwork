@@ -27,6 +27,7 @@ from patchwork.mesh.embedded import (
     EmbeddedBody,
     _clamp_inside_fraction,
     _periodic_body,
+    box_surface_quadrature,
     embedded_body,
     measure_boxes,
 )
@@ -60,6 +61,20 @@ class CutCellGeometry:
             fluid volume is zero.
         normals: Outward unit normal of the body (pointing into the fluid) on
             cut cells, ``(n, ndim)``; zero elsewhere and when the body has no
+            level set.
+        interface_area: Area of the body interface inside every leaf cell,
+            ``(n,)``; measured from the level set when the body has one, zero
+            for a membership-only body.
+        interface_centroid: Area-weighted centroid of that interface in full
+            coordinates, ``(n, ndim)``; the cell centre where the area is zero.
+        interface_vector: Vector area ``int n_body dA`` (normal pointing out of
+            the body into the fluid) inside every leaf cell, ``(n, ndim)``,
+            from the face apertures by the divergence theorem; zero for a
+            closed body wholly inside one cell.
+        interface_sample_cell, interface_sample_point,
+        interface_sample_normal, interface_sample_weight: Quadrature samples of
+            that interface: box index, point in full coordinates, outward body
+            unit normal and positive area weight; empty when the body has no
             level set.
         fluid_cells, cut_cells, body_cells: Boolean masks over the leaf cells.
     """
@@ -112,6 +127,7 @@ class CutCellGeometry:
     def _build_cells(self) -> None:
         """Integrate the body over every leaf cell and derive fluid measures."""
         lower, upper = self._cell_bounds()
+        centre = 0.5 * (lower + upper)
         body_fraction, body_centroid = measure_boxes(
             self.body,
             lower,
@@ -124,8 +140,43 @@ class CutCellGeometry:
         self.fluid_fraction = self.volume_fraction
         self.fluid_volume = self.volume_fraction * self.cells.volumes
         self.body_volume = self.body_fraction * self.cells.volumes
-        centre = 0.5 * (lower + upper)
         self.cell_centres = centre
+        candidates = (self.volume_fraction > 0.0) & (self.volume_fraction < 1.0)
+        (
+            sample_cell,
+            sample_point,
+            sample_normal,
+            sample_weight,
+        ) = box_surface_quadrature(
+            self.body,
+            lower,
+            upper,
+            order=self.order,
+            samples=self.samples,
+            candidates=candidates,
+        )
+        self.interface_sample_cell = sample_cell
+        self.interface_sample_point = sample_point
+        self.interface_sample_normal = sample_normal
+        self.interface_sample_weight = sample_weight
+        interface_area = np.zeros(lower.shape[0])
+        interface_moment = np.zeros((lower.shape[0], self.hierarchy.ndim))
+        if sample_cell.size:
+            np.add.at(interface_area, sample_cell, sample_weight)
+            for component in range(self.hierarchy.ndim):
+                np.add.at(
+                    interface_moment[:, component],
+                    sample_cell,
+                    sample_weight * sample_point[:, component],
+                )
+        self.interface_area = interface_area
+        self.interface_centroid = centre.copy()
+        has_interface = interface_area > 0.0
+        self.interface_centroid[has_interface] = (
+            interface_moment[has_interface] / interface_area[has_interface, None]
+        )
+        bad_interface = ~np.all(np.isfinite(self.interface_centroid), axis=1)
+        self.interface_centroid[bad_interface] = centre[bad_interface]
         fluid = self.volume_fraction > 0.0
         centroid = centre.copy()
         centroid[fluid] = (
@@ -138,6 +189,38 @@ class CutCellGeometry:
         self.body_cells = self.volume_fraction == 0.0
         self.cut_cells = ~(self.fluid_cells | self.body_cells)
         self.normals = self._cell_normals(lower, upper)
+
+    def _build_interface_vector(self) -> None:
+        """Vector area ``int n_body dA`` of the interface inside each cell."""
+        ndim = self.hierarchy.ndim
+        vector = np.zeros((self.cells.num_cells, ndim), dtype=float)
+        for axis in range(ndim):
+            faces = self._faces[axis]
+            np.add.at(vector[:, axis], faces["low"], faces["open_area"])
+            np.add.at(vector[:, axis], faces["high"], -faces["open_area"])
+            boundary = self._boundary[axis]
+            sign = np.where(boundary["side"] == 1, 1.0, -1.0)
+            np.add.at(vector[:, axis], boundary["cell"], sign * boundary["open_area"])
+        self.interface_vector = vector
+
+    def _close_snapped_faces(self) -> None:
+        """Close internal faces touching a cell snapped to full body.
+
+        A cell whose fluid fraction was snapped to zero holds no fluids and
+        its shared faces are closed, even when the geometric body lies an
+        epsilon inside it (a sliver below the snapping tolerance).
+        """
+        for axis in range(self.hierarchy.ndim):
+            faces = self._faces[axis]
+            low = faces["low"]
+            high = faces["high"]
+            closed = (self.body_cells[low] | self.body_cells[high]) & (
+                faces["aperture"] > 0.0
+            )
+            if not np.any(closed):
+                continue
+            faces["aperture"] = np.where(closed, 0.0, faces["aperture"])
+            faces["open_area"] = np.where(closed, 0.0, faces["open_area"])
 
     # Faces ----------------------------------------------------------------#
     def _measure_faces(
@@ -250,6 +333,8 @@ class CutCellGeometry:
         for axis in range(hierarchy.ndim):
             self._faces[axis] = self._measure_faces(self.cells.faces(axis), axis)
             self._boundary[axis] = self._measure_faces(self.cells.boundary(axis), axis)
+        self._close_snapped_faces()
+        self._build_interface_vector()
 
     def faces(self, axis: int) -> dict[str, np.ndarray]:
         """The faces normal to ``axis`` between two leaf cells.

@@ -34,11 +34,11 @@ import cunumpy as xp
 import numpy as np
 
 #: Tolerance of a normalized line parameter in root finding.
-_ROOT_TOL = 1e-13
+_ROOT_TOL = 1e-15
 #: Most root-finding steps (Illinois/secant while the bracket narrows, then bisection).
 _MAX_ROOT_STEPS = 60
 #: Fraction near zero or one snapped after integration (tiny slivers down to 1e-12 stay).
-_SNAP = 1e-12
+_SNAP = 1e-14
 
 
 def _bounds(
@@ -77,6 +77,8 @@ class EmbeddedBody:
             constructor applies it to both callbacks exactly once: membership
             is closed by a non-positive level set when one is given, otherwise
             it is the ``contains`` callback, negated for an inverted body.
+        level_set_exact: Whether ``level_set`` is an exact signed distance
+            (unit gradient), carried as metadata from simgeometry shapes.
     """
 
     def __init__(
@@ -90,6 +92,7 @@ class EmbeddedBody:
         lipschitz: float | None = None,
         inverted: bool = False,
         name: str = "",
+        level_set_exact: bool = False,
     ) -> None:
         """Build a body from a membership callback and an optional level set."""
         if not callable(contains):
@@ -105,6 +108,7 @@ class EmbeddedBody:
         self.lipschitz = None if lipschitz is None else float(lipschitz)
         self.inverted = bool(inverted)
         self.name = name
+        self.level_set_exact = bool(level_set_exact)
 
     @property
     def has_level_set(self) -> bool:
@@ -184,6 +188,7 @@ class EmbeddedBody:
         ndim: int | None = None,
         lipschitz: float | None = None,
         inverted: bool = False,
+        exact: bool = False,
     ) -> EmbeddedBody:
         """Build a body from a signed level set (negative inside)."""
         return implicit_body(
@@ -193,6 +198,7 @@ class EmbeddedBody:
             ndim=ndim,
             lipschitz=lipschitz,
             inverted=inverted,
+            exact=exact,
         )
 
     @classmethod
@@ -306,6 +312,9 @@ def from_simgeometry(shape: Any, *, ndim: int | None = None) -> EmbeddedBody:
         lipschitz=1.0 if has_level else None,
         inverted=inverted,
         name=type(shape).__name__,
+        level_set_exact=bool(getattr(shape, "level_set_exact", False))
+        if has_level
+        else False,
     )
 
 
@@ -317,6 +326,7 @@ def implicit_body(
     ndim: int | None = None,
     lipschitz: float | None = None,
     inverted: bool = False,
+    exact: bool = False,
 ) -> EmbeddedBody:
     """Build an `EmbeddedBody` from an analytic signed level-set callback.
 
@@ -357,6 +367,7 @@ def implicit_body(
         lipschitz=lipschitz,
         inverted=inverted,
         name="implicit",
+        level_set_exact=exact,
     )
 
 
@@ -413,6 +424,7 @@ def embedded_body(
     lipschitz: float | None = None,
     inverted: bool = False,
     ndim: int | None = None,
+    exact: bool = False,
 ) -> EmbeddedBody:
     """Factory: an `EmbeddedBody`, a simgeometry shape, or a callback body.
 
@@ -427,15 +439,15 @@ def embedded_body(
             raise ValueError("an EmbeddedBody already has its bounds")
         return source
     if lower_bound is None and upper_bound is None:
-        if kind != "membership" or lipschitz is not None or inverted:
+        if kind != "membership" or lipschitz is not None or inverted or exact:
             raise ValueError(
-                "shape adaptation takes no kind, lipschitz or inverted arguments"
+                "shape adaptation takes no kind, lipschitz, inverted or exact arguments"
             )
         return from_simgeometry(source, ndim=ndim)
     if lower_bound is None or upper_bound is None:
         raise ValueError("give both lower_bound and upper_bound for a callable body")
     if kind == "membership":
-        if lipschitz is not None:
+        if lipschitz is not None or exact:
             raise ValueError("a membership body has no level set to bound")
         return membership_body(
             source,
@@ -452,6 +464,7 @@ def embedded_body(
             ndim=ndim,
             lipschitz=lipschitz,
             inverted=inverted,
+            exact=exact,
         )
     raise ValueError("kind must be 'membership' or 'level_set'")
 
@@ -564,6 +577,7 @@ def _periodic_body(
         lipschitz=body.lipschitz,
         inverted=False,
         name=f"{body.name}[periodic]",
+        level_set_exact=body.level_set_exact,
     )
 
 
@@ -1021,6 +1035,294 @@ def _integrate_grouped(
         fraction[selected] = f
         centroid[selected] = c
     return fraction, centroid
+
+
+def _box_surface(
+    body: EmbeddedBody,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    order: int,
+    samples: int,
+    *,
+    collect: bool,
+    refine: bool = True,
+    candidates: np.ndarray | None = None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+]:
+    """Area, moment and optional interface quadrature samples of boxes."""
+    lower = np.asarray(lower, dtype=float)
+    upper = np.asarray(upper, dtype=float)
+    if lower.ndim != 2 or upper.shape != lower.shape:
+        raise ValueError("lower and upper must be matching (N, ndim) arrays")
+    if not body.has_level_set:
+        empty_none: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        if collect:
+            empty_none = (
+                np.zeros(0, dtype=np.int64),
+                np.zeros((0, lower.shape[1])),
+                np.zeros((0, lower.shape[1])),
+                np.zeros(0),
+            )
+        return np.zeros(lower.shape[0]), np.zeros(lower.shape), empty_none
+    count, ndim = lower.shape
+    if count == 0:
+        empty_none = None
+        if collect:
+            empty_none = (
+                np.zeros(0, dtype=np.int64),
+                np.zeros((0, ndim)),
+                np.zeros((0, ndim)),
+                np.zeros(0),
+            )
+        return np.zeros(0), np.zeros((0, ndim)), empty_none
+    widths = upper - lower
+    area = np.zeros(count)
+    moment = np.zeros((count, ndim))
+    sample_cells: list[np.ndarray] = []
+    sample_points: list[np.ndarray] = []
+    sample_normals: list[np.ndarray] = []
+    sample_weights: list[np.ndarray] = []
+    nodes, weights = _gauss_rule(order)
+    nbox = count
+    for axis in range(ndim):
+        others = [j for j in range(ndim) if j != axis]
+        if others:
+            combos = np.asarray(
+                list(itertools.product(nodes, repeat=len(others))), dtype=float
+            )
+            combo_weights = np.prod(
+                np.asarray(
+                    list(itertools.product(weights, repeat=len(others))), dtype=float
+                ),
+                axis=1,
+            )
+        else:
+            combos = np.empty((1, 0), dtype=float)
+            combo_weights = np.ones(1, dtype=float)
+        q_count = combo_weights.size
+        start = np.empty((ndim, nbox * q_count), dtype=float)
+        end = np.empty((ndim, nbox * q_count), dtype=float)
+        box_index = np.repeat(np.arange(nbox), q_count)
+        for j in others:
+            vals = (
+                lower[:, j, None]
+                + widths[:, j, None] * combos[None, :, others.index(j)]
+            )
+            start[j] = vals.reshape(-1)
+            end[j] = vals.reshape(-1)
+        start[axis] = np.repeat(lower[:, axis], q_count)
+        end[axis] = np.repeat(upper[:, axis], q_count)
+        step = end - start
+        inside, values = _segment_samples(body, start, step, samples)
+        rows, fractions = _sample_crossings(body, start, step, inside, values, samples)
+        if rows.size == 0:
+            continue
+        roots = start[:, rows] + step[:, rows] * fractions[None, :]
+        cell_width = np.min(widths[box_index[rows]], axis=1)
+        delta = 1e-5 * np.maximum(cell_width, 1e-14)
+
+        def level(points: np.ndarray) -> np.ndarray:
+            return body.level_set(points)
+
+        gradient = np.zeros((roots.shape[1], ndim), dtype=float)
+        for comp in range(ndim):
+            offset = np.zeros((ndim, roots.shape[1]), dtype=float)
+            offset[comp] = delta
+            derivative = (level(roots + offset) - level(roots - offset)) / (2.0 * delta)
+            gradient[:, comp] = derivative
+        gradient_norm = np.sqrt(np.sum(gradient * gradient, axis=1))
+        d_axis = np.abs(gradient[:, axis])
+        valid = gradient_norm > 1e-12
+        weight = np.zeros(roots.shape[1])
+        weight[valid] = d_axis[valid] / gradient_norm[valid]
+        trans_width = np.prod(widths[:, others], axis=1) if others else np.ones(nbox)
+        line_weight = np.repeat(trans_width, q_count) * np.tile(combo_weights, nbox)
+        contrib = line_weight[rows] * weight
+        np.add.at(area, box_index[rows], contrib)
+        for comp in range(ndim):
+            np.add.at(
+                moment[:, comp],
+                box_index[rows],
+                contrib * roots[comp],
+            )
+        positive = contrib > 0.0
+        if np.any(positive):
+            normals = np.zeros_like(gradient)
+            normals[valid] = gradient[valid] / gradient_norm[valid, None]
+            sample_cells.append(box_index[rows][positive])
+            sample_points.append(roots[:, positive].T.copy())
+            sample_normals.append(normals[positive].copy())
+            sample_weights.append(contrib[positive].copy())
+        del valid
+    if sample_cells:
+        flat_cells = np.concatenate(sample_cells).astype(np.int64)
+        flat_points = np.concatenate(sample_points)
+        flat_normals = np.concatenate(sample_normals)
+        flat_weights = np.concatenate(sample_weights)
+    else:
+        flat_cells = np.zeros(0, dtype=np.int64)
+        flat_points = np.zeros((0, ndim))
+        flat_normals = np.zeros((0, ndim))
+        flat_weights = np.zeros(0)
+    # Surface patches that end inside a box (sharp corners, truncated arcs,
+    # bodies wholly inside a cell) need the transverse Gauss rule split at
+    # the edge crossings of the interface.
+    if refine and (flat_cells.size or candidates is not None):
+        active = np.zeros(count, dtype=bool)
+        if flat_cells.size:
+            active[flat_cells] = True
+        if candidates is not None:
+            candidate_array = np.asarray(candidates, dtype=bool)
+            if candidate_array.shape != (count,):
+                raise ValueError(
+                    f"candidates must have shape ({count},), got {candidate_array.shape}"
+                )
+            active |= candidate_array
+        boxes = np.flatnonzero(active)
+        raw_breaks = _subbox_edges(
+            body,
+            lower[boxes],
+            upper[boxes],
+            tuple(range(ndim)),
+            {},
+            samples,
+        )
+        body_lower = np.asarray(body.lower_bound, dtype=float)
+        body_upper = np.asarray(body.upper_bound, dtype=float)
+        sub_lower_parts: list[np.ndarray] = []
+        sub_upper_parts: list[np.ndarray] = []
+        owner_parts: list[np.ndarray] = []
+        for position, box in enumerate(boxes):
+            lo = lower[box]
+            hi = upper[box]
+            interior: list[np.ndarray] = []
+            for j in range(ndim):
+                tolerance = 1e-8 * max(hi[j] - lo[j], 1e-300)
+                values = np.concatenate(
+                    (
+                        raw_breaks[j][position],
+                        np.asarray([body_lower[j], body_upper[j]], dtype=float),
+                    )
+                )
+                values = np.sort(
+                    values[(values > lo[j] + tolerance) & (values < hi[j] - tolerance)]
+                )
+                if values.size > 1:
+                    keep = np.concatenate(([True], np.diff(values) > tolerance))
+                    values = values[keep]
+                if values.size > 1:
+                    values = np.unique(values)
+                interior.append(values)
+            if not any(values.size for values in interior):
+                continue
+            intervals = [
+                np.concatenate(([lo[j]], interior[j], [hi[j]])) for j in range(ndim)
+            ]
+            choices = np.asarray(
+                list(
+                    itertools.product(*[range(values.size - 1) for values in intervals])
+                ),
+                dtype=np.int64,
+            )
+            lowers = np.column_stack([intervals[j][choices[:, j]] for j in range(ndim)])
+            uppers = np.column_stack(
+                [intervals[j][choices[:, j] + 1] for j in range(ndim)]
+            )
+            sub_lower_parts.append(lowers)
+            sub_upper_parts.append(uppers)
+            owner_parts.append(np.full(choices.shape[0], box, dtype=np.int64))
+        if owner_parts:
+            sub_lower = np.concatenate(sub_lower_parts)
+            sub_upper = np.concatenate(sub_upper_parts)
+            owner = np.concatenate(owner_parts)
+            refined_boxes = np.unique(owner)
+            sub_area, sub_moment, sub_quad = _box_surface(
+                body,
+                sub_lower,
+                sub_upper,
+                order,
+                samples,
+                collect=True,
+                refine=False,
+                candidates=None,
+            )
+            assert sub_quad is not None
+            area[refined_boxes] = 0.0
+            moment[refined_boxes] = 0.0
+            np.add.at(area, owner, sub_area)
+            for comp in range(ndim):
+                np.add.at(moment[:, comp], owner, sub_moment[:, comp])
+            keep = ~np.isin(flat_cells, refined_boxes)
+            flat_cells = flat_cells[keep]
+            flat_points = flat_points[keep]
+            flat_normals = flat_normals[keep]
+            flat_weights = flat_weights[keep]
+            if sub_quad[0].size:
+                new_cells = owner[sub_quad[0]]
+                flat_cells = np.concatenate([flat_cells, new_cells])
+                flat_points = np.concatenate([flat_points, sub_quad[1]])
+                flat_normals = np.concatenate([flat_normals, sub_quad[2]])
+                flat_weights = np.concatenate([flat_weights, sub_quad[3]])
+    quadrature: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+    if collect:
+        quadrature = (flat_cells, flat_points, flat_normals, flat_weights)
+    return area, moment, quadrature
+
+
+def box_surface_measures(
+    body: EmbeddedBody,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    *,
+    order: int = 6,
+    samples: int = 8,
+    candidates: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Surface area and first moment of the body interface inside boxes.
+
+    ``lower`` and ``upper`` are ``(N, ndim)`` cell boxes. Uses the coarea
+    formula on the level set: Gauss-Legendre in the transverse axes and
+    level-set roots along each coordinate axis, weighted by the squared
+    direction cosine of the level-set normal (summed over the axes, so every
+    surface patch is counted once; roots at box boundaries catch interfaces
+    lying on grid faces). Returns ``(area, moment)`` with ``moment =
+    int x dA``, both ``(N,)`` and ``(N, ndim)``. Boxes without a level set get
+    zero area.  ``candidates`` optionally marks boxes that should be refined at
+    their edge crossings even when the initial sampling found no crossing.
+    """
+    area, moment, _ = _box_surface(
+        body, lower, upper, order, samples, collect=False, candidates=candidates
+    )
+    return area, moment
+
+
+def box_surface_quadrature(
+    body: EmbeddedBody,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    *,
+    order: int = 6,
+    samples: int = 8,
+    candidates: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Quadrature samples of the body interface inside boxes.
+
+    Returns ``(cell, point, normal, weight)`` with one row per sample: the
+    box index, the surface point in full coordinates, the outward body unit
+    normal (into the fluid) and the positive area weight, so a smooth ``f``
+    has ``sum(weight * f(point)) = int_interface f dA`` up to the quadrature
+    error. Boxes without a level set give empty arrays.  ``candidates``
+    optionally marks boxes to refine at their edge crossings even if the
+    initial sampling found no crossing.
+    """
+    _, _, quadrature = _box_surface(
+        body, lower, upper, order, samples, collect=True, candidates=candidates
+    )
+    assert quadrature is not None
+    return quadrature
 
 
 def _measure_nonperiodic(
