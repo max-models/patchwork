@@ -1486,6 +1486,8 @@ class NodalPoisson:
         comm = nodes.hierarchy.comm
         error = None
         values = None
+        name = ""
+        load: Any = None
         if (source is None) == (charge is None):
             error = "give either a source or a charge"
         else:
@@ -1510,6 +1512,7 @@ class NodalPoisson:
                     )
         _collective_error(comm, error)
         assert values is not None
+        assert load is not None
         if xp.is_gpu(values):
             right_hand_side = self._device.product(name, load, values)
             right_hand_side += self._device.array("constant", self._constant)

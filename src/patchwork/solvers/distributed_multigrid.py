@@ -599,7 +599,7 @@ class _Level:
                 ),
                 shape=(self.size, self.size + self.ghosts.size),
             )
-            self._x32 = np.zeros(self._f32.shape[1], dtype=np.float32)
+            self._x32 = np.zeros(self.size + self.ghosts.size, dtype=np.float32)
             self._b32 = np.zeros(self.size, dtype=np.float32)
             self._r32 = np.zeros(self.size, dtype=np.float32)
             self._s32 = np.zeros(self.size, dtype=np.float32)
