@@ -977,7 +977,7 @@ z
 " style="fill: #2a9d8f"/>
     </g>
     <g id="text_2">
-     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #333333" x="411.798449" y="30.959375" transform="rotate(-0 411.798449 30.959375)">a patch of the same level (copy plan)</text>
+     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #333333" x="411.798449" y="30.959375" transform="rotate(-0 411.798449 30.959375)">a patch of the same level (index plan)</text>
     </g>
     <g id="patch_60">
      <path d="M 387.998449 43.710039 
@@ -988,7 +988,7 @@ z
 " style="fill: url(#hde19045376); stroke: #ffffff; stroke-linejoin: miter"/>
     </g>
     <g id="text_3">
-     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #333333" x="411.798449" y="43.710039" transform="rotate(-0 411.798449 43.710039)">its periodic image (copy plan)</text>
+     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #333333" x="411.798449" y="43.710039" transform="rotate(-0 411.798449 43.710039)">its periodic image (index plan)</text>
     </g>
     <g id="patch_61">
      <path d="M 387.998449 56.460703 
@@ -999,7 +999,7 @@ z
 " style="fill: #e9c46a"/>
     </g>
     <g id="text_4">
-     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #333333" x="411.798449" y="56.460703" transform="rotate(-0 411.798449 56.460703)">interpolated from the level below (copy plan into a buffer, then local)</text>
+     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #333333" x="411.798449" y="56.460703" transform="rotate(-0 411.798449 56.460703)">interpolated from the level below (index plan into a buffer, then local)</text>
     </g>
     <g id="patch_62">
      <path d="M 387.998449 69.211367 

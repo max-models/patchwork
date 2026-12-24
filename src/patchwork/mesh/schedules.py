@@ -228,6 +228,20 @@ class Placement:
                         (rank, replicated, order, np.array(bounds, dtype=np.int64))
                     )
 
+    def stored(self, patch: np.ndarray, index: np.ndarray) -> np.ndarray:
+        """The indices in the storage boxes of own points, numbered among these in C order."""
+        h = self.halo
+        if not h or not patch.size:
+            return index
+        shapes = self.shapes
+        found, stride, rest = np.zeros_like(index), 1, index
+        for axis in range(shapes.shape[1] - 1, 0, -1):
+            extent = shapes[patch, axis]
+            above = rest // extent
+            found += (rest - above * extent + h) * stride
+            rest, stride = above, stride * (extent + 2 * h)
+        return found + (rest + h) * stride
+
     def _flat(
         self, number: int, rank: int, point: np.ndarray, bounds: np.ndarray | None
     ) -> np.ndarray:
@@ -262,13 +276,17 @@ class Placement:
         flat = np.where(offset >= 0, offset + index, 0)
         if not self.shared or not patch.size:
             return rows, rank, flat
-        alone = ~np.isin(patch, self.shared)
+        shared = np.isin(patch, self.shared)
+        alone = ~shared
         found = [(rows[alone], rank[alone], flat[alone])]
         h = self.halo
-        for number in self.shared:
-            chosen = np.flatnonzero(patch == number)
-            if not chosen.size:
-                continue
+        # the points of the shared patches, sorted by patch
+        together = np.flatnonzero(shared)
+        together = together[np.argsort(patch[together], kind="stable")]
+        numbers, first = np.unique(patch[together], return_index=True)
+        for number, chosen in zip(
+            numbers.tolist(), np.split(together, first[1:]), strict=False
+        ):
             shape = self.shapes[number]
             point = np.stack(
                 np.unravel_index(index[chosen], tuple(shape + 2 * h)), axis=0

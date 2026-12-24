@@ -260,7 +260,7 @@ z
     <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #333333" transform="translate(236.367444 146.040889)">block [8, 12)</text>
    </g>
    <g id="text_5">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: middle; fill: #1f7a70" x="195.497461" y="242.712169" transform="rotate(-0 195.497461 242.712169)">halo at the patch's walls: filled by patchwork's copy plan</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: middle; fill: #1f7a70" x="195.497461" y="242.712169" transform="rotate(-0 195.497461 242.712169)">halo at the patch's walls: filled by patchwork's index plan</text>
    </g>
    <g id="text_6">
     <text style="font-size: 8.5px; font-family: 'DejaVu Sans Mono', 'Bitstream Vera Sans Mono', 'Computer Modern Typewriter', 'Andale Mono', 'Nimbus Mono L', 'Courier New', 'Courier', 'Fixed', 'Terminal', monospace; text-anchor: middle; fill: #333333" x="195.497461" y="256.445185" transform="rotate(-0 195.497461 256.445185)">receiving regions along x:  rank 0 [-1, 4)   rank 1 [4, 8)   rank 2 [8, 13)</text>

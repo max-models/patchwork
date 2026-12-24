@@ -35,7 +35,8 @@ module by module; this one shows how they fit together.
    ranks is the subject of the [MPI communication](/patchwork/guides/mpi-communication/) guide.
 3. **[Regridding](/patchwork/numerics/mesh-regrid/).** Cells are tagged where a field changes by more
    than a threshold, covered with boxes by the Berger-Rigoutsos clustering, and the fields moved
-   to the new hierarchy, conservatively where they must be.
+   to the new hierarchy ([regrid transfer](/patchwork/numerics/mesh-transfer/)), conservatively
+   where they must be.
 4. **[Nodal Poisson](/patchwork/numerics/solvers-nodal-poisson/).** $-\nabla^2\phi = f$ on the nodes of the leaf
    cells: assembled cell by cell, with the hanging nodes of coarse-fine interfaces eliminated by
    their interpolation, and Shortley-Weller rows at embedded surfaces. With

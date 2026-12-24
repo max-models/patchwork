@@ -1495,7 +1495,7 @@ class AMRHierarchy:
         fields: Sequence[str] | None = None,
     ) -> AMRHierarchy:
         """A hierarchy with this base and the refined ``boxes``, with the fields moved over."""
-        from patchwork.mesh.regrid import transfer
+        from patchwork.mesh.transfer import transfer
 
         base = self.patches_at_level(0)
         new = AMRHierarchy.__new__(AMRHierarchy)
@@ -1526,7 +1526,7 @@ class AMRHierarchy:
                 continue  # allocated, zero
             if spec["conservative"]:
                 self.restrict(name)
-            transfer(self, new, name)
+        transfer(self, new, [name for name in self._field_specs if name in moved])
         if fill_halos:
             for name in new.field_names:
                 new.exchange_halos(name)
@@ -1553,7 +1553,7 @@ class AMRHierarchy:
         ),
         components=(
             "patchwork.mesh.regrid.cluster",
-            "patchwork.mesh.halos.conservative_from_below",
+            "patchwork.mesh.transfer.conservative_from_below",
         ),
     )
     def regrid(

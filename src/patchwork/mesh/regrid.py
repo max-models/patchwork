@@ -34,22 +34,14 @@ import itertools
 from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
-import mpiarray as mpa
 import numpy as np
 import scope_profiler as sp
 from maybempi import MPI
 from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
-from patchwork.mesh.halos import (
-    _overlap,
-    _Points,
-    _shift,
-    apply_interpolations,
-    conservative_from_below,
-    interpolate_from_below,
-)
-from patchwork.mesh.hierarchy import _refine_box, staggering
+from patchwork.mesh.halos import _Points
+from patchwork.mesh.hierarchy import _refine_box
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -957,83 +949,3 @@ def box_costs(
         for rank in patch.ranks:
             load[rank] += weight(0, patch.box) / len(patch.ranks)
     return weights, load
-
-
-@sp.profile("patchwork.regrid_transfer", tags=PROFILE_TAGS)
-def transfer(old: AMRHierarchy, new: AMRHierarchy, name: str) -> None:
-    """Fill field ``name`` of ``new`` from ``old``, level by level (collective).
-
-    A point of a new patch takes the value of an old patch of the same level
-    that has it, else the (bi/tri)linear interpolation of the new level below,
-    per axis by its kind for a face or edge field (for a
-    conservative field, the conservative one of
-    `conservative_from_below`). Only the patches' own
-    points are written; the halos stay zero.
-    """
-    spec = new._field_specs[name]
-    nodal = staggering(spec["centering"], new.ndim)
-    conservative = spec["conservative"]
-    old_points = _Points(old, nodal)
-    points = _Points(new, nodal)
-
-    def old_field(patch: Any) -> Any:
-        return patch.field(name) if patch.is_local else None
-
-    def new_field(patch: Any) -> Any:
-        return patch.field(name) if patch.is_local else None
-
-    for level in range(new.max_level + 1):
-        copies: list[tuple] = []
-        interpolations = []
-        for patch in new.patches_at_level(level):
-            own = points.own(patch)
-            origin = tuple(lo for lo, _ in own)
-            # the old patches near this one (a bin index, not every pair)
-            mine = []
-            for previous in (
-                old_points.near(level, own) if level <= old.max_level else ()
-            ):
-                theirs = old_points.own(previous)
-                their_origin = tuple(lo for lo, _ in theirs)
-                for shift in points.shifts(level):
-                    part = _overlap(own, _shift(theirs, shift))
-                    if part is None:
-                        continue
-                    source = _shift(
-                        part,
-                        tuple(-d - o for d, o in zip(shift, their_origin, strict=True)),
-                    )
-                    target = _shift(part, tuple(-o for o in origin))
-                    mine.append((old_field(previous), source, new_field(patch), target))
-            # the last copy of a point wins: drop the copies that later ones overwrite
-            # entirely (an old patch with the same box makes its neighbours' shared
-            # nodes redundant), so that a kept patch costs one copy, not one per neighbour
-            covered = np.zeros([hi - lo for lo, hi in own], dtype=bool)
-            kept = []
-            for copy in reversed(mine):
-                where = tuple(slice(s, e) for s, e in copy[3])
-                if not covered[where].all():
-                    kept.append(copy)
-                    covered[where] = True
-            copies.extend(reversed(kept))
-            if level == 0 or covered.all():
-                continue
-            index = tuple(
-                values + o
-                for values, o in zip(np.nonzero(~covered), origin, strict=True)
-            )
-            fill = conservative_from_below if conservative else interpolate_from_below
-            interpolation = fill(
-                new,
-                points,
-                patch,
-                new_field,
-                new_field(patch),
-                index,
-                spec["dtype"],
-                copies,
-            )
-            if interpolation is not None:
-                interpolations.append(interpolation)
-        mpa.CopyPlan(copies, comm=new.comm).execute()
-        apply_interpolations(interpolations)

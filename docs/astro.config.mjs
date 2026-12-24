@@ -17,6 +17,7 @@ export default defineDocs({
 			'patchwork.mesh.hierarchy': 'Hierarchy',
 			'patchwork.mesh.halos': 'Halos and restriction',
 			'patchwork.mesh.regrid': 'Regridding',
+			'patchwork.mesh.transfer': 'Regrid transfer',
 			'patchwork.mesh.accumulate': 'Deposit accumulation',
 			'patchwork.mesh.reflux': 'Refluxing',
 			'patchwork.spaces.boundaries': 'Boundaries and bodies',

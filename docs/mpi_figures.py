@@ -1,9 +1,9 @@
 """The figures of the MPI communication guide: ``docs/public/figures/mpi/*.svg``.
 
 Every figure is a schematic of how patchwork moves data between ranks: who holds which
-patch, the blocks and halos of a patch, the copy plan behind the halo exchange, where every
-halo cell comes from, the coarse buffer of the interpolation, the restriction, the deposit
-with its migration and accumulation, and the transfer of a regrid. Where a figure shows a
+patch, the blocks and halos of a patch, where every halo cell comes from, the coarse buffer
+of the interpolation, the restriction, the deposit with its migration and accumulation, and
+the transfer of a regrid. Where a figure shows a
 classification of cells (the sources of the halo cells, the cells a regrid copies), it is
 computed with patchwork's own geometry, on a hierarchy built in the script, and checked
 against the schedule patchwork builds for it.
@@ -27,8 +27,8 @@ from matplotlib.patches import FancyBboxPatch, Patch, Rectangle  # noqa: E402
 
 from patchwork import AMRHierarchy  # noqa: E402
 from patchwork.mesh.halos import _frame, _overlap, _Points, _shift  # noqa: E402
-from patchwork.mesh.regrid import transfer  # noqa: E402
 from patchwork.mesh.schedules import geometry  # noqa: E402
+from patchwork.mesh.transfer import transfer  # noqa: E402
 
 OUTPUT = Path(__file__).parent / "public" / "figures" / "mpi"
 
@@ -287,7 +287,7 @@ def figure_blocks() -> None:
     )
     nx, ny, h = 12, 8, 1
     blocks = chunks(nx, 3)
-    # the halo ring at the patch walls: patchwork's copy plan fills it
+    # the halo ring at the patch walls: patchwork's index plan fills it
     rect(left, -h, -h, nx + h, ny + h, facecolor=SOURCE["same"], alpha=0.35)
     rect(left, 0, 0, nx, ny, facecolor="white")
     for rank, (a, b) in enumerate(blocks):
@@ -315,7 +315,7 @@ def figure_blocks() -> None:
         left,
         nx / 2,
         -h - 0.9,
-        "halo at the patch's walls: filled by patchwork's copy plan",
+        "halo at the patch's walls: filled by patchwork's index plan",
         fontsize=9,
         color="#1F7A70",
     )
@@ -395,292 +395,7 @@ def figure_blocks() -> None:
     save(fig, "blocks")
 
 
-# 3. The copy plan: build once, execute as one Alltoallv ------------------------------- #
-
-
-def figure_copy_plan() -> None:
-    """The copy plan: the pieces of one copy at the build, and the Alltoallv of an execution."""
-    fig, (top, bottom) = plt.subplots(
-        2, 1, figsize=(10.5, 8.2), gridspec_kw={"height_ratios": [1.1, 1.05]}
-    )
-    # build: a source box on array A (ranks 0, 1) goes to a target box on array B (ranks 2, 3)
-    blank(top, (0, 23), (0, 9.2))
-    note(
-        top,
-        0.3,
-        8.8,
-        "build (once): where each copy's boxes meet the blocks",
-        fontsize=10,
-        ha="left",
-        fontweight="bold",
-    )
-    # array A: 8 x 4 cells, split along x over ranks 0 and 1
-    ax0, ay0 = 1.0, 2.6
-    for rank, (a, b) in enumerate(chunks(8, 2)):
-        rect(top, ax0 + a, ay0, ax0 + b, ay0 + 4, facecolor=RANK[rank], alpha=0.3)
-        note(
-            top,
-            ax0 + (a + b) / 2,
-            ay0 + 4.4,
-            f"rank {rank}",
-            fontsize=8.5,
-            color=RANK[rank],
-        )
-    for i in range(9):
-        top.plot([ax0 + i] * 2, [ay0, ay0 + 4], color="#AAAAAA", lw=0.4)
-    for j in range(5):
-        top.plot([ax0, ax0 + 8], [ay0 + j] * 2, color="#AAAAAA", lw=0.4)
-    rect(
-        top, ax0, ay0, ax0 + 8, ay0 + 4, facecolor="none", edgecolor=INK, linewidth=1.3
-    )
-    rect(
-        top,
-        ax0 + 2,
-        ay0 + 1,
-        ax0 + 7,
-        ay0 + 3,
-        facecolor="none",
-        edgecolor="#C0392B",
-        linewidth=2.0,
-    )
-    note(
-        top, ax0 + 4, ay0 - 0.5, "source array A, its box ((2, 7), (1, 3))", fontsize=9
-    )
-    # array B: 6 x 4 cells with halo 1 at (13, 1.5), split along x over ranks 2 and 3
-    bx0, by0 = 14.0, 2.6
-    rect(top, bx0 - 1, by0 - 1, bx0 + 7, by0 + 5, facecolor="#EEEEEE")
-    for rank, (a, b) in zip((2, 3), chunks(6, 2), strict=True):
-        rect(top, bx0 + a, by0, bx0 + b, by0 + 4, facecolor=RANK[rank], alpha=0.3)
-        note(
-            top,
-            bx0 + (a + b) / 2,
-            by0 + 5.4,
-            f"rank {rank}",
-            fontsize=8.5,
-            color=RANK[rank],
-        )
-    for i in range(-1, 8):
-        top.plot([bx0 + i] * 2, [by0 - 1, by0 + 5], color="#AAAAAA", lw=0.4)
-    for j in range(-1, 6):
-        top.plot([bx0 - 1, bx0 + 7], [by0 + j] * 2, color="#AAAAAA", lw=0.4)
-    rect(
-        top, bx0, by0, bx0 + 6, by0 + 4, facecolor="none", edgecolor=INK, linewidth=1.3
-    )
-    rect(
-        top,
-        bx0 - 1,
-        by0 + 1,
-        bx0 + 4,
-        by0 + 3,
-        facecolor="none",
-        edgecolor="#C0392B",
-        linewidth=2.0,
-    )
-    note(
-        top,
-        bx0 + 3,
-        by0 - 1.5,
-        "target array B (halo 1), its box ((-1, 4), (1, 3))",
-        fontsize=9,
-    )
-    # pieces: source block of rank 0 (x 2..4) -> target x -1..1 -> rank 2's region [-1, 3)
-    # source block of rank 1 (x 4..7) -> target x 1..4 -> rank 2 (1..3) and rank 3 (3..4)
-    arrow(
-        top,
-        (ax0 + 3.0, ay0 + 2.0),
-        (bx0 + 0.0, by0 + 2.0),
-        color=RANK[0],
-        lw=1.6,
-        rad=-0.25,
-    )
-    arrow(
-        top,
-        (ax0 + 5.0, ay0 + 2.4),
-        (bx0 + 2.0, by0 + 2.4),
-        color=RANK[1],
-        lw=1.6,
-        rad=-0.15,
-    )
-    arrow(
-        top,
-        (ax0 + 6.5, ay0 + 1.6),
-        (bx0 + 3.5, by0 + 1.6),
-        color=RANK[1],
-        lw=1.6,
-        rad=0.1,
-    )
-    note(top, 11.5, 8.2, "the pieces of this copy", fontsize=8.5, color="#555555")
-    note(top, 11.5, 7.7, "0 → 2: 2 × 2 cells", fontsize=8.5, color=RANK[0])
-    note(top, 11.5, 7.2, "1 → 2: 2 × 2 cells", fontsize=8.5, color=RANK[1])
-    note(top, 11.5, 6.7, "1 → 3: 1 × 2 cells", fontsize=8.5, color=RANK[1])
-
-    # execute: pack, Alltoallv, unpack
-    blank(bottom, (0, 23), (0, 8.4))
-    note(
-        bottom,
-        0.3,
-        8.0,
-        "execute (every call): pack, one Alltoallv over the hierarchy's communicator, unpack",
-        fontsize=10,
-        ha="left",
-        fontweight="bold",
-    )
-    lanes = {0: 6.3, 1: 4.9, 2: 3.5, 3: 2.1}
-    # send buffers (left), laid out by destination rank; receive buffers (right), by source rank
-    sends = {0: [(2, 4)], 1: [(2, 4), (3, 2)], 2: [], 3: []}
-    receives = {0: [], 1: [], 2: [(0, 4), (1, 4)], 3: [(1, 2)]}
-    for rank, y in lanes.items():
-        note(
-            bottom,
-            0.9,
-            y + 0.4,
-            f"rank {rank}",
-            fontsize=9,
-            color=RANK[rank],
-            fontweight="bold",
-        )
-        x = 2.2
-        note(
-            bottom,
-            2.2,
-            y + 1.05,
-            "send buffer",
-            fontsize=7.5,
-            ha="left",
-            color="#777777",
-        ) if rank == 0 else None
-        for other, count in sends[rank]:
-            rect(
-                bottom,
-                x,
-                y,
-                x + count * 0.55,
-                y + 0.8,
-                facecolor=RANK[other],
-                alpha=0.75,
-                edgecolor="white",
-                linewidth=1,
-            )
-            note(
-                bottom,
-                x + count * 0.275,
-                y + 0.4,
-                f"to {other}",
-                fontsize=7.5,
-                color="white",
-            )
-            x += count * 0.55
-        if not sends[rank]:
-            note(
-                bottom,
-                2.2,
-                y + 0.4,
-                "nothing to send",
-                fontsize=7.5,
-                ha="left",
-                color="#999999",
-            )
-        x = 14.0
-        note(
-            bottom,
-            14.0,
-            y + 1.05,
-            "receive buffer",
-            fontsize=7.5,
-            ha="left",
-            color="#777777",
-        ) if rank == 0 else None
-        for other, count in receives[rank]:
-            rect(
-                bottom,
-                x,
-                y,
-                x + count * 0.55,
-                y + 0.8,
-                facecolor=RANK[other],
-                alpha=0.75,
-                edgecolor="white",
-                linewidth=1,
-            )
-            note(
-                bottom,
-                x + count * 0.275,
-                y + 0.4,
-                f"from {other}",
-                fontsize=7.5,
-                color="white",
-            )
-            x += count * 0.55
-        if not receives[rank]:
-            note(
-                bottom,
-                14.0,
-                y + 0.4,
-                "nothing to receive",
-                fontsize=7.5,
-                ha="left",
-                color="#999999",
-            )
-    # the Alltoallv: a band in the middle, with the three messages
-    rect(bottom, 7.6, 1.6, 12.6, 7.6, facecolor="#F3F3F3")
-    note(bottom, 10.1, 7.3, "Alltoallv", fontsize=10, fontweight="bold")
-    note(
-        bottom,
-        10.1,
-        6.6,
-        "counts and offsets per rank,\nfixed at the build",
-        fontsize=7.5,
-        color="#555555",
-    )
-    arrow(bottom, (7.6, lanes[0] + 0.4), (12.6, lanes[2] + 0.6), color=RANK[0], lw=1.6)
-    arrow(bottom, (7.6, lanes[1] + 0.5), (12.6, lanes[2] + 0.2), color=RANK[1], lw=1.6)
-    arrow(bottom, (7.6, lanes[1] + 0.3), (12.6, lanes[3] + 0.4), color=RANK[1], lw=1.6)
-    note(
-        bottom,
-        10.1,
-        1.9,
-        "a rank also sends to itself through the same buffers;\non one rank the receive buffer is the send buffer",
-        fontsize=7.5,
-        color="#555555",
-    )
-    # unpack
-    rect(
-        bottom,
-        18.4,
-        1.9,
-        22.8,
-        7.1,
-        facecolor="none",
-        edgecolor="#AAAAAA",
-        linewidth=0.8,
-        linestyle="--",
-    )
-    note(bottom, 20.6, 6.6, "unpack", fontsize=9, fontweight="bold")
-    note(
-        bottom,
-        20.6,
-        4.4,
-        "each piece goes to its place\nin target.local_with_halos,\nin the order of the copies:\nwhere boxes overlap,\nthe last copy wins",
-        fontsize=7.5,
-    )
-    arrow(
-        bottom, (16.5, lanes[2] + 0.4), (18.4, lanes[2] + 0.4), color="#888888", lw=1.0
-    )
-    arrow(
-        bottom, (15.2, lanes[3] + 0.4), (18.4, lanes[3] + 0.4), color="#888888", lw=1.0
-    )
-    note(
-        bottom,
-        11.5,
-        0.5,
-        "the sources are read before any target is written, so a copy from an array to itself is safe",
-        fontsize=8.5,
-        color="#555555",
-    )
-    save(fig, "copy_plan")
-
-
-# 4. Where every halo cell comes from, on a real hierarchy ----------------------------- #
+# 3. Where every halo cell comes from, on a real hierarchy ----------------------------- #
 
 
 def halo_sources(
@@ -782,16 +497,16 @@ def figure_halo_sources() -> None:
         color="#1F7A70",
     )
     legend = [
-        Patch(facecolor=SOURCE["same"], label="a patch of the same level (copy plan)"),
+        Patch(facecolor=SOURCE["same"], label="a patch of the same level (index plan)"),
         Patch(
             facecolor=SOURCE["periodic"],
             hatch="////",
             edgecolor="white",
-            label="its periodic image (copy plan)",
+            label="its periodic image (index plan)",
         ),
         Patch(
             facecolor=SOURCE["interpolated"],
-            label="interpolated from the level below (copy plan into a buffer, then local)",
+            label="interpolated from the level below (index plan into a buffer, then local)",
         ),
         Patch(
             facecolor=SOURCE["neighbour"],
@@ -816,7 +531,7 @@ def figure_halo_sources() -> None:
     save(fig, "halo_sources")
 
 
-# 5. The coarse buffer of the interpolation ------------------------------------------- #
+# 4. The coarse buffer of the interpolation ------------------------------------------- #
 
 
 def figure_interpolation() -> None:
@@ -911,7 +626,7 @@ def figure_interpolation() -> None:
         ax,
         12.0,
         4.85,
-        "buffer box ((11, 13), (0, 4)): a replicated array on the fine patch's ranks,\nfilled by the copy plan from the coarse patches that overlap it",
+        "buffer box ((11, 13), (0, 4)): a replicated array on the fine patch's ranks,\nfilled by the index plan from the coarse patches that overlap it",
         fontsize=8.5,
         color="#8E6B00",
     )
@@ -928,7 +643,7 @@ def figure_interpolation() -> None:
     save(fig, "interpolation")
 
 
-# 6. Restriction ---------------------------------------------------------------------- #
+# 5. Restriction ---------------------------------------------------------------------- #
 
 
 def figure_restriction() -> None:
@@ -1010,7 +725,7 @@ def figure_restriction() -> None:
         color="#8E6B00",
     )
     arrow(ax, (4.1, 3), (bx - 0.1, 3), color="#8E6B00", lw=1.8)
-    note(ax, 5.25, 3.5, "copy plan\n(Alltoallv)", fontsize=8.5, color="#8E6B00")
+    note(ax, 5.25, 3.5, "index plan\n(Alltoallv)", fontsize=8.5, color="#8E6B00")
     arrow(ax, (bx + 4.1, 3), (cx + 1.9, 3), color="#8E6B00", lw=1.8)
     note(
         ax,
@@ -1032,7 +747,7 @@ def figure_restriction() -> None:
     save(fig, "restriction")
 
 
-# 7. Deposit: migrate, scatter into block and halo, accumulate -------------------------- #
+# 6. Deposit: migrate, scatter into block and halo, accumulate -------------------------- #
 
 
 def figure_deposit() -> None:
@@ -1196,7 +911,7 @@ def figure_deposit() -> None:
     save(fig, "deposit")
 
 
-# 8. Regrid: what a transfer copies and what it interpolates -------------------------- #
+# 7. Regrid: what a transfer copies and what it interpolates -------------------------- #
 
 
 def figure_regrid() -> None:
@@ -1213,7 +928,7 @@ def figure_regrid() -> None:
         new.add_patch(level=1, box=box)
     new.allocate_field("u", halo=1)
     transfer(
-        old, new, "u"
+        old, new, ["u"]
     )  # the copied cells keep the 1, the interpolated ones get the base's 0
 
     fig, ax = plt.subplots(figsize=(8.5, 5.4))
@@ -1254,7 +969,7 @@ def figure_regrid() -> None:
         Line2D([], [], color=INK, lw=1.6, label="new level-1 patches"),
         Patch(
             facecolor=SOURCE["same"],
-            label="copied from an old patch of the level (copy plan)",
+            label="copied from an old patch of the level",
         ),
         Patch(
             facecolor=SOURCE["interpolated"],
@@ -1272,7 +987,7 @@ def figure_regrid() -> None:
         ax,
         8,
         -0.9,
-        "tags: one Allreduce (max) per level;  transfer: one copy plan per level, coarsest first",
+        "tags: one Allreduce (max) per level;  transfer: one index plan per level, coarsest first",
         fontsize=9,
         color="#555555",
     )
@@ -1283,7 +998,6 @@ def figure_regrid() -> None:
 if __name__ == "__main__":
     figure_ranks()
     figure_blocks()
-    figure_copy_plan()
     figure_halo_sources()
     figure_interpolation()
     figure_restriction()

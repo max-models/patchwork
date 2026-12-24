@@ -125,6 +125,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `add_patch` and the check of `base_boxes` look only at the patches near a new one, so building or
   regridding a hierarchy is linear in the number of patches, not quadratic: 17 ms instead of 1.8 s
   to add 2416 patches to 1024 (one core).
+- `regrid` moves the fields with index arrays over all patches at once instead of a loop over the
+  new patches, shared by the fields of one centering and kind of fill (`mesh/transfer.py`): 0.10 s
+  instead of 1.19 s for a cell and a node field on 2439 patches (one core), 0.11 s instead of
+  1.22 s on two ranks. The values are the same to the last bit.
 - The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
   (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
 - The first new diagonal of the multigrid (`set_reaction`, `update_diagonal`) looks the pairs
