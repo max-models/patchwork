@@ -182,6 +182,9 @@ def _grid_meta(hierarchy: AMRHierarchy) -> tuple[np.ndarray, np.ndarray]:
 #: The compiled transfer kernel of the single-rank 2D fast regrid, loaded on first use.
 _FAST_TRANSFER_KERNEL: Any = None
 
+#: The compiled deposit kernels without the found patch output (2D and 3D), loaded on first use.
+_FAST_DEPOSIT_KERNELS: Any = None
+
 #: The placements a hierarchy takes by name (besides a function of the patch).
 _PLACEMENTS = ("all", "balanced", "morton", "hilbert")
 
@@ -2427,6 +2430,7 @@ class AMRHierarchy:
         origin, spacing, cells, periodic, leaf_map, _, cell_lower, cell_span, cell_patch = (
             nodes._deposit_maps(on_device=False)
         )
+        cell_span = np.ascontiguousarray(cell_span, dtype=np.int64)
         result = (
             origin,
             spacing,
@@ -2435,9 +2439,10 @@ class AMRHierarchy:
             np.ascontiguousarray(leaf_map, dtype=np.int64),
             corners,
             np.ascontiguousarray(cell_lower, dtype=np.int64),
-            np.ascontiguousarray(cell_span, dtype=np.int64),
+            cell_span,
             np.ascontiguousarray(cell_patch, dtype=np.int64),
             flat,
+            1.0 / cell_span,
         )
         self._marker_cache[name] = result
         return result
@@ -2768,9 +2773,6 @@ class AMRHierarchy:
         ):
             tables = self._marker_tables(name)
             if tables is not None:
-                from patchwork.kernels.deposit_nodes import kernel as deposit_nodes
-                from patchwork.kernels.deposit_nodes_3d import kernel as deposit_nodes_3d
-
                 (
                     origin,
                     spacing,
@@ -2782,14 +2784,72 @@ class AMRHierarchy:
                     cell_span,
                     cell_patch,
                     flat_data,
+                    cell_inv_span,
                 ) = tables
                 if flat_data.data.dtype == np.float64:
                     if reset:
                         flat_data.data[...] = 0.0
                     if size:
                         points = self._point_matrix(flat)
-                        found = np.empty(size, dtype=np.int64)
                         values = np.ascontiguousarray(charge, dtype=float)
+                        global _FAST_DEPOSIT_KERNELS
+                        fast = _FAST_DEPOSIT_KERNELS
+                        if (
+                            fast is None
+                            and xp.kernels.get_host_kernel_implementation()
+                            in (None, "cpp")
+                        ):
+                            try:
+                                from patchwork.kernels.deposit_nodes_fast import (
+                                    kernel as deposit_nodes_fast,
+                                )
+                                from patchwork.kernels.deposit_nodes_3d_fast import (
+                                    kernel as deposit_nodes_3d_fast,
+                                )
+
+                                fast = (
+                                    deposit_nodes_fast.host_kernel.kernel.get("cpp"),
+                                    deposit_nodes_3d_fast.host_kernel.kernel.get("cpp"),
+                                )
+                                _FAST_DEPOSIT_KERNELS = fast
+                            except Exception:  # noqa: BLE001 -- use the general kernels
+                                fast = ()
+                        if fast:
+                            if self.ndim == 2:
+                                fast[0](
+                                    points,
+                                    values,
+                                    origin,
+                                    spacing,
+                                    cells,
+                                    periodic,
+                                    leaf_map,
+                                    corners,
+                                    cell_lower,
+                                    cell_inv_span,
+                                    flat_data.data,
+                                )
+                            else:
+                                fast[1](
+                                    points,
+                                    values,
+                                    origin,
+                                    spacing,
+                                    cells,
+                                    periodic,
+                                    leaf_map,
+                                    corners,
+                                    cell_lower,
+                                    cell_inv_span,
+                                    flat_data.data,
+                                )
+                            return
+                        from patchwork.kernels.deposit_nodes import kernel as deposit_nodes
+                        from patchwork.kernels.deposit_nodes_3d import (
+                            kernel as deposit_nodes_3d,
+                        )
+
+                        found = np.empty(size, dtype=np.int64)
                         if self.ndim == 2:
                             deposit_nodes(
                                 points,
@@ -2941,6 +3001,7 @@ class AMRHierarchy:
                     cell_span,
                     cell_patch,
                     flat_data,
+                    cell_inv_span,
                 ) = tables
                 if flat_data.data.dtype == np.float64:
                     values = np.zeros(flat[0].size)
