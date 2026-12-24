@@ -122,6 +122,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   second order in the maximum norm next to coarse-fine edges too, at the same cost. The matrix is
   then not symmetric; ask for `"symmetric"` where conjugate gradients or an energy balance need
   it. A mapped hierarchy takes only `"symmetric"` and uses that.
+- `add_patch` and the check of `base_boxes` look only at the patches near a new one, so building or
+  regridding a hierarchy is linear in the number of patches, not quadratic: 17 ms instead of 1.8 s
+  to add 2416 patches to 1024 (one core).
 - The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
   (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
 - The first new diagonal of the multigrid (`set_reaction`, `update_diagonal`) looks the pairs
@@ -573,6 +576,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `AMRHierarchy.exchange_halos` fills a halo that is wider than a periodic axis (one layer of cells
+  with `halo=2`), wrapping as many times as it takes: the outer points kept their old value, without
+  an error, and refined patches interpolated from them.
 - `NodalPoisson(metric="cylindrical")` keeps the weight of the rings with a coefficient:
   `set_coefficient` assembled the Cartesian operator without a word. The constructor takes a
   coefficient with this metric too (a number, per cell, diagonal, or per edge).

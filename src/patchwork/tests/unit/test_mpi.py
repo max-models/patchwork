@@ -43,8 +43,10 @@ def test_patches_on_some_ranks_give_what_one_rank_gives(ranks: int) -> None:
     "tests",
     [
         "test_halos.py",
+        "test_short_periodic.py",
         "test_staggered.py",
         "test_regrid.py",
+        "test_box_index.py",
         "test_quadtree.py",
         "test_markers.py",
         "test_reflux.py",

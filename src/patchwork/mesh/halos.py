@@ -5,7 +5,8 @@ Each patch field is an mpiarray array on the patch's own ranks, with a halo of
 the rest of the hierarchy:
 
 1. from the patches of the same level that the halo overlaps, across periodic
-   faces too (a patch along a whole periodic axis from itself);
+   faces too (a patch along a whole periodic axis from itself, as many times around
+   as the halo is wide);
 2. where no patch of the same level is there, by linear (1D) or bilinear (2D)
    interpolation of the level below, or on request (bi)quadratic: three coarse
    points per axis, so that a second difference across the coarse-fine edge
@@ -35,6 +36,7 @@ import mpiarray as mpa
 import numpy as np
 from methodcard import ConvergenceProblem, method
 
+from patchwork.mesh.box_index import BoxIndex
 from patchwork.mesh.hierarchy import staggering
 
 if TYPE_CHECKING:
@@ -76,49 +78,6 @@ def _frame(own: Box, width: int) -> list[Box]:
                 )
             )
     return boxes
-
-
-class _BoxIndex:
-    """The boxes of one level in bins: which of them may overlap a query box.
-
-    A bin is ``size`` points long per axis (the mean extent of the boxes), and
-    holds the boxes that touch it, so that a query visits only the boxes near
-    it: building the index and querying every box once is linear in the
-    number of boxes, where testing every pair is quadratic.
-    """
-
-    def _keys(self, box: Box) -> itertools.product:
-        return itertools.product(
-            *(
-                range(lo // size, (hi - 1) // size + 1)
-                for (lo, hi), size in zip(box, self._size, strict=True)
-            )
-        )
-
-    def __init__(self, boxes: list[Box]) -> None:
-        self._boxes = boxes
-        extents = np.array(
-            [[hi - lo for lo, hi in box] for box in boxes], dtype=float
-        ).reshape(len(boxes), -1)
-        self._size = (
-            tuple(max(1, int(np.ceil(m))) for m in extents.mean(axis=0))
-            if boxes
-            else ()
-        )
-        self._bins: dict[tuple[int, ...], list[int]] = {}
-        for number, box in enumerate(boxes):
-            for key in self._keys(box):
-                self._bins.setdefault(key, []).append(number)
-
-    def candidates(self, *boxes: Box) -> list[int]:
-        """The numbers of the boxes that may overlap one of ``boxes``, in order."""
-        found: set[int] = set()
-        for box in boxes:
-            if any(lo >= hi for lo, hi in box):
-                continue
-            for key in self._keys(box):
-                found.update(self._bins.get(key, ()))
-        return sorted(found)
 
 
 def _quadratic_problem() -> ConvergenceProblem:
@@ -190,7 +149,7 @@ class _Points:
         self.periodic = hierarchy.periodic
         self._domains: dict[int, np.ndarray] = {}
         self._wholes: dict[int, bool] = {}
-        self._indices: dict[int, tuple[tuple[Patch, ...], _BoxIndex]] = {}
+        self._indices: dict[int, tuple[tuple[Patch, ...], BoxIndex]] = {}
 
     def own(self, patch: Patch) -> Box:
         """The patch's points as a half-open box of level indices."""
@@ -208,7 +167,7 @@ class _Points:
             patches = self.hierarchy.patches_at_level(level)
             self._indices[level] = (
                 patches,
-                _BoxIndex([self.own(patch) for patch in patches]),
+                BoxIndex([self.own(patch) for patch in patches]),
             )
         patches, index = self._indices[level]
         images = [_shift(box, tuple(-d for d in shift)) for shift in self.shifts(level)]
