@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `exchange_halos` and `restrict` use one compiled flat-buffer kernel per call on a rank
+  (`fast_halo_apply`, `fast_restrict`, with `fast_schedules`/`fast_schedule_sizes` for the
+  geometry rows and capacities) for whole-domain schedules, including a direct restriction
+  fast path; the Python/NumPy rows and fallback kernels give the same values to round-off.
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.

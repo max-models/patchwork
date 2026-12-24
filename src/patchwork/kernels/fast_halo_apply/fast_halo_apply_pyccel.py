@@ -8,10 +8,15 @@ def fast_halo_apply(
     base: "int[:]",
     fractions: "float[:]",
     strides: "int[:]",
+    slots: "int[:]",
+    weights: "float[:]",
+    columns: int,
     copy_to: "int[:]",
     copy_from: "int[:]",
     copy_count: int,
+    compact: int,
+    scratch: "float[:]",
     result: "float[:]",
 ) -> None:
-    """Fill the compact interpolation targets of ``result`` from ``source``."""
+    """Copy the same-level halo rows and fill the interpolated targets."""
     raise NotImplementedError("the compiled fast_halo_apply kernel is unavailable")

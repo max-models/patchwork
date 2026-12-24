@@ -102,6 +102,10 @@ struct Mesh {
         i64 scale = 1;
         for (i64 l = 0; l <= top; ++l, scale *= ratio) {
             Level& L = level[l];
+            if (l == top) {
+                // Restriction only searches the coarse levels below a finer patch.
+                continue;
+            }
             for (int k = 0; k < D3; ++k) {
                 L.shape[k] = k < (int)ndim ? base[k] * scale : 1;
                 i64 extent = 0;
@@ -156,21 +160,36 @@ void restrict_apply(Mesh& mesh, const i64* offsets, i64 width, double* data,
     std::vector<i64> candidates;
     std::vector<std::vector<uint8_t>> seen(mesh.npatches);
     const i64 r = mesh.ratio;
+    const i64 nx = mesh.nodal[0] ? 1 : r;
+    const i64 ny = D >= 2 && !mesh.nodal[1] ? r : 1;
+    const i64 nz = D >= 3 && !mesh.nodal[2] ? r : 1;
+    const i64 sample_count = nx * ny * nz;
     for (i64 f = mesh.npatches - 1; f >= 0; --f) {
         const i64 l = mesh.levels[f];
         if (l == 0 || (only_fine_level > 0 && l != only_fine_level)) continue;
         const Box fine_store = mesh.storage(f, width);
+        const double* fine = data + offsets[f];
+        const i64 fsy = fine_store.hi[2] - fine_store.lo[2];
+        const i64 fsx = (fine_store.hi[1] - fine_store.lo[1]) * fsy;
         Box under = mesh.own(f);
         for (int k = 0; k < D; ++k) {
             under.lo[k] = mesh.boxes[(f * D3 + k) * 2] / r;
             under.hi[k] = mesh.boxes[(f * D3 + k) * 2 + 1] / r + (mesh.nodal[k] ? 1 : 0);
         }
-        mesh.near(l - 1, under, candidates);
+        const Level& coarse_level = mesh.level[l - 1];
+        if (coarse_level.count <= 4) {
+            candidates.clear();
+            for (i64 m = 0; m < coarse_level.count; ++m)
+                candidates.push_back(coarse_level.first + m);
+        } else {
+            mesh.near(l - 1, under, candidates);
+        }
         for (i64 c : candidates) {
             Box part;
             if (!overlap(under, mesh.own(c), part)) continue;
             const Box their_store = mesh.storage(c, width);
             if (seen[c].empty()) seen[c].assign(volume(their_store), 0);
+            double* coarse = data + offsets[c];
             const i64 ty = their_store.hi[1] - their_store.lo[1];
             const i64 tz = their_store.hi[2] - their_store.lo[2];
             i64 u_col = ((part.lo[0] - their_store.lo[0]) * ty +
@@ -179,32 +198,52 @@ void restrict_apply(Mesh& mesh, const i64* offsets, i64 width, double* data,
                         (part.lo[2] - their_store.lo[2]);
             for (i64 y0 = part.lo[0]; y0 < part.hi[0]; ++y0) {
                 i64 u_row = u_col;
+                const i64 b0 = (y0 * r - fine_store.lo[0]) * fsx;
                 for (i64 y1 = part.lo[1]; y1 < part.hi[1]; ++y1) {
                     i64 u = u_row;
+                    i64 b1 = b0;
+                    if constexpr (D >= 2) b1 += (y1 * r - fine_store.lo[1]) * fsy;
                     for (i64 y2 = part.lo[2]; y2 < part.hi[2]; ++y2, ++u) {
                         if (seen[c][u]) continue;
                         seen[c][u] = 1;
-                        i64 lo[D3], hi[D3];
-                        for (int k = 0; k < D3; ++k) {
-                            if (k < D) {
-                                i64 y = k == 0 ? y0 : (k == 1 ? y1 : y2);
-                                lo[k] = y * r;
-                                hi[k] = lo[k] + (mesh.nodal[k] ? 1 : r);
+                        i64 b2 = b1;
+                        if constexpr (D >= 3) b2 += y2 * r - fine_store.lo[2];
+                        double total = 0.0;
+                        if constexpr (D == 1) {
+                            if (nx == 2) {
+                                total = fine[b2] + fine[b2 + 1];
                             } else {
-                                lo[k] = fine_store.lo[k];
-                                hi[k] = lo[k] + 1;
+                                for (i64 i = 0; i < nx; ++i) total += fine[b2 + i];
+                            }
+                        } else if constexpr (D == 2) {
+                            if (nx == 2 && ny == 2) {
+                                total = fine[b2] + fine[b2 + fsy] +
+                                        fine[b2 + fsx] + fine[b2 + fsx + fsy];
+                            } else {
+                                for (i64 i = 0; i < nx; ++i) {
+                                    i64 xb = b2 + i * fsx;
+                                    for (i64 j = 0; j < ny; ++j)
+                                        total += fine[xb + j * fsy];
+                                }
+                            }
+                        } else {
+                            if (nx == 2 && ny == 2 && nz == 2) {
+                                total = fine[b2] + fine[b2 + 1] + fine[b2 + fsy] +
+                                        fine[b2 + fsy + 1] + fine[b2 + fsx] +
+                                        fine[b2 + fsx + 1] + fine[b2 + fsx + fsy] +
+                                        fine[b2 + fsx + fsy + 1];
+                            } else {
+                                for (i64 i = 0; i < nx; ++i) {
+                                    i64 xb = b2 + i * fsx;
+                                    for (i64 j = 0; j < ny; ++j) {
+                                        i64 yb = xb + j * fsy;
+                                        for (i64 k = 0; k < nz; ++k)
+                                            total += fine[yb + k];
+                                    }
+                                }
                             }
                         }
-                        double total = 0.0;
-                        i64 m = 0;
-                        for (i64 x0 = lo[0]; x0 < hi[0]; ++x0)
-                            for (i64 x1 = lo[1]; x1 < hi[1]; ++x1)
-                                for (i64 x2 = lo[2]; x2 < hi[2]; ++x2) {
-                                    i64 x[D3] = {x0, x1, x2};
-                                    total += data[offsets[f] + index_in(fine_store, x)];
-                                    ++m;
-                                }
-                        if (m > 0) data[offsets[c] + u] = total / static_cast<double>(m);
+                        coarse[u] = total / static_cast<double>(sample_count);
                     }
                     u_row += tz;
                 }
@@ -213,7 +252,6 @@ void restrict_apply(Mesh& mesh, const i64* offsets, i64 width, double* data,
         }
     }
 }
-
 }  // namespace
 
 extern "C" void fast_restrict(

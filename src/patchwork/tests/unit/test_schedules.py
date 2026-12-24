@@ -368,6 +368,159 @@ for one, other in zip(host, device, strict=True):
     kernel_testing.run_in_fake_cupy_subprocess(code, timeout=120)
 
 
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_fast_restriction_conserves_cell_integrals(ndim):
+    mesh = AMRHierarchy(
+        base_shape=(8,) * ndim,
+        bounds=((0.0, 1.0),) * ndim,
+        base_boxes=[tuple((0, 8) for _ in range(ndim))],
+    )
+    box = tuple((2, 6) for _ in range(ndim))
+    mesh.add_patch(level=1, box=box)
+    mesh.allocate_field("u", halo=1)
+    coarse = mesh.patches[0]
+    fine = mesh.patches[1]
+    values = np.arange(1, np.prod(fine.shape) + 1, dtype=float).reshape(fine.shape)
+    fine.field("u").local[...] = values
+    before = float(np.sum(np.asarray(coarse.field("u").local)))
+    mesh.restrict("u")
+    after = float(np.sum(np.asarray(coarse.field("u").local)))
+    assert np.sum(values) == pytest.approx(2**ndim * (after - before), rel=1e-14)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.int64])
+def test_the_fast_path_keeps_the_general_path_values_for_other_dtypes(
+    dtype, monkeypatch
+):
+    def run():
+        mesh = AMRHierarchy(
+            base_shape=(8, 8),
+            bounds=((0.0, 1.0), (0.0, 1.0)),
+            base_boxes=[((0, 8), (0, 8))],
+        )
+        mesh.add_patch(level=1, box=((2, 6), (2, 6)))
+        mesh.allocate_field("u", halo=1, dtype=dtype)
+        for patch in mesh.patches:
+            shape = patch.field("u").local_with_halos.shape
+            axes = [np.arange(shape[k]) + patch.box[k][0] - 1 for k in range(2)]
+            i, j = np.meshgrid(*axes, indexing="ij")
+            values = (3 * i + 5 * j + 7 * patch.level).astype(dtype)
+            patch.field("u").local_with_halos[...] = values
+        mesh.restrict("u")
+        mesh.exchange_halos("u")
+        return [
+            np.asarray(patch.field("u").local_with_halos).copy()
+            for patch in mesh.patches
+        ]
+
+    fast = run()
+    with monkeypatch.context() as context:
+        context.setattr(halos, "fast_capable", lambda hierarchy: False)
+        general = run()
+    for one, other in zip(fast, general, strict=True):
+        np.testing.assert_array_equal(one, other)
+
+
+class _CountingKernel:
+    """A proxy around a kernel that counts calls to its resolved implementation."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.calls = 0
+
+    def selected(self):
+        return self.inner.selected()
+
+    def resolve(self):
+        function = self.inner.resolve()
+
+        def counted(*args, **kwargs):
+            self.calls += 1
+            return function(*args, **kwargs)
+
+        return counted
+
+
+@pytest.mark.parametrize("single_base", [True, False])
+def test_the_fast_halo_and_restriction_use_one_compiled_call(single_base, monkeypatch):
+    halo_kernel = _CountingKernel(halos._fast_halo_apply_kernel)
+    restrict_kernel = _CountingKernel(halos._fast_restrict_kernel)
+    monkeypatch.setattr(halos, "_fast_halo_apply_kernel", halo_kernel)
+    monkeypatch.setattr(halos, "_fast_restrict_kernel", restrict_kernel)
+    mesh = AMRHierarchy(
+        base_shape=(8, 8),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        base_boxes=[((0, 8), (0, 8))] if single_base else tiles(0, 8, 4, 2),
+    )
+    mesh.add_patch(level=1, box=((2, 6), (2, 6)))
+    mesh.allocate_field("u", halo=1)
+    for patch in mesh.local_patches:
+        patch.field("u").local[...] = patch.level + 1.0
+    assert halo_kernel.calls == 0 and restrict_kernel.calls == 0
+    mesh.exchange_halos("u")
+    assert halo_kernel.calls == 1 and restrict_kernel.calls == 0
+    mesh.restrict("u")
+    assert restrict_kernel.calls == 1
+    mesh.exchange_halos("u")
+    mesh.restrict("u")
+    assert halo_kernel.calls == 2 and restrict_kernel.calls == 2
+
+
+def test_the_fast_path_is_deterministic_with_1_2_4_threads():
+    code = """
+import hashlib
+import itertools
+import numpy as np
+from patchwork import AMRHierarchy
+
+def tiles(lo, hi, size, ndim):
+    edges = [*range(lo, hi, size), hi]
+    pieces = list(itertools.pairwise(edges))
+    return [tuple(p) for p in itertools.product(pieces, repeat=ndim)]
+
+mesh = AMRHierarchy(
+    base_shape=(8, 8),
+    bounds=((0.0, 1.0), (0.0, 1.0)),
+    base_boxes=[((0, 8), (0, 8))],
+)
+for box in tiles(2, 6, 2, 2):
+    mesh.add_patch(level=1, box=box)
+mesh.allocate_field("u", halo=2)
+for patch in mesh.patches:
+    shape = patch.field("u").local.shape
+    grid = np.meshgrid(
+        np.arange(shape[0]) + patch.box[0][0],
+        np.arange(shape[1]) + patch.box[1][0],
+        indexing="ij",
+    )
+    patch.field("u").local[...] = (
+        0.37 * grid[0] + 0.11 * grid[0] ** 2 + 0.53 * grid[1] + patch.level
+    )
+mesh.exchange_halos("u")
+mesh.restrict("u")
+digest = hashlib.sha256()
+for patch in mesh.patches:
+    digest.update(np.asarray(patch.field("u").local_with_halos).tobytes())
+print(digest.hexdigest())
+"""
+    results = []
+    for threads in (1, 2, 4):
+        env = os.environ.copy()
+        env["OMP_NUM_THREADS"] = str(threads)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env=env,
+        )
+        assert result.returncode == 0, result.stderr[-1000:]
+        results.append(result.stdout.strip())
+    assert len(set(results)) == 1
+
+
 @pytest.mark.parametrize(("ndim", "n", "tile"), [(2, 128, 4), (3, 32, 4)])
 def test_the_fresh_process_first_call_is_at_the_target(ndim, n, tile):
     found = []
