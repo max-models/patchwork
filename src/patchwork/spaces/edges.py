@@ -980,8 +980,10 @@ class CompositeEdges:
         cell there, and whether it is in the domain (`CompositeNodes.point_cells`).
         """
         nodes = self.nodes
+        hierarchy = nodes.hierarchy
         leaf, fraction, inside = nodes.point_cells(points)
         lattice = self._lattice(points)
+        sizes = np.empty_like(lattice)
         span = nodes.cell_span[leaf]
         for axis in range(nodes.ndim):
             if nodes._periodic[axis]:
@@ -993,7 +995,18 @@ class CompositeEdges:
             lattice[axis] = np.where(
                 beyond, lower + fraction[axis] * span, lattice[axis]
             )
-        return leaf, lattice, (nodes.cell_size[leaf] / span[:, None]).T, inside
+            if hierarchy.axis_nodes[axis] is None:
+                sizes[axis] = nodes._spacing[axis]
+                continue
+            # the finest-lattice cell of the point within its leaf cell, not in the gap
+            positions = hierarchy.node_positions(nodes._finest, axis)
+            cell = np.clip(
+                np.floor(np.where(inside, lattice[axis], lower)).astype(np.int64),
+                lower,
+                lower + span - 1,
+            )
+            sizes[axis] = positions[cell + 1] - positions[cell]
+        return leaf, lattice, sizes, inside
 
     @method(
         equations={

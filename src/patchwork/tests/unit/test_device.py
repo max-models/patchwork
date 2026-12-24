@@ -175,6 +175,25 @@ def test_the_cuda_deposit_at_a_corner_with_the_gap_all_around(ndim: int) -> None
         )
 
 
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_cuda_deposit_at_an_outer_bound_beyond_a_gap(ndim: int) -> None:
+    """Without a periodic axis a charge there is not wrapped to the other end."""
+    for cells, bound in (((0, 3), 1.0), ((1, 4), 0.0)):
+        boxes = [(cells, *((0, 4),) * (ndim - 1))]
+        nodes = CompositeNodes(AMRHierarchy((4,) * ndim, base_boxes=boxes))
+        charge = np.zeros(nodes.num_nodes)
+        kernel_testing.emulate_cuda_kernel(
+            _deposit_kernel(ndim).cuda_kernel.instantiate(Real=float, Charge=float),
+            np.array([[bound], *[[0.4]] * (ndim - 1)]),
+            np.ones(1),
+            *nodes._deposit_maps(on_device=False),
+            np.empty(1, dtype=np.int64),
+            charge,
+            n_threads=1,
+        )
+        assert not charge.any()
+
+
 @pytest.mark.parametrize("name", MESHES)
 def test_many_points_are_located_a_part_at_a_time(name: str, monkeypatch) -> None:
     mesh = _meshes()[name]

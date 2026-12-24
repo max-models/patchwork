@@ -1057,7 +1057,9 @@ class CompositeNodes:
 
         ``patches``, an int64 array of ``k``, gets the patch of every point in the
         same pass: what `AMRHierarchy.locate` returns for it (-1 outside the
-        domain), without a second pass over the points.
+        domain), without a second pass over the points. In 2D the compiled kernels
+        round a position otherwise than `locate`, so a point within rounding of a
+        lattice line can get the patch on the other side of the line.
 
         CuPy ``points`` and ``charges`` are deposited on the GPU by the kernel's CUDA
         version (atomic additions; float32 ones are read as they are, not copied to

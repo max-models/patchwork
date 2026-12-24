@@ -178,19 +178,52 @@ def test_a_gap_that_ends_at_a_periodic_seam(
 
 
 @CASES
-def test_the_outer_bound_beyond_a_gap_has_no_weight(ndim, implementation) -> None:
-    """A gap one cell wide at the outer face: no extrapolation from the cell before it."""
-    mesh = AMRHierarchy(
-        (4,) * ndim,
-        ((0.0, 1.0),) * ndim,
-        base_boxes=[((0, 3), *((0, 4),) * (ndim - 1))],
-    )
-    nodes = CompositeNodes(mesh)
-    point = np.array([[1.0], *[[0.4]] * (ndim - 1)])
+@pytest.mark.parametrize(
+    ("cells", "bound", "wall"), [((0, 3), 1.0, 0.75), ((1, 4), 0.0, 0.25)]
+)
+def test_the_outer_bound_beyond_a_gap_has_no_weight(
+    cells, bound, wall, ndim, implementation
+) -> None:
+    """A gap one cell wide at an outer face: no extrapolation, no wrap to the other end."""
+    boxes = [(cells, *((0, 4),) * (ndim - 1))]
+    nodes = CompositeNodes(AMRHierarchy((4,) * ndim, base_boxes=boxes))
+    point = np.array([[bound], *[[0.4]] * (ndim - 1)])
     assert nodes.evaluation(point).nnz == 0
     assert not deposit(nodes, implementation, point, np.ones(1)).any()
-    point[0] = 0.75
-    assert deposit(nodes, implementation, point, np.ones(1)).sum() == pytest.approx(1.0)
+    point[0] = wall
+    charge = deposit(nodes, implementation, point, np.ones(1))
+    assert charge.sum() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_compiled_gathers_in_many_boxes(ndim) -> None:
+    for box in BOXES[::5]:
+        nodes = CompositeNodes(gapped(ndim, *box))
+        check_gathers(nodes, wall_points(nodes))
+
+
+@pytest.mark.parametrize("implementation", ["numpy", "pyccel", "c"])
+@pytest.mark.parametrize("periodic", [False, True])
+def test_a_gap_in_an_annulus(periodic, implementation) -> None:
+    """A mapped mesh: the inverse of the map rounds the walls to either side."""
+    parts = ((0, 2), (2, 5), (5, 9)), ((0, 3), (3, 6), (6, 16))
+    boxes = [box for box in itertools.product(*parts) if box != ((2, 5), (3, 6))]
+    for radii in ((1.0, 2.0), (0.1, 0.7)):
+        mesh = AMRHierarchy(
+            (9, 16),
+            (radii, (0.0, 2.0 * np.pi)),
+            base_boxes=boxes,
+            map="annulus",
+            periodic=(False, periodic),
+        )
+        nodes = CompositeNodes(mesh)
+        low, high = np.array([2, 3]), np.array([5, 6])
+        on_wall = np.all((nodes.lattice >= low) & (nodes.lattice <= high), axis=1)
+        for point in nodes.coordinates[on_wall]:
+            charge = deposit(nodes, implementation, point[:, None], np.ones(1))
+            assert charge.sum() == pytest.approx(1.0, abs=1e-10)
+            weights = nodes.evaluation(point[:, None])
+            assert weights.sum() == pytest.approx(1.0, abs=1e-10)
 
 
 @pytest.mark.parametrize("refined", [False, True])
@@ -236,12 +269,31 @@ def test_points_that_are_not_finite_have_no_weight(ndim, implementation) -> None
 
 @CASES
 def test_the_patches_are_those_of_locate(ndim, implementation) -> None:
-    """``deposit(patches=)`` stays with the half-open cells of `AMRHierarchy.locate`."""
-    mesh = gapped(ndim, 0.1, 1.1, 7)
-    nodes = CompositeNodes(mesh)
-    points = nodes.coordinates.T.copy()
-    patches = np.empty(points.shape[1], dtype=np.int64)
-    charges = np.ones(points.shape[1])
-    deposit(nodes, implementation, points, charges, patches=patches)
-    np.testing.assert_array_equal(patches, mesh.locate(*points))
-    assert (patches < 0).any()  # the upper side of the cells below the gap
+    """``deposit(patches=)`` stays with the half-open cells of `AMRHierarchy.locate`.
+
+    The compiled 2D kernels may round a point on a lattice line to its other side.
+    """
+    outside = 0
+    exact = (ndim, implementation) not in ((2, "c"), (2, "pyccel"))
+    for lower, length, n in BOXES if ndim < 3 else BOXES[::5]:
+        mesh = gapped(ndim, lower, length, n)
+        nodes = CompositeNodes(mesh)
+        points = np.ascontiguousarray(nodes.coordinates.T)
+        patches = np.empty(points.shape[1], dtype=np.int64)
+        charges = np.ones(points.shape[1])
+        deposit(nodes, implementation, points, charges, patches=patches)
+        same = patches == mesh.locate(*points)
+        if not exact:
+            for signs in itertools.product((-1e-6, 1e-6), repeat=ndim):
+                near = points + np.array(signs)[:, None] * length / n
+                near = np.clip(near, lower, lower + length)
+                same |= patches == mesh.locate(*near)
+        assert same.all()
+        outside += np.count_nonzero(patches < 0)
+        # off the lattice lines the patches are the same in every version
+        centres = np.ascontiguousarray(nodes.cell_centers.T)
+        patches = np.empty(centres.shape[1], dtype=np.int64)
+        charges = np.ones(centres.shape[1])
+        deposit(nodes, implementation, centres, charges, patches=patches)
+        np.testing.assert_array_equal(patches, mesh.locate(*centres))
+    assert outside > 0  # walls on the upper side of the cells below the gap
