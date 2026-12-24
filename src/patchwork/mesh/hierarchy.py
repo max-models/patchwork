@@ -1304,7 +1304,8 @@ class AMRHierarchy:
         between the ranks of each patch. Halo points outside the domain are
         left for the boundary conditions. Collective over ``comm``; the
         schedule is built at the first call and kept until a patch is added.
-        See `HaloExchange`.
+        The halo may be wider than a periodic axis (one layer of cells), but
+        not than the blocks of a patch split over ranks. See `HaloExchange`.
 
         With ``level``, only the halos of the patches of that level are filled.
         With ``below``, the values interpolated from the level below are those

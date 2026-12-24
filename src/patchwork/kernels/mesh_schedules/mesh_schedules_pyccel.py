@@ -339,26 +339,30 @@ def mesh_schedules(
         bin_members,
         cursor,
     )
-    shifts = np.zeros((nlevels, 27, 3), dtype=np.int64)
-    shift_count = np.zeros(nlevels, dtype=np.int64)
-    options = np.zeros((3, 3), dtype=np.int64)
-    choices = np.ones(3, dtype=np.int64)
+    # the periodic images of a level: shifts by up to ``periods`` periods along each axis,
+    # more than one where the halo (or the coarse points the interpolation of the level
+    # above looks for, ``reach`` beyond the domain) is wider than the axis
+    reach = max(width, (width + ratio - 1) // ratio + 3)
+    periods = np.zeros((nlevels, 3), dtype=np.int64)
+    most = 1
     for level in range(nlevels):
-        for k in range(3):
-            options[k, 0] = 0
-            choices[k] = 1
+        images = 1
+        for k in range(ndim):
             if periodic[k] == 1:
-                options[k, 0] = -level_shape[level, k]
-                options[k, 1] = 0
-                options[k, 2] = level_shape[level, k]
-                choices[k] = 3
+                size = level_shape[level, k]
+                periods[level, k] = (size + nodal[k] + reach - 1) // size
+                images = images * (2 * periods[level, k] + 1)
+        most = max(most, images)
+    shifts = np.zeros((nlevels, most, 3), dtype=np.int64)
+    shift_count = np.zeros(nlevels, dtype=np.int64)
+    for level in range(nlevels):
         s = 0
-        for a in range(choices[0]):
-            for c in range(choices[1]):
-                for d in range(choices[2]):
-                    shifts[level, s, 0] = options[0, a]
-                    shifts[level, s, 1] = options[1, c]
-                    shifts[level, s, 2] = options[2, d]
+        for a in range(-periods[level, 0], periods[level, 0] + 1):
+            for c in range(-periods[level, 1], periods[level, 1] + 1):
+                for d in range(-periods[level, 2], periods[level, 2] + 1):
+                    shifts[level, s, 0] = a * level_shape[level, 0]
+                    shifts[level, s, 1] = c * level_shape[level, 1]
+                    shifts[level, s, 2] = d * level_shape[level, 2]
                     s = s + 1
         shift_count[level] = s
     # the domain: the base cells of the level-0 patches

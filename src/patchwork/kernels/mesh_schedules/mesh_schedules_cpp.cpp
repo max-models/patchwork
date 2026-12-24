@@ -152,25 +152,19 @@ struct Mesh {
             for (i64 m = 0; m < L.count; ++m)
                 each_bin(L, own(L.first + m), [&](i64 b) { L.members[fill[b]++] = m; });
             L.stamp.assign(L.count, -1);
-            // shifts by a period on the periodic axes, axis 0 slowest (itertools.product)
-            i64 options[D3][3], n[D3];
-            for (int k = 0; k < D3; ++k) {
-                if (periodic[k]) {
-                    options[k][0] = -L.shape[k];
-                    options[k][1] = 0;
-                    options[k][2] = L.shape[k];
-                    n[k] = 3;
-                } else {
-                    options[k][0] = 0;
-                    n[k] = 1;
-                }
-            }
-            for (i64 a = 0; a < n[0]; ++a)
-                for (i64 c = 0; c < n[1]; ++c)
-                    for (i64 d = 0; d < n[2]; ++d) {
-                        L.shifts.push_back(options[0][a]);
-                        L.shifts.push_back(options[1][c]);
-                        L.shifts.push_back(options[2][d]);
+            // shifts by periods on the periodic axes, axis 0 slowest: more than one period
+            // where the halo (or the coarse points the interpolation of the level above
+            // looks for, `reach` beyond the domain) is wider than the axis
+            const i64 reach = std::max(width, (width + ratio - 1) / ratio + 3);
+            i64 periods[D3];
+            for (int k = 0; k < D3; ++k)
+                periods[k] = periodic[k] ? (L.shape[k] + nodal[k] + reach - 1) / L.shape[k] : 0;
+            for (i64 a = -periods[0]; a <= periods[0]; ++a)
+                for (i64 c = -periods[1]; c <= periods[1]; ++c)
+                    for (i64 d = -periods[2]; d <= periods[2]; ++d) {
+                        L.shifts.push_back(a * L.shape[0]);
+                        L.shifts.push_back(c * L.shape[1]);
+                        L.shifts.push_back(d * L.shape[2]);
                     }
         }
         domain.assign(base[0] * base[1] * base[2], 0);

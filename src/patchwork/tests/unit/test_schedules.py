@@ -49,6 +49,26 @@ CASES = [
 ]
 
 
+def _same_rows(h, monkeypatch, centering, width, **options) -> dict:
+    """The rows of the kernel's plain Python version, after comparing the others with it."""
+    host = kernel.host_kernel.kernel
+    found = {}
+    for name in ("cpp", "pyccel", "python"):
+        if not host.available(name):
+            continue
+        monkeypatch.setattr(
+            "patchwork.kernels.mesh_schedules.kernel",
+            lambda *args, name=name: host.get(name)(*args),
+        )
+        found[name] = schedules.geometry(h, centering, width, **options)
+    assert "python" in found and len(found) >= 2
+    reference = found.pop("python")
+    for rows in found.values():
+        for key, values in reference.items():
+            np.testing.assert_array_equal(rows[key], values, err_msg=key)
+    return reference
+
+
 @pytest.mark.parametrize(
     ("halos", "restriction"), [(True, True), (True, False), (False, True)]
 )
@@ -64,34 +84,36 @@ def test_the_kernel_versions_give_the_same_rows(
         h.add_patch(level=2, box=((12, 20),))
     else:
         h = mesh(ndim, periodic, notch)
-    host = kernel.host_kernel.kernel
-    found = {}
-    for name in ("cpp", "pyccel", "python"):
-        if not host.available(name):
-            continue
-        monkeypatch.setattr(
-            "patchwork.kernels.mesh_schedules.kernel",
-            lambda *args, name=name: host.get(name)(*args),
-        )
-        found[name] = schedules.geometry(
-            h,
-            centering,
-            2,
-            source_width=1,
-            halos=halos,
-            restriction=restriction,
-            quadratic=quadratic,
-            level=level,
-        )
-    assert "python" in found and len(found) >= 2
-    reference = found.pop("python")
+    reference = _same_rows(
+        h,
+        monkeypatch,
+        centering,
+        2,
+        source_width=1,
+        halos=halos,
+        restriction=restriction,
+        quadratic=quadratic,
+        level=level,
+    )
     assert bool(reference["same"].size) == halos
     assert bool(reference["restrict_target"].size) == restriction
     if level != 0:
         assert bool(reference["interp_target"].size) == halos
-    for rows in found.values():
-        for key, values in reference.items():
-            np.testing.assert_array_equal(rows[key], values, err_msg=key)
+
+
+@pytest.mark.parametrize("centering", ["cell", "node", "x-face"])
+@pytest.mark.parametrize("cells", [1, 2, 3])
+def test_the_kernel_versions_agree_on_a_short_periodic_axis(
+    cells, centering, monkeypatch
+) -> None:
+    h = AMRHierarchy(base_shape=(8, cells), periodic=(False, True))
+    h.add_patch(level=1, box=((4, 12), (0, 2 * cells)))
+    h.add_patch(level=2, box=((12, 20), (0, 2)))
+    rows = _same_rows(
+        h, monkeypatch, centering, 3, source_width=3, halos=True, restriction=True
+    )
+    for key in ("same", "interp_target", "restrict_target"):
+        assert rows[key].size
 
 
 def test_the_patches_of_a_field_live_in_one_flat_array() -> None:
