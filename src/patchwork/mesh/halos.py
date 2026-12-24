@@ -491,6 +491,7 @@ class HaloExchange:
                 raw, from_index, to_index, target, stencil, weights = fast
                 raw(
                     data,
+                    source,
                     from_index,
                     to_index,
                     target,
