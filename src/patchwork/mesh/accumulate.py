@@ -247,40 +247,6 @@ class Accumulation:
                 targets.append((array, unique, inverse.reshape(-1), chosen))
         return halos, moves, targets
 
-    def _execute_serial(self) -> None:
-        """`execute` on one rank: every patch is one block, nothing to send.
-
-        The halos of a block that is a whole patch are dropped (as mpiarray's
-        ``accumulate_halos`` does at the edges of a patch), and the charge of the
-        copies goes straight into the owner copies, along paths found at the first
-        call.
-        """
-        if self._serial is None:
-            self._serial = self._serial_plan()
-        halos, moves, targets = self._serial
-        module, on_gpu = np, False
-        for array, frame in halos:
-            storage = array.local_with_halos
-            module = xp.get_array_module(storage)
-            on_gpu = xp.is_gpu(storage)
-            for part in frame:
-                storage[part] = 0.0
-        if not on_gpu:
-            self._execute_serial_flat()
-            return
-        moves, targets = self._copies.get("serial", (tuple(moves), tuple(targets)))
-        charges = []
-        for array, where in moves:
-            flat = array.local_with_halos.reshape(-1)
-            charges.append(flat[where])
-            flat[where] = 0.0  # the copy is emptied before the sum is made
-        charge = module.concatenate(charges) if charges else module.empty(0)
-        for array, unique, inverse, chosen in targets:
-            sums = module.bincount(
-                inverse, weights=charge[chosen], minlength=unique.size
-            )
-            array.local_with_halos.reshape(-1)[unique] += sums
-
     def _flat_plan_cpu(self) -> tuple[Any, Any, Any]:
         """The source, owner and halo flat indices of the serial accumulate (one rank)."""
         if self._flat_plan is None:
@@ -331,6 +297,40 @@ class Accumulation:
         values = data[src]
         data[src] = 0.0
         np.add.at(data, dest, values)
+
+    def _execute_serial(self) -> None:
+        """`execute` on one rank: every patch is one block, nothing to send.
+
+        The halos of a block that is a whole patch are dropped (as mpiarray's
+        ``accumulate_halos`` does at the edges of a patch), and the charge of the
+        copies goes straight into the owner copies, along paths found at the first
+        call.
+        """
+        if self._serial is None:
+            self._serial = self._serial_plan()
+        halos, moves, targets = self._serial
+        module, on_gpu = np, False
+        for array, frame in halos:
+            storage = array.local_with_halos
+            module = xp.get_array_module(storage)
+            on_gpu = xp.is_gpu(storage)
+            for part in frame:
+                storage[part] = 0.0
+        if not on_gpu:
+            self._execute_serial_flat()
+            return
+        moves, targets = self._copies.get("serial", (tuple(moves), tuple(targets)))
+        charges = []
+        for array, where in moves:
+            flat = array.local_with_halos.reshape(-1)
+            charges.append(flat[where])
+            flat[where] = 0.0  # the copy is emptied before the sum is made
+        charge = module.concatenate(charges) if charges else module.empty(0)
+        for array, unique, inverse, chosen in targets:
+            sums = module.bincount(
+                inverse, weights=charge[chosen], minlength=unique.size
+            )
+            array.local_with_halos.reshape(-1)[unique] += sums
 
     def execute(self) -> None:
         """Add the halos and move the charge. Collective over the hierarchy's communicator."""
