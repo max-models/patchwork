@@ -682,6 +682,27 @@ def test_a_single_cell_hierarchy_runs() -> None:
     assert np.allclose(values, 3.0)
 
 
+def test_a_hierarchy_without_fine_patches_steps() -> None:
+    mesh = AMRHierarchy((8, 8), periodic=(True, True), comm=WORLD)
+    mesh.allocate_field("u", halo=1)
+    for patch in mesh.local_patches:
+        patch.field("u").local[...] = 1.0
+    stepper = TimeStepper(
+        mesh,
+        "u",
+        lambda level, dt: [
+            patch.field("u").local.__iadd__(dt) for patch in level.patches
+        ],
+        dt=0.5,
+        reflux=False,
+    )
+    stepper.run(2)
+    assert stepper.max_level == 0
+    assert stepper.time == 1.0
+    assert stepper.level(0).step_count == 2
+    assert np.allclose(CompositeCells(mesh).from_patches("u"), 2.0)
+
+
 def test_a_rank_without_patches_takes_part_in_the_collectives() -> None:
     # one base patch on rank 0, one fine patch on the last rank: in between
     # (for 3+ ranks) a rank has no local cells at all
