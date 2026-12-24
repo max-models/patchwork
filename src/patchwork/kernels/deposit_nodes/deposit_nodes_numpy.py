@@ -25,19 +25,17 @@ def deposit_nodes(
     """Add the charges of the points to ``charge`` and their patches to ``found``."""
     points = points[:, : charges.shape[0]]  # points may have room to spare
     position = (points - origin[:, None]) / spacing[:, None]
-    valid = np.isfinite(position).all(axis=0)
+    valid = ((position > -1.0e300) & (position < 1.0e300)).all(axis=0)
     cell, local = [], []
     for axis in range(2):
-        index = np.floor(np.where(valid, position[axis], 0.0)).astype(np.int64)
+        safe = np.where(valid, position[axis], 0.0)
         if periodic[axis]:
-            index = index % cells[axis]
-            wrapped = position[axis] - cells[axis] * np.floor(
-                position[axis] / cells[axis]
-            )
+            wrapped = safe - cells[axis] * np.floor(safe / cells[axis])
+            index = np.clip(np.floor(wrapped).astype(np.int64), 0, cells[axis] - 1)
         else:
-            valid &= (position[axis] >= 0.0) & (position[axis] <= cells[axis])
-            index = np.clip(index, 0, cells[axis] - 1)
-            wrapped = position[axis]
+            valid &= (safe >= 0.0) & (safe <= cells[axis])
+            wrapped = safe
+            index = np.clip(np.floor(safe).astype(np.int64), 0, cells[axis] - 1)
         cell.append(index)
         local.append(wrapped)
     leaf = leaf_map[cell[0], cell[1]]

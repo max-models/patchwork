@@ -26,6 +26,8 @@ from patchwork.spaces.nodes import CompositeNodes
 WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
 
+SERIAL = pytest.mark.skipif(SIZE > 1, reason="a single-rank hierarchy")
+
 HIERARCHY = """
 import numpy as np
 from patchwork import AMRHierarchy
@@ -92,6 +94,7 @@ def _scatter(kernel):
     return wrapper
 
 
+@SERIAL
 def test_one_compiled_call_per_deposit(monkeypatch) -> None:
     import mpifield.kernels.scatter_patches_2d as kernel_module
 
@@ -106,6 +109,7 @@ def test_one_compiled_call_per_deposit(monkeypatch) -> None:
     assert len(spy.calls) == 2
 
 
+@SERIAL
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 def test_edges_match_the_composite_deposit(ndim: int) -> None:
     mesh = _hierarchy(ndim)
@@ -121,6 +125,7 @@ def test_edges_match_the_composite_deposit(ndim: int) -> None:
     assert found.sum() == pytest.approx(float(expected.sum()), rel=1e-12, abs=1e-10)
 
 
+@SERIAL
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 def test_no_markers_and_one_marker(ndim: int) -> None:
     mesh = _hierarchy(ndim)
@@ -136,6 +141,7 @@ def test_no_markers_and_one_marker(ndim: int) -> None:
     assert CompositeNodes(mesh).from_patches("q").sum() == pytest.approx(0.0)
 
 
+@SERIAL
 def test_marker_dtypes_arrays_and_immutability() -> None:
     mesh = _hierarchy(2)
     points, charges = _markers(2)
@@ -176,6 +182,7 @@ def test_marker_dtypes_arrays_and_immutability() -> None:
     assert np.array_equal(charges_readonly, charges)
 
 
+@SERIAL
 def test_nonfinite_and_subnormal_markers_follow_the_composite_deposit() -> None:
     mesh = _hierarchy(2)
     nodes = CompositeNodes(mesh)
@@ -196,26 +203,38 @@ def test_nonfinite_and_subnormal_markers_follow_the_composite_deposit() -> None:
         nodes.from_patches("q"), nodes.deposit(points, charges), equal_nan=True
     )
 
-    # a negative subnormal on the periodic seam wraps like the composite path
-    line = _hierarchy(1)
-    points = (np.array([0.0, -1e-320, -1e-300, 1.0, 1e-320]),)
-    charges = np.array([1.0, -1.0, 2.0, 1.0, -2.0])
+    # a negative subnormal on the periodic seam wraps like the composite path;
+    # the cell index is limited from below too, and large finite positions
+    # outside the supported range deposit nothing in both paths
+    line = AMRHierarchy((4,), bounds=((0.0, 4.0),), periodic=(True,))
+    line.allocate_field("q", centering="node", halo=1)
+    points = (
+        np.array([np.nextafter(0.0, -1.0), -1e-323, -1e-16, 1e100, 1e300, -1e300]),
+    )
+    charges = np.array([1.0, 2.0, 3.0, 1.5, 2.5, -4.0])
     line.deposit(*points, charges, "q")
     line.accumulate_halos("q")
-    np.testing.assert_allclose(
-        CompositeNodes(line).from_patches("q"),
-        CompositeNodes(line).deposit(points, charges),
-        rtol=1e-14,
-        atol=1e-14,
-    )
-    assert CompositeNodes(line).from_patches("q").sum() == pytest.approx(
-        float(charges.sum()), rel=1e-12, abs=1e-12
-    )
+    found = CompositeNodes(line).from_patches("q")
+    expected = CompositeNodes(line).deposit(points, charges)
+    np.testing.assert_allclose(found, expected, rtol=1e-14, atol=1e-14)
+    assert found.sum() == pytest.approx(1.0 + 2.0 + 3.0 + 1.5, rel=1e-12)
+    assert np.abs(found).max() <= 1.0 + 2.0 + 3.0 + 1.5 + 1e-12
 
 
+@SERIAL
 def test_numpy_fallback_gives_the_same_field() -> None:
     mesh = _hierarchy(2)
     points, charges = _markers(2)
+    # include the periodic seam and markers many periods outside it
+    edge = np.array(
+        [
+            [0.5, 0.25, 0.5, 0.5, 0.5],
+            [np.nextafter(0.0, -1.0), 0.0, 1.0, 1e100, 1e300],
+        ]
+    )
+    edge_charges = np.array([1.0, -2.0, 0.5, 1.5, 3.0])
+    points = np.concatenate([points, edge], axis=1)
+    charges = np.concatenate([charges, edge_charges])
     mesh.deposit(*points, charges, "q")
     mesh.accumulate_halos("q")
     expected = CompositeNodes(mesh).from_patches("q").copy()
@@ -223,10 +242,11 @@ def test_numpy_fallback_gives_the_same_field() -> None:
         mesh.deposit(*points, charges, "q")
         mesh.accumulate_halos("q")
     np.testing.assert_allclose(
-        CompositeNodes(mesh).from_patches("q"), expected, rtol=1e-13, atol=1e-13
+        CompositeNodes(mesh).from_patches("q"), expected, rtol=1e-14, atol=1e-14
     )
 
 
+@SERIAL
 def test_graded_and_cylindrical_hierarchies_match_the_composite_deposit() -> None:
     graded = AMRHierarchy(
         (8, 8), axis_nodes=(np.linspace(0.0, 1.0, 9) ** 2, np.linspace(0.0, 1.0, 9))
@@ -255,6 +275,7 @@ def test_graded_and_cylindrical_hierarchies_match_the_composite_deposit() -> Non
     )
 
 
+@SERIAL
 def test_mapped_hierarchy_logical_deposit_still_works_and_hierarchy_refuses() -> None:
     mesh = AMRHierarchy(
         (4, 8),
@@ -272,6 +293,7 @@ def test_mapped_hierarchy_logical_deposit_still_works_and_hierarchy_refuses() ->
     assert deposited.sum() == pytest.approx(charges.sum(), rel=1e-13)
 
 
+@SERIAL
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_openmp_builds_and_threads_agree(ndim: int, tmp_path: Path) -> None:
     if ndim == 2:
@@ -331,6 +353,54 @@ print(field.sum(), {charge}.sum())
         outputs.append(np.load(out))
     for other in outputs[1:]:
         np.testing.assert_allclose(other, outputs[0], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.skipif(SIZE == 1, reason="needs several ranks")
+def test_more_ranks_than_patches_and_empty_markers() -> None:
+    mesh = AMRHierarchy(base_shape=(16, 12), periodic=(False, True), comm=WORLD)
+    mesh.add_patch(level=1, box=((0, 32), (0, 24)), ranks=(0,))
+    mesh.allocate_field("q", centering="node", halo=1)
+    rng = np.random.default_rng(3)
+    x = rng.uniform(0.0, 1.0, 200)
+    y = rng.uniform(0.0, 1.0, 200)
+    q = rng.normal(size=200)
+    nodes = CompositeNodes(mesh)
+    expected = nodes.deposit(np.array([x, y]), q)
+    if WORLD.Get_rank() == 0:
+        local = (x, y, q)
+    else:
+        local = (np.empty(0), np.empty(0), np.empty(0))
+    mesh.deposit(*local, "q")
+    mesh.accumulate_halos("q")
+    np.testing.assert_allclose(
+        nodes.from_patches("q"), expected, rtol=1e-14, atol=1e-14
+    )
+    own = sum(float(p.field("q").local.sum()) for p in mesh.local_patches)
+    total = WORLD.allreduce(own, op=MPI.SUM)
+    assert total == pytest.approx(float(q.sum()), rel=1e-12, abs=1e-10)
+
+
+@pytest.mark.skipif(SIZE == 1, reason="needs several ranks")
+def test_split_patches_give_the_composite_nodes() -> None:
+    mesh = AMRHierarchy(base_shape=(16, 12), periodic=(False, True), comm=WORLD)
+    mesh.add_patch(level=1, box=((0, 32), (0, 24)), ranks=tuple(range(SIZE)))
+    mesh.allocate_field("q", centering="node", halo=1)
+    rng = np.random.default_rng(4)
+    x = rng.uniform(0.0, 1.0, 200)
+    y = rng.uniform(0.0, 1.0, 200)
+    q = rng.normal(size=200)
+    mine = np.arange(q.size) % SIZE == WORLD.Get_rank()
+    nx, ny, nq = mesh.migrate(x[mine], y[mine], q[mine], name="q")
+    nodes = CompositeNodes(mesh)
+    expected = nodes.deposit(np.array([x, y]), q)
+    mesh.deposit(nx, ny, nq, "q")
+    mesh.accumulate_halos("q")
+    np.testing.assert_allclose(
+        nodes.from_patches("q"), expected, rtol=1e-14, atol=1e-14
+    )
+    own = sum(float(p.field("q").local.sum()) for p in mesh.local_patches)
+    total = WORLD.allreduce(own, op=MPI.SUM)
+    assert total == pytest.approx(float(q.sum()), rel=1e-12, abs=1e-10)
 
 
 @pytest.mark.skipif(SIZE == 1, reason="a replicated field needs several ranks")
