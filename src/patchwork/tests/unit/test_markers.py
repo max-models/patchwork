@@ -75,6 +75,9 @@ def test_owner_is_a_rank_of_the_patch_and_the_same_on_every_rank() -> None:
     assert np.array_equal(ranks, WORLD.bcast(ranks, root=0))
     assert np.all(ranks[found < 0] == -1)
     assert np.all(found[ranks < 0] < 0)
+    mask = mesh.owner_mask(x, y, "q")
+    assert mask.dtype == np.bool_
+    assert np.array_equal(mask, (ranks >= 0) & (ranks == RANK))
     patches = mesh.patches
     for number, owner in zip(found, ranks, strict=True):
         if number >= 0:

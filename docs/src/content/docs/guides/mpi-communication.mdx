@@ -202,7 +202,14 @@ block of field `name` in which the lower corner of the marker's cell lies, in th
 patch that holds it. The patch comes from the locator tables, built on every rank from the
 hierarchy alone; the block comes from a table of every rank's `index_bounds` for the field,
 gathered with **one `allgather`** the first time a field is used (kept as a schedule, like
-the others). The same points give the same owners on every rank.
+the others). The same points give the same owners on every rank. `owner` runs a compiled
+`owner_points` kernel from a block map of the field's owner ranks; `owner_mask(x, y, name,
+rank=...)` tests `owner == rank` in one compiled `owner_masks` call without a full owner
+array, which is the cheap per-marker test a migration uses.
+
+```python
+mine = mesh.owner_mask(x, y, name="rho", rank=rank)
+```
 
 **Cell keys.** `cell_key(x, y)` gives one int64 key per marker: the finest patch that holds
 it (`locate`) and its cell on the finest lattice, from one compiled kernel local to every

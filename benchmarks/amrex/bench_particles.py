@@ -85,7 +85,7 @@ class PatchOwners:
 
     def owned_mask(self, positions: np.ndarray) -> np.ndarray:
         """Which markers this rank holds."""
-        return self.owners(positions) == self.rank
+        return self.mesh.owner_mask(*positions, name=self.name, rank=self.rank)
 
 
 def part(name: str, repeat: int, store) -> object:

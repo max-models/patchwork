@@ -52,7 +52,8 @@ src/patchwork/
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG
     poisson.py           solve_poisson: the older cell-centred 2D solve
   kernels/               compiled kernels, one folder each (see below)
-    locate_points/  cell_keys/  deposit_nodes/  deposit_nodes_1d/  deposit_nodes_3d/
+    locate_points/  cell_keys/  owner_points/  owner_masks/  deposit_nodes/
+    deposit_nodes_1d/  deposit_nodes_3d/
     scatter_blocks/  gather_blocks/  multigrid_vcycle/
     (the fused patch kernels scatter_patches_* and gather_patches_* live in mpifield)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
@@ -256,9 +257,9 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
   `quadtree_boxes`, `new_boxes`, `AMRHierarchy.regrid`.
 - Load balance across ranks -> `curve_ranks`, `knapsack_ranks`, `box_costs` in
   `mesh/regrid.py`; `AMRHierarchy._new_patch`, `rebalance`.
-- Particle location, migration -> `AMRHierarchy.locate`, `owner`, `migrate`;
-  kernel `kernels/locate_points/`. Marker sort keys -> `AMRHierarchy.cell_key`,
-  kernel `kernels/cell_keys/`.
+- Particle location, migration -> `AMRHierarchy.locate`, `owner`, `owner_mask`,
+  `migrate`; kernels `kernels/locate_points/`, `owner_points/`, `owner_masks/`. Marker
+  sort keys -> `AMRHierarchy.cell_key`, kernel `kernels/cell_keys/`.
 - Charge deposit / field gather on patches -> `AMRHierarchy.deposit`, `interpolate`,
   `node_grid`; kernels `scatter_patches_*` (mpifield, linear), `scatter_blocks`,
   `gather_blocks`; `mesh/accumulate.py`.
