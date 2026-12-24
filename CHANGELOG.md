@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
+  `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
+  a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
 - Tutorials 18 to 21: the solver backends, floating conductors and bodies made of cells,
   `CellOperator` in r–z, and the flux register, each against an analytic solution.
 - `AMRHierarchy.save` and `AMRHierarchy.load`: a hierarchy with its fields in one HDF5 file (the
@@ -580,6 +583,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The base nodes of a graded axis are at the given positions to the last bit in `node_positions` and
+  `CompositeNodes.coordinates`.
+- A marker exactly on the upper bound of an axis keeps its charge, and a point there its value and
+  field, whatever the bounds and the number of cells: its position in cells could round to just
+  outside. (In float64; not at the inner walls of a domain with gaps.)
+- `NodalPoisson` with one unknown on a line no longer fails in the tridiagonal factorization.
 - `AMRHierarchy.exchange_halos` fills a halo that is wider than a periodic axis (one layer of cells
   with `halo=2`), wrapping as many times as it takes: the outer points kept their old value, without
   an error, and refined patches interpolated from them.

@@ -422,6 +422,29 @@ class CompositeNodes:
             for face, (corners, measure, midpoint) in edges.items()
         }
 
+    def _keep_the_walls_inside(self) -> None:
+        """Round the spacing up where a point on an upper wall would lie past the last cell.
+
+        The kernels divide by it, or multiply by its inverse, in float64 and take a point
+        inside up to ``position <= cells``; without this either can round to just above and
+        a marker exactly on an upper bound of the domain loses its charge. A few units in
+        the last place.
+        """
+        hierarchy = self.hierarchy
+        for axis, (_, upper) in enumerate(hierarchy.bounds):
+            if self._periodic[axis]:
+                continue
+            wall = upper
+            if hierarchy.axis_nodes[axis] is not None:
+                wall = float(hierarchy.to_logical(axis, np.array([upper]))[0])
+            length = wall - self._origin[axis]
+            cells = self._cells[axis]
+            while (
+                length / self._spacing[axis] > cells
+                or length * (1.0 / self._spacing[axis]) > cells
+            ):
+                self._spacing[axis] = np.nextafter(self._spacing[axis], np.inf)
+
     @sp.profile("patchwork.composite_nodes", tags=PROFILE_TAGS)
     def __init__(self, hierarchy: AMRHierarchy) -> None:
         """Number the nodes of ``hierarchy`` and find its leaf cells and hanging nodes."""
@@ -432,8 +455,9 @@ class CompositeNodes:
         self._finest = finest
         self._cells = np.asarray(hierarchy.level_shape(finest), dtype=np.int64)
         self._periodic = tuple(hierarchy.periodic)
-        self._spacing = np.asarray(hierarchy.spacing(finest), dtype=float)
+        self._spacing = np.array(hierarchy.spacing(finest), dtype=float)
         self._origin = np.asarray(hierarchy.lower_bound, dtype=float)
+        self._keep_the_walls_inside()
         # the mesh arguments of the deposit kernels (`_deposit_maps`)
         self._maps: tuple[Any, ...] | None = None
 
@@ -504,7 +528,18 @@ class CompositeNodes:
         self.lattice = np.column_stack(
             np.unravel_index(self._keys, tuple(int(n) + 1 for n in self._cells))
         )
-        self.coordinates = self._physical(self._origin + self.lattice * self._spacing)
+        if hierarchy.mapped:
+            self.coordinates = self._physical(
+                self._origin + self.lattice * self._spacing
+            )
+        else:
+            # on a graded axis the base nodes to the last bit, the ends on the bounds
+            self.coordinates = np.column_stack(
+                [
+                    hierarchy.node_positions(self._finest, axis)[self.lattice[:, axis]]
+                    for axis in range(self.ndim)
+                ]
+            )
 
         if self.mapped:
             mapping = hierarchy.map

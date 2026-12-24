@@ -204,6 +204,8 @@ class TridiagonalLU:
             ("pttrf", "pttrs") if self.symmetric else ("gttrf", "gttrs"),
             dtype=np.float64,
         )
+        if diagonal.size == 1:
+            upper = np.zeros(1)  # the wrapper wants one entry though there is none
         if self.symmetric:
             *self._factors, info = factorize(diagonal, upper)
         else:
