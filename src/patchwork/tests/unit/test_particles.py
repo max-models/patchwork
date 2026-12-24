@@ -640,8 +640,9 @@ def _uneven_hierarchy(periodic: bool, notch: bool, uneven: bool) -> AMRHierarchy
 
 @pytest.mark.parametrize(("periodic", "notch"), [(True, False), (False, True)])
 @pytest.mark.parametrize("uneven", [True, False], ids=["uneven", "equal"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["f32", "f64"])
 def test_uneven_markers_and_patches_give_the_composite_deposit_and_gather(
-    periodic: bool, notch: bool, uneven: bool
+    periodic: bool, notch: bool, uneven: bool, dtype
 ) -> None:
     """One rank holds most markers; every rank still joins the deposit and gather."""
     mesh = _uneven_hierarchy(periodic, notch, uneven)
@@ -661,8 +662,9 @@ def test_uneven_markers_and_patches_give_the_composite_deposit_and_gather(
         x[-6:] = 0.25
         y[-6:] = [1.0, 1.0 - 1e-12, 1e-12, 0.0, y[-7], 0.5]
         y[-4] = y[-5] + 1.0  # periodic: wraps back into the domain
-    charges = rng.normal(0.5, 1.0, x.size)
+    charges = rng.normal(0.5, 1.0, x.size).astype(dtype)
     charges[::17] = 0.0
+    charges64 = charges.astype(np.float64)
     owners = mesh.owner(x, y, "q")
     mine = owners == WORLD.Get_rank()
     lx, ly, lq = x[mine], y[mine], charges[mine]
@@ -673,13 +675,13 @@ def test_uneven_markers_and_patches_give_the_composite_deposit_and_gather(
     counts = WORLD.allgather(int(lx.size))
     assert max(counts) > charges.size // 2
     nodes = CompositeNodes(mesh)
-    expected = nodes.deposit(np.array([x, y]), charges)
+    expected = nodes.deposit(np.array([x, y]), charges64)
     mesh.deposit(lx, ly, lq, "q")
     mesh.accumulate_halos("q")
     deposited = nodes.from_patches("q")
     np.testing.assert_allclose(deposited, expected, rtol=1e-13, atol=1e-13)
     assert float(deposited.sum()) == pytest.approx(
-        float(charges.sum()), rel=1e-12, abs=1e-10
+        float(charges64.sum()), rel=1e-12, abs=1e-10
     )
 
     values = np.random.default_rng(31).normal(size=nodes.num_nodes)
@@ -691,7 +693,7 @@ def test_uneven_markers_and_patches_give_the_composite_deposit_and_gather(
         np.testing.assert_allclose(found, expected_gather, rtol=1e-13, atol=1e-13)
     else:
         assert found.shape == (0,)
-    work = WORLD.allreduce(float(lq @ found), op=MPI.SUM)
+    work = WORLD.allreduce(float(lq.astype(np.float64) @ found), op=MPI.SUM)
     assert work == pytest.approx(float(expected @ values), rel=1e-12, abs=1e-10)
 
 
