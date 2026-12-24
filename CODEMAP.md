@@ -49,6 +49,7 @@ src/patchwork/
   kernels/               compiled kernels, one folder each (see below)
     locate_points/  deposit_nodes/  deposit_nodes_1d/  deposit_nodes_3d/
     scatter_blocks/  gather_blocks/  multigrid_vcycle/
+    (the fused patch deposit kernels scatter_patches_* live in mpifield)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
 examples/                short scripts, each saves a PNG next to itself
 tutorials/               01..14 Jupyter notebooks, published as the docs' examples
@@ -153,8 +154,10 @@ regrid and solve parts):
    mpiarray array per patch, on the patch's ranks, with a halo.
 2. Markers: `locate` (kernel `locate_points`) finds each point's finest patch, `owner`
    and `migrate` move markers to the rank holding their block (`mpiarray.migrate`).
-3. Deposit: `AMRHierarchy.deposit` spreads charge per patch block with mpifield
-   weights (kernel `scatter_blocks`); `accumulate_halos` (`mesh/accumulate.py`) sums
+3. Deposit: `AMRHierarchy.deposit` spreads the linear charge in one fused
+   `mpifield.kernels.scatter_patches_*` call over the flat blocks of all patches (with a
+   patch map of the finest lattice; degrees 2 and 3 use `scatter_blocks`);
+   `accumulate_halos` (`mesh/accumulate.py`) sums
    halos and duplicate node copies into the copy `CompositeNodes.from_patches`
    reads. Alternatively `CompositeNodes.deposit` deposits directly on the composite
    nodes (kernels `deposit_nodes_1d`, `deposit_nodes`, `deposit_nodes_3d`).
@@ -217,7 +220,8 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
 - Particle location, migration -> `AMRHierarchy.locate`, `owner`, `migrate`;
   kernel `kernels/locate_points/`.
 - Charge deposit / field gather on patches -> `AMRHierarchy.deposit`, `interpolate`,
-  `node_grid`; kernels `scatter_blocks`, `gather_blocks`; `mesh/accumulate.py`.
+  `node_grid`; kernels `scatter_patches_*` (mpifield, linear), `scatter_blocks`,
+  `gather_blocks`; `mesh/accumulate.py`.
 - Composite-node deposit, hanging nodes, node numbering -> `CompositeNodes` in
   `spaces/nodes.py`.
 - Mass or stiffness matrices (lumped vs consistent) -> `spaces/mass.py`.

@@ -5,6 +5,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `AMRHierarchy.deposit` makes one compiled call (`mpifield.kernels.scatter_patches_1d`,
+  `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
+  patch map, the blocks' flat node arrays and their metadata, in C++ (OpenMP), CUDA or the
+  Pyccel/NumPy fallback. The exact charge is unchanged and `accumulate_halos` moves the
+  duplicate nodes with flat indices. Patchwork pins the mpifield branch that adds the
+  kernels until it is merged.
+
 ### Added
 
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.

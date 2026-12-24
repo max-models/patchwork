@@ -2618,10 +2618,11 @@ wheels = [
 [[package]]
 name = "mpiarray"
 version = "0.2.1"
-source = { git = "https://github.com/max-models/mpiarray?branch=devel#15e58c06d5b3448ff255d1fd38ab973b16bf14ac" }
+source = { git = "https://github.com/max-models/mpiarray?branch=devel#8f63c664e4c4574f1bb0c7da67aa75042a1c83cb" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
+    { name = "methodcard" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -2636,7 +2637,7 @@ mpi = [
 [[package]]
 name = "mpifield"
 version = "0.1.0"
-source = { git = "https://github.com/max-models/mpifield?branch=devel#8e964f6a65b1a21dd06df5b5942ec0b7f4bff98f" }
+source = { git = "https://github.com/max-models/mpifield?branch=max%2Famrex-deposit-kernel#8c49f3fe11e3f2b2ab92fabc2caf7d82777c1884" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
@@ -2650,7 +2651,6 @@ dependencies = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "scope-profiler" },
-    { name = "simgeometry" },
     { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -3386,7 +3386,7 @@ requires-dist = [
     { name = "methodcard", extras = ["symbolic"], marker = "extra == 'test'", git = "https://github.com/max-models/methodcard?branch=devel" },
     { name = "mpiarray", git = "https://github.com/max-models/mpiarray?branch=devel" },
     { name = "mpiarray", extras = ["mpi"], marker = "extra == 'mpi'", git = "https://github.com/max-models/mpiarray?branch=devel" },
-    { name = "mpifield", git = "https://github.com/max-models/mpifield?branch=devel" },
+    { name = "mpifield", git = "https://github.com/max-models/mpifield?branch=max%2Famrex-deposit-kernel" },
     { name = "nbclient", marker = "extra == 'docs'", specifier = ">=0.11.0" },
     { name = "nbformat", marker = "extra == 'docs'", specifier = ">=5.11.1" },
     { name = "numpy" },
@@ -4961,20 +4961,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/c5/f0/184b4b5f8d00f2a92cf96eec8967a3d550b52cf94362dad1100df9e48d57/send2trash-2.1.0.tar.gz", hash = "sha256:1c72b39f09457db3c05ce1d19158c2cbef4c32b8bedd02c155e49282b7ea7459", size = 17255, upload-time = "2026-01-14T06:27:36.056Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1c/78/504fdd027da3b84ff1aecd9f6957e65f35134534ccc6da8628eb71e76d3f/send2trash-2.1.0-py3-none-any.whl", hash = "sha256:0da2f112e6d6bb22de6aa6daa7e144831a4febf2a87261451c4ad849fe9a873c", size = 17610, upload-time = "2026-01-14T06:27:35.218Z" },
-]
-
-[[package]]
-name = "simgeometry"
-version = "0.1.1"
-source = { git = "https://github.com/max-models/simgeometry?branch=devel#bf97439036e732dda769ed6e66189b2e2469399d" }
-dependencies = [
-    { name = "cunumpy" },
-    { name = "maybempi" },
-    { name = "mpiarray" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "scope-profiler" },
 ]
 
 [[package]]
