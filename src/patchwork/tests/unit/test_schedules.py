@@ -324,6 +324,50 @@ def test_the_fast_compact_schedule_matches_the_general_path(
         np.testing.assert_allclose(one, other, rtol=0, atol=1e-12)
 
 
+def test_the_fast_compact_path_works_on_a_fake_cupy_device():
+    from cunumpy import kernel_testing
+
+    code = """
+import itertools
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+from patchwork import AMRHierarchy
+
+def tiles(lo, hi, size, ndim):
+    edges = list(range(lo, hi, size)) + [hi]
+    pieces = list(zip(edges[:-1], edges[1:], strict=True))
+    return [tuple(p) for p in itertools.product(pieces, repeat=ndim)]
+
+def run(device):
+    mesh = AMRHierarchy(
+        base_shape=(8, 8),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        base_boxes=[((0, 8), (0, 8))],
+    )
+    for box in tiles(2, 6, 2, 2):
+        mesh.add_patch(level=1, box=box)
+    mesh.allocate_field("u", halo=2, centering="node")
+    for patch in mesh.local_patches:
+        shape = patch.field("u").local.shape
+        vals = np.arange(np.prod(shape), dtype=float).reshape(shape) * 0.5 + patch.level
+        patch.field("u").local[...] = xp.asarray(vals) if device else vals
+    mesh.restrict("u")
+    mesh.exchange_halos("u")
+    return [
+        xp.to_numpy(patch.field("u").local_with_halos)
+        for patch in mesh.local_patches
+    ]
+
+host = run(False)
+with kernel_testing.fake_cupy_session(), xp.kernels.use_device_kernel_implementation("cuda"):
+    device = run(True)
+for one, other in zip(host, device, strict=True):
+    assert np.allclose(one, other, rtol=0, atol=1e-12)
+"""
+    kernel_testing.run_in_fake_cupy_subprocess(code, timeout=120)
+
+
 @pytest.mark.parametrize(("ndim", "n", "tile"), [(2, 128, 4), (3, 32, 4)])
 def test_the_fresh_process_first_call_is_at_the_target(ndim, n, tile):
     found = []

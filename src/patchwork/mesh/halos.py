@@ -132,6 +132,9 @@ def _uniform_weights(shape: tuple[int, ...], value: float) -> np.ndarray:
     return np.full(shape, value)
 
 
+_NO_INDEX = np.zeros(1, dtype=np.int64)
+
+
 Box = tuple[tuple[int, int], ...]
 
 
@@ -648,7 +651,7 @@ class HaloExchange:
                             xp.asarray(target),
                             xp.asarray(rows["interp_slots"]),
                             xp.asarray(rows["interp_weights"]),
-                            xp.asarray(rows["interp_strides"]),
+                            rows["interp_strides"],
                         )
                     )
                 else:
@@ -820,6 +823,7 @@ class HaloExchange:
         data = flat_field(self._hierarchy, field_name).data
         source = flat_field(self._hierarchy, source_name).data
         applied_compact = False
+        copied = False
         if (
             self._compact is not None
             and self._compact[0].size > 0
@@ -830,11 +834,12 @@ class HaloExchange:
             and not xp.is_gpu(source)
             and not xp.is_gpu(self._compact[0])
         ):
-            target, base, fractions, strides = self._compact
             if self._serial_copy is not None:
                 from_index, to_index = self._serial_copy
-            else:
-                from_index = to_index = np.zeros(1, dtype=np.int64)
+                if from_index.size:
+                    data[to_index] = data[from_index]
+                copied = True
+            target, base, fractions, strides = self._compact
             try:
                 _fast_halo_apply_kernel(
                     fractions.shape[1],
@@ -843,9 +848,9 @@ class HaloExchange:
                     base,
                     fractions.reshape(-1),
                     strides,
-                    to_index,
-                    from_index,
-                    self._copy_count if self._serial_copy is not None else 0,
+                    _NO_INDEX,
+                    _NO_INDEX,
+                    0,
                     data,
                 )
                 applied_compact = True
@@ -853,7 +858,7 @@ class HaloExchange:
                 applied_compact = False
         if applied_compact:
             pass
-        elif self._serial_copy is not None:
+        elif self._serial_copy is not None and not copied:
             from_index, to_index = self._serial_copy
             if from_index.size:
                 data[to_index] = data[from_index]
@@ -884,7 +889,7 @@ class HaloExchange:
                     offset = 0
                     for axis in range(ndim):
                         if (mask >> (ndim - 1 - axis)) & 1:
-                            offset += int(np.asarray(strides)[axis])
+                            offset += int(strides[axis])
                     offsets.append(offset)
                 stencil = (
                     base[:, None]
