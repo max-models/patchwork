@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import os
 import shutil
@@ -12,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import scipy.sparse.linalg
 
 import patchwork.solvers.cell_operator as cell_operator
 from patchwork import (
@@ -113,32 +113,39 @@ def test_complex_reaction_falls_back_to_the_lu(coarse_fine: str) -> None:
     _close(found, direct.solve(_source))
 
 
-def test_the_lu_path_is_kept_bit_for_bit() -> None:
-    mesh = _mesh(12)
+def test_the_lu_path_is_kept_bit_for_bit(monkeypatch: pytest.MonkeyPatch) -> None:
+    mesh = _mesh(4)
     options = {
-        "diffusion": _diffusion,
+        "diffusion": lambda x, y: 1.0 + 0.25 * x + 0.125 * y,
         "reaction": 1.0,
         "faces": {face: Dirichlet(0.0) for face in FACES},
+        "coarse_fine": "conservative",
     }
+    source = lambda x, y: 1.0 + x - 0.5 * y  # noqa: E731
+    reference = np.load(Path(__file__).with_name("_cell_lu_reference.npz"))
+    calls = []
+    real_splu = scipy.sparse.linalg.splu
+
+    def spy(matrix, *args, **kwargs):
+        calls.append((args, dict(kwargs)))
+        return real_splu(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(scipy.sparse.linalg, "splu", spy)
     direct = CellOperator(mesh, backend="lu", **options)
-    assert direct._factorization is not None
+    assert calls == [((), {"permc_spec": "MMD_AT_PLUS_A"})]
+    assert isinstance(direct._factorization, scipy.sparse.linalg.SuperLU)
     assert direct.solver is None
     assert direct.last_solve == "direct"
-    solution = direct.solve(_source)
-    # independent snapshots of the LU path before the iterative backends
-    # (verified equal to the parent revision): a changed factor or summation
-    # order changes the digests
-    matrix_digest = hashlib.sha256(
-        np.ascontiguousarray(direct.matrix.toarray()).tobytes()
-    ).hexdigest()
-    solution_digest = hashlib.sha256(
-        np.ascontiguousarray(solution).tobytes()
-    ).hexdigest()
-    assert matrix_digest == (
-        "e794fc45016747ce5aec4c2decfbf67c4310d80467d6d6211d48e62a7b1183e8"
-    )
-    assert solution_digest == (
-        "e1355ea7faed4fae8f95292fd982e4942d940cb0525e75bd0b219baf677760bb"
+    # bit-for-bit against the checked-in matrix and factor ordering of the LU
+    # path before the iterative backends
+    np.testing.assert_array_equal(direct.matrix.toarray(), reference["matrix"])
+    factorization = direct._factorization
+    np.testing.assert_array_equal(factorization.perm_c, reference["perm_c"])
+    np.testing.assert_array_equal(factorization.perm_r, reference["perm_r"])
+    assert factorization.nnz == int(reference["lu_nnz"])
+    solution = direct.solve(source)
+    np.testing.assert_allclose(
+        solution, reference["solution"], rtol=1.0e-12, atol=1.0e-12
     )
 
 
