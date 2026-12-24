@@ -1,8 +1,10 @@
 """A sparse system distributed by rows over the ranks, solved with PETSc.
 
-The composite solvers (``NodalPoisson(backend="petsc")``) assemble on every
-rank only the rows of the unknowns that rank owns, in a global numbering in
-which each rank's unknowns are contiguous, and hand them to a
+The composite solvers (``NodalPoisson(backend="petsc")``) build on several
+ranks only the local nodes and leaf cells of each rank's patches and their
+halos (`DistributedNodes`), number the owned nodes in rank blocks from a
+prefix sum, assemble only the rows of the unknowns that rank owns, in a global
+numbering in which each rank's unknowns are contiguous, and hand them to a
 `PetscSystem`: a PETSc ``MPIAIJ`` matrix with exactly those rows and a
 Krylov solver with an algebraic multigrid preconditioner (BoomerAMG from hypre
 when PETSc has it, PETSc's own GAMG otherwise). The solution is then gathered to

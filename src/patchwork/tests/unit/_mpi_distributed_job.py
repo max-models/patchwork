@@ -31,6 +31,23 @@ def check(condition: bool, message: str) -> None:
         WORLD.Abort(1)
 
 
+def node_order(solver, reference) -> np.ndarray:
+    """Map every distributed node number to the serial node number of the same lattice point."""
+    dist = np.asarray(solver.nodes.lattice)
+    serial = {
+        tuple(int(value) for value in row): i
+        for i, row in enumerate(reference.nodes.lattice)
+    }
+    return np.array(
+        [serial[tuple(int(value) for value in row)] for row in dist], dtype=np.int64
+    )
+
+
+def to_distributed(values: np.ndarray, order: np.ndarray) -> np.ndarray:
+    """Reorder ``values`` from the serial numbering to the distributed one."""
+    return np.asarray(values)[order]
+
+
 def source(x, y):
     return np.exp(-((x - 0.4) ** 2 + (y - 0.55) ** 2) / 0.02)
 
@@ -75,8 +92,30 @@ def compare(distributed: AMRHierarchy, serial: AMRHierarchy, what: str, **kwargs
     solver = NodalPoisson(distributed, backend="petsc", **kwargs)
     reference = NodalPoisson(serial, **kwargs)
     nodes = solver.nodes
+    order = node_order(solver, reference)
+    check(nodes.local_count < nodes.num_nodes, f"{what}: a local node set")
     check(
-        np.array_equal(nodes.coordinates, reference.nodes.coordinates),
+        not hasattr(nodes, "_full_nodes"),
+        f"{what}: the solver did not build the full nodes",
+    )
+    check(
+        nodes._local_cells <= reference.nodes.cell_span.size,
+        f"{what}: local cells {nodes._local_cells} of {reference.nodes.cell_span.size}",
+    )
+    start = int(nodes._node_offsets[RANK])
+    check(
+        np.array_equal(
+            nodes._owned_global,
+            np.arange(start, start + nodes._owned_global.size),
+        ),
+        f"{what}: the owned nodes are the rank's contiguous block",
+    )
+    check(
+        int(nodes._node_offsets[-1]) == nodes.num_nodes,
+        f"{what}: the prefix sum gives the node count",
+    )
+    check(
+        np.allclose(nodes.coordinates, reference.nodes.coordinates[order]),
         f"{what}: the same nodes",
     )
     # every unknown is a row of exactly one rank
@@ -88,10 +127,11 @@ def compare(distributed: AMRHierarchy, serial: AMRHierarchy, what: str, **kwargs
         solver.rows.size < solver.free.size or SIZE == 1,
         f"{what}: rank {RANK} holds all {solver.free.size} rows",
     )
-    x, y = nodes.coordinates.T
-    expected = reference.solve(source(x, y))
-    found = solver.solve(source(x, y))
-    error = np.abs(found - expected).max()
+    x, y = reference.nodes.coordinates.T
+    source_serial = source(x, y)
+    expected = reference.solve(source_serial)
+    found = solver.solve(to_distributed(source_serial, order))
+    error = np.abs(found - expected[order]).max()
     check(
         error < 1e-8 * max(np.abs(expected).max(), 1.0),
         f"{what}: differs from SuperLU by {error:.2e}",
@@ -143,11 +183,17 @@ def main() -> None:
     mesh = rectangle(WORLD, placed=True)
     solver = NodalPoisson(mesh, backend="petsc", faces=faces)
     reference = NodalPoisson(rectangle(MPI.COMM_SELF, placed=False), faces=faces)
+    order = node_order(solver, reference)
     points = np.random.default_rng(7).uniform(0.0, 1.0, (2, 2000))
     charge = solver.nodes.deposit(points, np.full(2000, 1.0e-3))
+    serial_charge = np.empty_like(charge)
+    serial_charge[order] = charge
     found = solver.solve(charge=charge, potential="phi")
-    expected = reference.solve(charge=charge)
-    check(np.abs(found - expected).max() < 1e-10, "charge solve")
+    expected = reference.solve(charge=serial_charge)
+    check(
+        np.abs(found - expected[order]).max() < 1e-10,
+        "charge solve",
+    )
     for patch in mesh.patches:
         gathered = mesh.gather(patch, "phi")
         check(
@@ -176,8 +222,13 @@ def main() -> None:
     rows = np.concatenate(WORLD.allgather(solver.rows))
     check(np.array_equal(np.sort(rows), solver.free), "a line: rows cover the unknowns")
     check(solver.rows.size < solver.free.size, f"a line: rank {RANK} holds every row")
-    (x,) = solver.nodes.coordinates.T
-    error = np.abs(solver.solve(line_source(x)) - reference.solve(line_source(x)))
+    order = node_order(solver, reference)
+    (x,) = reference.nodes.coordinates.T
+    serial_source = line_source(x)
+    error = np.abs(
+        solver.solve(to_distributed(serial_source, order))
+        - reference.solve(serial_source)[order]
+    )
     check(error.max() < 1e-8, f"a line: differs from SuperLU by {error.max():.2e}")
 
     # 7. A manufactured solution converges at second order, distributed.
@@ -219,9 +270,12 @@ def main() -> None:
         box3d(WORLD, placed=True), faces=faces3d, backend="petsc"
     )
     serial = NodalPoisson(box3d(MPI.COMM_SELF, placed=False), faces=faces3d)
+    order = node_order(distributed, serial)
     x, y, z = serial.nodes.coordinates.T
+    serial_source = source3d(x, y, z)
     error = np.abs(
-        distributed.solve(source3d(x, y, z)) - serial.solve(source3d(x, y, z))
+        distributed.solve(to_distributed(serial_source, order))
+        - serial.solve(serial_source)[order]
     )
     check(error.max() < 1e-8, f"3D: differs from SuperLU by {error.max():.2e}")
     check(

@@ -22,7 +22,10 @@ with the charge of all markers, which every rank computes for itself:
 - 1D and 2D with a periodic axis, and meshes whose hanging nodes hang from hanging
   nodes (a level-2 patch on its parent's edge);
 - a hierarchy placed on two ranks only: the other ranks own nothing, their
-  markers sit on other ranks' cells, and the results are the same.
+  markers sit on other ranks' cells, and the results are the same;
+- the PETSc solver's local nodes have a rank-block prefix-sum numbering and no
+  full ``CompositeNodes`` is built in the setup, with the stage-1 transports on
+  the full numbering mapped to it by lattice point.
 
 Prints ``MPI_JOB_OK`` on rank 0 if all checks pass; a failed check aborts the job.
 """
@@ -111,6 +114,34 @@ class Recorder:
 def _worst(difference: np.ndarray) -> float:
     """The largest magnitude in ``difference``; 0 for an empty one (a rank owning nothing)."""
     return float(np.abs(difference).max(initial=0.0))
+
+
+def _node_order(nodes: Any, serial: Any) -> np.ndarray:
+    """Map every distributed node number to the serial number of the same lattice point."""
+    dist = np.asarray(nodes.lattice)
+    serial_of = {
+        tuple(int(value) for value in row): i for i, row in enumerate(serial.lattice)
+    }
+    return np.array(
+        [serial_of[tuple(int(value) for value in row)] for row in dist], dtype=np.int64
+    )
+
+
+def _serial_to_dist(order: np.ndarray) -> np.ndarray:
+    """Inverse of ``order``: serial node numbers to distributed ones."""
+    inverse = np.empty_like(order)
+    inverse[order] = np.arange(order.size, dtype=np.int64)
+    return inverse
+
+
+def _owned_in_order(
+    values: np.ndarray, nodes: Any, source_owned: np.ndarray
+) -> np.ndarray:
+    """Reorder owned values from ``source_owned`` node numbers to ``nodes.owned``."""
+    positions = np.searchsorted(nodes.owned, source_owned)
+    result = np.empty(source_owned.size, dtype=values.dtype)
+    result[positions] = values
+    return result
 
 
 def _boxes(shape: tuple[int, ...], parts: int) -> list[tuple]:
@@ -216,8 +247,12 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
         **conditions,
     )
     nodes = solver.nodes
+    check(not hasattr(nodes, "_full_nodes"), f"{what}: no full nodes in the setup")
+    order = _node_order(nodes, serial)
+    to_dist = _serial_to_dist(order)
     check(
-        np.array_equal(nodes.coordinates, serial.coordinates), f"{what}: the same nodes"
+        np.allclose(nodes.coordinates, serial.coordinates[order]),
+        f"{what}: the same nodes",
     )
     mine = np.arange(RANK, charges.size, SIZE)
 
@@ -225,15 +260,20 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
     from patchwork.spaces.nodes import CompositeNodes
 
     mesh_nodes = CompositeNodes(mesh)
-    charge = mesh_nodes.deposit_owned(points[:, mine], charges[mine])
+    mesh_charge = mesh_nodes.deposit_owned(points[:, mine], charges[mine])
     owned = nodes.owned
-    check(np.array_equal(mesh_nodes.owned, owned), f"{what}: the same owned nodes")
+    mesh_owned_dist = to_dist[mesh_nodes.owned]
+    charge = _owned_in_order(mesh_charge, nodes, mesh_owned_dist)
+    check(
+        np.array_equal(np.sort(mesh_owned_dist), np.sort(owned)),
+        f"{what}: the same owned nodes",
+    )
     if ranks < SIZE and RANK >= ranks:
         check(owned.size == 0, f"{what}: a rank without cells owns nothing")
     reduced = serial.reduction.T @ summed
     scale = np.abs(reduced).max()
     check(
-        _worst(charge - reduced[owned]) <= 1e-12 * scale,
+        _worst(charge - reduced[order[owned]]) <= 1e-12 * scale,
         f"{what}: the owned charge is T^T of the summed deposit",
     )
     total = WORLD.allreduce(float(charge.sum()))
@@ -245,8 +285,10 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
         backend=PetscBackend(rtol=1e-12),
         **conditions,
     )
-    gathered = boomeramg.solve(charge=summed)
-    error = np.abs(gathered - expected).max() / np.abs(expected).max()
+    summed_dist = np.empty_like(summed)
+    summed_dist[to_dist] = summed
+    gathered = boomeramg.solve(charge=summed_dist)
+    error = np.abs(gathered - expected[order]).max() / np.abs(expected).max()
     check(error <= TOLERANCE, f"{what}: PETSc's gathered solve off by {error:.1e}")
     iterations = boomeramg.solver.iterations
     check(iterations < 40, f"{what}: {iterations} BoomerAMG iterations")
@@ -262,19 +304,22 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
     potential = solver.solve_owned(charge)
     check(solver.solver._gather is None, f"{what}: nothing gathered in the solve")
     check(
-        _worst(potential - expected[owned]) <= TOLERANCE * np.abs(expected).max(),
+        _worst(potential - expected[order[owned]])
+        <= TOLERANCE * np.abs(expected).max(),
         f"{what}: the owned potential",
     )
     everything = nodes.fetch(np.arange(nodes.num_nodes))
     found = everything(potential)
-    error = np.abs(found - expected).max() / np.abs(expected).max()
+    error = np.abs(found - expected[order]).max() / np.abs(expected).max()
     check(error <= TOLERANCE, f"{what}: the fetched potential off by {error:.1e}")
 
     rng = np.random.default_rng(RANK)
     hanging = np.nonzero(nodes.hanging)[0]
     wanted = rng.integers(0, nodes.num_nodes, 40 + 10 * RANK)
     wanted = np.concatenate((wanted, hanging[: 5 * (RANK + 1)], wanted[:3]))
-    subset = mesh_nodes.fetch(wanted)
+    wanted_serial = order[wanted]
+    potential_mesh = potential[np.searchsorted(nodes.owned, to_dist[mesh_nodes.owned])]
+    subset = mesh_nodes.fetch(wanted_serial)
     # the plans are built (their requests exchanged): a call moves only entries
     # the markers on this rank's own cells (as after a migration; those outside the
     # domain by number): no plan is made for the call
@@ -291,26 +336,26 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
         f"{what}: a deposit on the own cells communicates {recorder.summary()}",
     )
     recorder.clear()
-    values = subset(potential)
+    values = subset(potential_mesh)
     check(
         recorder.summary() == exchange,
         f"{what}: a fetch communicates {recorder.summary()}",
     )
     check(
-        _worst(again - charge) <= 1e-12 * scale,
+        _worst(again - mesh_charge) <= 1e-12 * scale,
         f"{what}: the same charge from the markers on their own cells",
     )
     check(
-        _worst(values - expected[wanted]) <= TOLERANCE * np.abs(expected).max(),
+        _worst(values - expected[wanted_serial]) <= TOLERANCE * np.abs(expected).max(),
         f"{what}: a subset of the nodes, hanging and repeated ones among them",
     )
-    check(mesh_nodes.fetch([])(potential).size == 0, f"{what}: an empty fetch")
+    check(mesh_nodes.fetch([])(potential_mesh).size == 0, f"{what}: an empty fetch")
 
     # the node sum of every rank's raw deposit on the corners of its cells and a
     # few other nodes (a halo), hanging nodes among them
     raw = serial.deposit(points, charges)
     corners = mesh_nodes.cell_corners[mesh_nodes.cell_ranks == RANK].reshape(-1)
-    support = np.unique(np.concatenate((corners, wanted)))
+    support = np.unique(np.concatenate((corners, wanted_serial)))
     own_raw = mesh_nodes.deposit(points[:, own], charges[own])
     check(
         not np.delete(own_raw, support).any(),
@@ -335,7 +380,7 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
         f"{what}: to_owned communicates {recorder.summary()}",
     )
     check(
-        _worst(to_owned - reduced[owned]) <= 1e-12 * scale,
+        _worst(to_owned - reduced[mesh_nodes.owned]) <= 1e-12 * scale,
         f"{what}: the node sum to the owners is T^T of the summed deposit",
     )
     if SIZE > 1:
@@ -381,9 +426,10 @@ def _pinned_case(layout: str) -> None:
         mesh(WORLD, SIZE), pinned=[0], backend=PetscBackend(rtol=1e-12)
     )
     nodes = solver.nodes
+    order = _node_order(nodes, serial)
     mine = np.arange(RANK, charges.size, SIZE)
     potential = solver.solve_owned(nodes.deposit_owned(points[:, mine], charges[mine]))
-    error = _worst(potential - expected[nodes.owned]) / np.abs(expected).max()
+    error = _worst(potential - expected[order[nodes.owned]]) / np.abs(expected).max()
     check(error <= TOLERANCE, f"{what}: the owned potential off by {error:.1e}")
 
 
