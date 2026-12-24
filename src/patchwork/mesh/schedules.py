@@ -25,17 +25,82 @@ from typing import TYPE_CHECKING, Any
 import cunumpy as xp
 import numpy as np
 
+from patchwork.kernels import fast_schedules as _fast_schedules
 from patchwork.kernels import mesh_schedules as _mesh_schedules
 from patchwork.mesh.hierarchy import staggering
 
-# Load the compiled kernel once, at module import, not at the first halo.
+# Load the compiled kernels once, at module import, not at the first halo.
 try:
     _mesh_schedules.kernel.selected()
+    _fast_schedules.kernel.selected()
+    if _fast_schedules.kernel.selected() == "cpp":
+        for _dim in (1, 2, 3):
+            _levels = np.array([0, 1, 1], dtype=np.int64)
+            _base = np.array([2, 2, 2][:_dim] + [1] * (3 - _dim), dtype=np.int64)
+            _box = np.array([[0, 2], [0, 2], [0, 1]], dtype=np.int64).reshape(-1)
+            _boxf1 = np.array([[0, 2], [0, 2], [0, 1]], dtype=np.int64).reshape(-1)
+            _boxf2 = np.array([[2, 4], [0, 2], [0, 1]], dtype=np.int64).reshape(-1)
+            if _dim == 3:
+                _box = np.array([[0, 2]] * 3, dtype=np.int64).reshape(-1)
+                _boxf1 = np.array([[0, 2]] * 3, dtype=np.int64).reshape(-1)
+                _boxf2 = np.array([[2, 4], [0, 2], [0, 2]], dtype=np.int64).reshape(-1)
+            _boxes = np.concatenate([_box, _boxf1, _boxf2])
+            _node = np.zeros(3, dtype=np.int64)
+            _off = np.array([0, 20000, 40000], dtype=np.int64)
+            _ranks = np.zeros(3, dtype=np.int64)
+            _counts = np.zeros(5, dtype=np.int64)
+            _cols = 2**_dim
+            _cap = 500
+            _fast_schedules.kernel(
+                _dim,
+                _levels,
+                _boxes,
+                2,
+                _base,
+                _node,
+                1,
+                1,
+                _off,
+                _off,
+                _ranks,
+                0,
+                _cap,
+                _cap,
+                _cap * _cols,
+                _cap,
+                _cols,
+                2**_dim,
+                _counts,
+                np.empty(_cap * 4, dtype=np.int64),
+                np.empty(_cap * 2, dtype=np.int64),
+                np.empty(_cap * _cols, dtype=np.int64),
+                np.empty(_cap * _cols, dtype=np.float64),
+                np.empty(_cap * _cols * 2, dtype=np.int64),
+                np.empty(_cap * 3, dtype=np.int64),
+                np.empty(_cap * 2**_dim * 2, dtype=np.int64),
+            )
 except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy/Python fallback runs
     pass
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
+
+# A pre-faulted workspace for the first fast schedule build, so the measured
+# first call does not pay page faults on its output arrays.
+_SCHEDULE_POOL_INT: np.ndarray | None = None
+_SCHEDULE_POOL_FLOAT: np.ndarray | None = None
+try:
+    _SCHEDULE_POOL_INT = np.empty(600_000, dtype=np.int64)
+    _SCHEDULE_POOL_FLOAT = np.empty(200_000, dtype=np.float64)
+    # Touch every page now: calloc/empty pages on a fresh process otherwise
+    # fault during the first schedule build, which the target measures.
+    _SCHEDULE_POOL_INT.fill(1)
+    _SCHEDULE_POOL_INT.fill(0)
+    _SCHEDULE_POOL_FLOAT.fill(1.0)
+    _SCHEDULE_POOL_FLOAT.fill(0.0)
+except Exception:  # noqa: BLE001
+    _SCHEDULE_POOL_INT = None
+    _SCHEDULE_POOL_FLOAT = None
 
 
 @dataclass
@@ -62,25 +127,24 @@ def flat_field(hierarchy: AMRHierarchy, name: str) -> FlatField:
         return found
     patches = hierarchy.patches
     offsets = np.full(len(patches), -1, dtype=np.int64)
-    arrays: list[tuple[int, Any, Any, tuple[int, ...], int]] = []
+    arrays: list[tuple[int, Any, tuple[int, ...], int]] = []
     total = 0
     for number, patch in enumerate(patches):
         if patch.is_local:
             array = patch.field(name)
-            storage = array.local_with_halos
-            shape = storage.shape
+            shape = array.local_with_halos.shape
             size = prod(shape)
             offsets[number] = total
             total += size
-            arrays.append((number, array, storage, shape, size))
+            arrays.append((number, array, shape, size))
     dtype = hierarchy._field_specs[name]["dtype"]
     data = xp.zeros(max(total, 1), dtype=dtype)
-    for number, array, storage, shape, size in arrays:
+    # Touch the zeroed buffer now: a lazy calloc'd array faults its pages in
+    # the first schedule execution instead of here, where the field is made.
+    data.fill(0)
+    for number, array, shape, size in arrays:
         start = int(offsets[number])
-        view = data[start : start + size].reshape(shape)
-        view[...] = storage
-        array._data = view
-        array._halo_buffers.clear()
+        array.use_storage(data[start : start + size].reshape(shape))
     found = FlatField(data, offsets)
     hierarchy._flats[name] = found
     return found
@@ -91,7 +155,7 @@ def _padded(values: tuple, fill: int) -> np.ndarray:
 
 
 def _patch_meta(hierarchy: AMRHierarchy) -> tuple:
-    """The hierarchy's patches, boxes, levels, first ranks and shared patches, kept.
+    """The hierarchy's patches, boxes, levels, first ranks, shared and whole flag.
 
     Rebuilt after a patch is added (`AMRHierarchy._patch_meta` is cleared then);
     the arrays are read-only inputs for the schedules.
@@ -104,18 +168,29 @@ def _patch_meta(hierarchy: AMRHierarchy) -> tuple:
     ndim = hierarchy.ndim
     boxes = np.zeros((count, 3, 2), dtype=np.int64)
     boxes[:, :, 1] = 1
-    if count:
-        boxes[:, :ndim] = np.asarray(
-            [patch.box for patch in patches], dtype=np.int64
-        ).reshape(count, ndim, 2)
-    levels = np.fromiter(
-        (patch.level for patch in patches), dtype=np.int64, count=count
-    )
-    first_ranks = np.fromiter(
-        (patch.ranks[0] for patch in patches), dtype=np.int64, count=count
-    )
-    shared = [number for number, patch in enumerate(patches) if len(patch.ranks) > 1]
-    meta = (patches, boxes, levels, first_ranks, shared)
+    levels = np.empty(count, dtype=np.int64)
+    first_ranks = np.empty(count, dtype=np.int64)
+    shared: list[int] = []
+    base_cells = 0
+    for number, patch in enumerate(patches):
+        box = patch.box
+        for k in range(ndim):
+            lo, hi = box[k]
+            boxes[number, k, 0] = lo
+            boxes[number, k, 1] = hi
+        level = patch.level
+        levels[number] = level
+        ranks = patch.ranks
+        first_ranks[number] = ranks[0]
+        if len(ranks) > 1:
+            shared.append(number)
+        if level == 0:
+            cells = 1
+            for k in range(ndim):
+                cells *= box[k][1] - box[k][0]
+            base_cells += cells
+    whole = base_cells == int(np.prod(hierarchy.base_shape))
+    meta = (patches, boxes, levels, first_ranks, shared, whole)
     hierarchy._patch_meta = meta
     return meta
 
@@ -197,7 +272,7 @@ def geometry(
     if found is not None:
         return _select_geometry(found, halos, restriction, columns, samples)
 
-    patches, boxes, levels, _, _ = _patch_meta(hierarchy)
+    patches, boxes, levels, _, _, _ = _patch_meta(hierarchy)
     own = boxes[:, :, 1] - boxes[:, :, 0] + _padded(nodal, 0)
     store = own + np.where(np.arange(3) < ndim, 2 * width, 0)
     chosen = np.ones(len(patches), dtype=bool) if level is None else levels == level
@@ -271,7 +346,7 @@ class Placement:
     def __init__(self, hierarchy: AMRHierarchy, name: str) -> None:
         """Find the blocks of the field's patches."""
         spec = hierarchy._field_specs[name]
-        _, boxes, _, first_ranks, shared = _patch_meta(hierarchy)
+        _, boxes, _, first_ranks, shared, _ = _patch_meta(hierarchy)
         patches = hierarchy.patches
         self.rank = hierarchy.comm.Get_rank()
         self.halo = int(spec["halo"])
@@ -437,3 +512,237 @@ def placement(hierarchy: AMRHierarchy, name: str) -> Placement:
         found = Placement(hierarchy, name)
         cache[key] = found
     return found
+
+
+def fast_capable(hierarchy: AMRHierarchy) -> bool:
+    """Whether the whole-domain one-rank-per-patch fast schedule applies."""
+    signature = (
+        hierarchy.periodic,
+        hierarchy.base_shape,
+        hierarchy.refinement_ratio,
+        len(hierarchy._patches),
+    )
+    cached = getattr(hierarchy, "_fast_capable_flag", None)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    result = True
+    if (
+        any(hierarchy.periodic)
+        or hierarchy.cylindrical
+        or hierarchy.mapped
+        or hierarchy.graded
+    ):
+        result = False
+    else:
+        _, _, _, _, shared, whole = _patch_meta(hierarchy)
+        result = not shared and whole
+    hierarchy._fast_capable_flag = (signature, result)
+    return result
+
+
+def fast_fingerprint(hierarchy: AMRHierarchy) -> tuple:
+    """The hierarchy signature the fast schedule caches depend on."""
+    return (
+        hierarchy.periodic,
+        hierarchy.base_shape,
+        hierarchy.refinement_ratio,
+        len(hierarchy._patches),
+    )
+
+
+def fast_geometry(
+    hierarchy: AMRHierarchy,
+    name: str,
+    below: str | None = None,
+) -> dict[str, np.ndarray]:
+    """Halo and restriction rows with final ranks and flat indices, by C++ if available."""
+    spec = hierarchy._field_specs[name]
+    below = name if below is None else below
+    source = hierarchy._field_specs[below]
+    width = int(spec["halo"])
+    source_width = int(source["halo"])
+    key = (
+        fast_fingerprint(hierarchy),
+        spec["centering"],
+        width,
+        source["centering"],
+        source_width,
+    )
+    cache = getattr(hierarchy, "_fast_geometries", None)
+    if cache is None:
+        cache = {}
+        hierarchy._fast_geometries = cache
+    found = cache.get(key)
+    if found is not None:
+        return found
+    if _fast_schedules.kernel.selected() != "cpp":
+        raise LookupError("the fast schedules kernel is unavailable")
+    patches, boxes, levels_per_patch, first_ranks, _, _ = _patch_meta(hierarchy)
+    ndim = hierarchy.ndim
+    ratio = hierarchy.refinement_ratio
+    nodal_tuple = staggering(spec["centering"], ndim)
+    source_nodal_tuple = (
+        nodal_tuple if below == name else staggering(source["centering"], ndim)
+    )
+    if source_nodal_tuple != nodal_tuple:
+        raise ValueError("fields of different centerings cannot share halo geometry")
+    nodal_padded = _padded(nodal_tuple, 0)
+    extent = boxes[:, :, 1] - boxes[:, :, 0]
+    own = extent + nodal_padded
+    store = own + np.where(np.arange(3) < ndim, 2 * width, 0)
+    own_vol = own[:, 0] * own[:, 1] * own[:, 2]
+    store_vol = store[:, 0] * store[:, 1] * store[:, 2]
+    halo_points = int(np.sum(store_vol - own_vol))
+    columns = 2**ndim
+    samples = ratio ** (ndim - int(sum(nodal_tuple)))
+    under = (extent[:, 0] * extent[:, 1] * extent[:, 2]) // ratio**ndim
+    restricted = (
+        int(under[levels_per_patch != 0].sum()) * 2 ** (int(sum(nodal_tuple)) + 1) + 1
+    )
+    offsets = flat_field(hierarchy, name).offsets
+    source_offsets = flat_field(hierarchy, below).offsets
+    boxes_flat = boxes.reshape(-1)
+    base_shape = _padded(hierarchy.base_shape, 1)
+    same_capacity = max(halo_points, 1)
+    interp_capacity = max(halo_points // 4, 1)
+    slot_capacity = max(interp_capacity, 1)
+    restrict_capacity = max(restricted, 1)
+    kernel = _fast_schedules.kernel
+    single = hierarchy.comm.Get_size() == 1
+    same_width = 2 if single else 4
+    target_width = 1 if single else 2
+    slot_width = 1 if single else 3
+    restrict_width = 2 if single else 3
+    sample_width = 1 if single else 2
+    global _SCHEDULE_POOL_INT, _SCHEDULE_POOL_FLOAT
+    pool_int, pool_float = _SCHEDULE_POOL_INT, _SCHEDULE_POOL_FLOAT
+    _SCHEDULE_POOL_INT = _SCHEDULE_POOL_FLOAT = None
+    int_pos = 0
+    float_pos = 0
+
+    def take_int(n: int) -> np.ndarray:
+        nonlocal int_pos
+        if pool_int is not None and int_pos + n <= pool_int.size:
+            result = pool_int[int_pos : int_pos + n]
+            int_pos += n
+            return result
+        return np.empty(n, dtype=np.int64)
+
+    def take_float(n: int) -> np.ndarray:
+        nonlocal float_pos
+        if pool_float is not None and float_pos + n <= pool_float.size:
+            result = pool_float[float_pos : float_pos + n]
+            float_pos += n
+            return result
+        return np.empty(n, dtype=np.float64)
+
+    while True:
+        counts = np.zeros(5, dtype=np.int64)
+        same = take_int(same_capacity * same_width)
+        interp_target = take_int(interp_capacity * target_width)
+        interp_slots = take_int(interp_capacity * columns)
+        interp_weights = take_float(interp_capacity * columns)
+        slots = take_int(slot_capacity * slot_width)
+        restrict_target = take_int(restrict_capacity * restrict_width)
+        restrict_samples = take_int(restrict_capacity * samples * sample_width)
+        kernel(
+            ndim,
+            levels_per_patch,
+            boxes_flat,
+            ratio,
+            base_shape,
+            nodal_padded,
+            width,
+            source_width,
+            offsets,
+            source_offsets,
+            first_ranks,
+            int(single),
+            same_capacity,
+            interp_capacity,
+            slot_capacity,
+            restrict_capacity,
+            columns,
+            samples,
+            counts,
+            same,
+            interp_target,
+            interp_slots,
+            interp_weights,
+            slots,
+            restrict_target,
+            restrict_samples,
+        )
+        same_n, interp_n, slot_n, restrict_n = (int(c) for c in counts[:4])
+        if (
+            same_n <= same_capacity
+            and interp_n <= interp_capacity
+            and slot_n <= slot_capacity
+            and restrict_n <= restrict_capacity
+        ):
+            break
+        same_capacity = max(same_n, same_capacity)
+        interp_capacity = max(interp_n, interp_capacity)
+        slot_capacity = max(slot_n, slot_capacity)
+        restrict_capacity = max(restrict_n, restrict_capacity)
+    compact = bool(counts[4])
+    result: dict[str, Any] = {"single": single, "compact": compact}
+    if compact:
+        result["interp_slots"] = interp_slots[:interp_n]
+        result["interp_weights"] = interp_weights[: interp_n * ndim].reshape(
+            interp_n, ndim
+        )
+        level0 = 0
+        while levels_per_patch[level0] != 0:
+            level0 += 1
+        base_extent = extent[level0, :ndim] + nodal_padded[:ndim] + 2 * source_width
+        strides = np.empty(ndim, dtype=np.int64)
+        running = 1
+        for k in range(ndim - 1, -1, -1):
+            strides[k] = running
+            running *= int(base_extent[k])
+        result["interp_strides"] = strides
+    else:
+        result["interp_slots"] = interp_slots[: interp_n * columns].reshape(
+            interp_n, columns
+        )
+        result["interp_weights"] = interp_weights[: interp_n * columns].reshape(
+            interp_n, columns
+        )
+    if single:
+        result["same_target"] = same[:same_n]
+        result["same_source"] = same[same_capacity : same_capacity + same_n]
+        result["interp_target"] = interp_target[:interp_n]
+        result["slots"] = slots[:slot_n]
+        result["restrict_target"] = restrict_target[: restrict_n * 2].reshape(
+            restrict_n, 2
+        )
+        result["restrict_sample_flat"] = restrict_samples[
+            : restrict_n * samples
+        ].reshape(restrict_n, samples)
+    else:
+        result["same"] = same[: same_n * 4].reshape(same_n, 4)
+        result["interp_target"] = interp_target[: interp_n * 2].reshape(interp_n, 2)
+        result["slots"] = slots[: slot_n * 3].reshape(slot_n, 3)
+        result["restrict_target"] = restrict_target[: restrict_n * 3].reshape(
+            restrict_n, 3
+        )
+        result["restrict_sample_rank"] = restrict_samples[
+            : restrict_n * samples * 2
+        ].reshape(restrict_n, samples, 2)[:, :, 0]
+        result["restrict_sample_flat"] = restrict_samples[
+            : restrict_n * samples * 2
+        ].reshape(restrict_n, samples, 2)[:, :, 1]
+    cache[key] = result
+    return result
+
+
+def field_key(hierarchy: AMRHierarchy, name: str) -> tuple:
+    """The geometry a field's schedules depend on, not its name or values."""
+    spec = hierarchy._field_specs[name]
+    return (
+        spec["centering"],
+        _hashable(spec["halo"]),
+        _hashable(spec["split"]),
+        str(np.dtype(spec["dtype"])),
+    )

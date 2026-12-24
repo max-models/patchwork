@@ -227,7 +227,7 @@ def test_schedules_are_kept_until_a_patch_is_added() -> None:
     mesh.add_patch(level=1, box=((26, 32), (0, 6)), ranks=0)
     assert not mesh._schedules
     mesh.exchange_halos("u")
-    assert ("halo", "u") in mesh._schedules
+    assert any(key[0] == "halo" for key in mesh._schedules)
     with pytest.raises(KeyError, match="no field 'v'"):
         mesh.exchange_halos("v")
 
@@ -449,8 +449,11 @@ def test_two_fields_of_one_centering_share_the_build_and_give_the_same_values(
         return original(*args, **kwargs)
 
     monkeypatch.setattr(schedules._mesh_schedules, "kernel", counting)
+    schedules_before = dict(mesh._schedules)
     mesh.allocate_field("v", halo=HALO)
     assert not calls  # same geometry and placement as u: no kernel build
+    assert mesh._schedules == schedules_before
+    assert all(mesh._schedules[key] is value for key, value in schedules_before.items())
     nodal = staggering("cell", 2)
     for patch in mesh.local_patches:
         i, j = storage_points(mesh, patch, nodal)
@@ -500,8 +503,8 @@ def test_a_field_added_after_the_first_halo_builds_no_new_geometry(monkeypatch):
 
 def test_the_schedules_are_built_before_the_first_call_on_every_rank(monkeypatch):
     mesh = hierarchy("node")
-    assert ("halo", "u") in mesh._schedules
-    assert ("restrict", "u") in mesh._schedules
+    assert any(key[0] == "halo" for key in mesh._schedules)
+    assert any(key[0] == "restrict" for key in mesh._schedules)
     calls = []
     original = schedules._mesh_schedules.kernel
 

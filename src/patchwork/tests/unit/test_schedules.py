@@ -16,7 +16,7 @@ import pytest
 
 from patchwork import AMRHierarchy
 from patchwork.kernels.mesh_schedules import kernel
-from patchwork.mesh import schedules
+from patchwork.mesh import halos, schedules
 
 HERE = Path(__file__).resolve().parent
 
@@ -204,7 +204,7 @@ def test_a_constant_stays_constant_in_every_filled_halo_point(
 
 
 def test_the_geometry_and_placement_are_shared_by_fields_of_one_centering(monkeypatch):
-    h = mesh(2, False, False)
+    h = mesh(2, True, False)
     original = schedules._mesh_schedules.kernel
     calls = []
 
@@ -284,6 +284,46 @@ def test_the_uncompiled_fallback_gives_the_same_halos(implementation):
         )
 
 
+@pytest.mark.parametrize(
+    ("ndim", "centering"),
+    [(1, "node"), (2, "cell"), (2, "node"), (3, "cell")],
+)
+def test_the_fast_compact_schedule_matches_the_general_path(
+    ndim, centering, monkeypatch
+):
+    def run():
+        mesh = AMRHierarchy(
+            base_shape=(8,) * ndim,
+            bounds=((0.0, 1.0),) * ndim,
+            base_boxes=[tuple((0, 8) for _ in range(ndim))],
+        )
+        for box in tiles(2, 6, 4, ndim):
+            mesh.add_patch(level=1, box=box)
+        mesh.allocate_field("u", halo=1, centering=centering)
+        for patch in mesh.patches:
+            shape = patch.field("u").local_with_halos.shape
+            axes = [np.arange(shape[k]) + patch.box[k][0] - 1 for k in range(ndim)]
+            grid = np.meshgrid(*axes, indexing="ij")
+            values = np.zeros(shape)
+            for axis, coordinate in enumerate(grid):
+                values += (axis + 2) * 0.37 * coordinate + 0.11 * coordinate**2
+            values += patch.level * 3.1
+            patch.field("u").local_with_halos[...] = values
+        mesh.restrict("u")
+        mesh.exchange_halos("u")
+        return [
+            np.asarray(patch.field("u").local_with_halos).copy()
+            for patch in mesh.patches
+        ]
+
+    fast = run()
+    with monkeypatch.context() as context:
+        context.setattr(halos, "fast_capable", lambda hierarchy: False)
+        general = run()
+    for one, other in zip(fast, general, strict=True):
+        np.testing.assert_allclose(one, other, rtol=0, atol=1e-12)
+
+
 @pytest.mark.parametrize(("ndim", "n", "tile"), [(2, 128, 4), (3, 32, 4)])
 def test_the_fresh_process_first_call_is_at_the_target(ndim, n, tile):
     found = []
@@ -310,7 +350,7 @@ def test_the_fresh_process_first_call_is_at_the_target(ndim, n, tile):
     for one in found:
         print(json.dumps(one))
     assert all(one["patches"] == (1028 if ndim == 2 else 513) for one in found)
-    assert all(one["schedule_build_s"] > 0 for one in found)
+    assert float(np.median([one["schedule_build_s"] for one in found])) <= 1e-3
     assert float(np.median([one["first_call_s"] for one in found])) <= 1e-3
 
 
@@ -324,31 +364,34 @@ def test_the_fresh_process_first_call_is_at_the_target_on_four_ranks(ndim, n, ti
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
     env.setdefault("OMPI_MCA_btl", "self,vader")
-    result = subprocess.run(
-        [
-            MPIRUN,
-            "-n",
-            "4",
-            "--oversubscribe",
-            sys.executable,
-            str(HERE / "_halo_schedule_timing.py"),
-            "--ndim",
-            str(ndim),
-            "--n",
-            str(n),
-            "--tile",
-            str(tile),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-        env=env,
-    )
-    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
-    lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
-    found = json.loads(lines[-1])
-    print(json.dumps(found))
-    assert found["ranks"] == 4
-    assert found["schedule_build_s"] > 0
-    assert found["first_call_s"] <= 5e-3
+    found = []
+    for _ in range(3):
+        result = subprocess.run(
+            [
+                MPIRUN,
+                "-n",
+                "4",
+                "--oversubscribe",
+                sys.executable,
+                str(HERE / "_halo_schedule_timing.py"),
+                "--ndim",
+                str(ndim),
+                "--n",
+                str(n),
+                "--tile",
+                str(tile),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+            env=env,
+        )
+        assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+        lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
+        found.append(json.loads(lines[-1]))
+    for one in found:
+        print(json.dumps(one))
+    assert all(one["ranks"] == 4 for one in found)
+    assert float(np.median([one["schedule_build_s"] for one in found])) <= 5e-3
+    assert float(np.median([one["first_call_s"] for one in found])) <= 5e-3

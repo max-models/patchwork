@@ -44,6 +44,7 @@ def main() -> None:
         mesh.add_patch(level=1, box=box)
     schedule_build = [0.0, 0]
     original = _Hierarchy._schedule
+    original_shared = _Hierarchy._shared_schedule
 
     def timed_schedule(self, kind, name, build):
         start = time.perf_counter()
@@ -52,7 +53,15 @@ def main() -> None:
         schedule_build[1] += 1
         return found
 
+    def timed_shared(self, kind, key, build):
+        start = time.perf_counter()
+        found = original_shared(self, kind, key, build)
+        schedule_build[0] += time.perf_counter() - start
+        schedule_build[1] += 1
+        return found
+
     _Hierarchy._schedule = timed_schedule  # type: ignore[method-assign]
+    _Hierarchy._shared_schedule = timed_shared  # type: ignore[method-assign]
     start = time.perf_counter()
     mesh.allocate_field("u", halo=1)
     allocate = time.perf_counter() - start
@@ -69,6 +78,7 @@ def main() -> None:
     restrict = time.perf_counter() - start
     comm.Barrier()
     _Hierarchy._schedule = original  # type: ignore[method-assign]
+    _Hierarchy._shared_schedule = original_shared  # type: ignore[method-assign]
     if comm.Get_rank() == 0:
         print(
             json.dumps(

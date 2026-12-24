@@ -258,31 +258,66 @@ struct Outputs {
     i64 restrict_capacity, samples;
 };
 
-void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
+template <int D>
+bool in_domain_dim(const Mesh& mesh, i64 l, const i64* x) {
+    const Level& L = mesh.level[l];
+    if (mesh.whole) {
+        for (int k = 0; k < D; ++k)
+            if (!mesh.periodic[k] && (x[k] < 0 || x[k] >= L.shape[k] + mesh.nodal[k]))
+                return false;
+        return true;
+    }
+    i64 scale = L.shape[0] / mesh.base[0];
+    Box whole_box{{0, 0, 0}, {mesh.base[0], mesh.base[1], mesh.base[2]}};
+    for (int c = 0; c < (1 << D); ++c) {
+        bool valid = true;
+        i64 cell[D3] = {0, 0, 0};
+        for (int k = 0; k < D3; ++k) {
+            i64 bit = (c >> (D - 1 - k)) & 1;
+            if (bit && !mesh.nodal[k]) {
+                valid = false;
+                break;
+            }
+            i64 v = x[k] - bit;
+            if (mesh.periodic[k]) {
+                v = ((v % L.shape[k]) + L.shape[k]) % L.shape[k];
+            } else if (v < 0 || v >= L.shape[k]) {
+                valid = false;
+                break;
+            }
+            cell[k] = k < D ? floordiv(v, scale) : 0;
+        }
+        if (valid && mesh.domain[index_in(whole_box, cell)]) return true;
+    }
+    return false;
+}
+
+template <int D, bool Q>
+void halos_dim(Mesh& mesh, i64 only_level, Outputs& out) {
     const i64 w = mesh.width;
     const i64 r = mesh.ratio;
-    const int D = static_cast<int>(mesh.ndim);
+    constexpr i64 corners = i64(1) << D;
+    constexpr i64 points = (D == 1 ? 3 : (D == 2 ? 9 : 27));
     std::vector<i64> candidates, from_patch, from_index, coarse_patch, coarse_index, slot_of;
-    i64 corners = 1, points = 1;
-    for (int k = 0; k < D; ++k) {
-        corners *= 2;
-        points *= 3;
-    }
     for (i64 p = 0; p < mesh.npatches; ++p) {
         const i64 l = mesh.levels[p];
         if (only_level >= 0 && l != only_level) continue;
         const Box own = mesh.own(p);
         const Box store = mesh.storage(p, w);
+        const i64 sx = store.hi[0] - store.lo[0];
+        const i64 sy = store.hi[1] - store.lo[1];
+        const i64 sz = store.hi[2] - store.lo[2];
+        const i64 svolume = sx * sy * sz;
         // the patches of the level over each halo point: the last of them in order
-        from_patch.assign(volume(store), -1);
-        from_index.assign(volume(store), 0);
+        from_patch.assign(svolume, -1);
+        from_index.resize(svolume);
         mesh.near(l, store, candidates);
         const Level& L = mesh.level[l];
         for (i64 q : candidates) {
             const Box theirs = mesh.own(q);
             const Box their_store = mesh.storage(q, w);
-            for (size_t s = 0; s < L.shifts.size(); s += 3) {
-                const i64* shift = &L.shifts[s];
+            for (size_t sh = 0; sh < L.shifts.size(); sh += 3) {
+                const i64* shift = &L.shifts[sh];
                 if (q == p && !shift[0] && !shift[1] && !shift[2]) continue;
                 Box image = theirs, part;
                 for (int k = 0; k < D3; ++k) {
@@ -290,8 +325,6 @@ void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
                     image.hi[k] += shift[k];
                 }
                 if (!overlap(store, image, part)) continue;
-                const i64 sy = store.hi[1] - store.lo[1];
-                const i64 sz = store.hi[2] - store.lo[2];
                 const i64 ty = their_store.hi[1] - their_store.lo[1];
                 const i64 tz = their_store.hi[2] - their_store.lo[2];
                 i64 t_col =
@@ -320,6 +353,7 @@ void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
         // the coarse points the interpolation may need, found on first use
         bool coarse_found = false;
         Box buffer{};
+        i64 by = 1, bz = 1;
         auto find_coarse = [&]() {
             coarse_found = true;
             for (int k = 0; k < D3; ++k) {
@@ -331,24 +365,25 @@ void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
                     buffer.hi[k] = 1;
                 }
             }
-            coarse_patch.assign(volume(buffer), -1);
-            coarse_index.assign(volume(buffer), 0);
-            slot_of.assign(volume(buffer), -1);
+            by = buffer.hi[1] - buffer.lo[1];
+            bz = buffer.hi[2] - buffer.lo[2];
+            const i64 bvolume = (buffer.hi[0] - buffer.lo[0]) * by * bz;
+            coarse_patch.assign(bvolume, -1);
+            coarse_index.resize(bvolume);
+            slot_of.assign(bvolume, -1);
             mesh.near(l - 1, buffer, candidates);
             const Level& C = mesh.level[l - 1];
             for (i64 c : candidates) {
                 const Box theirs = mesh.own(c);
                 const Box their_store = mesh.storage(c, mesh.source_width);
-                for (size_t s = 0; s < C.shifts.size(); s += 3) {
-                    const i64* shift = &C.shifts[s];
+                for (size_t sh = 0; sh < C.shifts.size(); sh += 3) {
+                    const i64* shift = &C.shifts[sh];
                     Box image = theirs, part;
                     for (int k = 0; k < D3; ++k) {
                         image.lo[k] += shift[k];
                         image.hi[k] += shift[k];
                     }
                     if (!overlap(buffer, image, part)) continue;
-                    const i64 by = buffer.hi[1] - buffer.lo[1];
-                    const i64 bz = buffer.hi[2] - buffer.lo[2];
                     const i64 ty = their_store.hi[1] - their_store.lo[1];
                     const i64 tz = their_store.hi[2] - their_store.lo[2];
                     i64 b_col =
@@ -387,122 +422,142 @@ void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
             }
             return slot_of[b];
         };
-        i64 point_index = 0;
-        each_point(store, [&](const i64* x) {
-            const i64 t_here = point_index++;
-            bool inside = true;
-            for (int k = 0; k < D; ++k) inside = inside && x[k] >= own.lo[k] && x[k] < own.hi[k];
-            if (inside) return;
-            const i64 t = t_here;
-            if (from_patch[t] >= 0) {
-                i64 n = out.counts[0]++;
-                if (n < out.same_capacity) {
-                    out.same[4 * n] = p;
-                    out.same[4 * n + 1] = t;
-                    out.same[4 * n + 2] = from_patch[t];
-                    out.same[4 * n + 3] = from_index[t];
-                }
-                return;
-            }
-            if (l == 0 || !mesh.in_domain(l, x)) return;
-            if (!coarse_found) find_coarse();
-            // the two coarse points per axis around x (clipped at walls), and the three
-            i64 lower[D3] = {0, 0, 0}, first[D3] = {0, 0, 0};
-            double fraction[D3] = {0.0, 0.0, 0.0}, lagrange[D3][3] = {};
-            for (int k = 0; k < D; ++k) {
-                double at = mesh.position(x[k], k);
-                i64 low = static_cast<i64>(std::floor(at));
-                i64 count = mesh.level[l - 1].shape[k] + mesh.nodal[k];
-                lower[k] = low;
-                if (!mesh.periodic[k] && count >= 2) lower[k] = std::min(std::max(low, i64{0}), count - 2);
-                fraction[k] = at - static_cast<double>(lower[k]);
-                i64 f = (at - static_cast<double>(low) <= 0.5) ? low - 1 : low;
-                if (!mesh.periodic[k] && count >= 3) f = std::min(std::max(f, i64{0}), count - 3);
-                first[k] = f;
-                if (quadratic) {
-                    double u = at - static_cast<double>(f);
-                    lagrange[k][0] = 0.5 * (u - 1.0) * (u - 2.0);
-                    lagrange[k][1] = -u * (u - 2.0);
-                    lagrange[k][2] = 0.5 * u * (u - 1.0);
-                }
-            }
-            const i64 row = out.counts[1];
-            i64 cols[27];
-            double weights[27];
-            for (i64 c = 0; c < out.columns; ++c) {
-                cols[c] = -1;
-                weights[c] = 0.0;
-            }
-            bool complete = false;
-            if (quadratic) {
-                complete = true;
-                for (i64 m = 0; m < points && complete; ++m) {
-                    i64 y[D3] = {0, 0, 0};
-                    i64 rest = m;
-                    for (int k = D - 1; k >= 0; --k) {
-                        y[k] = first[k] + rest % 3 - buffer.lo[k];
-                        rest /= 3;
+        i64 t_here = 0;
+        i64 x[D3] = {store.lo[0], store.lo[1], store.lo[2]};
+        for (x[0] = store.lo[0]; x[0] < store.hi[0]; ++x[0])
+            for (x[1] = store.lo[1]; x[1] < store.hi[1]; ++x[1])
+                for (x[2] = store.lo[2]; x[2] < store.hi[2]; ++x[2], ++t_here) {
+                    bool inside = true;
+                    for (int k = 0; k < D; ++k)
+                        inside = inside && x[k] >= own.lo[k] && x[k] < own.hi[k];
+                    if (inside) continue;
+                    if (from_patch[t_here] >= 0) {
+                        i64 n = out.counts[0]++;
+                        if (n < out.same_capacity) {
+                            out.same[4 * n] = p;
+                            out.same[4 * n + 1] = t_here;
+                            out.same[4 * n + 2] = from_patch[t_here];
+                            out.same[4 * n + 3] = from_index[t_here];
+                        }
+                        continue;
                     }
-                    for (int k = D; k < D3; ++k) y[k] = 0;
-                    i64 b = (y[0] * (buffer.hi[1] - buffer.lo[1]) + y[1]) * (buffer.hi[2] - buffer.lo[2]) + y[2];
-                    complete = coarse_patch[b] >= 0;
-                }
-            }
-            if (complete) {
-                for (i64 m = 0; m < points; ++m) {
-                    i64 y[D3] = {0, 0, 0}, digits[D3] = {0, 0, 0};
-                    i64 rest = m;
-                    for (int k = D - 1; k >= 0; --k) {
-                        digits[k] = rest % 3;
-                        rest /= 3;
-                        y[k] = first[k] + digits[k] - buffer.lo[k];
-                    }
-                    double weight = 1.0;  // in axis order, as the NumPy reference
-                    for (int k = 0; k < D; ++k) weight *= lagrange[k][digits[k]];
-                    i64 b = (y[0] * (buffer.hi[1] - buffer.lo[1]) + y[1]) * (buffer.hi[2] - buffer.lo[2]) + y[2];
-                    cols[m] = slot(b);
-                    weights[m] = weight;
-                }
-            } else {
-                double total = 0.0;
-                i64 fallback = -1;
-                for (i64 m = 0; m < corners; ++m) {
-                    i64 y[D3] = {0, 0, 0};
-                    double weight = 1.0;
+                    if (l == 0 || !in_domain_dim<D>(mesh, l, x)) continue;
+                    if (!coarse_found) find_coarse();
+                    i64 lower[D3] = {0, 0, 0}, first[D3] = {0, 0, 0};
+                    double fraction[D3] = {0.0, 0.0, 0.0}, lagrange[D3][3] = {};
                     for (int k = 0; k < D; ++k) {
-                        i64 bit = (m >> (D - 1 - k)) & 1;
-                        y[k] = lower[k] + bit - buffer.lo[k];
-                        weight *= bit ? fraction[k] : 1.0 - fraction[k];
+                        double at = mesh.position(x[k], k);
+                        i64 low = static_cast<i64>(std::floor(at));
+                        i64 count = mesh.level[l - 1].shape[k] + mesh.nodal[k];
+                        lower[k] = low;
+                        if (!mesh.periodic[k] && count >= 2)
+                            lower[k] = std::min(std::max(low, i64{0}), count - 2);
+                        fraction[k] = at - static_cast<double>(lower[k]);
+                        if constexpr (Q) {
+                            i64 f = (at - static_cast<double>(low) <= 0.5) ? low - 1 : low;
+                            if (!mesh.periodic[k] && count >= 3)
+                                f = std::min(std::max(f, i64{0}), count - 3);
+                            first[k] = f;
+                            double u = at - static_cast<double>(f);
+                            lagrange[k][0] = 0.5 * (u - 1.0) * (u - 2.0);
+                            lagrange[k][1] = -u * (u - 2.0);
+                            lagrange[k][2] = 0.5 * u * (u - 1.0);
+                        }
                     }
-                    i64 b = (y[0] * (buffer.hi[1] - buffer.lo[1]) + y[1]) * (buffer.hi[2] - buffer.lo[2]) + y[2];
-                    if (coarse_patch[b] >= 0) {
-                        weights[m] = weight;
-                        total += weight;
-                        cols[m] = b;  // a buffer point for now
-                        if (fallback < 0) fallback = b;
+                    const i64 row = out.counts[1];
+                    i64 cols[27];
+                    double weights[27];
+                    const i64 ncols = Q ? points : corners;
+                    if (row < out.interp_capacity) {
+                        out.interp_target[2 * row] = p;
+                        out.interp_target[2 * row + 1] = t_here;
+                    }
+                    bool complete = false;
+                    if constexpr (Q) {
+                        for (i64 c = 0; c < ncols; ++c) {
+                            cols[c] = -1;
+                            weights[c] = 0.0;
+                        }
+                        complete = true;
+                        for (i64 m = 0; m < points && complete; ++m) {
+                            i64 y[D3] = {0, 0, 0};
+                            i64 rest = m;
+                            for (int k = D - 1; k >= 0; --k) {
+                                y[k] = first[k] + rest % 3 - buffer.lo[k];
+                                rest /= 3;
+                            }
+                            complete = coarse_patch[(y[0] * by + y[1]) * bz + y[2]] >= 0;
+                        }
+                        if (complete) {
+                            for (i64 m = 0; m < points; ++m) {
+                                i64 y[D3] = {0, 0, 0}, digits[D3] = {0, 0, 0};
+                                i64 rest = m;
+                                for (int k = D - 1; k >= 0; --k) {
+                                    digits[k] = rest % 3;
+                                    rest /= 3;
+                                    y[k] = first[k] + digits[k] - buffer.lo[k];
+                                }
+                                double weight = 1.0;
+                                for (int k = 0; k < D; ++k) weight *= lagrange[k][digits[k]];
+                                i64 b = (y[0] * by + y[1]) * bz + y[2];
+                                cols[m] = slot(b);
+                                weights[m] = weight;
+                            }
+                        }
+                    }
+                    if (!complete) {
+                        double total = 0.0;
+                        i64 fallback = -1;
+                        for (i64 m = 0; m < corners; ++m) {
+                            i64 y[D3] = {0, 0, 0};
+                            double weight = 1.0;
+                            for (int k = 0; k < D; ++k) {
+                                i64 bit = (m >> (D - 1 - k)) & 1;
+                                y[k] = lower[k] + bit - buffer.lo[k];
+                                weight *= bit ? fraction[k] : 1.0 - fraction[k];
+                            }
+                            i64 b = (y[0] * by + y[1]) * bz + y[2];
+                            if (coarse_patch[b] >= 0) {
+                                weights[m] = weight;
+                                total += weight;
+                                cols[m] = b;
+                                if (fallback < 0) fallback = b;
+                            } else {
+                                weights[m] = 0.0;
+                                cols[m] = -1;
+                            }
+                        }
+                        if (!(total > 0.0)) continue;
+                        for (i64 m = 0; m < corners; ++m)
+                            if (cols[m] >= 0) {
+                                cols[m] = slot(cols[m]);
+                                weights[m] /= total;
+                            }
+                        fallback = slot(fallback);
+                        for (i64 c = 0; c < ncols; ++c)
+                            if (cols[c] < 0) cols[c] = fallback;
+                    }
+                    out.counts[1] = row + 1;
+                    if (row < out.interp_capacity) {
+                        for (i64 c = 0; c < ncols; ++c) {
+                            out.interp_slots[row * out.columns + c] = cols[c];
+                            out.interp_weights[row * out.columns + c] = weights[c];
+                        }
                     }
                 }
-                if (!(total > 0.0)) return;
-                for (i64 m = 0; m < corners; ++m)
-                    if (cols[m] >= 0) {
-                        cols[m] = slot(cols[m]);
-                        weights[m] /= total;
-                    }
-                // the points that are not there read an available one, with weight 0
-                fallback = slot(fallback);
-                for (i64 c = 0; c < out.columns; ++c)
-                    if (cols[c] < 0) cols[c] = fallback;
-            }
-            out.counts[1] = row + 1;
-            if (row < out.interp_capacity) {
-                out.interp_target[2 * row] = p;
-                out.interp_target[2 * row + 1] = t;
-                for (i64 c = 0; c < out.columns; ++c) {
-                    out.interp_slots[row * out.columns + c] = cols[c];
-                    out.interp_weights[row * out.columns + c] = weights[c];
-                }
-            }
-        });
+    }
+}
+
+void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
+    if (mesh.ndim == 1) {
+        if (quadratic) halos_dim<1, true>(mesh, only_level, out);
+        else halos_dim<1, false>(mesh, only_level, out);
+    } else if (mesh.ndim == 2) {
+        if (quadratic) halos_dim<2, true>(mesh, only_level, out);
+        else halos_dim<2, false>(mesh, only_level, out);
+    } else {
+        if (quadratic) halos_dim<3, true>(mesh, only_level, out);
+        else halos_dim<3, false>(mesh, only_level, out);
     }
 }
 
