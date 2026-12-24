@@ -2013,9 +2013,11 @@ class CellOperator:
         if self._num_unknowns and not self._is_lu(self._chosen_backend):
             if self.solver is None:
                 self._setup_iterative()
-            unknowns = self._solve_iterative(right_hand_side)
-            self.iterations = int(getattr(self.solver, "iterations", 0))
-            self.last_solve = "iterative"
+            try:
+                unknowns = self._solve_iterative(right_hand_side)
+            finally:
+                self.iterations = int(getattr(self.solver, "iterations", 0))
+                self.last_solve = "iterative"
         elif self._num_unknowns:
             if self._factorization is None and self._preconditioner is not None:
                 unknowns = self._preconditioned(right_hand_side)

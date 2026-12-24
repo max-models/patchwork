@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import shutil
@@ -120,14 +121,25 @@ def test_the_lu_path_is_kept_bit_for_bit() -> None:
         "faces": {face: Dirichlet(0.0) for face in FACES},
     }
     direct = CellOperator(mesh, backend="lu", **options)
-    matrix = direct.matrix.copy()
-    solution = direct.solve(_source)
     assert direct._factorization is not None
     assert direct.solver is None
     assert direct.last_solve == "direct"
-    again = CellOperator(mesh, backend="lu", **options)
-    np.testing.assert_array_equal(again.matrix.toarray(), matrix.toarray())
-    np.testing.assert_array_equal(again.solve(_source), solution)
+    solution = direct.solve(_source)
+    # independent snapshots of the LU path before the iterative backends
+    # (verified equal to the parent revision): a changed factor or summation
+    # order changes the digests
+    matrix_digest = hashlib.sha256(
+        np.ascontiguousarray(direct.matrix.toarray()).tobytes()
+    ).hexdigest()
+    solution_digest = hashlib.sha256(
+        np.ascontiguousarray(solution).tobytes()
+    ).hexdigest()
+    assert matrix_digest == (
+        "e794fc45016747ce5aec4c2decfbf67c4310d80467d6d6211d48e62a7b1183e8"
+    )
+    assert solution_digest == (
+        "e1355ea7faed4fae8f95292fd982e4942d940cb0525e75bd0b219baf677760bb"
+    )
 
 
 def test_auto_takes_the_lu_below_the_threshold_and_multigrid_above(
@@ -321,6 +333,26 @@ def test_zero_diffusion_parts_match_the_lu(backend: str) -> None:
         )
 
 
+@pytest.mark.parametrize("backend", ["multigrid", "amg"])
+def test_discontinuous_diffusion_matches_the_lu(backend: str) -> None:
+    if backend == "amg":
+        pytest.importorskip("pyamg")
+    mesh = _mesh(16)
+
+    def diffusion(x, y):
+        return np.where(x < 0.5, 1.0, 1.0e3)
+
+    options = {
+        "diffusion": diffusion,
+        "reaction": 1.0,
+        "faces": {face: Dirichlet(0.0) for face in FACES},
+        "coarse_fine": "conservative",
+    }
+    direct = CellOperator(mesh, backend="lu", **options).solve(_source)
+    found = CellOperator(mesh, backend=backend, **options).solve(_source)
+    _close(found, direct, 1.0e-7)
+
+
 def test_1d_and_cylindrical_cell_operators_take_the_multigrid() -> None:
     line = AMRHierarchy(base_shape=(24,))
     line.add_patch(level=1, box=((12, 36),))
@@ -406,6 +438,8 @@ def test_no_convergence_raises_instead_of_falling_back() -> None:
     assert "relative residual" in str(caught.value)
     assert operator._factorization is None
     assert operator.solver is not None
+    assert operator.iterations == operator.solver.iterations > 0
+    assert operator.last_solve == "iterative"
     assert operator.solver.last_residual > backend.rtol
 
 
