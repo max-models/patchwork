@@ -154,6 +154,29 @@ def _gradient_tags_2d(
         return None
 
 
+class _PackedBoxes:
+    """The boxes of the refined levels from the compiled kernel, still packed."""
+
+    __slots__ = ("array", "counts", "nlevels")
+
+    def __init__(self, array, counts, nlevels) -> None:
+        self.array = array
+        self.counts = counts
+        self.nlevels = nlevels
+
+    def as_dict(self) -> dict[int, list[IndexBox]]:
+        """Materialize the mapping of level to list of boxes."""
+        result: dict[int, list[IndexBox]] = {}
+        counts = self.counts.tolist()
+        for level in range(1, self.nlevels + 1):
+            count = counts[level]
+            if count <= 0:
+                continue
+            rows = self.array[level, :count].tolist()
+            result[level] = [((r[0], r[1]), (r[2], r[3])) for r in rows]
+        return result
+
+
 # Tagging -------------------------------------------------------------------------------- #
 
 
@@ -635,15 +658,8 @@ def combine_tags(
                     sx *= ratio
                     sy *= ratio
             if valid:
-                mapping = {level: tags[level] for level in range(nlevels)}
-                return _PackedTags(
-                    mapping,
-                    tags.buffer,
-                    tags.offsets,
-                    tags.shapes,
-                    validated=True,
-                    origin=key,
-                )
+                tags.validated = True
+                return tags
     combined = {}
     for level, values in sorted(tags.items()):
         if int(level) != level or level < 0:
@@ -696,7 +712,8 @@ def _new_boxes_2d(
     max_patch_size: int | None,
     min_patch_size: int,
     forbid: Any,
-) -> dict[int, list[IndexBox]] | None:
+    packed: bool = False,
+) -> dict[int, list[IndexBox]] | _PackedBoxes | None:
     """The compiled full-domain 2D non-periodic ``new_boxes`` for packed tags."""
     if (
         hierarchy.ndim != 2
@@ -768,6 +785,8 @@ def _new_boxes_2d(
             if needed <= capacity:
                 break
             capacity = max(needed, capacity * 2)
+        if packed:
+            return _PackedBoxes(boxes_out, counts, nlevels)
         result: dict[int, list[IndexBox]] = {}
         for level, count in enumerate(counts.tolist()):
             if level == 0 or count <= 0:
@@ -791,7 +810,8 @@ def new_boxes(
     max_patch_size: int | None,
     min_patch_size: int = 1,
     forbid: Any = None,
-) -> dict[int, list[IndexBox]]:
+    _packed: bool = False,
+) -> Any:
     """The boxes of every refined level, from the combined tags of each level.
 
     ``min_patch_size`` is in cells of the new level, ``forbid`` as for
@@ -818,6 +838,7 @@ def new_boxes(
         max_patch_size=max_patch_size,
         min_patch_size=min_patch_size,
         forbid=forbid,
+        packed=_packed,
     )
     if fast is not None:
         return fast
