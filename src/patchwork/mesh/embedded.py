@@ -222,7 +222,13 @@ def _shape_bounds(shape: Any, ndim: int) -> tuple[tuple[float, ...], tuple[float
             upper = getattr(box, "upper_bound", upper)
     if lower is None or upper is None:
         raise ValueError("a shape needs lower_bound and upper_bound")
-    return _bounds(ndim, np.asarray(lower, float), np.asarray(upper, float))
+    lower_values = np.asarray(lower, dtype=float)
+    upper_values = np.asarray(upper, dtype=float)
+    return _bounds(
+        ndim,
+        tuple(float(value) for value in lower_values),
+        tuple(float(value) for value in upper_values),
+    )
 
 
 def from_simgeometry(shape: Any, *, ndim: int | None = None) -> EmbeddedBody:
@@ -854,11 +860,12 @@ def _integrate_lines(
     ndim = body.ndim
     width = upper - lower
     if exact_col is None:
-        exact_col = 0 if m == 1 else m - 1
-    exact_col = int(exact_col)
-    if not 0 <= exact_col < m:
-        raise ValueError(f"exact_col {exact_col} is not in 0..{m - 1}")
-    gauss_cols = [j for j in range(m) if j != exact_col]
+        exact_index = 0 if m == 1 else m - 1
+    else:
+        exact_index = int(exact_col)
+    if not 0 <= exact_index < m:
+        raise ValueError(f"exact_col {exact_index} is not in 0..{m - 1}")
+    gauss_cols = [j for j in range(m) if j != exact_index]
     if m == 0:
         points = np.empty((ndim, count), dtype=float)
         for axis, value in fixed.items():
@@ -875,7 +882,7 @@ def _integrate_lines(
         combos = np.empty((1, 0), dtype=float)
         combo_weights = np.ones(1, dtype=float)
     q_count = combo_weights.shape[0]
-    exact_axis = axes[exact_col]
+    exact_axis = axes[exact_index]
     starts = np.empty((ndim, count * q_count), dtype=float)
     ends = np.empty((ndim, count * q_count), dtype=float)
     for axis, value in fixed.items():
@@ -887,8 +894,8 @@ def _integrate_lines(
         values = lower[:, column, None] + width[:, column, None] * combos[None, :, slot]
         starts[full_axis] = values.reshape(-1)
         ends[full_axis] = values.reshape(-1)
-    starts[exact_axis] = np.repeat(lower[:, exact_col], q_count)
-    ends[exact_axis] = np.repeat(upper[:, exact_col], q_count)
+    starts[exact_axis] = np.repeat(lower[:, exact_index], q_count)
+    ends[exact_axis] = np.repeat(upper[:, exact_index], q_count)
     dt, t_dt = _line_fractions(body, starts, ends, samples)
     dt = dt.reshape(count, q_count)
     t_dt = t_dt.reshape(count, q_count)
@@ -906,13 +913,13 @@ def _integrate_lines(
             numerator / np.where(denominator > 0.0, denominator, 1.0),
             lower[:, column] + 0.5 * width[:, column],
         )
-    h = width[:, exact_col][:, None]
-    origin = lower[:, exact_col][:, None]
+    h = width[:, exact_index][:, None]
+    origin = lower[:, exact_index][:, None]
     numerator = np.sum(weights * (origin * dt + h * t_dt), axis=1)
     centroid[exact_axis] = np.where(
         denominator > 0.0,
         numerator / np.where(denominator > 0.0, denominator, 1.0),
-        lower[:, exact_col] + 0.5 * width[:, exact_col],
+        lower[:, exact_index] + 0.5 * width[:, exact_index],
     )
     return denominator, centroid.T
 
@@ -1006,7 +1013,7 @@ def _measure_nonperiodic(
     lower: np.ndarray,
     upper: np.ndarray,
     axes: tuple[int, ...],
-    fixed: dict[int, float],
+    fixed: dict[int, np.ndarray],
     order: int,
     samples: int,
 ) -> tuple[np.ndarray, np.ndarray]:

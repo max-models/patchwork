@@ -64,55 +64,6 @@ class CutCellGeometry:
         fluid_cells, cut_cells, body_cells: Boolean masks over the leaf cells.
     """
 
-    def __init__(
-        self,
-        hierarchy: Any,
-        body: Any,
-        *,
-        order: int = 6,
-        samples: int = 8,
-    ) -> None:
-        """Measure ``body`` on the leaf cells and faces of ``hierarchy``."""
-        if hierarchy.mapped:
-            raise ValueError(
-                "cut-cell geometry is defined on Cartesian hierarchies; a mapped "
-                "hierarchy is not supported"
-            )
-        if hierarchy.cylindrical:
-            raise ValueError(
-                "cut-cell geometry is defined on Cartesian hierarchies; a "
-                "cylindrical (r-z) hierarchy is not supported"
-            )
-        adapted = body if isinstance(body, EmbeddedBody) else embedded_body(body)
-        if adapted.ndim != hierarchy.ndim:
-            raise ValueError(
-                f"the body is {adapted.ndim}D but the hierarchy is {hierarchy.ndim}D"
-            )
-        self.order = int(order)
-        self.samples = int(samples)
-        if not 1 <= self.order <= 12:
-            raise ValueError("order must be an integer from 1 to 12")
-        if self.samples < 1 or int(samples) != samples:
-            raise ValueError("samples must be a positive integer")
-        self.hierarchy = hierarchy
-        self.body = _periodic_body(
-            adapted,
-            hierarchy.lower_bound,
-            hierarchy.upper_bound,
-            hierarchy.periodic,
-        )
-        self.cells = CompositeCells(hierarchy)
-        self._positions = tuple(
-            np.asarray(hierarchy.node_positions(hierarchy.max_level, axis), float)
-            for axis in range(hierarchy.ndim)
-        )
-        self._build_cells()
-        self._faces: dict[int, dict[str, np.ndarray]] = {}
-        self._boundary: dict[int, dict[str, np.ndarray]] = {}
-        for axis in range(hierarchy.ndim):
-            self._faces[axis] = self._measure_faces(self.cells.faces(axis), axis)
-            self._boundary[axis] = self._measure_faces(self.cells.boundary(axis), axis)
-
     # Leaf cells -----------------------------------------------------------#
     def _cell_bounds(self) -> tuple[np.ndarray, np.ndarray]:
         """Physical lower and upper corners of the leaf cells, ``(n, ndim)``."""
@@ -133,6 +84,30 @@ class CutCellGeometry:
             axis=1,
         )
         return lower, upper
+
+    def _cell_normals(self, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+        """Outward body unit normal on cut cells from the level-set gradient."""
+        count = lower.shape[0]
+        normals = np.zeros((count, self.hierarchy.ndim), dtype=float)
+        if not self.body.has_level_set or not np.any(self.cut_cells):
+            return normals
+        selected = np.flatnonzero(self.cut_cells)
+        sizes = np.min(upper[selected] - lower[selected], axis=1)
+        step = 1e-4 * sizes
+        points = self.cell_centres[selected]
+        gradient = np.empty((selected.size, self.hierarchy.ndim), dtype=float)
+        for axis in range(self.hierarchy.ndim):
+            plus = points.copy()
+            minus = points.copy()
+            plus[:, axis] += step
+            minus[:, axis] -= step
+            f_plus = self.body.level_set(plus.T)
+            f_minus = self.body.level_set(minus.T)
+            gradient[:, axis] = (f_plus - f_minus) / (2.0 * step)
+        length = np.linalg.norm(gradient, axis=1)
+        good = length > 0.0
+        normals[selected[good]] = gradient[good] / length[good, None]
+        return normals
 
     def _build_cells(self) -> None:
         """Integrate the body over every leaf cell and derive fluid measures."""
@@ -163,30 +138,6 @@ class CutCellGeometry:
         self.body_cells = self.volume_fraction == 0.0
         self.cut_cells = ~(self.fluid_cells | self.body_cells)
         self.normals = self._cell_normals(lower, upper)
-
-    def _cell_normals(self, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
-        """Outward body unit normal on cut cells from the level-set gradient."""
-        count = lower.shape[0]
-        normals = np.zeros((count, self.hierarchy.ndim), dtype=float)
-        if not self.body.has_level_set or not np.any(self.cut_cells):
-            return normals
-        selected = np.flatnonzero(self.cut_cells)
-        sizes = np.min(upper[selected] - lower[selected], axis=1)
-        step = 1e-4 * sizes
-        points = self.cell_centres[selected]
-        gradient = np.empty((selected.size, self.hierarchy.ndim), dtype=float)
-        for axis in range(self.hierarchy.ndim):
-            plus = points.copy()
-            minus = points.copy()
-            plus[:, axis] += step
-            minus[:, axis] -= step
-            f_plus = self.body.level_set(plus.T)
-            f_minus = self.body.level_set(minus.T)
-            gradient[:, axis] = (f_plus - f_minus) / (2.0 * step)
-        length = np.linalg.norm(gradient, axis=1)
-        good = length > 0.0
-        normals[selected[good]] = gradient[good] / length[good, None]
-        return normals
 
     # Faces ----------------------------------------------------------------#
     def _measure_faces(
@@ -251,6 +202,55 @@ class CutCellGeometry:
         )
         return data
 
+    def __init__(
+        self,
+        hierarchy: Any,
+        body: Any,
+        *,
+        order: int = 6,
+        samples: int = 8,
+    ) -> None:
+        """Measure ``body`` on the leaf cells and faces of ``hierarchy``."""
+        if hierarchy.mapped:
+            raise ValueError(
+                "cut-cell geometry is defined on Cartesian hierarchies; a mapped "
+                "hierarchy is not supported"
+            )
+        if hierarchy.cylindrical:
+            raise ValueError(
+                "cut-cell geometry is defined on Cartesian hierarchies; a "
+                "cylindrical (r-z) hierarchy is not supported"
+            )
+        adapted = body if isinstance(body, EmbeddedBody) else embedded_body(body)
+        if adapted.ndim != hierarchy.ndim:
+            raise ValueError(
+                f"the body is {adapted.ndim}D but the hierarchy is {hierarchy.ndim}D"
+            )
+        self.order = int(order)
+        self.samples = int(samples)
+        if not 1 <= self.order <= 12:
+            raise ValueError("order must be an integer from 1 to 12")
+        if self.samples < 1 or int(samples) != samples:
+            raise ValueError("samples must be a positive integer")
+        self.hierarchy = hierarchy
+        self.body = _periodic_body(
+            adapted,
+            hierarchy.lower_bound,
+            hierarchy.upper_bound,
+            hierarchy.periodic,
+        )
+        self.cells = CompositeCells(hierarchy)
+        self._positions = tuple(
+            np.asarray(hierarchy.node_positions(hierarchy.max_level, axis), float)
+            for axis in range(hierarchy.ndim)
+        )
+        self._build_cells()
+        self._faces: dict[int, dict[str, np.ndarray]] = {}
+        self._boundary: dict[int, dict[str, np.ndarray]] = {}
+        for axis in range(hierarchy.ndim):
+            self._faces[axis] = self._measure_faces(self.cells.faces(axis), axis)
+            self._boundary[axis] = self._measure_faces(self.cells.boundary(axis), axis)
+
     def faces(self, axis: int) -> dict[str, np.ndarray]:
         """The faces normal to ``axis`` between two leaf cells.
 
@@ -273,6 +273,14 @@ class CutCellGeometry:
                 f"axis {axis} is not an axis of a {self.hierarchy.ndim}D hierarchy"
             )
         return dict(self._boundary[int(axis)])
+
+    def _checked_axis(self, axis: int) -> int:
+        axis = int(axis)
+        if not 0 <= axis < self.hierarchy.ndim:
+            raise ValueError(
+                f"axis {axis} is not an axis of a {self.hierarchy.ndim}D hierarchy"
+            )
+        return axis
 
     def cut_faces(
         self, axis: int | None = None, *, boundary: bool = False
@@ -298,14 +306,6 @@ class CutCellGeometry:
                 for key, value in data.items()
             }
         return result
-
-    def _checked_axis(self, axis: int) -> int:
-        axis = int(axis)
-        if not 0 <= axis < self.hierarchy.ndim:
-            raise ValueError(
-                f"axis {axis} is not an axis of a {self.hierarchy.ndim}D hierarchy"
-            )
-        return axis
 
     # Markers --------------------------------------------------------------#
     def locate(self, points: Any) -> np.ndarray:
