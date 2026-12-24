@@ -2278,9 +2278,13 @@ class AMRHierarchy:
         cached = self._marker_cache.get("cell_keys")
         if cached is not None:
             return cached
-        lower, upper, periodic, spacing, cells = self._locator()[:5]
-        _check_cell_key_range(cells, len(self.patches))
         finest = self.max_level
+        level_cells = self.level_shape(finest)
+        _check_cell_key_range(
+            [int(level_cells[axis]) if axis < self.ndim else 1 for axis in range(3)],
+            len(self.patches),
+        )
+        lower, upper, periodic, spacing, cells = self._locator()[:5]
         ratio = self.refinement_ratio
         edges = [int(cells[axis]) for axis in range(self.ndim)]
         spans = [ratio ** (finest - patch.level) for patch in self.patches]
@@ -2356,10 +2360,10 @@ class AMRHierarchy:
         module = xp.get_array_module(*flat)
         size = flat[0].size
         keys = module.empty(size, dtype=np.int64)
-        if size:
-            from patchwork.kernels.cell_keys import kernel as cell_keys
+        from patchwork.kernels.cell_keys import kernel as cell_keys
 
-            tables = self._key_tables()
+        tables = self._key_tables()
+        if size:
             if any(map(xp.is_gpu, flat)):
                 tables = self._device_copies.get("cell_keys", tables)
             for start in range(0, size, LOCATE_CHUNK):

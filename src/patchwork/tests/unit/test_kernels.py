@@ -598,17 +598,13 @@ def test_cell_key_refuses_keys_beyond_int64_at_the_boundary(monkeypatch) -> None
         _check_cell_key_range(boundary, 2)
     with pytest.raises(OverflowError, match="beyond int64"):
         _check_cell_key_range((2**31, 2**31, 3), 1)
-    # cell_key refuses before building the block map
+    # cell_key refuses before building the locator or block map, even when empty
     mesh = _meshes()["nested"]
-    locator = mesh._locator()
-    huge = np.array(boundary, dtype=np.int64)
-    monkeypatch.setattr(
-        mesh,
-        "_locator",
-        lambda: (locator[0], locator[1], locator[2], locator[3], huge, *locator[5:]),
-    )
+    monkeypatch.setattr(mesh, "level_shape", lambda level: boundary)
     with pytest.raises(OverflowError, match="beyond int64"):
         mesh.cell_key(np.array([0.5]), np.array([0.5]))
+    with pytest.raises(OverflowError, match="beyond int64"):
+        mesh.cell_key(np.empty(0), np.empty(0))
 
 
 def test_cell_key_uses_the_compiled_kernel_when_pyccel_is_installed() -> None:
