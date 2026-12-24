@@ -110,7 +110,7 @@ for patch in mesh.local_patches:
 nodes the fine node at the same place, finest level first. Both are collective;
 their schedules are built at the first call for a field and kept until a patch
 is added. Each call sends its data in one `Alltoallv` over the hierarchy's
-communicator (`mpiarray.CopyPlan`), whichever ranks the patches are on.
+communicator (`mpiarray.IndexPlan`), whichever ranks the patches are on.
 
 ## Conservative time steps (refluxing)
 

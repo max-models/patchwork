@@ -1,6 +1,6 @@
 ---
 title: MPI communication
-description: How patchwork moves data between ranks, step by step, with figures and an explorer - the communicators of the patches, the copy plan behind every exchange, the halos, the restriction, the deposit and its accumulation, regridding, refluxing and the composite solves.
+description: How patchwork moves data between ranks, step by step, with figures and an explorer - the communicators of the patches, the index plan behind every exchange, the halos, the restriction, the deposit and its accumulation, regridding, refluxing and the composite solves.
 ---
 
 import HaloExplorer from '../../../components/HaloExplorer.astro';
@@ -14,10 +14,10 @@ messages. Under MPI, three ideas organise all of the communication:
    its box and its ranks. A patch's *field* lives only on the patch's ranks, as an mpiarray
    array split over them.
 2. **Schedules, built once and executed as one `Alltoallv`.** Every exchange between patches
-   (halos, restriction, the transfer of a regrid) is a list of box copies between arrays on
-   different groups of ranks. mpiarray's copy plan turns the list into one `Alltoallv` over the
-   hierarchy's communicator, after a single `allgather` at the build. patchwork keeps the plans
-   per field until the patches change.
+   (halos, restriction, the transfer of a regrid) is a list of values, each with the place it is
+   read from and the place it is written to. mpiarray's index plan turns the list into one
+   `Alltoallv` over the hierarchy's communicator. patchwork keeps the plans of the halos and the
+   restriction per field until the patches change.
 3. **Two kinds of halo.** The halo at the *walls* of a patch is filled from the rest of the
    hierarchy by patchwork; the halo *between the blocks* of one patch is mpiarray's business,
    with point-to-point messages inside the patch's own communicator.
@@ -67,7 +67,7 @@ of the patch broadcasts the array (`bcast`) or sends it to `root` (`send`/`recv`
 
 ## Blocks and the two kinds of halo
 
-![A 12 by 8 patch with halo 1 split over three ranks: the blocks, the halo at the patch walls filled by the copy plan, the halo between blocks filled by update_halos, and the storage of the middle rank](/patchwork/figures/mpi/blocks.svg)
+![A 12 by 8 patch with halo 1 split over three ranks: the blocks, the halo at the patch walls filled by the index plan, the halo between blocks filled by update_halos, and the storage of the middle rank](/patchwork/figures/mpi/blocks.svg)
 
 Within a patch, mpiarray gives each rank a **block**: a near-even share of the first axis (the
 first `nx mod size` blocks have one cell more), `layout.index_bounds` in the patch's indices.
@@ -75,45 +75,36 @@ first `nx mod size` blocks have one cell more), `layout.index_bounds` in the pat
 are of two kinds, and two different pieces of code fill them:
 
 - at the **walls of the patch**, where the block's halo lies outside the patch: patchwork
-  fills them from the other patches (see [below](#filling-the-halos)), through the copy plan;
+  fills them from the other patches (see [below](#filling-the-halos)), through the index plan;
 - along the **seams between blocks**: mpiarray's `update_halos` copies the neighbour's boundary
   layer across, with one non-blocking send and receive per direction and per seam on the
   patch's communicator (`Isend`/`Irecv` of a subarray datatype, in place; corners travel with
   the faces because the layer spans the whole storage along the other axes).
 
-The copy plan writes halo cells at the walls on the rank whose block touches that wall: a
+The index plan writes halo cells at the walls on the rank whose block touches that wall: a
 rank's **receiving region** is its block, extended by the halo width where the block is at
 the start or the end of the patch along an axis. So the halo along the unsplit axis belongs to
 every block, and the halo along the split axis to the first and the last block only; the
 corners at the seams come with the second kind of halo.
 
-## The transport: mpiarray's copy plan
+## The transport: mpiarray's index plan
 
-![The build of a copy plan: the source box of an array on two ranks and the target box of another, their pieces by pair of ranks; and the execution: send buffers by destination, one Alltoallv, receive buffers by source, unpack](/patchwork/figures/mpi/copy_plan.svg)
+On every rank, the storage of all patches of a field that the rank holds is one flat array, patch
+after patch. So a point of a patch is a rank and an index in that rank's array, and an exchange
+between patches is a list of **rows**, one per value: the rank, array and index it is read from,
+and the rank, array and index it is written to. The rows come from the boxes of the patches, which
+every rank knows, so no rank has to ask another for them; where a patch is split over several
+ranks, one `allgather` tells the bounds of its blocks.
 
-Every exchange between patches is a list of **copies**, each a
-`(source, source_box, target, target_box)`: two mpiarray arrays (or `None` on a rank that
-does not hold one) and a box of each, in its global indices, of the same extents. The target
-box may reach into the target's halo at its walls. `mpiarray.CopyPlan(copies, comm)` is
-built collectively over the hierarchy's communicator, with the same list on every rank:
+`mpiarray.IndexPlan` is built collectively from the rows. A rank passes the rows it takes part in,
+or more, and the plan keeps those it sends or receives. One `alltoall` of the counts checks that
+the ranks agree, and one `allgather` raises an error on every rank if they do not, so no rank is
+left waiting.
 
-1. For each copy, a rank works out the **block it sends from** (its block of the source; a
-   replicated source sends from its first rank only) and the **region it receives into** (its
-   receiving region of the target; every rank of a replicated target receives all of it).
-2. One **`allgather`** tells every rank these blocks and regions of all the others. Their
-   overlaps, shifted from the source box to the target box, are the pieces: which cells of
-   which array go from which rank to which rank. Their sizes give the counts and offsets of
-   the `Alltoallv`, fixed from now on.
-3. An error (a box outside its array, boxes of different shapes, different numbers of copies
-   on different ranks, different dtypes) is raised on every rank, after the `allgather`, so no
-   rank is left waiting.
-
-`plan.execute()` then does the same thing every time: it **packs** its pieces into one send
-buffer, ordered by destination rank, makes one **`Alltoallv`**, and **unpacks** the receive
-buffer, piece by piece, into `target.local_with_halos`, in the order of the copies (where the
-target boxes of several copies overlap, the last copy wins). All sources are read before any
-target is written, so a copy from an array to itself is safe. On one rank the receive buffer
-is the send buffer and no MPI call is made. The arrays can be on the GPU: the buffers are the
+`plan.execute()` then does the same thing every time: it **gathers** what it sends into one
+buffer, ordered by destination rank, makes one **`Alltoallv`**, and **scatters** what it received.
+All sources are read before any target is written, so a plan may write into the array it reads
+from. On one rank no MPI call is made. The arrays can be on the GPU: the buffers are the
 backend's, and the exchange goes through staging buffers where MPI is not CUDA-aware.
 
 patchwork builds these plans:
@@ -122,7 +113,7 @@ patchwork builds these plans:
 | ---------------------------------------- | ------------------------------ | -------------------------------------- |
 | `HaloExchange` (`exchange_halos`)        | first call for a field         | one                                    |
 | `Restriction` (`restrict`, `reflux`)     | first call for a field         | one per fine level                     |
-| `transfer` (`regrid`)                    | every regrid, for every field  | one per level                          |
+| `transfer` (`regrid`)                    | every regrid, per kind of field | one per level                         |
 
 The schedules of a field are kept in the hierarchy under their kind and name, and dropped when
 a patch is added: the next call builds them again. The build has its own profiling region,
@@ -258,9 +249,11 @@ the owner copies. On one rank the same paths are followed without MPI.
 3. **The transfer**, level by level from the coarsest: a point of a new patch takes the value
    of an old patch of the same level that has it, else the interpolation of the *new* level
    below (bilinear, or the conservative fill for a conservative field, which is first
-   restricted on the old hierarchy). The copies from the old patches and those into the
-   interpolation buffers make **one plan per level**, executed before the next level is
-   built, since that level interpolates from this one.
+   restricted on the old hierarchy). The values from the old patches and the coarse ones to
+   interpolate from travel in **one plan per level**, coarsest first, since a level interpolates
+   from the one below. A patch that is kept on its ranks is copied there. A rank works out only
+   the patches it holds and those that read from it, and fields of the same centering and kind
+   of fill share this work.
 
 Halos are not filled unless `fill_halos=True`; markers are moved with `migrate` on the new
 hierarchy by the caller.
@@ -361,7 +354,7 @@ the potential, which stays a 64-bit array.
 | `migrate`                          | as `owner`                                           | `allreduce` (markers outside), `alltoall`, one `Alltoallv` per array |
 | `deposit`, `interpolate`           | as `owner`                                           | `allreduce` (the check of the owners)                               |
 | `accumulate_halos`                 | as `owner`                                           | `Isend`/`Irecv` inside each split patch; `alltoall` + `Alltoallv`s  |
-| `regrid`                           |                                                      | `Allreduce` per tagged level; `allgather` + `Alltoallv` per level   |
+| `regrid`                           |                                                      | `Allreduce` per tagged level; per level and kind of field a plan (`alltoall`, `allgather`), per field one `Alltoallv` |
 | `save`                             |                                                      | an MPI build of h5py: collective creation of the datasets, each rank writes its blocks; else a `gather` to rank 0 per field and patch |
 | `load`                             | as `AMRHierarchy`, `add_patch`                       | none for the values (each rank reads its blocks), `allgather` of the errors |
 | `to_xarray`                        | none                                                 | a `gather` per field and patch                                      |

@@ -2192,7 +2192,7 @@ z
 " style="fill: #2a9d8f"/>
     </g>
     <g id="text_3">
-     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #333333" x="367.650336" y="43.21" transform="rotate(-0 367.650336 43.21)">copied from an old patch of the level (copy plan)</text>
+     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #333333" x="367.650336" y="43.21" transform="rotate(-0 367.650336 43.21)">copied from an old patch of the level</text>
     </g>
     <g id="patch_248">
      <path d="M 343.850336 55.960664 
@@ -2207,7 +2207,7 @@ z
     </g>
    </g>
    <g id="text_5">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: middle; fill: #555555" x="192.797578" y="293.736165" transform="rotate(-0 192.797578 293.736165)">tags: one Allreduce (max) per level;  transfer: one copy plan per level, coarsest first</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: middle; fill: #555555" x="192.797578" y="293.736165" transform="rotate(-0 192.797578 293.736165)">tags: one Allreduce (max) per level;  transfer: one index plan per level, coarsest first</text>
    </g>
   </g>
  </g>
