@@ -781,6 +781,11 @@ class AMRHierarchy:
         self._geometries: dict[Any, Any] = {}
         self._placements: dict[Any, Any] = {}
         self._patch_meta: Any = None
+        self._layout_cache: dict[Any, Any] = {}
+        # the fast 2D regrid and marker tables (single rank)
+        self._full_domain_2d: Any = None
+        self._fast_transfer_meta: Any = None
+        self._fast_halos: Any = None
         # the leaf-cell tables of the fast marker deposit and gather (single rank)
         self._marker_nodes: Any = None
         self._marker_cache: dict[str, Any] = {}
@@ -814,7 +819,9 @@ class AMRHierarchy:
             None  # the patches sorted, see `patches`
         )
         # the boxes of each level in the order they were added, and their index
-        self._boxes: dict[int, tuple[list[IndexBox], BoxIndex]] = {0: (boxes, index)}
+        self._boxes: dict[int, tuple[list[IndexBox], BoxIndex | None]] = {
+            0: (boxes, index)
+        }
         for box, ranks in zip(boxes, base_ranks, strict=True):
             self._patches.append(self._new_patch(0, box, ranks))
 
@@ -1289,6 +1296,24 @@ class AMRHierarchy:
         except KeyError as exc:
             raise KeyError(f"hierarchy has no field {name!r}") from exc
 
+    def _schedule(self, kind: str, name: str, build: Any) -> Any:
+        if name not in self._field_specs:
+            raise KeyError(f"hierarchy has no field {name!r}")
+        key = (kind, name)
+        signature = (
+            self.periodic,
+            self.base_shape,
+            self.refinement_ratio,
+            len(self._patches),
+        )
+        if key in self._schedules and self._schedule_signatures.get(key) == signature:
+            return self._schedules[key]
+        with sp.region("patchwork.build_schedule", tags=PROFILE_TAGS):
+            found = build(self, name)
+        self._schedules[key] = found
+        self._schedule_signatures[key] = signature
+        return found
+
     def allocate_field(
         self,
         name: str,
@@ -1361,24 +1386,6 @@ class AMRHierarchy:
 
             self._schedule("halo", name, HaloExchange)
             self._schedule("restrict", name, Restriction)
-
-    def _schedule(self, kind: str, name: str, build: Any) -> Any:
-        if name not in self._field_specs:
-            raise KeyError(f"hierarchy has no field {name!r}")
-        key = (kind, name)
-        signature = (
-            self.periodic,
-            self.base_shape,
-            self.refinement_ratio,
-            len(self._patches),
-        )
-        if key in self._schedules and self._schedule_signatures.get(key) == signature:
-            return self._schedules[key]
-        with sp.region("patchwork.build_schedule", tags=PROFILE_TAGS):
-            found = build(self, name)
-        self._schedules[key] = found
-        self._schedule_signatures[key] = signature
-        return found
 
     @sp.profile(
         "patchwork.exchange_halos", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"
@@ -1632,10 +1639,11 @@ class AMRHierarchy:
         new._field_specs = {}
         new.attrs = dict(self.attrs)
         new._full_domain_2d = getattr(self, "_full_domain_2d", None)
-        new._layout_cache = getattr(self, "_layout_cache", None)
-        if new._layout_cache is None:
-            new._layout_cache = {}
-            self._layout_cache = new._layout_cache
+        layout_cache = getattr(self, "_layout_cache", None)
+        if layout_cache is None:
+            layout_cache = {}
+            self._layout_cache = layout_cache
+        new._layout_cache = layout_cache
         # the base patches and the refined boxes, in the order _add_patches adds them;
         # keeping them sorted by (level, box) avoids a later sort of the patches tuple
         comm = self.comm
@@ -1682,7 +1690,9 @@ class AMRHierarchy:
             offsets = np.empty(len(patches), dtype=np.int64)
             split = spec["split"]
             halo = spec["halo"]
-            split_key = split if isinstance(split, (int, type(None), tuple)) else repr(split)
+            split_key = (
+                split if isinstance(split, (int, type(None), tuple)) else repr(split)
+            )
             halo_key = halo if isinstance(halo, (int, tuple)) else repr(halo)
             spec_key = (split_key, halo_key)
             shape_cache = cache.get(spec_key)
@@ -1691,7 +1701,9 @@ class AMRHierarchy:
                 cache[spec_key] = shape_cache
             template = cache.get(("template", spec_key))
             halo_xy = None
-            for number, (patch, shape) in enumerate(zip(patches, shape_rows, strict=True)):
+            for number, (_patch, shape) in enumerate(
+                zip(patches, shape_rows, strict=True)
+            ):
                 found = shape_cache.get(shape)
                 if found is None:
                     if template is None:
@@ -2413,12 +2425,7 @@ class AMRHierarchy:
         `flat_field` instead of the composite node numbers). Cached until a patch
         is added; None unless one rank and a uniform Cartesian hierarchy.
         """
-        if (
-            self.comm.Get_size() != 1
-            or self.mapped
-            or self.graded
-            or self.cylindrical
-        ):
+        if self.comm.Get_size() != 1 or self.mapped or self.graded or self.cylindrical:
             return None
         cached = self._marker_cache.get(name)
         if cached is not None:
@@ -2453,9 +2460,17 @@ class AMRHierarchy:
             ).sum(axis=1)
             for k, offset in enumerate(offsets):
                 corners[chosen, k] = base + (offset * strides).sum()
-        origin, spacing, cells, periodic, leaf_map, _, cell_lower, cell_span, cell_patch = (
-            nodes._deposit_maps(on_device=False)
-        )
+        (
+            origin,
+            spacing,
+            cells,
+            periodic,
+            leaf_map,
+            _,
+            cell_lower,
+            cell_span,
+            cell_patch,
+        ) = nodes._deposit_maps(on_device=False)
         result = (
             origin,
             spacing,
@@ -2798,7 +2813,9 @@ class AMRHierarchy:
             tables = self._marker_tables(name)
             if tables is not None:
                 from patchwork.kernels.deposit_nodes import kernel as deposit_nodes
-                from patchwork.kernels.deposit_nodes_3d import kernel as deposit_nodes_3d
+                from patchwork.kernels.deposit_nodes_3d import (
+                    kernel as deposit_nodes_3d,
+                )
 
                 (
                     origin,

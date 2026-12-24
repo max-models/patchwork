@@ -120,6 +120,38 @@ def _patch_meta(hierarchy: AMRHierarchy) -> tuple:
     return meta
 
 
+def _empty_geometry(columns: int, samples: int) -> dict[str, np.ndarray]:
+    """The geometry of a call that asks for neither halos nor restriction."""
+    return {
+        "same": np.empty((0, 4), dtype=np.int64),
+        "interp_target": np.empty((0, 2), dtype=np.int64),
+        "interp_slots": np.empty((0, columns), dtype=np.int64),
+        "interp_weights": np.empty((0, columns)),
+        "slots": np.empty((0, 3), dtype=np.int64),
+        "restrict_target": np.empty((0, 3), dtype=np.int64),
+        "restrict_samples": np.empty((0, samples), dtype=np.int64),
+        "storage_shapes": np.ones((0, 3), dtype=np.int64),
+    }
+
+
+def _select_geometry(
+    full: dict[str, np.ndarray],
+    halos: bool,
+    restriction: bool,
+    columns: int,
+    samples: int,
+) -> dict[str, np.ndarray]:
+    """The rows of ``full`` for the bits a caller asked for (others empty)."""
+    result: dict[str, np.ndarray] = {}
+    empty = _empty_geometry(columns, samples)
+    for key in ("same", "interp_target", "interp_slots", "interp_weights", "slots"):
+        result[key] = full[key] if halos else empty[key]
+    for key in ("restrict_target", "restrict_samples"):
+        result[key] = full[key] if restriction else empty[key]
+    result["storage_shapes"] = full["storage_shapes"]
+    return result
+
+
 def geometry(
     hierarchy: AMRHierarchy,
     centering: str,
@@ -221,38 +253,6 @@ def geometry(
     result["storage_shapes"] = store
     cache[key] = result
     return _select_geometry(result, halos, restriction, columns, samples)
-
-
-def _empty_geometry(columns: int, samples: int) -> dict[str, np.ndarray]:
-    """The geometry of a call that asks for neither halos nor restriction."""
-    return {
-        "same": np.empty((0, 4), dtype=np.int64),
-        "interp_target": np.empty((0, 2), dtype=np.int64),
-        "interp_slots": np.empty((0, columns), dtype=np.int64),
-        "interp_weights": np.empty((0, columns)),
-        "slots": np.empty((0, 3), dtype=np.int64),
-        "restrict_target": np.empty((0, 3), dtype=np.int64),
-        "restrict_samples": np.empty((0, samples), dtype=np.int64),
-        "storage_shapes": np.ones((0, 3), dtype=np.int64),
-    }
-
-
-def _select_geometry(
-    full: dict[str, np.ndarray],
-    halos: bool,
-    restriction: bool,
-    columns: int,
-    samples: int,
-) -> dict[str, np.ndarray]:
-    """The rows of ``full`` for the bits a caller asked for (others empty)."""
-    result: dict[str, np.ndarray] = {}
-    empty = _empty_geometry(columns, samples)
-    for key in ("same", "interp_target", "interp_slots", "interp_weights", "slots"):
-        result[key] = full[key] if halos else empty[key]
-    for key in ("restrict_target", "restrict_samples"):
-        result[key] = full[key] if restriction else empty[key]
-    result["storage_shapes"] = full["storage_shapes"]
-    return result
 
 
 class Placement:

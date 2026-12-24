@@ -1,9 +1,10 @@
 """The NumPy version of the ``gather_nodes`` kernel (see ``gather_nodes_pyccel.py``)."""
 
+import numpy as np
+
 from patchwork.kernels.deposit_nodes_1d.deposit_nodes_1d_numpy import (
     cells_across_walls,
 )
-import numpy as np
 
 
 def gather_nodes(
@@ -29,7 +30,9 @@ def gather_nodes(
         index = np.floor(np.where(valid, position[axis], 0.0)).astype(np.int64)
         if periodic[axis]:
             index = index % cells[axis]
-            wrapped = position[axis] - cells[axis] * np.floor(position[axis] / cells[axis])
+            wrapped = position[axis] - cells[axis] * np.floor(
+                position[axis] / cells[axis]
+            )
         else:
             valid &= (position[axis] >= 0.0) & (position[axis] <= cells[axis])
             index = np.clip(index, 0, cells[axis] - 1)

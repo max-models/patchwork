@@ -103,7 +103,9 @@ def _gradient_tags_2d(
             halo = hierarchy.patches[0].field(name).layout.halo
             hx, hy = int(halo[0]), int(halo[1])
         nlevels = hierarchy.max_level + 1
-        cached = _TAG_LAYOUTS.get((hierarchy.base_shape, hierarchy.refinement_ratio, nlevels))
+        cached = _TAG_LAYOUTS.get(
+            (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+        )
         if cached is None:
             shapes = np.array(
                 [hierarchy.level_shape(level) for level in range(nlevels)],
@@ -116,11 +118,17 @@ def _gradient_tags_2d(
                 tag_offsets[level] = total
                 size = int(shapes[level, 0]) * int(shapes[level, 1])
                 spans.append(
-                    (total, total + size, (int(shapes[level, 0]), int(shapes[level, 1])))
+                    (
+                        total,
+                        total + size,
+                        (int(shapes[level, 0]), int(shapes[level, 1])),
+                    )
                 )
                 total += size
             cached = (shapes, tag_offsets, total, spans)
-            _TAG_LAYOUTS[(hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)] = cached
+            _TAG_LAYOUTS[
+                (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+            ] = cached
         shapes, tag_offsets, total, spans = cached
         buffer = np.zeros(total, dtype=bool)
         raw(
@@ -623,9 +631,7 @@ def combine_tags(
                 sy *= ratio
             if valid:
                 mapping = {level: tags[level] for level in range(nlevels)}
-                return _PackedTags(
-                    mapping, tags.buffer, tags.offsets, tags.shapes
-                )
+                return _PackedTags(mapping, tags.buffer, tags.offsets, tags.shapes)
     combined = {}
     for level, values in sorted(tags.items()):
         if int(level) != level or level < 0:
@@ -708,8 +714,7 @@ def _new_boxes_2d(
         values = tags.get(level)
         if (
             values is None
-            or values.shape
-            != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
+            or values.shape != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
             or int(tags.offsets[level]) != offset
             or values.dtype != np.bool_
             or not values.flags.c_contiguous

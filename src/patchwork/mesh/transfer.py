@@ -694,8 +694,6 @@ def transfer(old: AMRHierarchy, new: AMRHierarchy, names: Sequence[str]) -> None
                 moves.execute(name)
 
 
-
-
 _TRANSFER_KERNEL: Any = None
 
 
