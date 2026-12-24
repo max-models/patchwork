@@ -370,6 +370,7 @@ class HaloExchange:
         self._serial_copy: tuple | None = None
         self._interpolated: tuple | None = None
         self._scratch: Any = None
+        self._fast_fill: Any = False
         if not self._width:
             return
         source_spec = hierarchy._field_specs[below]
@@ -459,6 +460,45 @@ class HaloExchange:
         """Fill the halos. Collective over the hierarchy's communicator."""
         data = self._field.data
         source = self._source.data
+        if self._serial_copy is not None and not xp.is_gpu(data) and not self._shared:
+            fast = getattr(self, "_fast_fill", False)
+            if fast is False:
+                fast = None
+                if isinstance(data, np.ndarray) and data.dtype == np.float64:
+                    try:
+                        from patchwork.kernels.halo_fill import kernel as fill
+
+                        raw = fill.host_kernel.kernel.get("cpp")
+                        empty_i = np.empty(0, dtype=np.int64)
+                        from_index, to_index = self._serial_copy
+                        from_index = np.ascontiguousarray(from_index, dtype=np.int64)
+                        to_index = np.ascontiguousarray(to_index, dtype=np.int64)
+                        if self._interpolated is None:
+                            target = empty_i
+                            stencil = np.empty((0, 1), dtype=np.int64)
+                            weights = np.empty((0, 1), dtype=np.float64)
+                        else:
+                            target, stencil, weights = self._interpolated
+                            target = np.ascontiguousarray(target, dtype=np.int64)
+                            stencil = np.ascontiguousarray(stencil, dtype=np.int64)
+                            weights = np.ascontiguousarray(weights, dtype=np.float64)
+                        fast = (raw, from_index, to_index, target, stencil, weights)
+                    except Exception:  # noqa: BLE001 -- use the general path
+                        fast = None
+                self._fast_fill = fast
+            if fast is not None:
+                raw, from_index, to_index, target, stencil, weights = fast
+                raw(
+                    data,
+                    from_index,
+                    to_index,
+                    target,
+                    stencil,
+                    weights,
+                )
+                for patch in self._shared:
+                    patch.field(self._name).update_halos()
+                return
         if self._serial_copy is not None:
             from_index, to_index = self._serial_copy
             if from_index.size:
@@ -580,6 +620,7 @@ class Restriction:
         comm = hierarchy.comm
         me = comm.Get_rank()
         self._steps: list[tuple] = []
+        self._fast_restrict: Any = False
         # one step per fine level, finest first: a level gets its finer values
         # before it gives them to the one below
         for level in sorted(np.unique(levels[targets[:, 2]]).tolist(), reverse=True):
@@ -650,6 +691,70 @@ class Restriction:
         Collective over the hierarchy's communicator.
         """
         data = self._field.data
+        if (
+            level is None
+            and isinstance(data, np.ndarray)
+            and data.dtype == np.float64
+        ):
+            fast = getattr(self, "_fast_restrict", False)
+            if fast is False:
+                fast = None
+                try:
+                    parts = []
+                    offsets = [0]
+                    width = None
+                    for _, plan, (means, _), local, (_, remote) in self._steps:
+                        if plan is not None or means is not None or remote is not None:
+                            parts = None
+                            break
+                        if local is not None:
+                            places, samples, weights = local
+                            parts.append((
+                                places,
+                                samples,
+                                weights,
+                            ))
+                            width = samples.shape[1]
+                            offsets.append(offsets[-1] + places.size)
+                        else:
+                            offsets.append(offsets[-1])
+                    if parts is not None:
+                        if parts:
+                            places = np.ascontiguousarray(
+                                np.concatenate([p for p, _, _ in parts]), dtype=np.int64
+                            )
+                            samples = np.ascontiguousarray(
+                                np.concatenate([s for _, s, _ in parts]), dtype=np.int64
+                            )
+                            weights = np.ascontiguousarray(
+                                np.concatenate([w for _, _, w in parts]),
+                                dtype=np.float64,
+                            )
+                        elif width is not None:
+                            places = np.empty(0, dtype=np.int64)
+                            samples = np.empty((0, width), dtype=np.int64)
+                            weights = np.empty((0, width), dtype=np.float64)
+                        else:
+                            places = np.empty(0, dtype=np.int64)
+                            samples = np.empty((0, 1), dtype=np.int64)
+                            weights = np.empty((0, 1), dtype=np.float64)
+                        from patchwork.kernels.restrict_fill import kernel as fill
+
+                        raw = fill.host_kernel.kernel.get("cpp")
+                        fast = (
+                            raw,
+                            places,
+                            samples,
+                            weights,
+                            np.asarray(offsets, dtype=np.int64),
+                        )
+                except Exception:  # noqa: BLE001 -- use the general path
+                    fast = None
+                self._fast_restrict = fast
+            if fast is not None:
+                raw, places, samples, weights, offsets = fast
+                raw(data, places, samples, weights, offsets)
+                return
         for fine_level, plan, (means, mean), local, (scratch, remote) in self._steps:
             if level is not None and fine_level != level + 1:
                 continue

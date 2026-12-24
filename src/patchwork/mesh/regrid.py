@@ -59,13 +59,17 @@ _BOXES_KERNEL: Any = None
 class _PackedTags(dict):
     """Tag arrays that are views of one flat boolean buffer, level after level."""
 
-    __slots__ = ("buffer", "offsets", "shapes")
+    __slots__ = ("buffer", "offsets", "shapes", "validated", "origin")
 
-    def __init__(self, mapping, buffer, offsets, shapes) -> None:
+    def __init__(
+        self, mapping, buffer, offsets, shapes, *, validated=False, origin=None
+    ) -> None:
         super().__init__(mapping)
         self.buffer = buffer
         self.offsets = offsets
         self.shapes = shapes
+        self.validated = validated
+        self.origin = origin
 
 
 def _gradient_tags_2d(
@@ -139,7 +143,13 @@ def _gradient_tags_2d(
             level: buffer[start:end].reshape(shape)
             for level, (start, end, shape) in enumerate(spans)
         }
-        return _PackedTags(mapping, buffer, tag_offsets, shapes)
+        return _PackedTags(
+            mapping,
+            buffer,
+            tag_offsets,
+            shapes,
+            origin=(hierarchy.base_shape, hierarchy.refinement_ratio, nlevels),
+        )
     except Exception:  # noqa: BLE001 -- no compiled kernel or unsupported layout
         return None
 
@@ -600,31 +610,39 @@ def combine_tags(
     serial = hierarchy.comm.Get_size() == 1
     if serial and isinstance(tags, _PackedTags):
         nlevels = len(tags.offsets)
+        key = (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
         if len(tags) == nlevels and all(level in tags for level in range(nlevels)):
-            sx, sy = hierarchy.base_shape
-            ratio = hierarchy.refinement_ratio
-            offset = 0
-            valid = True
-            for level in range(nlevels):
-                values = tags[level]
-                if (
-                    int(tags.shapes[level, 0]) != sx
-                    or int(tags.shapes[level, 1]) != sy
-                    or int(tags.offsets[level]) != offset
-                    or values.shape != (sx, sy)
-                    or values.dtype != np.bool_
-                    or not values.flags.c_contiguous
-                    or values.base is not tags.buffer
-                ):
-                    valid = False
-                    break
-                offset += sx * sy
-                sx *= ratio
-                sy *= ratio
+            valid = tags.origin == key
+            if not valid:
+                sx, sy = hierarchy.base_shape
+                ratio = hierarchy.refinement_ratio
+                offset = 0
+                valid = True
+                for level in range(nlevels):
+                    values = tags[level]
+                    if (
+                        int(tags.shapes[level, 0]) != sx
+                        or int(tags.shapes[level, 1]) != sy
+                        or int(tags.offsets[level]) != offset
+                        or values.shape != (sx, sy)
+                        or values.dtype != np.bool_
+                        or not values.flags.c_contiguous
+                        or values.base is not tags.buffer
+                    ):
+                        valid = False
+                        break
+                    offset += sx * sy
+                    sx *= ratio
+                    sy *= ratio
             if valid:
                 mapping = {level: tags[level] for level in range(nlevels)}
                 return _PackedTags(
-                    mapping, tags.buffer, tags.offsets, tags.shapes
+                    mapping,
+                    tags.buffer,
+                    tags.offsets,
+                    tags.shapes,
+                    validated=True,
+                    origin=key,
                 )
     combined = {}
     for level, values in sorted(tags.items()):
@@ -644,7 +662,7 @@ def combine_tags(
         hierarchy.comm.Allreduce(mine, everyone, op=MPI.MAX)
         combined[int(level)] = everyone.astype(bool)
     if serial and isinstance(tags, _PackedTags):
-        return _PackedTags(combined, tags.buffer, tags.offsets, tags.shapes)
+        return _PackedTags(combined, tags.buffer, tags.offsets, tags.shapes, validated=True)
     return combined
 
 
@@ -703,20 +721,21 @@ def _new_boxes_2d(
     nlevels = len(tags.offsets)
     if len(tags) != nlevels:
         return None
-    offset = 0
-    for level in range(nlevels):
-        values = tags.get(level)
-        if (
-            values is None
-            or values.shape
-            != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
-            or int(tags.offsets[level]) != offset
-            or values.dtype != np.bool_
-            or not values.flags.c_contiguous
-            or values.base is not tags.buffer
-        ):
-            return None
-        offset += values.size
+    if not tags.validated:
+        offset = 0
+        for level in range(nlevels):
+            values = tags.get(level)
+            if (
+                values is None
+                or values.shape
+                != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
+                or int(tags.offsets[level]) != offset
+                or values.dtype != np.bool_
+                or not values.flags.c_contiguous
+                or values.base is not tags.buffer
+            ):
+                return None
+            offset += values.size
     try:
         global _BOXES_KERNEL
         raw = _BOXES_KERNEL
@@ -750,16 +769,12 @@ def _new_boxes_2d(
                 break
             capacity = max(needed, capacity * 2)
         result: dict[int, list[IndexBox]] = {}
-        for level in range(1, nlevels + 1):
-            count = int(counts[level])
-            if count <= 0:
+        for level, count in enumerate(counts.tolist()):
+            if level == 0 or count <= 0:
                 continue
+            rows = boxes_out[level, :count].tolist()
             result[level] = [
-                (
-                    (int(boxes_out[level, k, 0]), int(boxes_out[level, k, 1])),
-                    (int(boxes_out[level, k, 2]), int(boxes_out[level, k, 3])),
-                )
-                for k in range(count)
+                ((row[0], row[1]), (row[2], row[3])) for row in rows
             ]
         return result
     except Exception:  # noqa: BLE001 -- no compiled kernel
