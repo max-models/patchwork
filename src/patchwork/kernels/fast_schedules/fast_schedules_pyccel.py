@@ -19,6 +19,7 @@ def fast_schedules(
     source_offsets: "int[:]",
     ranks: "int[:]",
     single_rank: int,
+    skip_restrict: int,
     same_capacity: int,
     interp_capacity: int,
     slot_capacity: int,

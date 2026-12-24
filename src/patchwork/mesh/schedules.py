@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 import cunumpy as xp
 import numpy as np
 
+from patchwork.kernels import fast_restrict as _fast_restrict
 from patchwork.kernels import fast_schedules as _fast_schedules
 from patchwork.kernels import mesh_schedules as _mesh_schedules
 from patchwork.mesh.hierarchy import staggering
@@ -33,6 +34,7 @@ from patchwork.mesh.hierarchy import staggering
 try:
     _mesh_schedules.kernel.selected()
     _fast_schedules.kernel.selected()
+    _fast_restrict.kernel.selected()
     if _fast_schedules.kernel.selected() == "cpp":
         for _dim in (1, 2, 3):
             _levels = np.array([0, 1, 1], dtype=np.int64)
@@ -63,6 +65,7 @@ try:
                 _off,
                 _off,
                 _ranks,
+                0,
                 0,
                 _cap,
                 _cap,
@@ -567,6 +570,8 @@ def fast_geometry(
         width,
         source["centering"],
         source_width,
+        str(np.dtype(spec["dtype"])),
+        xp.get_backend(),
     )
     cache = getattr(hierarchy, "_fast_geometries", None)
     if cache is None:
@@ -589,8 +594,9 @@ def fast_geometry(
     nodal_padded = _padded(nodal_tuple, 0)
     extent = boxes[:, :, 1] - boxes[:, :, 0]
     own = extent + nodal_padded
-    store = own + np.where(np.arange(3) < ndim, 2 * width, 0)
     own_vol = own[:, 0] * own[:, 1] * own[:, 2]
+    store = own.copy()
+    store[:, :ndim] += 2 * width
     store_vol = store[:, 0] * store[:, 1] * store[:, 2]
     halo_points = int(np.sum(store_vol - own_vol))
     columns = 2**ndim
@@ -599,7 +605,8 @@ def fast_geometry(
     restricted = (
         int(under[levels_per_patch != 0].sum()) * 2 ** (int(sum(nodal_tuple)) + 1) + 1
     )
-    offsets = flat_field(hierarchy, name).offsets
+    field_flat = flat_field(hierarchy, name)
+    offsets = field_flat.offsets
     source_offsets = flat_field(hierarchy, below).offsets
     boxes_flat = boxes.reshape(-1)
     base_shape = _padded(hierarchy.base_shape, 1)
@@ -607,8 +614,15 @@ def fast_geometry(
     interp_capacity = max(halo_points // 4, 1)
     slot_capacity = max(interp_capacity, 1)
     restrict_capacity = max(restricted, 1)
-    kernel = _fast_schedules.kernel
+    kernel = _fast_schedules.kernel.resolve()
     single = hierarchy.comm.Get_size() == 1
+    direct_restrict = (
+        single
+        and str(np.dtype(spec["dtype"])) == "float64"
+        and xp.get_backend() == "numpy"
+        and not xp.is_gpu(field_flat.data)
+        and _fast_restrict.kernel.selected() == "cpp"
+    )
     same_width = 2 if single else 4
     target_width = 1 if single else 2
     slot_width = 1 if single else 3
@@ -658,6 +672,7 @@ def fast_geometry(
             source_offsets,
             first_ranks,
             int(single),
+            int(direct_restrict),
             same_capacity,
             interp_capacity,
             slot_capacity,
@@ -686,7 +701,11 @@ def fast_geometry(
         slot_capacity = max(slot_n, slot_capacity)
         restrict_capacity = max(restrict_n, restrict_capacity)
     compact = bool(counts[4])
-    result: dict[str, Any] = {"single": single, "compact": compact}
+    result: dict[str, Any] = {
+        "single": single,
+        "compact": compact,
+        "restrict_direct": direct_restrict,
+    }
     if compact:
         result["interp_slots"] = interp_slots[:interp_n]
         result["interp_weights"] = interp_weights[: interp_n * ndim].reshape(

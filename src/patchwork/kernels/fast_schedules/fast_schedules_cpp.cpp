@@ -307,11 +307,47 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                          (part.lo[1] - their_store.lo[1])) *
                             tz +
                         (part.lo[2] - their_store.lo[2]);
+            const i64 run = part.hi[2] - part.lo[2];
+            const bool fast4 = single_rank && run == 4 && off_p >= 0 && off_q >= 0;
+            const bool fast1 = single_rank && run == 1 && off_p >= 0 && off_q >= 0;
             for (i64 x0 = part.lo[0]; x0 < part.hi[0]; ++x0) {
                 i64 t_row = t_col, u_row = u_col;
                 for (i64 x1 = part.lo[1]; x1 < part.hi[1]; ++x1) {
                     i64 t = t_row, u = u_row;
-                    for (i64 x2 = part.lo[2]; x2 < part.hi[2]; ++x2, ++t, ++u) {
+                    i64 start = 0;
+                    if (fast4) {
+                        const i64 n = counts[0];
+                        if (n + 4 <= same_capacity) {
+                            counts[0] = n + 4;
+                            covered[t] = 1;
+                            covered[t + 1] = 1;
+                            covered[t + 2] = 1;
+                            covered[t + 3] = 1;
+                            same[n] = off_p + t;
+                            same[n + 1] = off_p + t + 1;
+                            same[n + 2] = off_p + t + 2;
+                            same[n + 3] = off_p + t + 3;
+                            same[same_capacity + n] = off_q + u;
+                            same[same_capacity + n + 1] = off_q + u + 1;
+                            same[same_capacity + n + 2] = off_q + u + 2;
+                            same[same_capacity + n + 3] = off_q + u + 3;
+                            t += 4;
+                            u += 4;
+                            start = 4;
+                        }
+                    } else if (fast1) {
+                        const i64 n = counts[0];
+                        if (n < same_capacity) {
+                            counts[0] = n + 1;
+                            covered[t] = 1;
+                            same[n] = off_p + t;
+                            same[same_capacity + n] = off_q + u;
+                            t += 1;
+                            u += 1;
+                            start = 1;
+                        }
+                    }
+                    for (i64 x2 = part.lo[2] + start; x2 < part.hi[2]; ++x2, ++t, ++u) {
                         covered[t] = 1;
                         i64 n = counts[0]++;
                         if (n < same_capacity) {
@@ -696,7 +732,8 @@ extern "C" void fast_schedules(
     const int64_t* base_shape_shape, int64_t* nodal, const int64_t* nodal_shape,
     int64_t width, int64_t source_width, int64_t* offsets, const int64_t* offsets_shape,
     int64_t* source_offsets, const int64_t* source_offsets_shape, int64_t* ranks,
-    const int64_t* ranks_shape, int64_t single_rank, int64_t same_capacity, int64_t interp_capacity,
+    const int64_t* ranks_shape, int64_t single_rank, int64_t skip_restrict,
+    int64_t same_capacity, int64_t interp_capacity,
     int64_t slot_capacity, int64_t restrict_capacity, int64_t columns, int64_t samples,
     int64_t* counts, const int64_t* counts_shape, int64_t* same, const int64_t* same_shape,
     int64_t* interp_target, const int64_t* interp_target_shape, int64_t* interp_slots,
@@ -737,19 +774,22 @@ extern "C" void fast_schedules(
         fill_halos<1>(mesh, offsets, source_offsets, ranks, single_rank, counts,
                       same_capacity, interp_capacity, slot_capacity, columns, same,
                       interp_target, interp_slots, interp_weights, slots);
-        fill_restriction<1>(mesh, offsets, ranks, single_rank, counts, restrict_capacity,
-                            samples, restrict_target, restrict_samples);
+        if (!skip_restrict)
+            fill_restriction<1>(mesh, offsets, ranks, single_rank, counts, restrict_capacity,
+                                samples, restrict_target, restrict_samples);
     } else if (ndim == 2) {
         fill_halos<2>(mesh, offsets, source_offsets, ranks, single_rank, counts,
                       same_capacity, interp_capacity, slot_capacity, columns, same,
                       interp_target, interp_slots, interp_weights, slots);
-        fill_restriction<2>(mesh, offsets, ranks, single_rank, counts, restrict_capacity,
-                            samples, restrict_target, restrict_samples);
+        if (!skip_restrict)
+            fill_restriction<2>(mesh, offsets, ranks, single_rank, counts, restrict_capacity,
+                                samples, restrict_target, restrict_samples);
     } else {
         fill_halos<3>(mesh, offsets, source_offsets, ranks, single_rank, counts,
                       same_capacity, interp_capacity, slot_capacity, columns, same,
                       interp_target, interp_slots, interp_weights, slots);
-        fill_restriction<3>(mesh, offsets, ranks, single_rank, counts, restrict_capacity,
-                            samples, restrict_target, restrict_samples);
+        if (!skip_restrict)
+            fill_restriction<3>(mesh, offsets, ranks, single_rank, counts, restrict_capacity,
+                                samples, restrict_target, restrict_samples);
     }
 }

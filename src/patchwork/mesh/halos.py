@@ -38,9 +38,11 @@ import numpy as np
 from methodcard import ConvergenceProblem, method
 
 from patchwork.kernels.fast_halo_apply import kernel as _fast_halo_apply_kernel
+from patchwork.kernels.fast_restrict import kernel as _fast_restrict_kernel
 from patchwork.kernels.row_sum import kernel as _row_sum_kernel
 from patchwork.mesh.hierarchy import staggering
 from patchwork.mesh.schedules import (
+    _padded,
     _patch_meta,
     fast_capable,
     fast_geometry,
@@ -86,6 +88,27 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
+
+# Load and warm the direct restriction kernel once, with the module.
+try:
+    _fast_restrict_kernel.selected()
+    _restrict_data = np.zeros(16, dtype=np.float64)
+    _restrict_levels = np.array([0, 1], dtype=np.int64)
+    _restrict_boxes = np.array([0, 2, 0, 1, 0, 1, 0, 4, 0, 1, 0, 1], dtype=np.int64)
+    _fast_restrict_kernel(
+        1,
+        _restrict_levels,
+        _restrict_boxes,
+        2,
+        np.array([2, 1, 1], dtype=np.int64),
+        np.zeros(3, dtype=np.int64),
+        1,
+        np.array([0, 8], dtype=np.int64),
+        _restrict_data,
+        0,
+    )
+except Exception:  # noqa: BLE001 -- no compiled kernel: fall back
+    pass
 
 # A pre-faulted workspace for uniform restriction weights, so building the
 # first restriction schedule does not fault pages of its weight array.
@@ -919,6 +942,7 @@ class Restriction:
         self._hierarchy = hierarchy
         self._name = name
         self._steps: list[tuple] = []
+        self._direct: tuple | None = None
         if hierarchy.max_level == 0:
             return  # no finer patch to restrict from
         comm = hierarchy.comm
@@ -932,6 +956,24 @@ class Restriction:
                 rows = fast_geometry(hierarchy, name)
             except Exception:  # noqa: BLE001 -- no compiled fast kernel: general path
                 rows = None
+        if rows is not None and rows.get("restrict_direct"):
+            _, meta_boxes, meta_levels, _, _, _ = _patch_meta(hierarchy)
+            self._direct = (
+                hierarchy.ndim,
+                meta_levels,
+                meta_boxes.reshape(-1),
+                hierarchy.refinement_ratio,
+                _padded(hierarchy.base_shape, 1),
+                _padded(
+                    tuple(
+                        int(on) for on in staggering(spec["centering"], hierarchy.ndim)
+                    ),
+                    0,
+                ),
+                int(spec["halo"]),
+                flat_field(hierarchy, name).offsets,
+            )
+            return
         if rows is not None and rows["single"]:
             targets = rows["restrict_target"]
             sample_flat = rows["restrict_sample_flat"]
@@ -1115,6 +1157,25 @@ class Restriction:
 
         Collective over the hierarchy's communicator.
         """
+        if self._direct is not None:
+            field_name = self._name if name is None else name
+            data = flat_field(self._hierarchy, field_name).data
+            ndim, levels, boxes_flat, ratio, base_shape, nodal, width, offsets = (
+                self._direct
+            )
+            _fast_restrict_kernel.resolve()(
+                ndim,
+                levels,
+                boxes_flat,
+                ratio,
+                base_shape,
+                nodal,
+                width,
+                offsets,
+                data,
+                0 if level is None else level + 1,
+            )
+            return
         if not self._steps:
             return
         field_name = self._name if name is None else name
