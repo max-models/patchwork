@@ -25,7 +25,7 @@ across it is the exact flux between the two cells.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1156,11 +1156,11 @@ class NodalPoisson:
                         "NodalPoisson embedded Neumann takes a scalar gradient"
                     )
                 gradient = float(condition.gradient)
-                normal_callback = None
+                normal_callback: Callable[[np.ndarray], np.ndarray] | None = None
                 if cut_cells.body.has_level_set:
                     level = cut_cells.body.level_set
 
-                    def normal_callback(points: np.ndarray) -> np.ndarray:
+                    def level_normal(points: np.ndarray) -> np.ndarray:
                         points = np.asarray(points, dtype=float)
                         step = 1.0e-5
                         gradient_points = np.zeros_like(points)
@@ -1175,6 +1175,8 @@ class NodalPoisson:
                         length = np.linalg.norm(gradient_points, axis=0)
                         safe = np.where(length > 0.0, length, 1.0)
                         return gradient_points / safe
+
+                    normal_callback = level_normal
 
                 body = EmbeddedNeumann(
                     inside, gradient=gradient, normal=normal_callback

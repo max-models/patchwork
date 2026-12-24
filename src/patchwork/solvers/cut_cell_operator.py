@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import scipy.sparse as sparse
@@ -136,11 +136,13 @@ class _GmresSolver:
         self.maxiter = int(maxiter)
         self.iterations = 0
         self.residual = 0.0
-        shape = matrix.shape
+        shape = np.shape(matrix)
         try:
             ilu = scipy.sparse.linalg.spilu(matrix, drop_tol=1e-4, fill_factor=10.0)
             self.preconditioner = scipy.sparse.linalg.LinearOperator(
-                shape, matvec=ilu.solve, dtype=matrix.dtype
+                shape,
+                matvec=ilu.solve,  # pyright: ignore[reportCallIssue]
+                dtype=matrix.dtype,  # pyright: ignore[reportCallIssue]
             )
         except Exception:
             diagonal = matrix.diagonal()
@@ -151,7 +153,9 @@ class _GmresSolver:
                 return inverse * vector
 
             self.preconditioner = scipy.sparse.linalg.LinearOperator(
-                shape, matvec=apply, dtype=matrix.dtype
+                shape,
+                matvec=apply,  # pyright: ignore[reportCallIssue]
+                dtype=matrix.dtype,  # pyright: ignore[reportCallIssue]
             )
 
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
@@ -167,7 +171,7 @@ class _GmresSolver:
             right,
             rtol=self.rtol,
             atol=0.0,
-            restart=min(100, max(1, self.matrix.shape[0])),
+            restart=min(100, max(1, np.shape(self.matrix)[0])),
             maxiter=self.maxiter,
             M=self.preconditioner,
             callback=counter,
@@ -191,8 +195,9 @@ class _PetscSolver:
     def __init__(
         self, matrix: sparse.spmatrix, kind: str, rtol: float, maxiter: int
     ) -> None:
-        from petsc4py import PETSc
+        from patchwork.solvers.distributed import petsc
 
+        PETSc = petsc()  # noqa: N806 - PETSc's own name
         self._petsc = PETSc
         matrix = sparse.csr_matrix(matrix)
         if np.iscomplexobj(matrix.data):
@@ -204,7 +209,7 @@ class _PetscSolver:
         self.iterations = 0
         self.residual = 0.0
         A = PETSc.Mat().createAIJ(
-            size=matrix.shape,
+            size=np.shape(matrix),
             csr=(
                 matrix.indptr.astype(PETSc.IntType),
                 matrix.indices.astype(PETSc.IntType),
@@ -254,7 +259,7 @@ class _DistributedGMRES:
         self.comm = comm
         self.rank = comm.Get_rank()
         self.size = comm.Get_size()
-        count = matrix.shape[0]
+        count = np.shape(matrix)[0]
         self.local_rows = np.arange(
             self.rank * count // self.size,
             (self.rank + 1) * count // self.size,
@@ -269,13 +274,13 @@ class _DistributedGMRES:
         inverse = np.where(np.abs(diagonal) > 0.0, 1.0 / safe, 0.0)
         dtype = matrix.dtype
         self._preconditioner = scipy.sparse.linalg.LinearOperator(
-            matrix.shape,
-            matvec=lambda vector: inverse * vector,
-            dtype=dtype,
+            np.shape(matrix),
+            matvec=lambda vector: inverse * vector,  # pyright: ignore[reportCallIssue]
+            dtype=dtype,  # pyright: ignore[reportCallIssue]
         )
 
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
-        count = self.matrix.shape[0]
+        count = np.shape(self.matrix)[0]
         if count == 0:
             return np.zeros(0)
         if self.size == 1:
@@ -302,7 +307,9 @@ class _DistributedGMRES:
             current += 1
 
         operator = scipy.sparse.linalg.LinearOperator(
-            self.matrix.shape, matvec=matvec, dtype=dtype
+            np.shape(self.matrix),
+            matvec=matvec,  # pyright: ignore[reportCallIssue]
+            dtype=dtype,  # pyright: ignore[reportCallIssue]
         )
         solution, info = scipy.sparse.linalg.gmres(
             operator,
@@ -1654,7 +1661,7 @@ class CutCellOperator:
         B_csr = sparse.csr_matrix(B)
         top = sparse.hstack([self._group_stiffness, B_csr], format="csr")
         bottom = sparse.hstack([C_csr, sparse.diags(D)], format="csr")
-        stiffness = sparse.vstack([top, bottom], format="csr")
+        stiffness = cast(sparse.csr_matrix, sparse.vstack([top, bottom], format="csr"))
         stiffness.sum_duplicates()
         stiffness.sort_indices()
         self._stiffness = stiffness
@@ -1778,7 +1785,7 @@ class CutCellOperator:
         diag = diag_extra + domain_diag + interface_diag
         if np.any(diag):
             stiffness = stiffness + sparse.diags(diag)
-        stiffness = sparse.csr_matrix(stiffness)
+        stiffness = cast(sparse.csr_matrix, sparse.csr_matrix(stiffness))
         stiffness.sum_duplicates()
         stiffness.sort_indices()
         self._group_stiffness = stiffness
@@ -1814,7 +1821,7 @@ class CutCellOperator:
                 "condition or a reaction the solution is only known up to a "
                 "constant"
             )
-        if self.matrix.shape[0]:
+        if np.shape(self.matrix)[0]:
             empty = np.asarray(abs(self.matrix).sum(axis=1)).ravel() == 0.0
             if np.any(empty):
                 raise ValueError(
@@ -1826,7 +1833,7 @@ class CutCellOperator:
         self._check_anchored()
         self._factorization = None
         self._solver_handle = None
-        if self.matrix.shape[0] == 0:
+        if np.shape(self.matrix)[0] == 0:
             self.backend_used = "lu"
             return
         comm = self.hierarchy.comm
@@ -1835,7 +1842,7 @@ class CutCellOperator:
         if requested == "auto":
             if size > 1:
                 selected = "distributed"
-            elif self.matrix.shape[0] <= 2048:
+            elif np.shape(self.matrix)[0] <= 2048:
                 selected = "lu"
             else:
                 selected = "gmres"
@@ -2345,7 +2352,7 @@ class CutCellOperator:
             right_hand_side = source_group + self._constant
         if self._factorization is None and self._solver_handle is None:
             self._factorize_matrix()
-        if self.matrix.shape[0]:
+        if np.shape(self.matrix)[0]:
             solution = self._solve_factorization(right_hand_side)
         else:
             solution = np.zeros(0)

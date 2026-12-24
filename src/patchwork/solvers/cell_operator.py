@@ -1129,6 +1129,7 @@ class CellOperator:
         ``"iterative"``, ``"petsc"``, ``"amg"``, ``"multigrid"``, ``"auto"``
         or ``"distributed"``).
         """
+        self._faces: dict[str, Any] = {}
         if cut_cells is not None:
             if embedded:
                 raise ValueError("give cut_cells or embedded bodies, not both")
@@ -1320,9 +1321,11 @@ class CellOperator:
                     if isinstance(condition, EmbeddedFloating):
                         updated.append(EmbeddedFloating(condition.inside, value))
                     elif isinstance(condition, EmbeddedDirichlet):
-                        updated.append(EmbeddedDirichlet(condition.inside, value))
+                        updated.append(
+                            EmbeddedDirichlet(condition.inside, value)  # type: ignore[arg-type]
+                        )
                     elif isinstance(condition, Dirichlet):
-                        updated.append(Dirichlet(value))
+                        updated.append(Dirichlet(value))  # type: ignore[arg-type]
                     else:
                         raise ValueError(
                             "body_values needs embedded or Dirichlet body conditions"
