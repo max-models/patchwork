@@ -1759,7 +1759,9 @@ class AMRHierarchy:
                 if raw is None:
                     from patchwork.kernels.transfer_cells_2d import kernel
 
-                    raw = getattr(kernel.host_kernel.kernel, "get")("cpp")
+                    _host: Any = kernel.host_kernel.kernel
+
+                    raw = _host.get("cpp")
                     _FAST_TRANSFER_KERNEL = raw
                 old_boxes, old_levels = _grid_meta(self)
                 ratio = int(new.refinement_ratio)

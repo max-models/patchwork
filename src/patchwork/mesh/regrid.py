@@ -85,7 +85,9 @@ def _gradient_tags_2d(
         if raw is None:
             from patchwork.kernels.gradient_tags_2d import kernel
 
-            raw = getattr(kernel.host_kernel.kernel, "get")("cpp")
+            _host: Any = kernel.host_kernel.kernel
+
+            raw = _host.get("cpp")
             _GRADIENT_KERNEL = raw
         from patchwork.mesh.schedules import flat_field
 
@@ -728,7 +730,9 @@ def _new_boxes_2d(
         if raw is None:
             from patchwork.kernels.new_boxes_2d import kernel
 
-            raw = getattr(kernel.host_kernel.kernel, "get")("cpp")
+            _host: Any = kernel.host_kernel.kernel
+
+            raw = _host.get("cpp")
             _BOXES_KERNEL = raw
         ratio = hierarchy.refinement_ratio
         max_size = -1 if max_patch_size is None else max_patch_size // ratio
