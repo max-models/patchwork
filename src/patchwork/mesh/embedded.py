@@ -1046,37 +1046,37 @@ def _box_surface(
     *,
     collect: bool,
     refine: bool = True,
-) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, ...] | None]:
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+]:
     """Area, moment and optional interface quadrature samples of boxes."""
     lower = np.asarray(lower, dtype=float)
     upper = np.asarray(upper, dtype=float)
     if lower.ndim != 2 or upper.shape != lower.shape:
         raise ValueError("lower and upper must be matching (N, ndim) arrays")
     if not body.has_level_set:
-        empty_q = (
-            (
+        empty_none: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        if collect:
+            empty_none = (
                 np.zeros(0, dtype=np.int64),
                 np.zeros((0, lower.shape[1])),
                 np.zeros((0, lower.shape[1])),
                 np.zeros(0),
             )
-            if collect
-            else None
-        )
-        return np.zeros(lower.shape[0]), np.zeros(lower.shape), empty_q
+        return np.zeros(lower.shape[0]), np.zeros(lower.shape), empty_none
     count, ndim = lower.shape
     if count == 0:
-        empty_q = (
-            (
+        empty_none = None
+        if collect:
+            empty_none = (
                 np.zeros(0, dtype=np.int64),
                 np.zeros((0, ndim)),
                 np.zeros((0, ndim)),
                 np.zeros(0),
             )
-            if collect
-            else None
-        )
-        return np.zeros(0), np.zeros((0, ndim)), empty_q
+        return np.zeros(0), np.zeros((0, ndim)), empty_none
     widths = upper - lower
     area = np.zeros(count)
     moment = np.zeros((count, ndim))
@@ -1245,10 +1245,9 @@ def _box_surface(
                 flat_points = np.concatenate([flat_points, *new_points])
                 flat_normals = np.concatenate([flat_normals, *new_normals])
                 flat_weights = np.concatenate([flat_weights, *new_weights])
+    quadrature: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     if collect:
         quadrature = (flat_cells, flat_points, flat_normals, flat_weights)
-    else:
-        quadrature = None
     return area, moment, quadrature
 
 

@@ -1191,12 +1191,15 @@ class CutCellOperator:
             kind, ident, field = key
             if not bucket["groups"]:
                 continue
-            condition = (
+            condition: Condition = (
                 self._faces[ident]
                 if kind == "face"
                 else self._body_conditions[int(ident)]
             )
-            field_value = condition.value if field == "value" else condition.gradient
+            if isinstance(condition, Dirichlet):
+                field_value = condition.value
+            else:
+                field_value = condition.gradient
             points = np.asarray(bucket["points"], dtype=float)
             coeff = np.asarray(bucket["coef"], dtype=float)
             groups = np.asarray(bucket["groups"], dtype=np.int64)
@@ -1397,9 +1400,10 @@ class CutCellOperator:
         diag = diag_extra + domain_diag + interface_diag
         if np.any(diag):
             stiffness = stiffness + sparse.diags(diag)
+        stiffness = sparse.csr_matrix(stiffness)
         stiffness.sum_duplicates()
         stiffness.sort_indices()
-        self._stiffness = stiffness.tocsr()
+        self._stiffness = stiffness
         has_interface_dirichlet = any(
             isinstance(self._body_conditions[record["cond_id"]], Dirichlet)
             for record in self._interface_records
@@ -1739,6 +1743,8 @@ class CutCellOperator:
             if isinstance(source, str):
                 values = cells.from_patches(source)
                 cell_load = values * self.geometry.fluid_volume
+            elif source is None:
+                raise ValueError("give either a source or an integrated source")
             else:
                 values = _evaluate_cell(
                     source,
