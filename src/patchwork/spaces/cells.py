@@ -172,17 +172,28 @@ class CompositeCells:
         """The leaf cell of every point ``(ndim, k)``; -1 outside the domain.
 
         Periodic axes wrap; a point on a face belongs to the cell above it, the
-        upper faces of the domain to the last cell.
+        upper faces of the domain to the last cell. Non-finite points (NaN or
+        infinity) are outside and give -1.
         """
-        points = self.hierarchy.wrapped(np.asarray(points, dtype=float))
-        points = np.array(self.hierarchy.logical_points(tuple(points)), dtype=float)
+        points = np.asarray(points, dtype=float)
+        if points.ndim != 2 or points.shape[0] != self.hierarchy.ndim:
+            raise ValueError(
+                f"points must be ({self.hierarchy.ndim}, k), got {points.shape}"
+            )
+        finite = np.all(np.isfinite(points), axis=0)
+        result = np.full(points.shape[1], -1, dtype=np.int64)
+        if not np.any(finite):
+            return result
+        selected = self.hierarchy.wrapped(points[:, finite])
+        selected = np.array(self.hierarchy.logical_points(tuple(selected)), dtype=float)
         lower = np.asarray(self.hierarchy.lower_bound, dtype=float)
         shape = np.asarray(self.owner.shape)
-        lattice = np.floor((points.T - lower) / self._spacing).astype(np.int64)
+        lattice = np.floor((selected.T - lower) / self._spacing).astype(np.int64)
         inside = np.all((lattice >= 0) & (lattice <= shape), axis=1)
         lattice = np.minimum(lattice, shape - 1)
-        result = np.full(points.shape[1], -1, dtype=np.int64)
-        result[inside] = self.owner[tuple(lattice[inside].T)]
+        found = np.full(selected.shape[1], -1, dtype=np.int64)
+        found[inside] = self.owner[tuple(lattice[inside].T)]
+        result[finite] = found
         return result
 
     def evaluate(self, value: CellValue, dtype: Any = float) -> np.ndarray:

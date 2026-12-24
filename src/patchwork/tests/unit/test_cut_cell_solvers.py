@@ -460,6 +460,15 @@ def test_cut_cell_markers_deposit_gather_and_edge_rules() -> None:
     assert np.all(outside == 0.0)
     assert patches.tolist() == [-1, -1]
 
+    # Empty marker arrays are a no-op; non-finite points deposit nothing.
+    empty = geometry.deposit(points[:, :0], charges[:0])
+    assert empty.shape == (cells.num_cells,) and np.all(empty == 0.0)
+    assert geometry.gather(points[:, :0], field).shape == (0,)
+    nonfinite = np.array([[np.nan, np.inf, 0.1], [0.5, 0.5, 0.1]])
+    nonfinite_field = geometry.deposit(nonfinite, np.ones(3))
+    assert np.count_nonzero(nonfinite_field) == 1
+    assert np.array_equal(geometry.gather(nonfinite, nonfinite_field), [0.0, 0.0, 1.0])
+
     # float32 marker arrays are accumulated in double precision.
     points32 = points[:, [0, 1, 5]].astype(np.float32)
     charges32 = charges[[0, 1, 5]].astype(np.float32)
