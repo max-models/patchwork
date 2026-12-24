@@ -136,12 +136,13 @@ class EmbeddedBody:
 
     def level_set(self, points: Any) -> np.ndarray:
         """Signed level-set values (negative inside), ``(n,)``."""
-        if self._level_set_callback is None:
+        callback = self._level_set_callback
+        if callback is None:
             raise NotImplementedError(f"{type(self).__name__} has no level set")
         points = self._check_points(points)
         if points.shape[1] == 0:
             return np.zeros(0, dtype=float)
-        values = np.asarray(self._level_set_callback(points), dtype=float)
+        values = np.asarray(callback(points), dtype=float)
         if values.shape != (points.shape[1],):
             raise ValueError(
                 f"level_set callback must return ({points.shape[1]},) values, "
@@ -1173,7 +1174,9 @@ def measure_boxes(
     upper: np.ndarray,
     *,
     axes: Sequence[int] | None = None,
-    fixed: Sequence[tuple[int, float]] | dict[int, float] | None = None,
+    fixed: (
+        Sequence[tuple[int, float | np.ndarray]] | dict[int, float | np.ndarray] | None
+    ) = None,
     order: int = 6,
     samples: int = 8,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1181,8 +1184,8 @@ def measure_boxes(
 
     ``lower`` and ``upper`` are ``(N, m)`` arrays in the full coordinates
     ``axes`` (default all axes, in order); the other full coordinates are given
-    in ``fixed`` as ``{axis: value}`` (a face normal to one axis has ``m =
-    ndim - 1``). Returns ``(fraction, centroid)``: body fractions ``(N,)`` in
+    in ``fixed`` as ``{axis: value}`` with a scalar or a ``(N,)`` array per box
+    (a face normal to one axis has ``m = ndim - 1``). Returns ``(fraction, centroid)``: body fractions ``(N,)`` in
     ``[0, 1]`` and body centroids ``(N, ndim)`` in full coordinates (the
     geometric centre of the box where the body fraction is zero). Values of
     fraction within ``1e-12`` of zero or one are snapped so full and empty
