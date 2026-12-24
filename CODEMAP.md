@@ -18,6 +18,7 @@ src/patchwork/
   _profiling.py          PROFILE_TAGS = ("patchwork",), the opt-in profiling tag
   mesh/                  the hierarchy and what moves data between patches
     hierarchy.py         AMRHierarchy, Patch, IndexBox; fields, markers, deposit
+    box_index.py         BoxIndex: which boxes of a set may overlap a box, in bins
     halos.py             HaloExchange, Restriction, coarse-to-fine interpolation
     schedules.py         flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
