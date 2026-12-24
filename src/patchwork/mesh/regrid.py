@@ -50,6 +50,100 @@ if TYPE_CHECKING:
 
 Box = tuple[tuple[int, int], ...]
 
+
+_TAG_LAYOUTS: dict[tuple, tuple] = {}
+_GRADIENT_KERNEL: Any = None
+_BOXES_KERNEL: Any = None
+
+
+class _PackedTags(dict):
+    """Tag arrays that are views of one flat boolean buffer, level after level."""
+
+    __slots__ = ("buffer", "offsets", "shapes")
+
+    def __init__(self, mapping, buffer, offsets, shapes) -> None:
+        super().__init__(mapping)
+        self.buffer = buffer
+        self.offsets = offsets
+        self.shapes = shapes
+
+
+def _gradient_tags_2d(
+    hierarchy: AMRHierarchy, name: str, spec: dict[str, Any], threshold: float
+) -> dict[int, np.ndarray] | None:
+    """The compiled single-rank 2D cell-centered ``gradient_tags``, or None to fall back."""
+    if (
+        hierarchy.ndim != 2
+        or spec["centering"] != "cell"
+        or np.dtype(spec["dtype"]) != np.dtype(np.float64)
+        or hierarchy.comm.Get_size() != 1
+    ):
+        return None
+    try:
+        global _GRADIENT_KERNEL
+        raw = _GRADIENT_KERNEL
+        if raw is None:
+            from patchwork.kernels.gradient_tags_2d import kernel
+
+            raw = kernel.host_kernel.kernel.get("cpp")
+            _GRADIENT_KERNEL = raw
+        from patchwork.mesh.schedules import flat_field
+
+        flat = flat_field(hierarchy, name)
+        data = flat.data
+        if xp.is_gpu(data) or not isinstance(data, np.ndarray):
+            return None
+        from patchwork.mesh.hierarchy import _grid_meta
+
+        boxes, levels = _grid_meta(hierarchy)
+        fast_halos = getattr(hierarchy, "_fast_halos", None)
+        if fast_halos is not None and name in fast_halos:
+            hx, hy = fast_halos[name]
+        else:
+            halo = hierarchy.patches[0].field(name).layout.halo
+            hx, hy = int(halo[0]), int(halo[1])
+        nlevels = hierarchy.max_level + 1
+        cached = _TAG_LAYOUTS.get((hierarchy.base_shape, hierarchy.refinement_ratio, nlevels))
+        if cached is None:
+            shapes = np.array(
+                [hierarchy.level_shape(level) for level in range(nlevels)],
+                dtype=np.int64,
+            )
+            tag_offsets = np.empty(nlevels, dtype=np.int64)
+            total = 0
+            spans = []
+            for level in range(nlevels):
+                tag_offsets[level] = total
+                size = int(shapes[level, 0]) * int(shapes[level, 1])
+                spans.append(
+                    (total, total + size, (int(shapes[level, 0]), int(shapes[level, 1])))
+                )
+                total += size
+            cached = (shapes, tag_offsets, total, spans)
+            _TAG_LAYOUTS[(hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)] = cached
+        shapes, tag_offsets, total, spans = cached
+        buffer = np.zeros(total, dtype=bool)
+        raw(
+            data,
+            boxes,
+            levels,
+            flat.offsets,
+            hx,
+            hy,
+            float(threshold),
+            buffer,
+            tag_offsets,
+            shapes,
+        )
+        mapping = {
+            level: buffer[start:end].reshape(shape)
+            for level, (start, end, shape) in enumerate(spans)
+        }
+        return _PackedTags(mapping, buffer, tag_offsets, shapes)
+    except Exception:  # noqa: BLE001 -- no compiled kernel or unsupported layout
+        return None
+
+
 # Tagging -------------------------------------------------------------------------------- #
 
 
@@ -185,6 +279,9 @@ def gradient_tags(
         raise NotImplementedError(
             f"gradient_tags takes cell- or node-centered fields, not {spec['centering']}s"
         )
+    fast = _gradient_tags_2d(hierarchy, name, spec, threshold)
+    if fast is not None:
+        return fast
     nodal = spec["centering"] == "node"
     points = _Points(hierarchy, nodal)
     tags = {
@@ -500,6 +597,35 @@ def combine_tags(
     hierarchy: AMRHierarchy, tags: Mapping[int, Any]
 ) -> dict[int, np.ndarray]:
     """Check the tags of each level and combine them over the ranks (logical or)."""
+    serial = hierarchy.comm.Get_size() == 1
+    if serial and isinstance(tags, _PackedTags):
+        nlevels = len(tags.offsets)
+        if len(tags) == nlevels and all(level in tags for level in range(nlevels)):
+            sx, sy = hierarchy.base_shape
+            ratio = hierarchy.refinement_ratio
+            offset = 0
+            valid = True
+            for level in range(nlevels):
+                values = tags[level]
+                if (
+                    int(tags.shapes[level, 0]) != sx
+                    or int(tags.shapes[level, 1]) != sy
+                    or int(tags.offsets[level]) != offset
+                    or values.shape != (sx, sy)
+                    or values.dtype != np.bool_
+                    or not values.flags.c_contiguous
+                    or values.base is not tags.buffer
+                ):
+                    valid = False
+                    break
+                offset += sx * sy
+                sx *= ratio
+                sy *= ratio
+            if valid:
+                mapping = {level: tags[level] for level in range(nlevels)}
+                return _PackedTags(
+                    mapping, tags.buffer, tags.offsets, tags.shapes
+                )
     combined = {}
     for level, values in sorted(tags.items()):
         if int(level) != level or level < 0:
@@ -510,10 +636,15 @@ def combine_tags(
             raise ValueError(
                 f"tags of level {level} have the shape {array.shape}, not {shape}"
             )
+        if serial:
+            combined[int(level)] = array
+            continue
         mine = array.astype(np.uint8)
         everyone = np.empty_like(mine)
         hierarchy.comm.Allreduce(mine, everyone, op=MPI.MAX)
         combined[int(level)] = everyone.astype(bool)
+    if serial and isinstance(tags, _PackedTags):
+        return _PackedTags(combined, tags.buffer, tags.offsets, tags.shapes)
     return combined
 
 
@@ -535,6 +666,104 @@ def _forbidden_cells(
             f"forbid of level {level} has the shape {values.shape}, not {shape}"
         )
     return values
+
+
+def _new_boxes_2d(
+    hierarchy: AMRHierarchy,
+    tags: Mapping[int, np.ndarray],
+    *,
+    efficiency: float,
+    buffer: int,
+    nesting: int,
+    max_patch_size: int | None,
+    min_patch_size: int,
+    forbid: Any,
+) -> dict[int, list[IndexBox]] | None:
+    """The compiled full-domain 2D non-periodic ``new_boxes`` for packed tags."""
+    if (
+        hierarchy.ndim != 2
+        or min_patch_size != 1
+        or forbid is not None
+        or any(hierarchy.periodic)
+        or not isinstance(tags, _PackedTags)
+        or hierarchy.refinement_ratio != 2
+    ):
+        return None
+    full = getattr(hierarchy, "_full_domain_2d", None)
+    if full is None:
+        base = hierarchy.patches_at_level(0)
+        area = sum(
+            (patch.box[0][1] - patch.box[0][0]) * (patch.box[1][1] - patch.box[1][0])
+            for patch in base
+        )
+        full = area == hierarchy.base_shape[0] * hierarchy.base_shape[1]
+        hierarchy._full_domain_2d = full  # type: ignore[attr-defined]
+    if not full:
+        return None
+    nlevels = len(tags.offsets)
+    if len(tags) != nlevels:
+        return None
+    offset = 0
+    for level in range(nlevels):
+        values = tags.get(level)
+        if (
+            values is None
+            or values.shape
+            != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
+            or int(tags.offsets[level]) != offset
+            or values.dtype != np.bool_
+            or not values.flags.c_contiguous
+            or values.base is not tags.buffer
+        ):
+            return None
+        offset += values.size
+    try:
+        global _BOXES_KERNEL
+        raw = _BOXES_KERNEL
+        if raw is None:
+            from patchwork.kernels.new_boxes_2d import kernel
+
+            raw = kernel.host_kernel.kernel.get("cpp")
+            _BOXES_KERNEL = raw
+        ratio = hierarchy.refinement_ratio
+        max_size = -1 if max_patch_size is None else max_patch_size // ratio
+        capacity = 64
+        while True:
+            boxes_out = np.empty((nlevels + 1, capacity, 4), dtype=np.int64)
+            counts = np.empty(nlevels + 1, dtype=np.int64)
+            raw(
+                tags.buffer,
+                tags.offsets,
+                tags.shapes,
+                nlevels,
+                ratio,
+                float(efficiency),
+                int(buffer),
+                int(nesting),
+                int(max_size),
+                boxes_out,
+                counts,
+                capacity,
+            )
+            needed = int(counts.max(initial=0))
+            if needed <= capacity:
+                break
+            capacity = max(needed, capacity * 2)
+        result: dict[int, list[IndexBox]] = {}
+        for level in range(1, nlevels + 1):
+            count = int(counts[level])
+            if count <= 0:
+                continue
+            result[level] = [
+                (
+                    (int(boxes_out[level, k, 0]), int(boxes_out[level, k, 1])),
+                    (int(boxes_out[level, k, 2]), int(boxes_out[level, k, 3])),
+                )
+                for k in range(count)
+            ]
+        return result
+    except Exception:  # noqa: BLE001 -- no compiled kernel
+        return None
 
 
 def new_boxes(
@@ -565,6 +794,18 @@ def new_boxes(
         raise ValueError("min_patch_size must be at least 1")
     if max_patch_size is not None and min_patch_size > max_patch_size:
         raise ValueError("min_patch_size must not exceed max_patch_size")
+    fast = _new_boxes_2d(
+        hierarchy,
+        tags,
+        efficiency=efficiency,
+        buffer=buffer,
+        nesting=nesting,
+        max_patch_size=max_patch_size,
+        min_patch_size=min_patch_size,
+        forbid=forbid,
+    )
+    if fast is not None:
+        return fast
     levels = [level for level, values in tags.items() if values.any()]
     top = max(levels) + 1 if levels else 0
     # each level's tags, grown by the buffer, and the cells a finer level needs

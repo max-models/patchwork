@@ -29,8 +29,8 @@ import scope_profiler as sp
 from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
-from patchwork.mesh.halos import _Points
-from patchwork.mesh.hierarchy import staggering
+from patchwork.mesh.halos import _Points, _weighted_sum
+from patchwork.mesh.hierarchy import _grid_meta, staggering
 from patchwork.mesh.schedules import Placement, flat_field
 
 if TYPE_CHECKING:
@@ -658,7 +658,7 @@ class _Transfer:
             places, stencil, weights, offsets = fill
             values = coarse[stencil]
             target[places] = (
-                (values * weights).sum(axis=1)
+                _weighted_sum(values, weights)
                 if offsets is None
                 else conservative_from_below(values, offsets)
             )
@@ -692,3 +692,103 @@ def transfer(old: AMRHierarchy, new: AMRHierarchy, names: Sequence[str]) -> None
             moves = _Transfer(old, new, some[0], geometry)
             for name in some:
                 moves.execute(name)
+
+
+
+
+_TRANSFER_KERNEL: Any = None
+
+
+def transfer_cells_2d(
+    old: AMRHierarchy, new: AMRHierarchy, names: Sequence[str]
+) -> bool:
+    """Move 2D cell-centered float64 fields on one rank with the C++ kernel.
+
+    Returns False (without touching ``new``) when the configuration is not the
+    single-rank, non-periodic, non-conservative cell-centered 2D case.
+    """
+    if (
+        new.ndim != 2
+        or new.comm.Get_size() != 1
+        or any(old.periodic)
+        or any(new.periodic)
+    ):
+        return False
+    for name in names:
+        spec = new._field_specs[name]
+        if (
+            spec["centering"] != "cell"
+            or spec["conservative"]
+            or np.dtype(spec["dtype"]) != np.dtype(np.float64)
+            or np.dtype(old._field_specs[name]["dtype"]) != np.dtype(np.float64)
+            or old._field_specs[name]["centering"] != "cell"
+        ):
+            return False
+    if not names:
+        return True
+    try:
+        global _TRANSFER_KERNEL
+        raw = _TRANSFER_KERNEL
+        if raw is None:
+            from patchwork.kernels.transfer_cells_2d import kernel
+
+            raw = kernel.host_kernel.kernel.get("cpp")
+            _TRANSFER_KERNEL = raw
+        old_boxes, old_levels = _grid_meta(old)
+        new_boxes, new_levels = _grid_meta(new)
+        old_patches, new_patches = old.patches, new.patches
+        base_x, base_y = int(new.base_shape[0]), int(new.base_shape[1])
+        ratio = int(new.refinement_ratio)
+        transfers = []
+        for name in names:
+            old_flat = flat_field(old, name)
+            new_flat = flat_field(new, name)
+            old_data, new_data = old_flat.data, new_flat.data
+            if not isinstance(old_data, np.ndarray) or not isinstance(
+                new_data, np.ndarray
+            ):
+                return False
+            old_halo = old_patches[0].field(name).layout.halo
+            new_halo = new_patches[0].field(name).layout.halo
+            transfers.append(
+                (
+                    old_data,
+                    new_data,
+                    np.ascontiguousarray(old_flat.offsets, dtype=np.int64),
+                    np.ascontiguousarray(new_flat.offsets, dtype=np.int64),
+                    int(old_halo[0]),
+                    int(old_halo[1]),
+                    int(new_halo[0]),
+                    int(new_halo[1]),
+                )
+            )
+        for (
+            old_data,
+            new_data,
+            old_offsets,
+            new_offsets,
+            old_hx,
+            old_hy,
+            new_hx,
+            new_hy,
+        ) in transfers:
+            raw(
+                old_data,
+                new_data,
+                old_boxes,
+                old_levels,
+                old_offsets,
+                old_hx,
+                old_hy,
+                new_boxes,
+                new_levels,
+                new_offsets,
+                new_hx,
+                new_hy,
+                base_x,
+                base_y,
+                ratio,
+            )
+        return True
+    except Exception:  # noqa: BLE001 -- the general Python transfer stands in
+        return False
