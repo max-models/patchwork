@@ -2637,7 +2637,7 @@ mpi = [
 [[package]]
 name = "mpifield"
 version = "0.1.0"
-source = { git = "https://github.com/max-models/mpifield?branch=max%2Famrex-deposit-kernel#6a3ffa8bd4da41138cfc57563c86f303f2098daa" }
+source = { git = "https://github.com/max-models/mpifield?branch=max%2Famrex-deposit-kernel#ed453faf6b126fb824b1b3924f8e641d204d5d10" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
