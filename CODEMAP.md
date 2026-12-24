@@ -22,6 +22,7 @@ src/patchwork/
     halos.py             HaloExchange, Restriction, coarse-to-fine interpolation
     schedules.py         flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
+    transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
     accumulate.py        Accumulation: summing a deposit's halo and duplicate nodes
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
     grading.py           graded_nodes: base nodes of a non-uniform axis
@@ -81,7 +82,7 @@ Mesh (`src/patchwork/mesh/`):
   Used by `exchange_halos` and `restrict`.
 - `gradient_tags`, `function_tags`, `marker_tags`, `marker_counts`, `cluster`,
   `quadtree_boxes`, `curve_ranks`, `knapsack_ranks`, `box_costs` (`mesh/regrid.py`);
-  `transfer` moves a field from the old to the new hierarchy.
+  `transfer` (`mesh/transfer.py`) moves the fields from the old to the new hierarchy.
 - `Accumulation` (`mesh/accumulate.py`): behind `AMRHierarchy.accumulate_halos`.
 - `FluxRegister` (`mesh/reflux.py`): `update`, `reflux`, `reset`.
 - `graded_nodes` (`mesh/grading.py`), `plot_patches` (`mesh/plotting.py`).
@@ -205,7 +206,8 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
 - Add a field centering or change field allocation -> `CENTERINGS`, `staggering`,
   `AMRHierarchy.allocate_field` in `mesh/hierarchy.py`.
 - Halo filling, coarse-fine interpolation (bilinear, quadratic, conservative) ->
-  `mesh/halos.py`: `HaloExchange`, `interpolate_from_below`, `conservative_from_below`.
+  the halos: `HaloExchange` in `mesh/halos.py`; the new patches of a regrid: `transfer` and
+  `conservative_from_below` in `mesh/transfer.py`.
 - Averaging fine onto coarse -> `Restriction` in `mesh/halos.py`, `AMRHierarchy.restrict`.
 - Refinement criteria -> `gradient_tags`, `function_tags`, `marker_tags` in `mesh/regrid.py`.
 - Patch placement (clustering, quadtree, nesting, forbidden cells) -> `cluster`,
