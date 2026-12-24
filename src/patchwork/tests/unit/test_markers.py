@@ -505,3 +505,53 @@ def test_a_rank_without_markers_deposits_and_gathers_nothing(degree) -> None:
     mesh.deposit(empty, empty, empty, "q", splines=degree)
     assert mesh.interpolate(empty, empty, "q", splines=degree).size == 0
     assert all(not np.any(p.field("q").local) for p in mesh.local_patches)
+
+
+def _cell_key_reference(mesh: AMRHierarchy, x: np.ndarray, y: np.ndarray):
+    """The patch-and-cell key from locate and the finest lattice cell."""
+    found, _, wrapped = mesh._cells((x, y))
+    finest = mesh.level_shape(mesh.max_level)
+    spacing = mesh.spacing(mesh.max_level)
+    cells = [int(finest[axis]) if axis < mesh.ndim else 1 for axis in range(3)]
+    fine = [np.zeros(found.shape, dtype=np.int64) for _ in range(3)]
+    inside = found >= 0
+    for axis in range(mesh.ndim):
+        values = wrapped[axis][inside]
+        index = ((values - mesh.bounds[axis][0]) / spacing[axis]).astype(np.int64)
+        fine[axis][inside] = np.minimum(index, cells[axis] - 1)
+    key = np.full(found.shape, -1, dtype=np.int64)
+    key[inside] = (
+        (found[inside] * cells[0] + fine[0][inside]) * cells[1] + fine[1][inside]
+    ) * cells[2] + fine[2][inside]
+    return key
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_cell_key_matches_locate_on_every_rank_including_shared_patches(
+    empty: bool,
+) -> None:
+    mesh = hierarchy()
+    x, y, _, ids = markers()
+    global_keys = mesh.cell_key(x, y)
+    assert np.array_equal(global_keys, _cell_key_reference(mesh, x, y))
+    if empty:  # more ranks than markers: only rank 0 holds one marker
+        keep = ids == 0 if RANK == 0 else np.zeros(ids.size, dtype=bool)
+        mine = tuple(a[keep] for a in (x, y, ids))
+    else:
+        mine = share(x, y, ids)
+    mx, my, mids = mine
+    keys = mesh.cell_key(mx, my)
+    expected = _cell_key_reference(mesh, mx, my)
+    assert keys.shape == mx.shape
+    assert np.array_equal(keys, expected)
+    assert np.array_equal(
+        np.argsort(keys, kind="stable"), np.argsort(expected, kind="stable")
+    )
+    if empty:
+        assert keys.size == (1 if RANK == 0 else 0)
+    everyone = np.concatenate(WORLD.allgather(keys))
+    everyone_ids = np.concatenate(WORLD.allgather(mids))
+    order = np.argsort(everyone_ids)
+    wanted = np.sort(ids[ids == 0] if empty else ids)
+    assert np.array_equal(everyone_ids[order], wanted)
+    assert np.array_equal(everyone[order], global_keys[everyone_ids[order]])

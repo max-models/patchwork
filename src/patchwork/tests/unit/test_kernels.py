@@ -515,6 +515,10 @@ def test_the_compiled_cell_key_matches_locate(name: str) -> None:
 
 
 def test_cell_key_of_a_periodic_line_handles_wrap_huge_and_nonfinite() -> None:
+    from cunumpy import kernel_testing
+
+    from patchwork.kernels.cell_keys import kernel as cell_keys
+
     mesh = AMRHierarchy((20,), bounds=((-1.0, 1.0),), periodic=(True,))
     mesh.add_patch(level=1, box=((0, 12),))
     points = np.array(
@@ -535,6 +539,86 @@ def test_cell_key_of_a_periodic_line_handles_wrap_huge_and_nonfinite() -> None:
     expected = _cell_key_reference(mesh, [points])
     assert np.array_equal(mesh.cell_key(points), expected)
     assert mesh.cell_key(points)[9] == -1 and mesh.cell_key(points)[10] == -1
+    for implementation in ("numpy", "c", "pyccel"):
+        if implementation == "pyccel" and not _pyccel_available():
+            continue
+        if not cell_keys.host_kernel.kernel.available(implementation):
+            continue
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            assert np.array_equal(mesh.cell_key(points), expected)
+    if kernel_testing.emulation_compiler() is not None:
+        logical = mesh.logical_points((np.asarray(points, dtype=float),))
+        x = np.ascontiguousarray(logical[0], dtype=float)
+        keys = np.empty(x.size, dtype=np.int64)
+        kernel_testing.emulate_cuda_kernel(
+            cell_keys.cuda_kernel,
+            x,
+            x,
+            x,
+            mesh.ndim,
+            *mesh._key_tables(),
+            keys,
+            n_threads=x.size,
+        )
+        assert np.array_equal(keys, expected)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["nested", "periodic", "ell", "line", "bounded line", "box", "periodic box"],
+)
+def test_cell_key_sort_order_matches_locate_and_key(name: str) -> None:
+    mesh = _meshes()[name]
+    points = _points(mesh)
+    keys = mesh.cell_key(*points)
+    expected = _cell_key_reference(mesh, points)
+    assert np.array_equal(
+        np.argsort(keys, kind="stable"), np.argsort(expected, kind="stable")
+    )
+    # sorting marker columns by the compiled cell key gives the old locate+key order
+    columns = np.arange(keys.size, dtype=np.float64)
+    _, new_order, new_columns = xp.algorithms.sort_by_key(
+        xp.asarray(keys), xp.asarray(columns)
+    )
+    _, old_order, old_columns = xp.algorithms.sort_by_key(
+        xp.asarray(expected), xp.asarray(columns)
+    )
+    assert np.array_equal(new_order, old_order)
+    assert np.array_equal(new_columns, old_columns)
+
+
+def test_cell_key_refuses_keys_beyond_int64_at_the_boundary(monkeypatch) -> None:
+    from patchwork.mesh.hierarchy import _cell_key_capacity, _check_cell_key_range
+
+    limit = np.iinfo(np.int64).max
+    boundary = (2**31, 2**31, 2)
+    assert _cell_key_capacity(boundary, 1) == limit + 1
+    _check_cell_key_range(boundary, 1)  # largest key is int64 max
+    with pytest.raises(OverflowError, match="beyond int64"):
+        _check_cell_key_range(boundary, 2)
+    with pytest.raises(OverflowError, match="beyond int64"):
+        _check_cell_key_range((2**31, 2**31, 3), 1)
+    # cell_key refuses before building the block map
+    mesh = _meshes()["nested"]
+    locator = mesh._locator()
+    huge = np.array(boundary, dtype=np.int64)
+    monkeypatch.setattr(
+        mesh,
+        "_locator",
+        lambda: (locator[0], locator[1], locator[2], locator[3], huge, *locator[5:]),
+    )
+    with pytest.raises(OverflowError, match="beyond int64"):
+        mesh.cell_key(np.array([0.5]), np.array([0.5]))
+
+
+def test_cell_key_uses_the_compiled_kernel_when_pyccel_is_installed() -> None:
+    from patchwork.kernels.cell_keys import kernel as cell_keys
+
+    if not _pyccel_available():
+        pytest.skip("needs Pyccel")
+    mesh = _meshes()["nested"]
+    mesh.cell_key(np.array([0.5]), np.array([0.5]))
+    assert cell_keys.selected() in ("c", "pyccel")
 
 
 @pytest.mark.parametrize("name", ["nested", "periodic", "ell", "line", "box"])

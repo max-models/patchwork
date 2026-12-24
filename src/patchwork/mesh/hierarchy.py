@@ -85,6 +85,39 @@ def staggering(centering: str, ndim: int) -> tuple[bool, ...]:
     return tuple(a != axis for a in range(ndim))
 
 
+def _cell_key_capacity(cells: Sequence[int], patches: int) -> int:
+    """Return how many cell keys a hierarchy of `patches` patches can address.
+
+    The largest key `cell_key` gives is one less: a patch index below `patches`
+    times the finest-lattice cell count along each axis.
+    """
+    return int(patches) * math.prod(int(cell) for cell in cells)
+
+
+def _check_cell_key_range(cells: Sequence[int], patches: int) -> None:
+    """Refuse a hierarchy whose packed cell keys do not fit in int64.
+
+    Parameters
+    ----------
+    cells : sequence of int
+        Finest-lattice cell counts along the three axes.
+    patches : int
+        Number of patches.
+
+    Raises:
+    ------
+    OverflowError
+        If the largest key, ``patches * cells[0] * cells[1] * cells[2] - 1``, is
+        above ``2**63 - 1``.
+    """
+    if _cell_key_capacity(cells, patches) > np.iinfo(np.int64).max + 1:
+        raise OverflowError(
+            f"cell_key: {patches} patches on "
+            f"{tuple(int(cell) for cell in cells)} finest cells need keys "
+            "beyond int64"
+        )
+
+
 def _box(value: Sequence[Sequence[int]], ndim: int = 2) -> IndexBox:
     """Normalize and validate a half-open integer box of ``ndim`` axes."""
     if len(value) != ndim or any(len(axis) != 2 for axis in value):
@@ -2246,6 +2279,7 @@ class AMRHierarchy:
         if cached is not None:
             return cached
         lower, upper, periodic, spacing, cells = self._locator()[:5]
+        _check_cell_key_range(cells, len(self.patches))
         finest = self.max_level
         ratio = self.refinement_ratio
         edges = [int(cells[axis]) for axis in range(self.ndim)]
@@ -2297,6 +2331,26 @@ class AMRHierarchy:
         have one cell and contribute 0. A point outside the domain, in a gap or
         non-finite gets ``-1``. One compiled ``cell_keys`` kernel over all points (chunks
         of `LOCATE_CHUNK` if large), local to every rank, no communication.
+
+        Parameters
+        ----------
+        *coordinates : array
+            One array per axis of the hierarchy, all the same shape, in physical
+            coordinates.
+
+        Returns:
+        -------
+        array of int64
+            The key of each point, in the shape of the coordinates.
+
+        Raises:
+        ------
+        ValueError
+            If the number of coordinate arrays is not the dimension of the hierarchy or
+            their shapes differ.
+        OverflowError
+            If ``patches * cells[0] * cells[1] * cells[2]`` is above ``2**63``, so the
+            packed keys would not fit in int64.
         """
         flat, shape = self._points(coordinates)
         module = xp.get_array_module(*flat)
