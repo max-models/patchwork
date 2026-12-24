@@ -54,7 +54,7 @@ def _strides(extent: np.ndarray) -> np.ndarray:
 
 def _starts(sizes: np.ndarray) -> np.ndarray:
     """Where each of consecutive runs of ``sizes`` starts."""
-    return np.cumsum(sizes) - sizes
+    return np.cumsum(sizes, dtype=np.int64) - sizes
 
 
 def _walk(
@@ -65,12 +65,15 @@ def _walk(
     Returns the box of each point, and for every map ``(start, strides)`` (one row per
     box, C-order strides) the point's index in the array those belong to.
     """
-    box = np.arange(extent.shape[0])
+    box = np.arange(extent.shape[0], dtype=np.int64)
     found = [start for start, _ in maps]
     last = extent.shape[1] - 1
     for axis in range(last + 1):
-        count = extent[box, axis]
-        within = np.arange(int(count.sum())) - np.repeat(_starts(count), count)
+        count = extent[box, axis].astype(
+            np.intp
+        )  # `np.repeat` takes no other on 32 bits
+        within = np.arange(count.sum(), dtype=np.int64)
+        within -= np.repeat(_starts(count), count)
         found = [
             np.repeat(index, count)
             + (
@@ -479,11 +482,11 @@ class _Geometry:
         old_local = np.array([patch.is_local for patch in olds], dtype=bool)
         active = local.copy()
         active[pairs.target[old_local[pairs.source]]] = True
-        if level:
-            reach = self._coarse_boxes(level, boxes)
-            shifts = np.array(self._points.shifts(level - 1), dtype=np.int64)
-            from_below = _pairs(reach, below, shifts)
-            active[from_below.target[below_local[from_below.source]]] = True
+        # level 0 has none below
+        reach = self._coarse_boxes(level, boxes) if level else boxes
+        shifts = np.array(self._points.shifts(max(level - 1, 0)), dtype=np.int64)
+        from_below = _pairs(reach, below, shifts)
+        active[from_below.target[below_local[from_below.source]]] = True
         pairs = pairs[active[pairs.target]]
         # a patch that is kept, on the same ranks: whole, then what later patches overwrite
         same = self._unchanged(news, boxes, olds, old_boxes, pairs)
