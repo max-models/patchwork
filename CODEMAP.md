@@ -29,6 +29,8 @@ src/patchwork/
     grading.py           graded_nodes: base nodes of a non-uniform axis
     mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap and CoreDiscMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
+  time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
+                         fill_patch, FluxRegister refluxing and a regrid hook
   spaces/                lowest-order de Rham complex on the leaf cells
     nodes.py             CompositeNodes (H1, Q1), hanging nodes, deposit, evaluation
     edges.py             CompositeEdges (H(curl), Whitney edges), gradient, mass
@@ -54,9 +56,10 @@ src/patchwork/
     scatter_blocks/  gather_blocks/  multigrid_vcycle/
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
 examples/                short scripts, each saves a PNG next to itself
-tutorials/               01..14 Jupyter notebooks, published as the docs' examples
+tutorials/               01..23 Jupyter notebooks, published as the docs' examples
 docs/                    Astro/Starlight site; hand pages in docs/src/content/docs/
-benchmarks/              amrex/ (vs AMReX), quadtree/, scaling/ (fluidplasma MHD step)
+benchmarks/              amrex/ (vs AMReX), time/ (time driver vs AMReX and the explicit loop),
+                         quadtree/, scaling/ (fluidplasma MHD step)
 profiling/               scope-profiler jobs cases of the Profiling section (docs)
 verification/            Dafny proofs of the box helpers (`make verify`)
 README.qmd               source of README.md (`make readme`)
@@ -92,6 +95,17 @@ Mesh (`src/patchwork/mesh/`):
 - `EmbeddedBody`, `from_simgeometry`, `implicit_body`, `membership_body`, `embedded_body`,
   `measure_boxes` (`mesh/embedded.py`): embedded bodies (simgeometry shapes, signed level-set
   callbacks, membership callbacks) and Gauss/root-integrated box measures.
+
+Time stepping (`src/patchwork/time.py`):
+
+- `TimeStepper`: `advance(dt)`, `run(steps)`, `fill_patch(level, name, time=)`, `regrid(tags)`,
+  `time`, `max_level`, `levels`, `level(n)`, `reflux_fields`; a callback `advance(level, dt)` per
+  level (or a mapping/sequence of callbacks). `subcycle`, `ratio`, `reflux`, `interpolation`,
+  `regrid` hook and `regrid_options` in the constructor. It adds hidden time-snapshot fields
+  `__time_old__<field>` and `__time_between__<field>` to the hierarchy while it exists, removes
+  them around a regrid, and leaves the hierarchy and `FluxRegister` untouched when unused.
+- `AmrLevel`: view of one level in a callback: `patches`, `fields`, `time`, `dt`, `new_time`,
+  `step_count`, `hierarchy`, `register`, `update(name, fluxes, dt, scale=)` and `fill_patch`.
 
 Spaces (`src/patchwork/spaces/`), all built from a hierarchy, numbering unknowns on
 the leaf cells (cells not covered by a finer patch):
@@ -252,7 +266,8 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
 - Multigrid tuning (smoother, coarsest size) -> constants at the top of
   `solvers/multigrid.py`.
 - PETSc options and fallback -> `solvers/distributed.py` (`FALLBACK`, prefix `patchwork_`).
-- Conservation with subcycling -> `mesh/reflux.py`.
+- Conservation with subcycling -> `mesh/reflux.py`; the level loop, subcycling and
+  time-interpolated halos -> `time.py` (`TimeStepper`, `AmrLevel`).
 - Refining or coarsening a box, and what is proven about it -> `_refine_box`,
   `_coarsen_box` in `mesh/hierarchy.py`; `verification/index_box.dfy` and
   `tests/unit/test_index_box_properties.py`.
@@ -275,14 +290,17 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
   from conda-forge), `static_analysis.yml`, `docs.yml`, `pyodide.yml` (wheel and live
   demo in the browser with the NumPy kernels), `release.yml`.
 - `examples/*.py`: standalone scripts, each writes the PNG of the same name.
-- `tutorials/01_...14_*.ipynb`: executed and converted by starlight-notebooks into the
-  docs' examples section (`make docs-notebooks`).
+- `tutorials/01_...23_*.ipynb`: executed and converted by starlight-notebooks into the
+  docs' examples section (`make docs-notebooks`). `test_time.py` runs the time driver
+  under MPI too (`test_mpi.py`).
 - `docs/src/content/docs/`: quickstart, installation, live demo
   (`docs/src/components/charges_demo.py`, runs in Pyodide), MPI communication guide
   (`HaloExplorer.astro`, figures from `docs/mpi_figures.py`), numerics; the API
   reference is generated from docstrings.
-- `benchmarks/`: comparisons with AMReX (C++ drivers in `benchmarks/amrex/cpp/`),
-  quadtree vs clustered patches, and fluidplasma's MHD step; the last numbers are in
+- `benchmarks/`: comparisons with AMReX (C++ drivers in `benchmarks/amrex/cpp/`), the time
+  driver (`benchmarks/time/compare_amrex.py` and `bench_overhead.py`, with the AMReX
+  `AmrLevel` driver `benchmarks/time/bench_time.cpp`), quadtree vs clustered patches, and
+  fluidplasma's MHD step; the last numbers are in
   `benchmarks/amrex/RESULTS.md` and `benchmarks/quadtree/RESULTS.md`. `--profile-out`
   profiles a driver (`benchmarks/amrex/profiled.py`).
 - `profiling/`: the `scope-profiler jobs` case files of the Profiling section of the docs
@@ -299,7 +317,8 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
 - Composite spaces address nodes on the finest lattice of the whole domain; a periodic
   axis wraps, so its last node is its first.
 - `AMRHierarchy.regrid` returns a new hierarchy; the old one stays valid. Markers must
-  be migrated again onto the new one.
+  be migrated again onto the new one. A `TimeStepper` keeps the new one in
+  `stepper.hierarchy`; use that attribute in hook closures after a regrid.
 - Collective calls (`add_patch`, `exchange_halos`, `regrid`, solver construction) must
   be made by every rank in the same order. Halo schedules are cached per field until a
   patch is added.
