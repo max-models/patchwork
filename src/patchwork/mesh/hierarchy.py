@@ -1553,7 +1553,7 @@ class AMRHierarchy:
 
     def _fast_rebuilt_2d(
         self,
-        boxes: Mapping[int, Sequence[IndexBox]],
+        boxes: Any,
         placement: Any,
         cost: Mapping[Any, Any] | None,
         fill_halos: bool,
@@ -1825,7 +1825,9 @@ class AMRHierarchy:
         fast = self._fast_rebuilt_2d(boxes, placement, cost, fill_halos, fields)
         if fast is not None:
             return fast
-        if hasattr(boxes, "as_dict"):
+        from patchwork.mesh.regrid import _PackedBoxes
+
+        if isinstance(boxes, _PackedBoxes):
             boxes = boxes.as_dict()
         from patchwork.mesh.transfer import transfer
 
