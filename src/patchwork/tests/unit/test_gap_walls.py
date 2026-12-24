@@ -7,7 +7,6 @@ import itertools
 import cunumpy as xp
 import numpy as np
 import pytest
-from mpi4py import MPI
 
 from patchwork import AMRHierarchy
 from patchwork.spaces.edges import CompositeEdges
@@ -52,7 +51,7 @@ def gapped(ndim: int, lower: float, length: float, n: int, **options) -> AMRHier
     ]
     if "axis_nodes" not in options:
         options["bounds"] = ((lower, lower + length),) * ndim
-    return AMRHierarchy((n,) * ndim, base_boxes=boxes, comm=MPI.COMM_SELF, **options)
+    return AMRHierarchy((n,) * ndim, base_boxes=boxes, **options)
 
 
 def wall_points(nodes: CompositeNodes) -> np.ndarray:
@@ -160,7 +159,6 @@ def test_a_gap_that_ends_at_a_periodic_seam(
         ((0.1, 1.2),) * ndim,
         base_boxes=[(cells, *others)],
         periodic=(True,) * ndim,
-        comm=MPI.COMM_SELF,
     )
     nodes = CompositeNodes(mesh)
     seam = int(np.flatnonzero((nodes.lattice == 0).all(axis=1))[0])
@@ -186,7 +184,6 @@ def test_the_outer_bound_beyond_a_gap_has_no_weight(ndim, implementation) -> Non
         (4,) * ndim,
         ((0.0, 1.0),) * ndim,
         base_boxes=[((0, 3), *((0, 4),) * (ndim - 1))],
-        comm=MPI.COMM_SELF,
     )
     nodes = CompositeNodes(mesh)
     point = np.array([[1.0], *[[0.4]] * (ndim - 1)])
@@ -217,9 +214,7 @@ def test_the_compiled_gathers_at_the_walls(ndim, graded, refined) -> None:
 def test_a_corner_with_the_gap_all_around(ndim, implementation) -> None:
     """The edges and corners of a box in a larger rectangle: two or three planes to cross."""
     for box in itertools.product(((0, 2), (2, 4), (0, 4)), repeat=ndim):
-        mesh = AMRHierarchy(
-            (4,) * ndim, ((0.1, 1.2),) * ndim, base_boxes=[box], comm=MPI.COMM_SELF
-        )
+        mesh = AMRHierarchy((4,) * ndim, ((0.1, 1.2),) * ndim, base_boxes=[box])
         nodes = CompositeNodes(mesh)
         # the middle of the rectangle, off the lattice where the box goes all the way
         cell = [1.3 if part == (0, 4) else 2.0 for part in box]
