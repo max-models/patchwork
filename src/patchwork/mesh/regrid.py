@@ -54,8 +54,6 @@ Box = tuple[tuple[int, int], ...]
 _TAG_LAYOUTS: dict[tuple, tuple] = {}
 _GRADIENT_KERNEL: Any = None
 _BOXES_KERNEL: Any = None
-_BOXES_OUT: Any = None
-_BOXES_COUNTS: Any = None
 
 
 class _PackedTags(dict):
@@ -730,18 +728,9 @@ def _new_boxes_2d(
         ratio = hierarchy.refinement_ratio
         max_size = -1 if max_patch_size is None else max_patch_size // ratio
         capacity = 64
-        global _BOXES_OUT, _BOXES_COUNTS
         while True:
-            boxes_out = _BOXES_OUT
-            counts = _BOXES_COUNTS
-            if (
-                boxes_out is None
-                or boxes_out.shape[0] != nlevels + 1
-                or boxes_out.shape[1] != capacity
-            ):
-                boxes_out = np.empty((nlevels + 1, capacity, 4), dtype=np.int64)
-                counts = np.empty(nlevels + 1, dtype=np.int64)
-                _BOXES_OUT, _BOXES_COUNTS = boxes_out, counts
+            boxes_out = np.empty((nlevels + 1, capacity, 4), dtype=np.int64)
+            counts = np.empty(nlevels + 1, dtype=np.int64)
             raw(
                 tags.buffer,
                 tags.offsets,
