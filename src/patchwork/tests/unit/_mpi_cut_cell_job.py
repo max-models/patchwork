@@ -18,6 +18,7 @@ from patchwork import (
     CutCellOperator,
     Dirichlet,
     EmbeddedFloating,
+    implicit_body,
 )
 
 WORLD = MPI.COMM_WORLD
@@ -181,6 +182,172 @@ def main() -> None:
         patched.size > 1,
         f"floating body does not span patches: {patched.tolist()}",
     )
+
+    # Analytic log conductor: independent of the assembled row.
+    log_u0 = 0.3
+    log_a = -1.0 / (2.0 * np.pi)
+
+    def log_exact(x, y):
+        radius = np.hypot(x - 0.5, y - 0.5)
+        return log_u0 + log_a * np.log(radius / 0.25)
+
+    log_floating = CutCellOperator(
+        build(WORLD, True),
+        body=body,
+        boundary=EmbeddedFloating(
+            lambda points: (points[0] - 0.5) ** 2 + (points[1] - 0.5) ** 2 < 0.25**2,
+            1.0,
+        ),
+        faces={face: Dirichlet(log_exact) for face in FACES},
+        backend="distributed",
+    )
+    log_solution = log_floating.solve(lambda x, y: 0.0 * x)
+    log_value = float(log_floating.floating_values(log_solution)[0])
+    check(
+        abs(log_value - log_u0) < 2e-3,
+        f"distributed floating conductor value {log_value:.5f} vs {log_u0}",
+    )
+    log_reference = CutCellOperator(
+        build(MPI.COMM_SELF, True),
+        body=body,
+        boundary=EmbeddedFloating(
+            lambda points: (points[0] - 0.5) ** 2 + (points[1] - 0.5) ** 2 < 0.25**2,
+            1.0,
+        ),
+        faces={face: Dirichlet(log_exact) for face in FACES},
+    ).solve(lambda x, y: 0.0 * x)
+    check(
+        np.max(np.abs(log_solution - log_reference)) < 1e-8,
+        "distributed analytic floating solve differs from serial LU",
+    )
+
+    # A rank with no cut cells: the body lies wholly in a patch on the last rank.
+    no_cut_body = Circle((0.78, 0.78), 0.12)
+
+    def build_no_cut(comm):
+        mesh = AMRHierarchy(base_shape=(16, 16), comm=comm)
+        if comm.Get_size() > 1:
+            mesh.add_patch(
+                level=1, box=((16, 32), (16, 32)), ranks=(comm.Get_size() - 1,)
+            )
+        else:
+            mesh.add_patch(level=1, box=((16, 32), (16, 32)))
+        return mesh
+
+    no_cut_mesh = build_no_cut(WORLD)
+    no_cut_reference = build_no_cut(MPI.COMM_SELF)
+    no_cut = CutCellOperator(
+        no_cut_mesh,
+        body=no_cut_body,
+        boundary=Dirichlet(source),
+        faces={face: Dirichlet(source) for face in FACES},
+        backend="distributed",
+    )
+    no_cut_solution = no_cut.solve(forcing)
+    no_cut_expected = CutCellOperator(
+        no_cut_reference,
+        body=no_cut_body,
+        boundary=Dirichlet(source),
+        faces={face: Dirichlet(source) for face in FACES},
+    ).solve(forcing)
+    check(
+        np.max(np.abs(no_cut_solution - no_cut_expected)) < 1e-8,
+        "no-cut rank distributed solve differs from serial LU",
+    )
+    no_cut_counts = [
+        int(np.sum(no_cut.geometry.cut_cells[no_cut.cells.patch == number]))
+        for number in range(len(no_cut_mesh.patches))
+    ]
+    check(
+        no_cut_counts[0] == 0,
+        f"no-cut rank: base patch has cut cells {no_cut_counts}",
+    )
+    if SIZE > 1:
+        check(
+            0 not in no_cut_mesh.patches[1].ranks,
+            "no-cut rank: rank 0 owns the cut-cell patch",
+        )
+    rng_probe = np.random.default_rng(5)
+    no_cut_geometry = CutCellGeometry(no_cut_mesh, no_cut_body)
+    no_cut_ref_geometry = CutCellGeometry(no_cut_reference, no_cut_body)
+    probe_points = np.concatenate(
+        [
+            rng_probe.random((2, 80)),
+            np.array([[0.78, 0.78, 0.78, 0.95], [0.78, 0.92, 0.62, 0.95]]),
+        ],
+        axis=1,
+    )
+    probe_charges = rng_probe.normal(size=probe_points.shape[1])
+    probe_mine = np.arange(probe_points.shape[1]) % SIZE == RANK
+    probe_expected = no_cut_ref_geometry.deposit(probe_points, probe_charges)
+    probe_local = no_cut_geometry.deposit(
+        probe_points[:, probe_mine], probe_charges[probe_mine], comm=WORLD
+    )
+    check(
+        np.max(np.abs(probe_local - probe_expected)) < 1e-12,
+        "no-cut rank marker deposit differs from serial",
+    )
+
+    # A rank owning only an all-body patch: collectives and zero fluid there.
+    all_body = implicit_body(
+        lambda points: 0.45 - points[0], (0.0, 0.0), (1.0, 1.0), ndim=2, exact=True
+    )
+
+    def build_all_body(comm):
+        boxes = [((0, 4), (0, 4)), ((4, 8), (0, 4))]
+        if comm.Get_size() > 1:
+            return AMRHierarchy(
+                base_shape=(8, 4),
+                base_boxes=boxes,
+                base_ranks=[0, comm.Get_size() - 1],
+                comm=comm,
+            )
+        return AMRHierarchy(base_shape=(8, 4), base_boxes=boxes, comm=comm)
+
+    all_body_mesh = build_all_body(WORLD)
+    all_body_reference = build_all_body(MPI.COMM_SELF)
+    all_body_operator = CutCellOperator(
+        all_body_mesh,
+        body=all_body,
+        boundary=Dirichlet(source),
+        faces={face: Dirichlet(source) for face in FACES},
+        backend="distributed",
+    )
+    all_body_solution = all_body_operator.solve(forcing)
+    all_body_expected = CutCellOperator(
+        all_body_reference,
+        body=all_body,
+        boundary=Dirichlet(source),
+        faces={face: Dirichlet(source) for face in FACES},
+    ).solve(forcing)
+    check(
+        np.max(np.abs(all_body_solution - all_body_expected)) < 1e-10,
+        "all-body rank distributed solve differs from serial LU",
+    )
+    all_body_rows = WORLD.allgather(
+        all_body_operator.solver_info.get("rows")
+        if all_body_operator.solver_info.get("rows") is not None
+        else np.zeros(0, dtype=np.int64)
+    )
+    all_body_covered = np.concatenate(all_body_rows)
+    check(
+        np.array_equal(
+            np.sort(all_body_covered), np.arange(all_body_operator.num_unknowns)
+        ),
+        "all-body rank rows do not cover the unknowns",
+    )
+    all_body_patch1_fluid = int(
+        np.sum(all_body_operator.fluid[all_body_operator.cells.patch == 1])
+    )
+    check(
+        all_body_patch1_fluid == 0,
+        f"all-body rank patch has fluid cells: {all_body_patch1_fluid}",
+    )
+    if SIZE > 1:
+        check(
+            all_body_mesh.patches[1].ranks == (SIZE - 1,),
+            "all-body patch is not owned only by the last rank",
+        )
 
     # A rank with no rows (one fluid cell, more ranks than unknowns).
     tiny = CutCellOperator(

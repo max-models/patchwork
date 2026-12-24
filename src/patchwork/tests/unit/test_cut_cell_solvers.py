@@ -109,7 +109,7 @@ def test_cell_operator_cut_cell_poisson_analytic_and_conservation() -> None:
     error = solution[fluid] - _smooth3(*sphere.cut_cell.geometry.centroids[fluid].T)
     assert (
         float(np.sqrt(np.sum(error**2 * sphere.cut_cell.geometry.fluid_volume[fluid])))
-        < 5e-3
+        < 2e-3
     )
     balance = sphere.cut_cell.energy_balance(solution, _source3)
     assert abs(balance["residual"]) < 1e-10
@@ -127,7 +127,7 @@ def test_cell_operator_cut_cell_poisson_analytic_and_conservation() -> None:
     solution = cylinder.solve(_source3)
     fluid = cylinder.cut_cell.fluid
     error = solution[fluid] - _smooth3(*cylinder.cut_cell.geometry.centroids[fluid].T)
-    assert np.max(np.abs(error)) < 5e-2
+    assert np.max(np.abs(error)) < 1.1e-2
     assert np.max(np.abs(cylinder.cut_cell.residual(solution, _source3))) < 1e-10
 
 
@@ -170,21 +170,30 @@ def test_cell_operator_cut_cell_wrapper_updates_and_scope() -> None:
     def inside(points):
         return (points[0] - 0.5) ** 2 + (points[1] - 0.5) ** 2 < 0.25**2
 
+    log_u0 = 0.3
+    log_a = -1.0 / (2.0 * np.pi)
+
+    def log_exact(x, y):
+        radius = np.hypot(x - 0.5, y - 0.5)
+        return log_u0 + log_a * np.log(radius / 0.25)
+
     floating = CellOperator(
         mesh,
         cut_cells=geometry,
         cut_boundary=EmbeddedFloating(inside, 0.0),
-        faces={face: Dirichlet(_smooth) for face in FACES2},
+        faces={face: Dirichlet(log_exact) for face in FACES2},
     )
-    floating.set_conditions(body_values=[0.75])
+    # The exact log field has body value U0 and body flux -2*pi*A = 1.
+    floating.set_conditions(body_values=[1.0])
     floating_solution = floating.solve(lambda x, y: 0.0 * x)
-    augmented = np.concatenate(
-        [
-            floating.cut_cell.group_values(floating_solution),
-            floating.floating_values(floating_solution),
-        ]
+    assert floating.floating_values(floating_solution)[0] == pytest.approx(
+        log_u0, abs=5e-3
     )
-    assert (floating.cut_cell.matrix @ augmented)[-1] == pytest.approx(0.75, abs=1e-10)
+    fluid = floating.cut_cell.fluid
+    error = floating_solution[fluid] - log_exact(
+        *floating.cut_cell.geometry.centroids[fluid].T
+    )
+    assert float(np.sqrt(np.mean(error**2))) < 1e-3
 
     # Cut-cell scope is scalar; azimuthal and embedded bodies are refused.
     with pytest.raises(ValueError, match="scalar"):
@@ -210,7 +219,9 @@ def test_nodal_poisson_cut_cells_converge_2d_and_3d() -> None:
 
     def source(x, y):
         r2 = (x - 0.5) ** 2 + (y - 0.5) ** 2
-        return -16.0 * r2
+        # The exact solution is only meant to solve outside the body: make the
+        # source inside the body different, so ignoring the cut body fails.
+        return np.where(r2 < radius**2, 1000.0, -16.0 * r2)
 
     previous = None
     for n in (8, 16, 32):
@@ -267,7 +278,7 @@ def test_nodal_poisson_cut_neumann_and_embedded_wrappers() -> None:
 
     def source(x, y):
         r2 = (x - 0.5) ** 2 + (y - 0.5) ** 2
-        return -16.0 * r2 + 8.0 * radius**2
+        return np.where(r2 < radius**2, 1000.0, -16.0 * r2 + 8.0 * radius**2)
 
     errors = []
     for n in (8, 16, 32):
@@ -437,19 +448,32 @@ def test_cut_cell_markers_deposit_gather_and_edge_rules() -> None:
 
     # A marker on a shared patch boundary is counted once in one leaf cell.
     mesh = AMRHierarchy(base_shape=(8, 8))
-    mesh.add_patch(level=1, box=((4, 8), (4, 8)))
+    mesh.add_patch(level=1, box=((8, 16), (8, 16)))
     seam_geometry = CutCellGeometry(mesh, Circle((0.5, 0.5), 0.25))
-    seam = np.array([[0.5, 0.8, 0.5, 0.5 + 1e-9], [0.8, 0.8, 0.8 + 1e-9, 0.8]])
-    seam_charges = np.array([2.0, -1.0, 0.5, -0.5])
+    # (0.5, 0.85) lies on the shared coarse-fine seam, outside the body.
+    seam = np.array(
+        [
+            [0.5, 0.5 - 1e-9, 0.5 + 1e-9, 0.2],
+            [0.85, 0.85, 0.85, 0.85],
+        ]
+    )
+    seam_charges = np.array([2.0, 0.5, -0.5, -1.0])
     seam_field = seam_geometry.deposit(seam, seam_charges)
     assert seam_field.sum() == pytest.approx(seam_charges.sum(), abs=1e-14)
-    assert np.count_nonzero(seam_field) == 2
-    # the two sides of the seam keep their charge in their own leaf cells
-    left = seam_geometry.deposit(seam[:, 2:3], seam_charges[2:3])
-    right = seam_geometry.deposit(seam[:, 3:4], seam_charges[3:4])
+    assert np.count_nonzero(seam_field) == 3
+    # the two sides of the seam lie in different leaf cells and both conserve
+    left = seam_geometry.deposit(seam[:, 1:2], seam_charges[1:2])
+    right = seam_geometry.deposit(seam[:, 2:3], seam_charges[2:3])
     assert left.sum() == pytest.approx(0.5, abs=1e-14)
     assert right.sum() == pytest.approx(-0.5, abs=1e-14)
     assert np.count_nonzero(left) == 1 and np.count_nonzero(right) == 1
+    left_cell = seam_geometry.cells.locate(seam[:, 1:2])
+    right_cell = seam_geometry.cells.locate(seam[:, 2:3])
+    seam_cell = seam_geometry.cells.locate(seam[:, 0:1])
+    assert left_cell[0] != right_cell[0]
+    assert seam_cell[0] == right_cell[0]  # seam goes to the cell on its upper side
+    assert seam_field[left_cell[0]] == pytest.approx(0.5, abs=1e-14)
+    assert seam_field[right_cell[0]] == pytest.approx(2.0 - 0.5, abs=1e-14)
     # markers outside the domain deposit nothing and patches reports -1
     patches = np.zeros(2, dtype=np.int64)
     outside = seam_geometry.deposit(
@@ -524,6 +548,41 @@ def test_cut_cell_floating_and_embedded_conductors() -> None:
             value, abs=1e-12
         )
 
+    # Independent analytic conductor check: u = U0 + A log(r/R) solves Laplace
+    # outside the body, has constant body value U0 and body flux 1 = -2*pi*A.
+    log_u0 = 0.3
+    log_a = -1.0 / (2.0 * np.pi)
+
+    def log_exact(x, y):
+        radius = np.hypot(x - 0.5, y - 0.5)
+        return log_u0 + log_a * np.log(radius / 0.25)
+
+    log_errors = []
+    for n in (16, 32):
+        log_floating = CutCellOperator(
+            AMRHierarchy(base_shape=(n, n)),
+            body=body,
+            boundary=EmbeddedFloating(inside, 1.0),
+            faces={face: Dirichlet(log_exact) for face in FACES2},
+        )
+        log_solution = log_floating.solve(lambda x, y: 0.0 * x)
+        assert log_floating.floating_values(log_solution)[0] == pytest.approx(
+            log_u0, abs=1e-3
+        )
+        log_fluid = log_floating.fluid
+        log_error = log_solution[log_fluid] - log_exact(
+            *log_floating.geometry.centroids[log_fluid].T
+        )
+        log_l2 = float(
+            np.sqrt(
+                np.sum(log_error**2 * log_floating.geometry.fluid_volume[log_fluid])
+                / log_floating.geometry.fluid_volume[log_fluid].sum()
+            )
+        )
+        assert log_l2 < 5e-4
+        log_errors.append(log_l2)
+    assert _order(log_errors[0], log_errors[1], 2.0) > 1.7
+
     # EmbeddedDirichlet and EmbeddedNeumann behave as their plain cut conditions.
     embedded_d = CutCellOperator(
         AMRHierarchy(base_shape=(8, 8)),
@@ -564,23 +623,25 @@ def test_cut_cell_floating_and_embedded_conductors() -> None:
     # Both are unaffected by the body condition wrapper; the field matches.
     assert np.max(np.abs(solution_n - solution_plain)) < 1e-12
 
-    # A floating conductor touching a coarse-fine patch seam keeps its flux row.
+    # A floating conductor spanning a coarse-fine patch seam: the analytic
+    # log solution fixes its potential independently of the assembled row.
     mesh = AMRHierarchy(base_shape=(16, 16))
-    mesh.add_patch(level=1, box=((8, 24), (8, 24)))
+    mesh.add_patch(level=1, box=((16, 32), (16, 32)))
     seam_floating = CutCellOperator(
         mesh,
         body=body,
-        boundary=EmbeddedFloating(inside, 0.0),
-        faces={face: Dirichlet(outer) for face in FACES2},
+        boundary=EmbeddedFloating(inside, 1.0),
+        faces={face: Dirichlet(log_exact) for face in FACES2},
     )
     solution = seam_floating.solve(lambda x, y: 0.0 * x)
+    assert seam_floating.floating_values(solution)[0] == pytest.approx(log_u0, abs=2e-3)
     augmented = np.concatenate(
         [
             seam_floating.group_values(solution),
             seam_floating.floating_values(solution),
         ]
     )
-    assert abs((seam_floating.matrix @ augmented)[-1]) < 1e-10
+    assert (seam_floating.matrix @ augmented)[-1] == pytest.approx(1.0, abs=1e-10)
 
 
 def test_cut_cell_solver_edges_and_refusals(monkeypatch) -> None:
@@ -595,6 +656,32 @@ def test_cut_cell_solver_edges_and_refusals(monkeypatch) -> None:
         CellOperator(AMRHierarchy(base_shape=(4, 4)), cut_cells=full)
     no_nodes = NodalPoisson(AMRHierarchy(base_shape=(4, 4)), cut_cells=full)
     assert no_nodes.free.size == 0
+
+    # Every cell is cut by the body, with fluid in each cell's corner.
+    all_cut_mesh = AMRHierarchy(base_shape=(2, 2))
+    all_cut = CutCellGeometry(all_cut_mesh, Circle((0.5, 0.5), 0.6))
+    assert np.all((all_cut.volume_fraction > 0.0) & (all_cut.volume_fraction < 1.0))
+    for redistribution in ("merge", "none"):
+        all_cut_operator = CellOperator(
+            all_cut_mesh,
+            cut_cells=all_cut,
+            cut_boundary=Dirichlet(0.0),
+            faces={face: Dirichlet(0.0) for face in FACES2},
+            reaction=1.0,
+            redistribution=redistribution,
+        )
+        all_cut_solution = all_cut_operator.solve(lambda x, y: 1.0 + 0.0 * x)
+        assert np.all(np.isfinite(all_cut_solution))
+        assert (
+            np.max(
+                np.abs(
+                    all_cut_operator.cut_cell.residual(
+                        all_cut_solution, lambda x, y: 1.0 + 0.0 * x
+                    )
+                )
+            )
+            < 1e-12
+        )
 
     # One sliver, periodic body, mapped/cylindrical and vector scopes.
     n = 16
