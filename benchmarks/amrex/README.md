@@ -13,6 +13,9 @@ same boxes, one JSON line per run. `RESULTS.md` has the numbers of the last run.
 | B6 | markers: migrate, deposit, gather, sort | mpiparticles `ParticleStore` + patchwork | `AmrParticleContainer` |
 | B7 | B2, B4, B6 on several ranks | `placement="balanced"` | AMReX's default distribution |
 
+The cut-cell solve against AMReX EB (`MLEBABecLap`) is in
+[`eb_cut_cells/RESULTS.md`](eb_cut_cells/RESULTS.md).
+
 The solves (B1-B3) have a Gaussian `exp(-|x - 0.5|^2 / 0.01)` as the exact solution with
 zero Dirichlet faces; each finer level covers the middle half of the one below. The error is
 the max norm against the exact solution over the leaf points (the cells under a finer level
