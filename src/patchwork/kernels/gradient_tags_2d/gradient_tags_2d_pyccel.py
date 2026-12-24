@@ -9,12 +9,15 @@ def gradient_tags_2d(
     halo_x: int,
     halo_y: int,
     threshold: float,
-    tags: "bool[:]",
-    tag_offsets: "int[:]",
-    tag_shapes: "int[:,:]",
+    words: "int[:]",
+    word_offsets: "int[:]",
+    present: "int[:]",
 ) -> None:
-    """Write ``True`` in ``tags`` at the cells whose neighbour difference exceeds ``threshold``."""
+    """Write compact tag bits around cells whose neighbour difference exceeds ``threshold``."""
+    top = 0
     for p in range(levels.shape[0]):
+        if offsets[p] < 0:
+            continue
         level = int(levels[p])
         x0, x1, y0, y1 = (
             int(boxes[p, 0]),
@@ -23,38 +26,48 @@ def gradient_tags_2d(
             int(boxes[p, 3]),
         )
         nx, ny = x1 - x0, y1 - y0
+        if nx <= 0 or ny <= 0:
+            continue
         stride = ny + 2 * halo_y
         start = int(offsets[p]) + halo_x * stride + halo_y
-        _sx, sy = int(tag_shapes[level, 0]), int(tag_shapes[level, 1])
-        base = int(tag_offsets[level])
+        words_per_row = (ny + 63) // 64
+        word_base = int(word_offsets[p])
+        any_tag = False
         for i in range(nx):
+            row = start + i * stride
+            up = row - stride if i > 0 else row
+            down = row + stride if i + 1 < nx else row
             for j in range(ny):
-                v = data[start + i * stride + j]
+                v = data[row + j]
                 change = 0.0
                 nan = False
                 if i > 0:
-                    d = abs(v - data[start + (i - 1) * stride + j])
+                    d = abs(v - data[up + j])
                     if d != d:
                         nan = True
                     elif d > change:
                         change = d
                 if i + 1 < nx:
-                    d = abs(v - data[start + (i + 1) * stride + j])
+                    d = abs(v - data[down + j])
                     if d != d:
                         nan = True
                     elif d > change:
                         change = d
                 if j > 0:
-                    d = abs(v - data[start + i * stride + j - 1])
+                    d = abs(v - data[row + j - 1])
                     if d != d:
                         nan = True
                     elif d > change:
                         change = d
                 if j + 1 < ny:
-                    d = abs(v - data[start + i * stride + j + 1])
+                    d = abs(v - data[row + j + 1])
                     if d != d:
                         nan = True
                     elif d > change:
                         change = d
                 if not nan and change > threshold:
-                    tags[base + (x0 + i) * sy + (y0 + j)] = True
+                    words[word_base + i * words_per_row + (j // 64)] |= 1 << (j % 64)
+                    any_tag = True
+        if any_tag and level + 1 > top:
+            top = level + 1
+    present[0] = top

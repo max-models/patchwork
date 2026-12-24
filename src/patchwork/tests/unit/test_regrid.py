@@ -613,3 +613,563 @@ def test_without_a_limit_a_balanced_patch_stays_on_one_rank() -> None:
 
     assert len(mesh.patches_at_level(0)[0].ranks) == 1
     assert mesh.max_cells_per_rank is None
+
+
+# The compiled fast paths against the general Python paths and their edge cases ---------- #
+
+
+def _slow_gradient_tags(monkeypatch, mesh, name, threshold):
+    import patchwork.mesh.regrid as regrid_module
+
+    with monkeypatch.context() as context:
+        context.setattr(regrid_module, "_gradient_tags_2d", lambda *a, **k: None)
+        return gradient_tags(mesh, name, threshold)
+
+
+def _slow_regrid(mesh, tags, **options):
+    """A regrid with the fast construction, transfer and unchanged shortcut off."""
+    from patchwork.mesh import hierarchy as hierarchy_module
+    from patchwork.mesh import transfer as transfer_module
+
+    plain = {
+        int(level): np.asarray(values, dtype=bool).copy()
+        for level, values in sorted(tags.items())
+    }
+    fast_rebuilt = hierarchy_module.AMRHierarchy._fast_rebuilt_2d
+    unchanged = hierarchy_module.AMRHierarchy._unchanged_boxes
+    transfer_cells = transfer_module.transfer_cells_2d
+    hierarchy_module.AMRHierarchy._fast_rebuilt_2d = lambda *a, **k: None
+    hierarchy_module.AMRHierarchy._unchanged_boxes = lambda *a, **k: False
+    transfer_module.transfer_cells_2d = lambda *a, **k: False
+    try:
+        return mesh.regrid(plain, **options)
+    finally:
+        hierarchy_module.AMRHierarchy._fast_rebuilt_2d = fast_rebuilt
+        hierarchy_module.AMRHierarchy._unchanged_boxes = unchanged
+        transfer_module.transfer_cells_2d = transfer_cells
+
+
+def _assert_same_patches_and_fields(fast, slow, names, rtol=1e-14, atol=1e-14):
+    assert [(p.level, p.box, p.ranks) for p in fast.patches] == [
+        (p.level, p.box, p.ranks) for p in slow.patches
+    ]
+    for a, b in zip(fast.patches, slow.patches, strict=True):
+        if not a.is_local:
+            continue
+        for name in names:
+            va = np.asarray(a.field(name).local)
+            vb = np.asarray(b.field(name).local)
+            assert va.shape == vb.shape
+            np.testing.assert_allclose(va, vb, rtol=rtol, atol=atol)
+
+
+def _assert_same_tag_arrays(one, other):
+    assert set(one.keys()) == set(other.keys())
+    for level in other:
+        np.testing.assert_array_equal(np.asarray(one[level]), other[level])
+
+
+def _packed_masks(mesh, factory, field="rho"):
+    """Packed and plain tags of masks restricted to cells that patches cover."""
+    from patchwork.mesh import regrid as regrid_module
+
+    meta = regrid_module._prepare_tag_meta(mesh, field)
+    assert meta is not None
+    (
+        _flat,
+        boxes,
+        levels,
+        _hx,
+        _hy,
+        key,
+        cached,
+        patch_word_offsets,
+        compact_total,
+    ) = meta
+    shapes, tag_offsets = cached[0], cached[1]
+    nlevels = len(tag_offsets)
+    masks = {}
+    for level in range(nlevels):
+        shape = tuple(int(n) for n in shapes[level])
+        coverage = np.zeros(shape, dtype=bool)
+        for patch in mesh.patches_at_level(level):
+            coverage[
+                patch.box[0][0] : patch.box[0][1], patch.box[1][0] : patch.box[1][1]
+            ] = True
+        masks[level] = np.asarray(factory(level, shape), dtype=bool) & coverage
+    words = np.zeros(max(compact_total, 1), dtype=np.int64)
+    for number, patch in enumerate(mesh.patches):
+        level = patch.level
+        (x0, x1), (y0, y1) = patch.box
+        nx, ny = x1 - x0, y1 - y0
+        if nx <= 0 or ny <= 0:
+            continue
+        cw = (ny + 63) // 64
+        base = int(patch_word_offsets[number])
+        rows, columns = np.nonzero(masks.get(level, np.zeros((0, 0)))[x0:x1, y0:y1])
+        for i, j in zip(rows.tolist(), columns.tolist(), strict=True):
+            bit = -(1 << 63) if j % 64 == 63 else 1 << (j % 64)
+            words[base + i * cw + j // 64] = words[base + i * cw + j // 64] | np.int64(
+                bit
+            )
+    top = 0
+    for level, mask in masks.items():
+        if mask.any():
+            top = max(top, level + 1)
+    present = np.array([top], dtype=np.int64)
+    from patchwork.mesh.regrid import _PackedTags
+
+    packed = _PackedTags(
+        None,
+        None,
+        tag_offsets,
+        shapes,
+        key,
+        present,
+        top,
+        words,
+        patch_word_offsets,
+        compact_total,
+        boxes=boxes,
+        levels=levels,
+    )
+    plain = {level: mask.copy() for level, mask in masks.items()}
+    return packed, plain
+
+
+def _fill_cell(mesh, name, function):
+    for patch in mesh.local_patches:
+        x, y = patch.local_cell_centers(mesh, name)
+        patch.field(name).local[...] = function(x, y)
+
+
+def _gaussian_mesh(shape=(32, 32), placement="balanced"):
+    mesh = AMRHierarchy(base_shape=shape, comm=WORLD, placement=placement)
+    mesh.allocate_field("rho")
+    return mesh
+
+
+def _deposit_gaussian(mesh, t):
+    cx, cy = 0.25 + 0.5 * t, 0.3 + 0.4 * t
+
+    def value(x, y):
+        return np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / 0.002) / (np.pi * 0.002)
+
+    _fill_cell(mesh, "rho", value)
+
+
+def test_fast_gradient_tags_match_python_and_edited_views(monkeypatch) -> None:
+    mesh = AMRHierarchy(base_shape=(24, 24), comm=WORLD, placement="balanced")
+    mesh.add_patch(level=1, box=((4, 28), (8, 32)))
+    mesh.allocate_field("c", halo=1)
+
+    def value(x, y):
+        return np.where(x + y < 0.9, np.sin(8 * x) + 2 * y, 3.0 - y)
+
+    _fill_cell(mesh, "c", value)
+    # a NaN in the field is never a tag (whichever rank holds that cell)
+    for patch in mesh.local_patches:
+        values = patch.field("c").local
+        if values.size:
+            values.flat[0] = np.nan
+            break
+
+    for threshold in (0.05, 1.5, -1.0, float("nan")):
+        fast = gradient_tags(mesh, "c", threshold)
+        slow = _slow_gradient_tags(monkeypatch, mesh, "c", threshold)
+        _assert_same_tag_arrays(fast, slow)
+
+    from patchwork.mesh.regrid import combine_tags
+
+    # Mutating a returned tag array must be seen by combine_tags.
+    edited = gradient_tags(mesh, "c", 0.05)
+    edited[0][...] = False
+    edited[0][0, 0] = True
+    plain = {level: np.asarray(edited[level]).copy() for level in edited}
+    combined = combine_tags(mesh, edited)
+    _assert_same_tag_arrays(combined, combine_tags(mesh, plain))
+
+    # Replacing a level in the mapping must also be honoured.
+    replaced = gradient_tags(mesh, "c", 0.05)
+    replaced[0] = np.zeros_like(replaced[0])
+    plain_replaced = {level: np.asarray(replaced[level]).copy() for level in replaced}
+    combined = combine_tags(mesh, replaced)
+    _assert_same_tag_arrays(combined, combine_tags(mesh, plain_replaced))
+
+    # Tags of a different hierarchy with the same shapes are read from their
+    # own arrays, not from their compact words laid out for the other patches.
+    other = AMRHierarchy(base_shape=(24, 24), comm=WORLD, placement="balanced")
+    other.add_patch(level=1, box=((8, 32), (0, 24)))
+    other.allocate_field("c", halo=1)
+    from patchwork.mesh.regrid import new_boxes
+
+    packed, plain = _packed_masks(
+        mesh, lambda level, shape: np.ones(shape, dtype=bool), field="c"
+    )
+    other_combined = combine_tags(other, packed)
+    _assert_same_tag_arrays(other_combined, plain)
+    assert new_boxes(
+        other,
+        other_combined,
+        efficiency=0.7,
+        buffer=1,
+        nesting=1,
+        max_patch_size=8,
+    ) == new_boxes(
+        other,
+        plain,
+        efficiency=0.7,
+        buffer=1,
+        nesting=1,
+        max_patch_size=8,
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"efficiency": 0.7, "buffer": 1, "nesting": 1, "max_patch_size": None},
+        {"efficiency": 0.4, "buffer": 0, "nesting": 0, "max_patch_size": 8},
+        {"efficiency": 0.9, "buffer": 2, "nesting": 2, "max_patch_size": 6},
+        {"efficiency": 1.0, "buffer": 1, "nesting": 1, "max_patch_size": 4},
+    ],
+)
+def test_fast_new_boxes_match_python_for_masks_and_options(options) -> None:
+    from patchwork.mesh.regrid import new_boxes
+
+    mesh = AMRHierarchy(base_shape=(16, 16), comm=WORLD, placement="balanced")
+    mesh.add_patch(level=1, box=((4, 20), (4, 20)))
+    mesh.add_patch(level=2, box=((10, 26), (10, 26)))
+    mesh.allocate_field("rho")
+
+    def single(level, shape):
+        mask = np.zeros(shape, dtype=bool)
+        if level == 0:
+            mask[3, 5] = True
+        return mask
+
+    def full(level, shape):
+        return np.ones(shape, dtype=bool)
+
+    def blobs(level, shape):
+        mask = np.zeros(shape, dtype=bool)
+        n, m = shape
+        mask[n // 4 : n // 2, m // 4 : m // 2] = True
+        mask[(2 * n) // 3 : min(n, (2 * n) // 3 + 3), 1 : max(2, m // 6)] = True
+        return mask
+
+    for factory in (
+        lambda level, shape: np.zeros(shape, dtype=bool),
+        single,
+        full,
+        blobs,
+    ):
+        packed, plain = _packed_masks(mesh, factory)
+        fast = new_boxes(mesh, packed, **options)
+        slow = new_boxes(mesh, plain, **options)
+        assert fast == slow
+
+    with pytest.raises(ValueError, match="efficiency"):
+        new_boxes(mesh, packed, efficiency=0.0, buffer=1, nesting=1, max_patch_size=8)
+    with pytest.raises(ValueError, match="efficiency"):
+        mesh.regrid(plain, efficiency=1.1)
+
+
+def test_fast_regrid_matches_the_old_path_on_the_moving_charge(monkeypatch) -> None:
+    mesh = _gaussian_mesh()
+    _deposit_gaussian(mesh, 0.0)
+    while True:
+        deeper = mesh.regrid(gradient_tags(mesh, "rho", 10.0), max_patch_size=32)
+        _deposit_gaussian(deeper, 0.0)
+        if deeper.max_level == mesh.max_level:
+            break
+        mesh = deeper
+
+    for t in (0.2, 0.4):
+        _deposit_gaussian(mesh, t)
+        tags = gradient_tags(mesh, "rho", 10.0)
+        fast = mesh.regrid(tags, max_patch_size=32)
+        slow_tags = _slow_gradient_tags(monkeypatch, mesh, "rho", 10.0)
+        _assert_same_tag_arrays(tags, slow_tags)
+        slow = _slow_regrid(mesh, slow_tags, max_patch_size=32)
+        assert fast.max_level == slow.max_level
+        assert len(fast.patches) == len(slow.patches)
+        assert sum(int(np.prod(p.shape)) for p in fast.patches) == sum(
+            int(np.prod(p.shape)) for p in slow.patches
+        )
+        _assert_same_patches_and_fields(fast, slow, ("rho",))
+        mesh = fast
+        _deposit_gaussian(mesh, t)
+
+
+@pytest.mark.parametrize(
+    ("centering", "conservative"),
+    [
+        ("cell", False),
+        ("cell", True),
+        ("node", False),
+        ("x-face", False),
+        ("y-edge", False),
+    ],
+)
+def test_regrid_fields_by_centering_match_the_reference(
+    monkeypatch, centering, conservative
+) -> None:
+    def build():
+        mesh = AMRHierarchy(base_shape=(16, 16), comm=WORLD, placement="balanced")
+        mesh.add_patch(level=1, box=((4, 20), (6, 22)))
+        mesh.allocate_field("f", halo=1, centering=centering, conservative=conservative)
+        for patch in mesh.local_patches:
+            coordinates = patch.local_coordinates(mesh, "f")
+            values = np.sin(2.0 * coordinates[0] + 0.3 * coordinates[1]) + 0.2 * (
+                coordinates[0] ** 2
+            )
+            patch.field("f").local[...] = values + patch.level
+        return mesh
+
+    placeholder = build()
+    tags = function_tags(
+        placeholder,
+        lambda x, y: (x - 0.55) ** 2 + (y - 0.45) ** 2 < 0.06,
+        levels=3,
+    )
+    del placeholder
+    fast_mesh = build()
+    slow_mesh = build()
+    fast = fast_mesh.regrid(tags, max_patch_size=12)
+    slow = _slow_regrid(slow_mesh, tags, max_patch_size=12)
+    _assert_same_patches_and_fields(fast, slow, ("f",))
+    if conservative:
+        assert fast.integral("f") == pytest.approx(slow.integral("f"), rel=1e-13, abs=0)
+
+
+def test_quadtree_boxes_match_with_packed_tags_and_repeated_regrid() -> None:
+    from patchwork.mesh.regrid import combine_tags, quadtree_boxes
+
+    mesh = _gaussian_mesh((24, 24))
+    _deposit_gaussian(mesh, 0.25)
+    tags = gradient_tags(mesh, "rho", 2.0)
+    combined = combine_tags(mesh, tags)
+    plain = {level: np.asarray(combined[level]).copy() for level in combined}
+    for options in (
+        {"block_size": 8, "buffer": 1, "nesting": 1},
+        {"block_size": 4, "buffer": 2, "nesting": 2},
+    ):
+        assert quadtree_boxes(mesh, combined, **options) == quadtree_boxes(
+            mesh, plain, **options
+        )
+    first = mesh.regrid(tags, method="quadtree", block_size=8)
+    second = first.regrid(tags, method="quadtree", block_size=8)
+    assert second is first
+    assert [p.box for p in second.patches] == [p.box for p in first.patches]
+
+
+def test_repeated_regrid_with_no_change_reuses_fields_and_add_patch_works() -> None:
+    mesh = AMRHierarchy(base_shape=(24, 24), comm=WORLD, placement="balanced")
+    mesh.allocate_field("rho")
+    _deposit_gaussian(mesh, 0.3)
+    tags = gradient_tags(mesh, "rho", 10.0)
+    first = mesh.regrid(tags, max_patch_size=16)
+    assert first is not mesh
+    patches = first.patches  # materializes
+    assert patches
+    flat_before = first._flats["rho"]
+    values = {
+        p.box: np.asarray(p.field("rho").local).copy() for p in first.local_patches
+    }
+
+    again = first.regrid(tags, max_patch_size=16)
+    assert again is first
+    assert first._flats["rho"] is flat_before
+    for patch in first.local_patches:
+        np.testing.assert_array_equal(
+            np.asarray(patch.field("rho").local), values[patch.box]
+        )
+
+    # Changed field values with the same patches are preserved, not replaced.
+    for patch in first.local_patches:
+        patch.field("rho").local[...] += 1.0
+    updated = {
+        p.box: np.asarray(p.field("rho").local).copy() for p in first.local_patches
+    }
+    same = first.regrid(tags, max_patch_size=16)
+    assert same is first
+    for patch in first.local_patches:
+        np.testing.assert_array_equal(
+            np.asarray(patch.field("rho").local), updated[patch.box]
+        )
+
+    # a raw packed-tag regrid that finds the same boxes also takes the cheap path
+    raw_base = AMRHierarchy(base_shape=(16, 16), comm=WORLD, placement="balanced")
+    raw_base.allocate_field("rho")
+
+    def base_only(level, shape):
+        return np.ones(shape, dtype=bool) if level == 0 else np.zeros(shape, dtype=bool)
+
+    packed, _ = _packed_masks(raw_base, base_only)
+    raw_first = raw_base.regrid(packed, max_patch_size=16, placement="balanced")
+    raw_patches = raw_first.patches  # materializes
+    assert raw_patches
+    packed, _ = _packed_masks(raw_first, base_only)
+    assert (
+        raw_first.regrid(packed, max_patch_size=16, placement="balanced") is raw_first
+    )
+
+    # add_patch after a fast regrid invalidates the fast metadata; a regrid
+    # then moves the old and the added patch's fields.
+    mesh = AMRHierarchy(base_shape=(16, 16), comm=WORLD, placement="balanced")
+    mesh.allocate_field("rho")
+    for patch in mesh.local_patches:
+        x, y = patch.local_cell_centers(mesh, "rho")
+        patch.field("rho").local[...] = 1.0 + 2.0 * x - 3.0 * y
+    tags = function_tags(mesh, lambda x, y: (x < 0.25) & (y < 0.25), levels=1)
+    refined = mesh.regrid(tags, max_patch_size=8)
+    added = refined.add_patch(level=1, box=((24, 32), (24, 32)))
+    if added.is_local:
+        assert np.all(added.field("rho").local == 0.0)
+    for patch in refined.local_patches:
+        x, y = patch.local_cell_centers(refined, "rho")
+        patch.field("rho").local[...] = 1.0 + 2.0 * x - 3.0 * y
+    new_tags = function_tags(
+        refined,
+        lambda x, y: (x > 0.35) & (x < 0.7) & (y > 0.35) & (y < 0.7),
+        levels=2,
+    )
+    fast = refined.regrid(new_tags, max_patch_size=8)
+    slow = _slow_regrid(refined, new_tags, max_patch_size=8)
+    _assert_same_patches_and_fields(fast, slow, ("rho",))
+
+
+def test_regrid_edges_and_option_boundaries(tmp_path) -> None:
+    mesh = AMRHierarchy(base_shape=(16, 16), comm=WORLD, placement="balanced")
+    mesh.allocate_field("rho")
+
+    # empty tags drop every refined level
+    empty = mesh.regrid({0: np.zeros((16, 16), dtype=bool)}, buffer=0)
+    assert empty.max_level == 0
+
+    # tags filling the domain cover it without overlap
+    full_tags = {0: np.ones((16, 16), dtype=bool)}
+    full = mesh.regrid(full_tags, buffer=0, max_patch_size=4)
+    cover = covered_cells(
+        full.level_shape(1), [p.box for p in full.patches_at_level(1)]
+    )
+    assert cover.max() == 1
+    assert (cover == 1).all()
+
+    # a single tagged cell makes one small patch and moves the field exactly
+    single_tags = np.zeros((16, 16), dtype=bool)
+    single_tags[8, 8] = True
+    for patch in mesh.local_patches:
+        x, y = patch.local_cell_centers(mesh, "rho")
+        patch.field("rho").local[...] = 1.0 + 2.0 * x - 3.0 * y
+    single = mesh.regrid({0: single_tags}, buffer=0)
+    assert [p.box for p in single.patches_at_level(1)] == [((16, 18), (16, 18))]
+    for patch in single.local_patches:
+        x, y = patch.local_cell_centers(single, "rho")
+        np.testing.assert_allclose(
+            patch.field("rho").local, 1.0 + 2.0 * x - 3.0 * y, atol=1e-14
+        )
+
+    # a forbidding mask that excludes everything drops all refinement
+    forbid = {1: np.ones(mesh.level_shape(1), dtype=bool)}
+    blocked = mesh.regrid(middle_tags(mesh), forbid=forbid)
+    assert blocked.max_level == 0
+
+    with pytest.raises(ValueError, match="efficiency"):
+        mesh.regrid(full_tags, efficiency=0.0)
+    with pytest.raises(ValueError, match="efficiency"):
+        mesh.regrid(full_tags, efficiency=1.01)
+    with pytest.raises(ValueError, match="buffer"):
+        mesh.regrid(full_tags, buffer=-1)
+    with pytest.raises(ValueError, match="nesting"):
+        mesh.regrid(full_tags, nesting=-1)
+    with pytest.raises(ValueError, match="max_patch_size"):
+        mesh.regrid(full_tags, max_patch_size=1)
+
+    # nesting > 1 and min_patch_size on a small tag still give nested boxes
+    tags = middle_tags(mesh)
+    nested = mesh.regrid(tags, nesting=2, min_patch_size=4, max_patch_size=12)
+    assert_properly_nested(nested, nesting=2)
+    for patch in nested.patches_at_level(1):
+        assert min(patch.shape) >= 4
+
+
+def test_fallback_without_compiled_kernels_matches(monkeypatch) -> None:
+    import patchwork.mesh.hierarchy as hierarchy_module
+    import patchwork.mesh.regrid as regrid_module
+
+    def make():
+        mesh = AMRHierarchy(base_shape=(24, 24), comm=WORLD, placement="balanced")
+        mesh.allocate_field("rho")
+        _deposit_gaussian(mesh, 0.4)
+        return mesh
+
+    normal_mesh = make()
+    normal = normal_mesh.regrid(
+        gradient_tags(normal_mesh, "rho", 2.0), max_patch_size=16
+    )
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("no compiled kernel")
+
+    with monkeypatch.context() as context:
+        context.setattr(regrid_module, "_GRADIENT_KERNEL", unavailable)
+        context.setattr(regrid_module, "_BOXES_KERNEL", unavailable)
+        context.setattr(regrid_module, "_PACK_KERNEL", unavailable)
+        context.setattr(hierarchy_module, "_FAST_TRANSFER_KERNEL", unavailable)
+        fallback_mesh = make()
+        tags = gradient_tags(fallback_mesh, "rho", 2.0)
+        fallback = fallback_mesh.regrid(tags, max_patch_size=16)
+    _assert_same_patches_and_fields(fallback, normal, ("rho",))
+
+
+def test_integer_and_view_edits_are_transferred_exactly() -> None:
+    mesh = AMRHierarchy(
+        base_shape=(16, 16),
+        comm=WORLD,
+        base_boxes=[((0, 8), (0, 16)), ((8, 16), (0, 16))],
+        placement="balanced",
+    )
+    mesh.allocate_field("n", dtype=np.int64, split=None)
+    mesh.allocate_field("rho")
+    large = 2**60 + 1
+    for patch in mesh.local_patches:
+        patch.field("n").local[...] = large
+        view = patch.field("rho").local
+        x, y = patch.local_cell_centers(mesh, "rho")
+        view[...] = 1.0 + 2.0 * x - 3.0 * y
+    tags = np.zeros((16, 16), dtype=bool)
+    tags[4:10, 4:10] = True
+    new = mesh.regrid({0: tags}, max_patch_size=8)
+    for patch in new.local_patches:
+        values = np.asarray(patch.field("n").local)
+        if patch.level == 0:
+            assert np.all(values == large)
+        x, y = patch.local_cell_centers(new, "rho")
+        np.testing.assert_allclose(
+            patch.field("rho").local, 1.0 + 2.0 * x - 3.0 * y, atol=1e-13
+        )
+    # editing through the returned array changes the hierarchy's field
+    for patch in new.local_patches:
+        patch.field("rho").local[...] = 7.0
+    for patch in new.local_patches:
+        assert np.all(patch.field("rho").local == 7.0)
+
+
+def test_repeated_regrids_do_not_retain_old_hierarchies() -> None:
+    import gc
+    import weakref
+
+    mesh = _gaussian_mesh((24, 24))
+    _deposit_gaussian(mesh, 0.0)
+    for step in range(3):
+        _deposit_gaussian(mesh, 0.2 + 0.2 * step)
+        tags = gradient_tags(mesh, "rho", 2.0)
+        old = mesh
+        mesh = old.regrid(tags, max_patch_size=16)
+        _deposit_gaussian(mesh, 0.2 + 0.2 * step)
+        ref = weakref.ref(old)
+        del old, tags
+        gc.collect()
+        assert ref() is None

@@ -41,7 +41,8 @@ from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.mesh.halos import _Points
-from patchwork.mesh.hierarchy import _refine_box
+from patchwork.mesh.hierarchy import _grid_meta, _refine_box
+from patchwork.mesh.schedules import flat_field
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -54,18 +55,320 @@ Box = tuple[tuple[int, int], ...]
 _TAG_LAYOUTS: dict[tuple, tuple] = {}
 _GRADIENT_KERNEL: Any = None
 _BOXES_KERNEL: Any = None
+_BOX_SCRATCH: dict[int, list] = {}
+_FLOAT64 = np.dtype(np.float64)
+
+
+def _unpack_words_into(
+    buffer: np.ndarray,
+    words: np.ndarray,
+    word_offsets: np.ndarray,
+    boxes: np.ndarray,
+    levels: np.ndarray,
+    offsets: np.ndarray,
+    shapes: np.ndarray,
+) -> None:
+    """Unpack compact per-patch word bitsets into the packed level tag buffer."""
+    words_u = np.asarray(words).view(np.uint64)
+    shifts = np.arange(64, dtype=np.uint64)
+    nlevels = len(offsets)
+    for p in range(len(levels)):
+        level = int(levels[p])
+        if not 0 <= level < nlevels:
+            continue
+        x0, x1 = int(boxes[p, 0]), int(boxes[p, 1])
+        y0, y1 = int(boxes[p, 2]), int(boxes[p, 3])
+        nx, ny = x1 - x0, y1 - y0
+        if nx <= 0 or ny <= 0:
+            continue
+        cw = (ny + 63) >> 6
+        base = int(word_offsets[p])
+        block = words_u[base : base + nx * cw].reshape(nx, cw, 1)
+        unpacked = (
+            ((block >> shifts) & np.uint64(1))
+            .astype(np.bool_)
+            .reshape(nx, cw * 64)[:, :ny]
+        )
+        sx, sy = int(shapes[level, 0]), int(shapes[level, 1])
+        start = int(offsets[level])
+        buffer[start : start + sx * sy].reshape(sx, sy)[x0:x1, y0:y1] = unpacked
 
 
 class _PackedTags(dict):
     """Tag arrays that are views of one flat boolean buffer, level after level."""
 
-    __slots__ = ("buffer", "offsets", "shapes")
+    __slots__ = (
+        "buffer",
+        "offsets",
+        "shapes",
+        "key",
+        "present",
+        "top",
+        "words",
+        "word_offsets",
+        "word_total",
+        "lazy",
+        "state",
+        "boxes",
+        "levels",
+    )
 
-    def __init__(self, mapping, buffer, offsets, shapes) -> None:
-        super().__init__(mapping)
+    def __init__(
+        self,
+        mapping,
+        buffer,
+        offsets,
+        shapes,
+        key=None,
+        present=None,
+        top=None,
+        words=None,
+        word_offsets=None,
+        word_total=None,
+        state=None,
+        boxes=None,
+        levels=None,
+    ) -> None:
+        super().__init__()
         self.buffer = buffer
         self.offsets = offsets
         self.shapes = shapes
+        self.key = key
+        self.present = present
+        self.top = top
+        self.words = words
+        self.word_offsets = word_offsets
+        self.word_total = word_total
+        self.lazy = mapping is None
+        self.boxes = boxes
+        self.levels = levels
+        # 0: words untouched, no views handed out; 1: views into the buffer
+        # may be edited (repack from the buffer); 2: the mapping diverged.
+        self.state = [0 if mapping is None else 1] if state is None else state
+        if mapping is not None:
+            dict.update(self, mapping)
+
+    def _materialize(self) -> None:
+        if not self.lazy:
+            return
+        if self.state[0] == 0:
+            self.state[0] = 1
+        self.lazy = False
+        offsets = self.offsets
+        shapes = self.shapes
+        buffer = self.buffer
+        if buffer is None:
+            total = sum(
+                int(shapes[level, 0]) * int(shapes[level, 1])
+                for level in range(len(offsets))
+            )
+            buffer = np.zeros(total, dtype=np.bool_)
+            if (
+                self.words is not None
+                and self.boxes is not None
+                and self.levels is not None
+                and self.word_offsets is not None
+            ):
+                _unpack_words_into(
+                    buffer,
+                    self.words,
+                    self.word_offsets,
+                    self.boxes,
+                    self.levels,
+                    offsets,
+                    shapes,
+                )
+            self.buffer = buffer
+        for level in range(len(offsets)):
+            start = int(offsets[level])
+            nx, ny = int(shapes[level, 0]), int(shapes[level, 1])
+            dict.__setitem__(
+                self, level, buffer[start : start + nx * ny].reshape((nx, ny))
+            )
+
+    def get(self, key, default=None):
+        self._materialize()
+        return dict.get(self, key, default)
+
+    def keys(self):
+        self._materialize()
+        return dict.keys(self)
+
+    def values(self):
+        self._materialize()
+        return dict.values(self)
+
+    def items(self):
+        self._materialize()
+        return dict.items(self)
+
+    def copy(self):
+        self._materialize()
+        return dict.copy(self)
+
+    def update(self, *args, **kwargs):
+        self._materialize()
+        self.state[0] = 2
+        dict.update(self, *args, **kwargs)
+
+    def clear(self):
+        self._materialize()
+        self.state[0] = 2
+        dict.clear(self)
+
+    def pop(self, *args):
+        self._materialize()
+        self.state[0] = 2
+        return dict.pop(self, *args)
+
+    def popitem(self):
+        self._materialize()
+        self.state[0] = 2
+        return dict.popitem(self)
+
+    def setdefault(self, key, default=None):
+        self._materialize()
+        if key not in self:
+            self.state[0] = 2
+        return dict.setdefault(self, key, default)
+
+    def __getitem__(self, key):
+        self._materialize()
+        return dict.__getitem__(self, key)
+
+    def __setitem__(self, key, value):
+        self._materialize()
+        self.state[0] = 2
+        dict.__setitem__(self, key, value)
+
+    def __delitem__(self, key):
+        self._materialize()
+        self.state[0] = 2
+        dict.__delitem__(self, key)
+
+    def __iter__(self):
+        self._materialize()
+        return dict.__iter__(self)
+
+    def __contains__(self, key):
+        self._materialize()
+        return dict.__contains__(self, key)
+
+    def __len__(self):
+        self._materialize()
+        return dict.__len__(self)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def __eq__(self, other):
+        self._materialize()
+        return dict.__eq__(self, other)
+
+    def __ne__(self, other):
+        self._materialize()
+        return dict.__ne__(self, other)
+
+    def __repr__(self):
+        self._materialize()
+        return dict.__repr__(self)
+
+
+class _WordTags:
+    """Combined tags as row-bitset words, for the compiled 2D clustering."""
+
+    __slots__ = (
+        "words",
+        "word_offsets",
+        "word_total",
+        "shapes",
+        "offsets",
+        "key",
+        "top",
+        "nlevels",
+    )
+
+    def __init__(
+        self, words, word_offsets, word_total, shapes, offsets, top, key, nlevels
+    ) -> None:
+        self.words = words
+        self.word_offsets = word_offsets
+        self.word_total = word_total
+        self.shapes = shapes
+        self.offsets = offsets
+        self.top = top
+        self.key = key
+        self.nlevels = nlevels
+
+    def __len__(self) -> int:
+        return self.nlevels
+
+
+def _tag_layout(hierarchy: AMRHierarchy, key: tuple, nlevels: int) -> tuple:
+    """The packed tag and word offsets of every level, kept by ``key``."""
+    cached = _TAG_LAYOUTS.get(key)
+    if cached is None:
+        shapes = np.array(
+            [hierarchy.level_shape(level) for level in range(nlevels)],
+            dtype=np.int64,
+        )
+        tag_offsets = np.empty(nlevels, dtype=np.int64)
+        word_offsets = np.empty(nlevels, dtype=np.int64)
+        total = 0
+        word_total = 0
+        spans = []
+        for level in range(nlevels):
+            tag_offsets[level] = total
+            word_offsets[level] = word_total
+            nx, ny = int(shapes[level, 0]), int(shapes[level, 1])
+            size = nx * ny
+            spans.append((total, total + size, (nx, ny)))
+            total += size
+            word_total += nx * ((ny + 63) >> 6)
+        cached = (shapes, tag_offsets, total, spans, word_offsets, word_total)
+        _TAG_LAYOUTS[key] = cached
+    return cached
+
+
+def _prepare_tag_meta(hierarchy: AMRHierarchy, name: str) -> tuple | None:
+    """The tag kernel inputs of a hierarchy field, for the cached fast path."""
+    flat = flat_field(hierarchy, name)
+    data = flat.data
+    if not isinstance(data, np.ndarray) or xp.is_gpu(data):
+        return None
+    boxes, levels = _grid_meta(hierarchy)
+    fast_halos = getattr(hierarchy, "_fast_halos", None)
+    if fast_halos is not None and name in fast_halos:
+        hx, hy = fast_halos[name]
+    else:
+        spec = hierarchy._field_specs[name]
+        halo = spec["halo"]
+        if isinstance(halo, int):
+            hx = hy = halo
+        else:
+            hx, hy = int(halo[0]), int(halo[1])
+    nlevels = hierarchy.max_level + 1
+    key = (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+    cached = _tag_layout(hierarchy, key, nlevels)
+    patches = hierarchy.patches
+    patch_word_offsets = np.empty(len(patches), dtype=np.int64)
+    compact_total = 0
+    for number, patch in enumerate(patches):
+        nx, ny = patch.shape
+        patch_word_offsets[number] = compact_total
+        compact_total += nx * ((ny + 63) >> 6)
+    return (
+        flat,
+        boxes,
+        levels,
+        hx,
+        hy,
+        key,
+        cached,
+        patch_word_offsets,
+        compact_total,
+    )
 
 
 def _gradient_tags_2d(
@@ -75,64 +378,48 @@ def _gradient_tags_2d(
     if (
         hierarchy.ndim != 2
         or spec["centering"] != "cell"
-        or np.dtype(spec["dtype"]) != np.dtype(np.float64)
-        or hierarchy.comm.Get_size() != 1
+        or np.dtype(spec["dtype"]) != _FLOAT64
     ):
         return None
+    if hierarchy.comm.Get_size() > 1 and not getattr(
+        hierarchy, "_fast_single_patches", False
+    ):
+        single = all(len(patch.ranks) == 1 for patch in hierarchy.patches)
+        hierarchy._fast_single_patches = single
+        if not single:
+            return None
     try:
         global _GRADIENT_KERNEL
         raw = _GRADIENT_KERNEL
         if raw is None:
             from patchwork.kernels.gradient_tags_2d import kernel
 
-            _host: Any = kernel.host_kernel.kernel
-
-            raw = _host.get("cpp")
+            host: Any = kernel.host_kernel.kernel
+            raw = host.get("cpp")
             _GRADIENT_KERNEL = raw
-        from patchwork.mesh.schedules import flat_field
-
-        flat = flat_field(hierarchy, name)
+        tag_cache = getattr(hierarchy, "_fast_tag_cache", None)
+        meta = None if tag_cache is None else tag_cache.get(name)
+        if meta is None:
+            meta = _prepare_tag_meta(hierarchy, name)
+            if meta is None:
+                return None
+            if tag_cache is not None:
+                tag_cache[name] = meta
+        (
+            flat,
+            boxes,
+            levels,
+            hx,
+            hy,
+            key,
+            cached,
+            patch_word_offsets,
+            compact_total,
+        ) = meta
         data = flat.data
-        if xp.is_gpu(data) or not isinstance(data, np.ndarray):
-            return None
-        from patchwork.mesh.hierarchy import _grid_meta
-
-        boxes, levels = _grid_meta(hierarchy)
-        fast_halos = getattr(hierarchy, "_fast_halos", None)
-        if fast_halos is not None and name in fast_halos:
-            hx, hy = fast_halos[name]
-        else:
-            halo = hierarchy.patches[0].field(name).layout.halo
-            hx, hy = int(halo[0]), int(halo[1])
-        nlevels = hierarchy.max_level + 1
-        cached = _TAG_LAYOUTS.get(
-            (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
-        )
-        if cached is None:
-            shapes = np.array(
-                [hierarchy.level_shape(level) for level in range(nlevels)],
-                dtype=np.int64,
-            )
-            tag_offsets = np.empty(nlevels, dtype=np.int64)
-            total = 0
-            spans = []
-            for level in range(nlevels):
-                tag_offsets[level] = total
-                size = int(shapes[level, 0]) * int(shapes[level, 1])
-                spans.append(
-                    (
-                        total,
-                        total + size,
-                        (int(shapes[level, 0]), int(shapes[level, 1])),
-                    )
-                )
-                total += size
-            cached = (shapes, tag_offsets, total, spans)
-            _TAG_LAYOUTS[
-                (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
-            ] = cached
-        shapes, tag_offsets, total, spans = cached
-        buffer = np.zeros(total, dtype=bool)
+        shapes, tag_offsets, _total, _spans, _wo, _wt = cached
+        words = np.zeros(max(compact_total, 1), dtype=np.int64)
+        present = np.empty(1, dtype=np.int64)
         raw(
             data,
             boxes,
@@ -141,15 +428,25 @@ def _gradient_tags_2d(
             hx,
             hy,
             float(threshold),
-            buffer,
+            words,
+            patch_word_offsets,
+            present,
+        )
+        top = int(present[0])
+        return _PackedTags(
+            None,
+            None,
             tag_offsets,
             shapes,
+            key,
+            present,
+            top,
+            words,
+            patch_word_offsets,
+            compact_total,
+            boxes=boxes,
+            levels=levels,
         )
-        mapping = {
-            level: buffer[start:end].reshape(shape)
-            for level, (start, end, shape) in enumerate(spans)
-        }
-        return _PackedTags(mapping, buffer, tag_offsets, shapes)
     except Exception:  # noqa: BLE001 -- no compiled kernel or unsupported layout
         return None
 
@@ -603,37 +900,155 @@ def cluster(
 # The new hierarchy ---------------------------------------------------------------------- #
 
 
+_PACK_KERNEL: Any = None
+
+
+def _pack_patch_tags(hierarchy: AMRHierarchy, tags: Any) -> None:
+    """Refresh the compact words from the tag buffer."""
+    global _PACK_KERNEL
+    raw = _PACK_KERNEL
+    if raw is None:
+        from patchwork.kernels.pack_tags_2d import kernel
+
+        host: Any = kernel.host_kernel.kernel
+        raw = host.get("cpp")
+        _PACK_KERNEL = raw
+    boxes, levels = _grid_meta(hierarchy)
+    raw(
+        tags.buffer,
+        tags.offsets,
+        tags.shapes,
+        boxes,
+        levels,
+        tags.word_offsets,
+        tags.words,
+        len(levels),
+    )
+
+
+def _ensure_packed_words(hierarchy: AMRHierarchy, tags: Any) -> bool:
+    """Whether the compact words of ``tags`` are current, repacking them if needed."""
+    if isinstance(tags, _WordTags):
+        return tags.words is not None and tags.word_offsets is not None
+    if (
+        not isinstance(tags, _PackedTags)
+        or tags.words is None
+        or tags.word_offsets is None
+    ):
+        return False
+    boxes, levels = _grid_meta(hierarchy)
+    if tags.boxes is not boxes or tags.levels is not levels:
+        return False
+    mode = tags.state[0]
+    if mode == 2:
+        return False
+    if mode == 1:
+        try:
+            _pack_patch_tags(hierarchy, tags)
+        except Exception:  # noqa: BLE001 -- no compiled pack kernel
+            return False
+    return True
+
+
+def _combine_packed_words(hierarchy: AMRHierarchy, tags: Any) -> _WordTags | None:
+    """OR the compact patch tag words across ranks; None if not packed."""
+    if not isinstance(tags, _PackedTags) or tags.words is None:
+        return None
+    nlevels = len(tags.offsets)
+    key = (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+    if tags.key != key or not _ensure_packed_words(hierarchy, tags):
+        return None
+    word_total = int(tags.word_total or 0)
+    if word_total > 0:
+        words = np.empty(word_total, dtype=np.int64)
+        hierarchy.comm.Allreduce(tags.words[:word_total], words, op=MPI.BOR)
+    else:
+        words = np.zeros(1, dtype=np.int64)
+    return _WordTags(
+        words,
+        tags.word_offsets,
+        word_total,
+        tags.shapes,
+        tags.offsets,
+        None,
+        key,
+        nlevels,
+    )
+
+
 def combine_tags(
     hierarchy: AMRHierarchy, tags: Mapping[int, Any]
 ) -> dict[int, np.ndarray]:
     """Check the tags of each level and combine them over the ranks (logical or)."""
     serial = hierarchy.comm.Get_size() == 1
-    if serial and isinstance(tags, _PackedTags):
+    if isinstance(tags, _PackedTags):
         nlevels = len(tags.offsets)
-        if len(tags) == nlevels and all(level in tags for level in range(nlevels)):
-            sx, sy = hierarchy.base_shape
-            ratio = hierarchy.refinement_ratio
-            offset = 0
-            valid = True
-            for level in range(nlevels):
-                values = tags[level]
-                if (
-                    int(tags.shapes[level, 0]) != sx
-                    or int(tags.shapes[level, 1]) != sy
-                    or int(tags.offsets[level]) != offset
-                    or values.shape != (sx, sy)
-                    or values.dtype != np.bool_
-                    or not values.flags.c_contiguous
-                    or values.base is not tags.buffer
-                ):
-                    valid = False
-                    break
-                offset += sx * sy
-                sx *= ratio
-                sy *= ratio
-            if valid:
-                mapping = {level: tags[level] for level in range(nlevels)}
-                return _PackedTags(mapping, tags.buffer, tags.offsets, tags.shapes)
+        key = (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+        if tags.key == key and tags.state[0] != 2:
+            if serial:
+                if not _ensure_packed_words(hierarchy, tags):
+                    return combine_tags(
+                        hierarchy, {level: tags[level] for level in range(nlevels)}
+                    )
+                return _PackedTags(
+                    None,
+                    tags.buffer,
+                    tags.offsets,
+                    tags.shapes,
+                    key,
+                    tags.present,
+                    tags.top,
+                    tags.words,
+                    tags.word_offsets,
+                    tags.word_total,
+                    state=tags.state,
+                    boxes=tags.boxes,
+                    levels=tags.levels,
+                )
+            words = _combine_packed_words(hierarchy, tags)
+            if words is not None:
+                shapes = tags.shapes
+                total = sum(
+                    int(shapes[level, 0]) * int(shapes[level, 1])
+                    for level in range(nlevels)
+                )
+                buffer = np.zeros(total, dtype=np.bool_)
+                spans = []
+                offset = 0
+                mapping = {}
+                for level in range(nlevels):
+                    nx, ny = int(shapes[level, 0]), int(shapes[level, 1])
+                    spans.append((offset, offset + nx * ny, (nx, ny)))
+                    mapping[level] = buffer[offset : offset + nx * ny].reshape(nx, ny)
+                    offset += nx * ny
+                boxes, levels_arr = _grid_meta(hierarchy)
+                assert tags.word_offsets is not None
+                _unpack_words_into(
+                    buffer,
+                    words.words,
+                    tags.word_offsets,
+                    boxes,
+                    levels_arr,
+                    tags.offsets,
+                    tags.shapes,
+                )
+                top = None
+                if hasattr(tags, "top"):
+                    top = tags.top
+                present = tags.present
+                result = _PackedTags(
+                    mapping,
+                    buffer,
+                    tags.offsets,
+                    tags.shapes,
+                    key,
+                    present,
+                    top,
+                    words.words,
+                    tags.word_offsets,
+                    words.word_total,
+                )
+                return result
     combined = {}
     for level, values in sorted(tags.items()):
         if int(level) != level or level < 0:
@@ -651,8 +1066,6 @@ def combine_tags(
         everyone = np.empty_like(mine)
         hierarchy.comm.Allreduce(mine, everyone, op=MPI.MAX)
         combined[int(level)] = everyone.astype(bool)
-    if serial and isinstance(tags, _PackedTags):
-        return _PackedTags(combined, tags.buffer, tags.offsets, tags.shapes)
     return combined
 
 
@@ -676,6 +1089,185 @@ def _forbidden_cells(
     return values
 
 
+class _RawBoxes:
+    """Refined boxes still in the kernel's packed output arrays."""
+
+    __slots__ = ("boxes_out", "counts", "top", "nlevels", "capacity")
+    is_raw_boxes = True
+
+    def __init__(self, boxes_out, counts, top, nlevels, capacity) -> None:
+        self.boxes_out = boxes_out
+        self.counts = counts
+        self.top = top
+        self.nlevels = nlevels
+        self.capacity = capacity
+
+    def to_mapping(self) -> dict[int, list[IndexBox]]:
+        result: dict[int, list[IndexBox]] = {}
+        for level in range(1, self.top + 1):
+            count = int(self.counts[level])
+            if count <= 0:
+                continue
+            result[level] = [
+                ((row[0], row[1]), (row[2], row[3]))
+                for row in self.boxes_out[level, :count].tolist()
+            ]
+        return result
+
+
+def _new_boxes_2d_raw(
+    hierarchy: AMRHierarchy,
+    tags: Any,
+    *,
+    efficiency: float,
+    buffer: int,
+    nesting: int,
+    max_patch_size: int | None,
+) -> _RawBoxes | None:
+    """Clustering of validated packed 2D tags, leaving the boxes in packed arrays."""
+    if not _ensure_packed_words(hierarchy, tags):
+        return None
+    nlevels = len(tags.offsets)
+    try:
+        global _BOXES_KERNEL
+        raw = _BOXES_KERNEL
+        if raw is None:
+            from patchwork.kernels.new_boxes_2d import kernel
+
+            host: Any = kernel.host_kernel.kernel
+            raw = host.get("cpp")
+            _BOXES_KERNEL = raw
+        ratio = hierarchy.refinement_ratio
+        max_size = -1 if max_patch_size is None else max_patch_size // ratio
+        boxes_in, levels_in = _grid_meta(hierarchy)
+        scratch = _BOX_SCRATCH.get(nlevels)
+        if scratch is None:
+            capacity = 64
+            boxes_out = np.empty((nlevels + 1, capacity, 4), dtype=np.int64)
+            counts = np.empty(nlevels + 1, dtype=np.int64)
+            scratch = [capacity, boxes_out, counts]
+            _BOX_SCRATCH[nlevels] = scratch
+        while True:
+            capacity, boxes_out, counts = scratch
+            raw(
+                tags.words,
+                tags.word_offsets,
+                boxes_in,
+                levels_in,
+                tags.shapes,
+                nlevels,
+                ratio,
+                float(efficiency),
+                int(buffer),
+                int(nesting),
+                int(max_size),
+                boxes_out,
+                counts,
+                capacity,
+            )
+            top = int(counts[0])
+            found = [int(counts[level]) for level in range(1, top + 1)]
+            needed = max(found, default=0)
+            if needed <= capacity:
+                return _RawBoxes(boxes_out, counts, top, nlevels, capacity)
+            scratch[0] = capacity = max(needed, capacity * 2)
+            scratch[1] = np.empty((nlevels + 1, capacity, 4), dtype=np.int64)
+    except Exception:  # noqa: BLE001 -- no compiled kernel
+        return None
+
+
+_META_KERNEL: Any = None
+
+
+def _rebuild_meta_2d(
+    hierarchy: AMRHierarchy,
+    base_boxes: np.ndarray,
+    base_owners: np.ndarray,
+    raw_boxes: _RawBoxes,
+    halo_x: int,
+    halo_y: int,
+    boxes_patch: np.ndarray,
+    levels_patch: np.ndarray,
+    owners_patch: np.ndarray,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """Place the raw refined boxes and fill the patch and storage metadata."""
+    global _META_KERNEL
+    raw = _META_KERNEL
+    if raw is None:
+        from patchwork.kernels.rebuild_meta_2d import kernel
+
+        host: Any = kernel.host_kernel.kernel
+        raw = host.get("cpp")
+        _META_KERNEL = raw
+    npatches = boxes_patch.shape[0]
+    size_comm = hierarchy.comm.Get_size()
+    storage = np.empty(7 * npatches + 3 * size_comm, dtype=np.int64)
+    dist_boxes = storage[: 4 * npatches].reshape(npatches, 4)
+    dist_levels = storage[4 * npatches : 5 * npatches]
+    dist_offsets = storage[5 * npatches : 6 * npatches]
+    flat_offsets = storage[6 * npatches : 7 * npatches]
+    offset = 7 * npatches
+    chunks = storage[offset : offset + size_comm]
+    starts = storage[offset + size_comm : offset + 2 * size_comm]
+    cell_counts = storage[offset + 2 * size_comm : offset + 3 * size_comm]
+    raw(
+        base_boxes,
+        base_owners,
+        raw_boxes.boxes_out,
+        raw_boxes.counts,
+        raw_boxes.nlevels,
+        size_comm,
+        hierarchy.comm.Get_rank(),
+        int(halo_x),
+        int(halo_y),
+        boxes_patch,
+        levels_patch,
+        owners_patch,
+        dist_boxes,
+        dist_levels,
+        dist_offsets,
+        flat_offsets,
+        chunks,
+        starts,
+        cell_counts,
+        npatches,
+    )
+    return (
+        dist_boxes,
+        dist_levels,
+        dist_offsets,
+        flat_offsets,
+        chunks,
+        starts,
+        cell_counts,
+    )
+
+
+def _new_boxes_2d_kernel(
+    hierarchy: AMRHierarchy,
+    tags: Any,
+    *,
+    efficiency: float,
+    buffer: int,
+    nesting: int,
+    max_patch_size: int | None,
+) -> dict[int, list[IndexBox]] | None:
+    """The compiled clustering of validated packed 2D tags, as box tuples."""
+    raw = _new_boxes_2d_raw(
+        hierarchy,
+        tags,
+        efficiency=efficiency,
+        buffer=buffer,
+        nesting=nesting,
+        max_patch_size=max_patch_size,
+    )
+    if raw is None:
+        return None
+    return raw.to_mapping()
+
+
 def _new_boxes_2d(
     hierarchy: AMRHierarchy,
     tags: Mapping[int, np.ndarray],
@@ -693,7 +1285,7 @@ def _new_boxes_2d(
         or min_patch_size != 1
         or forbid is not None
         or any(hierarchy.periodic)
-        or not isinstance(tags, _PackedTags)
+        or not isinstance(tags, (_PackedTags, _WordTags))
         or hierarchy.refinement_ratio != 2
     ):
         return None
@@ -708,71 +1300,38 @@ def _new_boxes_2d(
         hierarchy._full_domain_2d = full  # type: ignore[attr-defined]
     if not full:
         return None
-    nlevels = len(tags.offsets)
-    if len(tags) != nlevels:
+    nlevels = (
+        len(tags.offsets) if isinstance(tags, (_PackedTags, _WordTags)) else len(tags)
+    )
+    if nlevels != len(tags.shapes):
         return None
-    offset = 0
-    for level in range(nlevels):
-        values = tags.get(level)
-        if (
-            values is None
-            or values.shape != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
-            or int(tags.offsets[level]) != offset
-            or values.dtype != np.bool_
-            or not values.flags.c_contiguous
-            or values.base is not tags.buffer
-        ):
+    if tags.key != (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels):
+        if not isinstance(tags, _PackedTags):
             return None
-        offset += values.size
-    try:
-        global _BOXES_KERNEL
-        raw = _BOXES_KERNEL
-        if raw is None:
-            from patchwork.kernels.new_boxes_2d import kernel
-
-            _host: Any = kernel.host_kernel.kernel
-
-            raw = _host.get("cpp")
-            _BOXES_KERNEL = raw
-        ratio = hierarchy.refinement_ratio
-        max_size = -1 if max_patch_size is None else max_patch_size // ratio
-        capacity = 64
-        while True:
-            boxes_out = np.empty((nlevels + 1, capacity, 4), dtype=np.int64)
-            counts = np.empty(nlevels + 1, dtype=np.int64)
-            raw(
-                tags.buffer,
-                tags.offsets,
-                tags.shapes,
-                nlevels,
-                ratio,
-                float(efficiency),
-                int(buffer),
-                int(nesting),
-                int(max_size),
-                boxes_out,
-                counts,
-                capacity,
-            )
-            needed = int(counts.max(initial=0))
-            if needed <= capacity:
-                break
-            capacity = max(needed, capacity * 2)
-        result: dict[int, list[IndexBox]] = {}
-        for level in range(1, nlevels + 1):
-            count = int(counts[level])
-            if count <= 0:
-                continue
-            result[level] = [
-                (
-                    (int(boxes_out[level, k, 0]), int(boxes_out[level, k, 1])),
-                    (int(boxes_out[level, k, 2]), int(boxes_out[level, k, 3])),
-                )
-                for k in range(count)
-            ]
-        return result
-    except Exception:  # noqa: BLE001 -- no compiled kernel
+        offset = 0
+        for level in range(nlevels):
+            values = tags.get(level)
+            if (
+                values is None
+                or values.shape
+                != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
+                or int(tags.offsets[level]) != offset
+                or values.dtype != np.bool_
+                or not values.flags.c_contiguous
+                or values.base is not tags.buffer
+            ):
+                return None
+            offset += values.size
+    if not _ensure_packed_words(hierarchy, tags):
         return None
+    return _new_boxes_2d_kernel(
+        hierarchy,
+        tags,
+        efficiency=efficiency,
+        buffer=buffer,
+        nesting=nesting,
+        max_patch_size=max_patch_size,
+    )
 
 
 def new_boxes(
@@ -803,6 +1362,8 @@ def new_boxes(
         raise ValueError("min_patch_size must be at least 1")
     if max_patch_size is not None and min_patch_size > max_patch_size:
         raise ValueError("min_patch_size must not exceed max_patch_size")
+    if not 0.0 < efficiency <= 1.0:
+        raise ValueError(f"efficiency must be in (0, 1], got {efficiency}")
     fast = _new_boxes_2d(
         hierarchy,
         tags,

@@ -2,8 +2,10 @@
 
 
 def new_boxes_2d(
-    tags: "bool[:]",
-    tag_offsets: "int[:]",
+    tag_words: "int[:]",
+    patch_word_offsets: "int[:]",
+    boxes: "int[:,:]",
+    levels: "int[:]",
     shapes: "int[:,:]",
     nlevels: int,
     ratio: int,
@@ -21,13 +23,30 @@ def new_boxes_2d(
     from patchwork.mesh import regrid as rg
 
     counts_out[:] = 0
+    words = np.asarray(tag_words, dtype=np.uint64)
     arrays = {}
     for level in range(nlevels):
         x, y = int(shapes[level, 0]), int(shapes[level, 1])
-        base = int(tag_offsets[level])
-        arrays[level] = tags[base : base + x * y].reshape(x, y)
+        arrays[level] = np.zeros((x, y), dtype=bool)
+    for p in range(levels.shape[0]):
+        level = int(levels[p])
+        if level >= nlevels:
+            continue
+        x0, x1 = int(boxes[p, 0]), int(boxes[p, 1])
+        y0, y1 = int(boxes[p, 2]), int(boxes[p, 3])
+        nx, ny = x1 - x0, y1 - y0
+        if nx <= 0 or ny <= 0:
+            continue
+        cw = (ny + 63) // 64
+        base = int(patch_word_offsets[p])
+        for i in range(nx):
+            for j in range(ny):
+                word = int(words[base + i * cw + (j // 64)])
+                if (word >> (j % 64)) & 1:
+                    arrays[level][x0 + i, y0 + j] = True
     active = [level for level, values in arrays.items() if values.any()]
     top = max(active) + 1 if active else 0
+    counts_out[0] = top
     if top == 0:
         return
     periodic = (False, False)
