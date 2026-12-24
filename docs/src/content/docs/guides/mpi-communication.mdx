@@ -229,26 +229,33 @@ arrays, to its owner, with `mpiarray.migrate`: an `alltoall` of the row counts, 
 counted with an `allreduce` and raise on every rank (or are dropped with `outside="drop"`).
 Call it again on the hierarchy a regrid returns, for the markers whose patch changed ranks.
 
-**Deposit.** `deposit(x, y, charge, name)` is local work: each marker spreads its charge over
-the corners of its cell with mpifield's compiled kernels, in this rank's block of the finest
-patch that holds it, halo nodes included. Its one collective call is the check that every
-marker is on its owner (an `allreduce` of a count), so that no deposit is silently lost.
-`interpolate` is the transpose and has the same check; it needs the halos filled first.
+**Deposit.** `deposit(x, y, charge, name)` is mostly local work: one fused mpifield compiled
+call (`scatter_patches_*`) spreads the charge of every marker in this rank's blocks of the
+finest patches that hold them, halo nodes included; its tables map the finest cells to the
+local blocks only, with nothing allgathered per step. The one collective call is the check
+that every marker is on its owner (an `allreduce` of a count), so that no deposit is silently
+lost. `interpolate` is the transpose, one fused `gather_patches_*` call with the same check;
+it needs the halos filled first.
 
 **Accumulation.** After the deposit, a node's charge is spread over several copies: the halo
 nodes of the blocks, and the copies of a node that several patches hold (the corners that
 touch or nest, and the two copies of a node on a periodic seam). `accumulate_halos(name)`
 brings it all to one copy, in two steps:
 
-1. on every local patch, mpiarray's `accumulate_halos` adds the halo nodes of each block
-   into the neighbouring blocks and zeroes them (`Isend`/`Irecv` on the patch's communicator;
-   at the walls of the patch the halo is dropped);
+1. on every local patch, mpiarray's `accumulate_halos(wait=False)` starts all halo
+   exchanges together (one neighbourhood exchange per split patch, persistent
+   `Isend`/`Irecv`, diagonal neighbours included) and waits for them; at the walls of the
+   patch the halo is dropped;
 2. the charge of every copy of a node goes to the **owner copy**: the one in the finest patch
    that holds the node (the last of that level in the order of the patches; on a periodic
    seam, the upper copy). The owners come from one table of the finest lattice of the whole
    domain, painted patch by patch from the coarsest, built on every rank without a message.
-   The moving charges, with their patch numbers and node indices, travel in **one
-   `mpiarray.migrate`** to the rank that holds the owner's block, and are added there.
+   Copies owned by this rank are added directly in the host flat field; only the copies whose
+   owner is on another rank are packed as `(owner patch, node indices..., charge)` rows and
+   travel in **one `mpiarray.migrate(..., neighbours=...)`**: an `Allreduce` of its flags, a
+   `Neighbor_alltoall` of counts and one `Neighbor_alltoallv`, over the symmetric graph of
+   ranks that share moving nodes (built once from a tiny allgather of possible destinations).
+   No field or marker array is allgathered and no per-step all-rank all-to-all is made.
 
 The other copies end up zero, the total is kept, and `CompositeNodes.from_patches` then reads
 the owner copies. On one rank the same paths are followed without MPI.
@@ -371,8 +378,8 @@ the potential, which stays a 64-bit array.
 | `restrict`                         | `allgather` per fine level                           | one `Alltoallv` per fine level                                      |
 | `owner`                            | `allgather` (the blocks of the field)                | none                                                                |
 | `migrate`                          | as `owner`                                           | `allreduce` (markers outside), `alltoall`, one `Alltoallv` per array |
-| `deposit`, `interpolate`           | as `owner`                                           | `allreduce` (the check of the owners)                               |
-| `accumulate_halos`                 | as `owner`                                           | `Isend`/`Irecv` inside each split patch; `alltoall` + `Alltoallv`s  |
+| `deposit`, `interpolate`           | as `owner`                                           | one fused kernel per rank; `allreduce` (the check of the owners)    |
+| `accumulate_halos`                 | as `owner`; one small allgather of destination ranks | `Isend`/`Irecv` for split patches; `Allreduce` + `Neighbor_alltoall(v)` for packed remote copies (local copies in the flat field) |
 | `regrid`                           |                                                      | `Allreduce` per tagged level; per level and kind of field a plan (`alltoall`, `allgather`), per field one `Alltoallv` |
 | `save`                             |                                                      | an MPI build of h5py: collective creation of the datasets, each rank writes its blocks; else a `gather` to rank 0 per field and patch |
 | `load`                             | as `AMRHierarchy`, `add_patch`                       | none for the values (each rank reads its blocks), `allgather` of the errors |

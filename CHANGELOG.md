@@ -27,6 +27,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Distributed marker deposit and gather keep one fused `scatter_patches_*` or
+  `gather_patches_*` call per rank, using only the rank's local patch blocks and a single
+  collective check of the owners; no field or marker array is allgathered. `accumulate_halos`
+  now starts the halo exchanges of every local patch together (`wait=False`), moves copies
+  owned by this rank directly in the host flat field, and packs only copies owned by another
+  rank into one `Neighbor_alltoallv` of `(owner patch, node indices..., charge)` over a
+  symmetric neighbour graph (one-time allgather of the ranks' possible destinations; no
+  all-rank all-to-all per step). Charge stays exact on 1-4 ranks with uneven markers, equal or
+  unequal patch placement, periodic seams and notched domains; the graph communicators of the
+  different neighbour sets are cached by mpiarray so a step that alternates accumulation and
+  halo exchange recreates none.
+
 - `AMRHierarchy.deposit` makes one compiled call (`mpifield.kernels.scatter_patches_1d`,
   `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
   patch map, the blocks' flat node arrays and their metadata, in C++ (OpenMP) or the

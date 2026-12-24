@@ -91,7 +91,11 @@ Mesh (`src/patchwork/mesh/`):
 - `gradient_tags`, `function_tags`, `marker_tags`, `marker_counts`, `cluster`,
   `quadtree_boxes`, `curve_ranks`, `knapsack_ranks`, `box_costs` (`mesh/regrid.py`);
   `transfer` (`mesh/transfer.py`) moves the fields from the old to the new hierarchy.
-- `Accumulation` (`mesh/accumulate.py`): behind `AMRHierarchy.accumulate_halos`.
+- `Accumulation` (`mesh/accumulate.py`): behind `AMRHierarchy.accumulate_halos`. It
+  starts every patch's halo exchange with `wait=False`, moves copies owned by this rank
+  directly in the host flat field, and packs only the copies whose owner is another rank
+  into one `mpiarray.migrate` on a cached symmetric neighbour graph (one-time peer build);
+  serial/GPU paths keep the flat or per-move schedule.
 - `FluxRegister` (`mesh/reflux.py`): `update`, `reflux`, `reset`.
 - `graded_nodes` (`mesh/grading.py`), `plot_patches` (`mesh/plotting.py`).
 - `EmbeddedBody`, `from_simgeometry`, `implicit_body`, `membership_body`, `embedded_body`,
@@ -199,7 +203,8 @@ regrid and solve parts):
    patch map of the finest lattice; degrees 2 and 3 use `scatter_blocks`);
    `accumulate_halos` (`mesh/accumulate.py`) sums
    halos and duplicate node copies into the copy `CompositeNodes.from_patches`
-   reads. Alternatively `CompositeNodes.deposit` deposits directly on the composite
+   reads, moving local copies in the flat field and only remote copies over the
+   sparse neighbour graph. Alternatively `CompositeNodes.deposit` deposits directly on the composite
    nodes (kernels `deposit_nodes_1d`, `deposit_nodes`, `deposit_nodes_3d`).
 4. Solve: `NodalPoisson(hierarchy, faces=..., backend=...)` builds `CompositeNodes`,
    assembles the operator cell by cell (blocks from `spaces/mass.py`), eliminates

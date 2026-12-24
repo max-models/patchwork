@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 JOB = Path(__file__).with_name("_mpi_placement_job.py")
+DEPOSIT_JOB = Path(__file__).with_name("_mpi_deposit_job.py")
 MPIRUN = shutil.which("mpirun")
 
 pytestmark = pytest.mark.skipif(
@@ -35,6 +36,23 @@ def test_patches_on_some_ranks_give_what_one_rank_gives(ranks: int) -> None:
         env=env,
     )
 
+    assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
+
+
+@pytest.mark.parametrize("ranks", [1, 2, 3, 4])
+def test_distributed_deposit_and_gather_traffic(ranks: int) -> None:
+    """One fused call and one sparse neighbour step on 1 to 4 ranks (see the job)."""
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    result = subprocess.run(
+        [MPIRUN, "-n", str(ranks), "--oversubscribe", sys.executable, str(DEPOSIT_JOB)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=env,
+    )
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
 
 
