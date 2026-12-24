@@ -54,6 +54,7 @@ Box = tuple[tuple[int, int], ...]
 _TAG_LAYOUTS: dict[tuple, tuple] = {}
 _GRADIENT_KERNEL: Any = None
 _BOXES_KERNEL: Any = None
+_QUADTREE_KERNEL: Any = None
 
 
 class _PackedTags(dict):
@@ -103,7 +104,9 @@ def _gradient_tags_2d(
             halo = hierarchy.patches[0].field(name).layout.halo
             hx, hy = int(halo[0]), int(halo[1])
         nlevels = hierarchy.max_level + 1
-        cached = _TAG_LAYOUTS.get((hierarchy.base_shape, hierarchy.refinement_ratio, nlevels))
+        cached = _TAG_LAYOUTS.get(
+            (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+        )
         if cached is None:
             shapes = np.array(
                 [hierarchy.level_shape(level) for level in range(nlevels)],
@@ -116,11 +119,17 @@ def _gradient_tags_2d(
                 tag_offsets[level] = total
                 size = int(shapes[level, 0]) * int(shapes[level, 1])
                 spans.append(
-                    (total, total + size, (int(shapes[level, 0]), int(shapes[level, 1])))
+                    (
+                        total,
+                        total + size,
+                        (int(shapes[level, 0]), int(shapes[level, 1])),
+                    )
                 )
                 total += size
             cached = (shapes, tag_offsets, total, spans)
-            _TAG_LAYOUTS[(hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)] = cached
+            _TAG_LAYOUTS[
+                (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+            ] = cached
         shapes, tag_offsets, total, spans = cached
         buffer = np.zeros(total, dtype=bool)
         raw(
@@ -623,9 +632,7 @@ def combine_tags(
                 sy *= ratio
             if valid:
                 mapping = {level: tags[level] for level in range(nlevels)}
-                return _PackedTags(
-                    mapping, tags.buffer, tags.offsets, tags.shapes
-                )
+                return _PackedTags(mapping, tags.buffer, tags.offsets, tags.shapes)
     combined = {}
     for level, values in sorted(tags.items()):
         if int(level) != level or level < 0:
@@ -708,8 +715,7 @@ def _new_boxes_2d(
         values = tags.get(level)
         if (
             values is None
-            or values.shape
-            != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
+            or values.shape != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
             or int(tags.offsets[level]) != offset
             or values.dtype != np.bool_
             or not values.flags.c_contiguous
@@ -861,6 +867,145 @@ def _block_cells(blocks: np.ndarray, size: int, shape: tuple[int, ...]) -> np.nd
     return cells[tuple(slice(0, n) for n in shape)]
 
 
+def _quadtree_boxes_2d_full(
+    hierarchy: AMRHierarchy,
+    tags: Mapping[int, np.ndarray],
+    *,
+    block_size: int,
+    buffer: int,
+    nesting: int,
+) -> dict[int, list[IndexBox]] | None:
+    """Vectorised full-domain 2D non-periodic quadtree, or None to fall back."""
+    if (
+        hierarchy.ndim != 2
+        or any(hierarchy.periodic)
+        or hierarchy.refinement_ratio != 2
+        or block_size % 2
+        or hierarchy.base_shape[0] % (block_size // 2)
+        or hierarchy.base_shape[1] % (block_size // 2)
+    ):
+        return None
+    full = getattr(hierarchy, "_full_domain_2d", None)
+    if full is None:
+        base = hierarchy.patches_at_level(0)
+        area = sum(
+            (patch.box[0][1] - patch.box[0][0]) * (patch.box[1][1] - patch.box[1][0])
+            for patch in base
+        )
+        full = area == hierarchy.base_shape[0] * hierarchy.base_shape[1]
+        hierarchy._full_domain_2d = full  # type: ignore[attr-defined]
+    if not full:
+        return None
+    if not tags:
+        return {}
+    if sorted(tags) != list(range(max(tags) + 1)):
+        return None
+    nlevels = max(tags) + 1
+    if isinstance(tags, _PackedTags) and len(tags) == nlevels:
+        shapes = tags.shapes
+        offsets = tags.offsets
+        buffer_flat = tags.buffer
+    else:
+        spans = []
+        total = 0
+        for level in range(nlevels):
+            shape = hierarchy.level_shape(level)
+            spans.append((total, total + int(np.prod(shape)), shape))
+            total += int(np.prod(shape))
+        buffer_flat = np.zeros(total, dtype=bool)
+        for level, (start, _, shape) in enumerate(spans):
+            values = tags.get(level)
+            if values is not None:
+                buffer_flat[start : start + int(np.prod(shape))] = np.asarray(
+                    values, dtype=bool
+                ).ravel()
+        shapes = np.array(
+            [hierarchy.level_shape(level) for level in range(nlevels)], dtype=np.int64
+        )
+        offsets = np.array([start for start, _, _ in spans], dtype=np.int64)
+    if not buffer_flat.any():
+        return {}
+    try:
+        global _QUADTREE_KERNEL
+        raw = _QUADTREE_KERNEL
+        if raw is None:
+            from patchwork.kernels.quadtree_boxes_2d import kernel
+
+            raw = kernel.host_kernel.kernel.get("cpp")
+            _QUADTREE_KERNEL = raw
+        capacity = 64
+        while True:
+            boxes_out = np.empty((nlevels + 1, capacity, 4), dtype=np.int64)
+            counts = np.empty(nlevels + 1, dtype=np.int64)
+            raw(
+                buffer_flat,
+                offsets,
+                shapes,
+                nlevels,
+                int(block_size),
+                int(buffer),
+                int(nesting),
+                boxes_out,
+                counts,
+                capacity,
+            )
+            needed = int(counts.max(initial=0))
+            if needed <= capacity:
+                break
+            capacity = max(needed, capacity * 2)
+        result: dict[int, list[IndexBox]] = {}
+        for level in range(1, nlevels + 1):
+            count = int(counts[level])
+            if count <= 0:
+                continue
+            result[level] = [
+                (
+                    (int(boxes_out[level, k, 0]), int(boxes_out[level, k, 1])),
+                    (int(boxes_out[level, k, 2]), int(boxes_out[level, k, 3])),
+                )
+                for k in range(count)
+            ]
+        return result
+    except Exception:  # noqa: BLE001 - no compiler: vectorised fallback below
+        pass
+    levels = [level for level, values in tags.items() if values.any()]
+    top = max(levels) + 1 if levels else 0
+    if not top:
+        return {}
+    size = int(block_size) // 2
+    refined: dict[int, np.ndarray] = {}
+    margin: np.ndarray | None = None
+    for level in range(top - 1, -1, -1):
+        shape = hierarchy.level_shape(level)
+        need = _grow(
+            np.asarray(tags.get(level, np.zeros(shape, dtype=bool)), dtype=bool),
+            buffer,
+            (False, False),
+            outside=False,
+        )
+        if margin is not None:
+            need |= _coarsen(margin, 2)
+        blocks = need.reshape(shape[0] // size, size, shape[1] // size, size).any(
+            axis=(1, 3)
+        )
+        refined[level + 1] = blocks
+        cells = np.repeat(np.repeat(blocks, size, axis=0), size, axis=1)
+        margin = _grow(cells, nesting, (False, False), outside=False)
+    boxes: dict[int, list[IndexBox]] = {}
+    for level in range(top):
+        indices = np.argwhere(refined[level + 1])
+        if not len(indices):
+            break
+        boxes[level + 1] = [
+            (
+                (int(i) * block_size, (int(i) + 1) * block_size),
+                (int(j) * block_size, (int(j) + 1) * block_size),
+            )
+            for i, j in indices
+        ]
+    return boxes
+
+
 @method(
     equations={
         "blocks": r"B^{k}_{\mathbf m} = \prod_{d} [\, m_d b,\ (m_d + 1) b \,) \text{ (cells of level } k\text{)}, \quad \text{refined} \iff B^{k}_{\mathbf m} \text{ holds a tag of level } k - 1",
@@ -914,6 +1059,16 @@ def quadtree_boxes(
         raise ValueError("buffer and nesting must not be negative")
     if min_patch_size < 1:
         raise ValueError("min_patch_size must be at least 1")
+    if forbid is None:
+        fast = _quadtree_boxes_2d_full(
+            hierarchy,
+            tags,
+            block_size=int(block_size),
+            buffer=buffer,
+            nesting=nesting,
+        )
+        if fast is not None:
+            return fast
     size = int(block_size) // ratio  # a block of level k + 1, in cells of level k
     levels = [level for level, values in tags.items() if values.any()]
     top = max(levels) + 1 if levels else 0
