@@ -205,6 +205,8 @@ class CompositeNodes:
         if self._table is not None:
             inside = (keys >= 0) & (keys < self._table.size)
             return np.where(inside, self._table[np.where(inside, keys, 0)], -1)
+        if self._keys is None:
+            self._keys = self._key(*np.asarray(self.lattice).T)
         position = np.searchsorted(self._keys, keys)
         position = np.minimum(position, self.num_nodes - 1)
         return np.where(self._keys[position] == keys, position, -1)
@@ -215,7 +217,7 @@ class CompositeNodes:
         Sets `num_nodes`, `cell_corners` and the sorted keys. Where
         the finest lattice is not much larger than the corners, a table over the
         lattice replaces the sort and makes `_lookup` a gather while the space is
-        built (the hanging nodes); `__init__` drops it at the end.
+        built; `__init__` drops it once the numbering is done.
         """
         size = int(np.prod(self._cells + 1))
         self._table: np.ndarray | None = None
@@ -229,10 +231,12 @@ class CompositeNodes:
             table = np.full(size, -1, dtype=index_type(self._keys.size))
             table[self._keys] = np.arange(self._keys.size)
             self._table = table
-            self.cell_corners = table[keys].astype(np.int64)
+            self.cell_corners = table[keys]
         else:
             self._keys, inverse = np.unique(keys, return_inverse=True)
-            self.cell_corners = inverse.reshape(keys.shape)
+            self.cell_corners = inverse.reshape(keys.shape).astype(
+                index_type(self._keys.size)
+            )
         self.num_nodes = int(self._keys.size)
 
     def _find_hanging_nodes(self) -> None:
@@ -243,6 +247,10 @@ class CompositeNodes:
         the coarsest such cell. In 2D that is the linear interpolant along the
         coarse edge; in 3D also the bilinear one on a coarse face. In 1D a
         cell's faces are nodes, and no node hangs.
+
+        Only the coarse cells next to a finer patch can carry a hanging node:
+        the boundary points of the other coarse cells are corners of no leaf
+        cell. Their edge and face points are looked up in the node numbering.
         """
         if self.ndim == 1:
             self.hanging = np.zeros(self.num_nodes, dtype=bool)
@@ -250,11 +258,63 @@ class CompositeNodes:
             return
         ndim = self.ndim
         corners = _corner_offsets(ndim)  # (2**ndim, ndim)
+        ratio = self.hierarchy.refinement_ratio
         slaves, masters, weights, spans = [], [], [], []
-        for span in np.unique(self.cell_span):
+        for span in np.unique(self.cell_span)[::-1]:
             if span == 1:
                 continue
             span = int(span)
+            level = self._finest
+            step = 1
+            while step < span and level > 0:
+                step *= ratio
+                level -= 1
+            if step != span:  # pragma: no cover - spans are refinements of one
+                continue
+            cells = np.nonzero(self.cell_span == span)[0]
+            if not cells.size:
+                continue
+            # cells of this level under a finer patch
+            shape = tuple(int(n) for n in self.hierarchy.level_shape(level))
+            covered = np.zeros(shape, dtype=bool)
+            for patch in self.hierarchy.patches:
+                if patch.level <= level:
+                    continue
+                scale = ratio ** (patch.level - level)
+                index = tuple(
+                    slice(
+                        max(int(np.floor(lo / scale)), 0),
+                        min(int(np.ceil(hi / scale)), n),
+                    )
+                    for (lo, hi), n in zip(patch.box, shape, strict=True)
+                )
+                covered[index] = True
+            if not covered.any():
+                continue
+            # the coarse cells that touch a covered cell (also at an edge or corner)
+            padded = covered
+            for axis in range(ndim):
+                width = [(0, 0)] * ndim
+                width[axis] = (1, 1)
+                padded = np.pad(
+                    padded,
+                    width,
+                    mode="wrap" if self._periodic[axis] else "constant",
+                )
+            near = np.zeros(shape, dtype=bool)
+            for shift in itertools.product((-1, 0, 1), repeat=ndim):
+                if not any(shift):
+                    continue
+                near |= padded[
+                    tuple(
+                        slice(1 + d, 1 + d + n)
+                        for d, n in zip(shift, shape, strict=True)
+                    )
+                ]
+            local = np.asarray(self.cell_lower[cells], dtype=np.int64) // span
+            cells = cells[near[tuple(local.T)]]
+            if not cells.size:
+                continue
             # the lattice points on the cell's boundary that are not its corners
             grid = np.stack(
                 np.meshgrid(*([np.arange(span + 1)] * ndim), indexing="ij"), axis=-1
@@ -271,12 +331,13 @@ class CompositeNodes:
                 ),
                 axis=2,
             )  # (p, 2**ndim)
-            cells = np.nonzero(self.cell_span == span)[0]
             lower = self.cell_lower[cells]
             for offset, row in zip(offsets, weight, strict=True):
                 point = lower + offset
                 node = self._lookup(*(point[:, axis] for axis in range(ndim)))
                 found = node >= 0
+                if not found.any():
+                    continue
                 slaves.append(node[found])
                 masters.append(self.cell_corners[cells[found]])
                 weights.append(np.broadcast_to(row, (int(found.sum()), row.size)))
@@ -349,6 +410,52 @@ class CompositeNodes:
         ).reshape(logical.shape)
 
     # The boundary ----------------------------------------------------------------#
+    def _find_boundary_nodes(self) -> None:
+        """The node numbers on every part of the boundary, without its pieces."""
+        hierarchy = self.hierarchy
+        base_span = hierarchy.refinement_ratio**self._finest
+        domain = np.zeros(hierarchy.level_shape(0), dtype=bool)
+        for patch in hierarchy.patches_at_level(0):
+            domain[tuple(slice(i0, i1) for i0, i1 in patch.box)] = True
+        offsets = _corner_offsets(self.ndim)
+        lower = self.cell_lower
+        span = self.cell_span
+        empty = np.zeros(0, dtype=self.cell_corners.dtype)
+        nodes: dict[str, np.ndarray] = {}
+        inner: list[np.ndarray] = []
+        for face, (axis, side) in faces_of(self.ndim).items():
+            beyond = lower[:, axis] + (span if side else -1)
+            at_rectangle = (beyond < 0) | (beyond >= self._cells[axis])
+            if self._periodic[axis]:
+                beyond = beyond % self._cells[axis]
+                at_rectangle[:] = False
+            where = [lower[:, a] for a in range(self.ndim)]
+            where[axis] = np.clip(beyond, 0, self._cells[axis] - 1)
+            outside = at_rectangle | ~domain[tuple(w // base_span for w in where)]
+            on_side = np.flatnonzero(offsets[:, axis] == side)
+            cells = np.nonzero(outside & at_rectangle)[0]
+            nodes[face] = (
+                np.unique(self.cell_corners[cells][:, on_side].reshape(-1))
+                if cells.size
+                else empty
+            )
+            cells = np.nonzero(outside & ~at_rectangle)[0]
+            if cells.size:
+                inner.append(
+                    np.unique(self.cell_corners[cells][:, on_side].reshape(-1))
+                )
+        nodes[INNER] = np.unique(np.concatenate(inner)) if inner else empty
+        self._face_nodes = nodes
+
+    def _cell_lengths(self, cells: np.ndarray | slice, axis: int) -> np.ndarray:
+        """Physical lengths along ``axis`` of the leaf cells ``cells``."""
+        span = self.cell_span[cells]
+        if self.hierarchy.axis_nodes[axis] is None:
+            return span * self._spacing[axis]
+        positions = self.hierarchy.node_positions(self._finest, axis)
+        low = self.cell_lower[cells, axis]
+        return positions[low + span] - positions[low]
+
     def _find_boundary(self) -> None:
         """Find the sides of leaf cells on the boundary of the domain and name their face.
 
@@ -367,24 +474,22 @@ class CompositeNodes:
         faces = faces_of(self.ndim)
         edges = {face: ([], [], []) for face in (*faces, INNER)}
         offsets = _corner_offsets(self.ndim)
-        centre = self.cell_lower + 0.5 * self.cell_span[:, None]
+        lower = self.cell_lower
+        span = self.cell_span
         for face, (axis, side) in faces.items():
-            beyond = self.cell_lower[:, axis] + (self.cell_span if side else -1)
+            beyond = lower[:, axis] + (span if side else -1)
             at_rectangle = (beyond < 0) | (beyond >= self._cells[axis])
             if self._periodic[axis]:
                 beyond = beyond % self._cells[axis]
                 at_rectangle[:] = False
-            where = [self.cell_lower[:, a] for a in range(self.ndim)]
+            where = [lower[:, a] for a in range(self.ndim)]
             where[axis] = np.clip(beyond, 0, self._cells[axis] - 1)
             outside = at_rectangle | ~domain[tuple(w // base_span for w in where)]
-            midpoint = centre.copy()
-            midpoint[:, axis] += (0.5 if side else -0.5) * self.cell_span
             # the corners on that side of a cell, the lowest first: its two ends
             # in 2D (one node twice in 1D), the four corners of a face in 3D
             on_side = np.flatnonzero(offsets[:, axis] == side)
             if self.ndim == 1:
                 on_side = np.repeat(on_side, 2)
-            measure = np.prod(np.delete(self.cell_size, axis, axis=1), axis=1)
             for name, cells in (
                 (face, np.nonzero(outside & at_rectangle)[0]),
                 (INNER, np.nonzero(outside & ~at_rectangle)[0]),
@@ -406,11 +511,21 @@ class CompositeNodes:
                         tuple(face_span[:, a] for a in range(self.ndim)),
                     )
                 else:
-                    area = measure[cells]
+                    area = np.ones(cells.size)
+                    for other in range(self.ndim):
+                        if other != axis:
+                            area = area * self._cell_lengths(cells, other)
                 edges[name][0].append(self.cell_corners[cells][:, on_side])
                 edges[name][1].append(area)
+                # the middle of each boundary piece, physical only on mapped or graded axes
+                midpoint = np.empty((cells.size, self.ndim))
+                for a in range(self.ndim):
+                    if a == axis:
+                        midpoint[:, a] = lower[cells, a] + (span[cells] if side else 0)
+                    else:
+                        midpoint[:, a] = lower[cells, a] + 0.5 * span[cells]
                 edges[name][2].append(
-                    self._physical(self._origin + midpoint[cells] * self._spacing)
+                    self._physical(self._origin + midpoint * self._spacing)
                 )
         width = max(2, 2 ** (self.ndim - 1))
         self._boundary = {
@@ -446,8 +561,13 @@ class CompositeNodes:
                 self._spacing[axis] = np.nextafter(self._spacing[axis], np.inf)
 
     @sp.profile("patchwork.composite_nodes", tags=PROFILE_TAGS)
-    def __init__(self, hierarchy: AMRHierarchy) -> None:
-        """Number the nodes of ``hierarchy`` and find its leaf cells and hanging nodes."""
+    def __init__(self, hierarchy: AMRHierarchy, *, coarse: bool = False) -> None:
+        """Number the nodes of ``hierarchy`` and find its leaf cells and hanging nodes.
+
+        ``coarse`` builds the pieces a multigrid coarse level needs: no control
+        volumes and only the boundary node sets (not the pieces, measures and
+        midpoints).
+        """
         self.hierarchy = hierarchy
         ratio = hierarchy.refinement_ratio
         finest = hierarchy.max_level
@@ -470,7 +590,7 @@ class CompositeNodes:
                     True
                 )
             under[level] = mask
-        lowers, spans, owners, patch_of = [], [], [], []
+        lowers, spans, patch_of = [], [], []
         for number, patch in enumerate(hierarchy.patches):
             span = ratio ** (finest - patch.level)
             if patch.level in under:
@@ -488,26 +608,21 @@ class CompositeNodes:
                     ]
                 )
             )
-            spans.append(np.full(index[0].size, span, dtype=np.int64))
-            patch_of.append(np.full(index[0].size, number, dtype=np.int64))
-            # a patch on several ranks: its rows of cells split over them as
-            # its arrays are (near-even, along the first axis)
-            chunks = np.array_split(np.arange(patch.shape[0]), len(patch.ranks))
-            row_rank = np.concatenate(
-                [
-                    np.full(chunk.size, rank, dtype=np.int64)
-                    for chunk, rank in zip(chunks, patch.ranks, strict=True)
-                ]
-            )
-            owners.append(row_rank[index[0]])
-        self.cell_lower = np.concatenate(lowers)
+            spans.append(np.full(index[0].size, span, dtype=np.int32))
+            patch_of.append(np.full(index[0].size, number, dtype=np.int32))
+        # the finest-lattice numbers fit 32 bits (one cell corner is one node)
+        self.cell_lower = np.concatenate(lowers).astype(np.int32)
         self.cell_span = np.concatenate(spans)
         #: The patch of every leaf cell: its index in ``hierarchy.patches``.
         self.cell_patch = np.concatenate(patch_of)
-        self.cell_ranks = np.concatenate(owners)
+        self._cell_ranks: np.ndarray | None = None
+        self._node_ranks: np.ndarray | None = None
         #: Whether a coordinate map takes the logical cells to the physical domain.
         self.mapped = bool(hierarchy.mapped)
-        self.logical_lower, self.logical_span = logical_cells(self)
+        self._logical_lower: np.ndarray | None = None
+        self._logical_span: np.ndarray | None = None
+        self._cell_size: np.ndarray | None = None
+        self._cell_centers: np.ndarray | None = None
 
         # the lattice keys of the cells' corners (`_key`), (m, 2**ndim), one axis
         # at a time
@@ -525,9 +640,14 @@ class CompositeNodes:
             del values
         self._number(keys)
         del keys
+        assert self._keys is not None
+        # the lattice table has served the numbering: `_lookup` searches the
+        # sorted keys from here on (a coarser level's nodes are found by
+        # their lattice coordinates and the leaf map, not the table)
+        self._table = None
         self.lattice = np.column_stack(
             np.unravel_index(self._keys, tuple(int(n) + 1 for n in self._cells))
-        )
+        ).astype(index_type(int(self._cells.max()) + 1))
         if hierarchy.mapped:
             self.coordinates = self._physical(
                 self._origin + self.lattice * self._spacing
@@ -544,53 +664,139 @@ class CompositeNodes:
         if self.mapped:
             mapping = hierarchy.map
             assert mapping is not None
-            self.cell_size, self.cell_centers = self._mapped_geometry()
+            self._cell_size, self._cell_centers = self._mapped_geometry()
             volumes = mapped_cell_volumes(
                 mapping, self.logical_lower, self.logical_span
             )
         else:
-            lower = self._physical(self._origin + self.cell_lower * self._spacing)
-            upper = self._physical(
-                self._origin
-                + (self.cell_lower + self.cell_span[:, None]) * self._spacing
-            )
-            size = upper - lower  # (m, ndim) physical edge lengths
-            # the uniform axes exactly as span times spacing (no round-off of a difference)
-            for axis in range(ndim):
-                if hierarchy.axis_nodes[axis] is None:
-                    size[:, axis] = self.cell_span * self._spacing[axis]
-            self.cell_size = size
-            # the map is linear in every base cell, so a leaf cell is a physical box
-            self.cell_centers = lower + size / 2
-            volumes = np.prod(size, axis=1)
-        self.node_ranks = np.full(self.num_nodes, np.iinfo(np.int64).max)
-        np.minimum.at(
-            self.node_ranks,
-            self.cell_corners.reshape(-1),
-            np.repeat(self.cell_ranks, 2**ndim),
-        )
-        self.volumes = np.bincount(
-            self.cell_corners.reshape(-1),
-            weights=np.repeat(volumes / 2**ndim, 2**ndim),
-            minlength=self.num_nodes,
-        )
-        self._find_hanging_nodes()
+            # the physical cell lengths only where a cell is asked for them
+            # (uniform axes: span times spacing exactly)
+            if any(nodes is not None for nodes in hierarchy.axis_nodes):
+                volumes = np.ones(self.cell_span.size)
+                for axis in range(ndim):
+                    if hierarchy.axis_nodes[axis] is None:
+                        volumes *= self.cell_span * self._spacing[axis]
+                    else:
+                        positions = hierarchy.node_positions(self._finest, axis)
+                        low = self.cell_lower[:, axis]
+                        volumes *= positions[low + self.cell_span] - positions[low]
+            else:
+                volumes = (self.cell_span.astype(float) ** ndim) * float(
+                    np.prod(self._spacing)
+                )
         self._leaf_map: np.ndarray | None = None
+        self._find_hanging_nodes()
         self._patch_nodes: dict[tuple, np.ndarray] = {}
         self._reads: list | None = None
         self._outside: dict[int, np.ndarray | None] = {}
-        self._find_boundary()
-        # the lattice table served the numbering and the hanging nodes; it covers
-        # the whole finest lattice, so `_lookup` searches the sorted keys from now on
-        self._table = None
+        self._face_nodes: dict[str, np.ndarray] | None = None
+        if coarse:
+            self.volumes = np.zeros(0)
+            self._boundary = {}
+            self._find_boundary_nodes()
+        else:
+            self.volumes = np.bincount(
+                self.cell_corners.reshape(-1),
+                weights=np.repeat(volumes / 2**ndim, 2**ndim),
+                minlength=self.num_nodes,
+            )
+            self._find_boundary()
+        # the sorted keys are only needed by `_lookup`: rebuild them from the
+        # lattice when a lookup is asked for after the build
+        self._keys = None
         # the distributed transports (`owned`, `deposit_owned`), made when first used
         self._owned_deposit: OwnedDeposit | None = None
+
+    # Lazy leaf-cell geometry and ranks -----------------------------------------#
+    @property
+    def cell_size(self) -> np.ndarray:
+        """Physical edge lengths of every leaf cell, ``(m, ndim)``."""
+        if self._cell_size is None:
+            size = np.empty((self.cell_span.size, self.ndim))
+            for axis in range(self.ndim):
+                if self.hierarchy.axis_nodes[axis] is None:
+                    size[:, axis] = self.cell_span * self._spacing[axis]
+                else:
+                    positions = self.hierarchy.node_positions(self._finest, axis)
+                    low = self.cell_lower[:, axis]
+                    size[:, axis] = positions[low + self.cell_span] - positions[low]
+            self._cell_size = size
+        return self._cell_size
+
+    @property
+    def cell_centers(self) -> np.ndarray:
+        """Physical centres of every leaf cell, ``(m, ndim)``."""
+        if self._cell_centers is None:
+            lower = self._physical(self._origin + self.cell_lower * self._spacing)
+            self._cell_centers = lower + self.cell_size / 2
+        return self._cell_centers
+
+    @property
+    def logical_lower(self) -> np.ndarray:
+        """Logical lower corners of the leaf cells, ``(m, ndim)``."""
+        if self._logical_lower is None:
+            self._logical_lower, self._logical_span = logical_cells(self)
+        return self._logical_lower
+
+    @property
+    def logical_span(self) -> np.ndarray:
+        """Logical edge lengths of the leaf cells, ``(m, ndim)``."""
+        if self._logical_span is None:
+            self._logical_lower, self._logical_span = logical_cells(self)
+        return self._logical_span
+
+    @property
+    def cell_ranks(self) -> np.ndarray:
+        """The rank of the hierarchy's communicator that holds every leaf cell."""
+        if self._cell_ranks is None:
+            ranks = np.empty(self.cell_span.size, dtype=np.int32)
+            patches = self.hierarchy.patches
+            starts = np.searchsorted(
+                self.cell_patch, np.arange(len(patches) + 1), side="left"
+            )
+            ratio = self.hierarchy.refinement_ratio
+            for number, patch in enumerate(patches):
+                first, last = int(starts[number]), int(starts[number + 1])
+                if first == last:
+                    continue
+                # a patch on several ranks: its rows of cells split over them as
+                # its arrays are (near-even, along the first axis)
+                span = ratio ** (self._finest - patch.level)
+                rows = (
+                    np.asarray(self.cell_lower[first:last, 0], dtype=np.int64) // span
+                    - patch.box[0][0]
+                )
+                chunks = np.array_split(np.arange(patch.shape[0]), len(patch.ranks))
+                row_rank = np.concatenate(
+                    [
+                        np.full(chunk.size, rank, dtype=np.int32)
+                        for chunk, rank in zip(chunks, patch.ranks, strict=True)
+                    ]
+                )
+                ranks[first:last] = row_rank[rows]
+            self._cell_ranks = ranks
+        return self._cell_ranks
+
+    @property
+    def node_ranks(self) -> np.ndarray:
+        """The rank that owns every node in a distributed solve."""
+        if self._node_ranks is None:
+            ranks = np.full(self.num_nodes, np.iinfo(np.int32).max, dtype=np.int32)
+            np.minimum.at(
+                ranks,
+                self.cell_corners.reshape(-1),
+                np.repeat(self.cell_ranks, 2**self.ndim),
+            )
+            self._node_ranks = ranks
+        return self._node_ranks
 
     def _leaf_cells(self) -> np.ndarray:
         """The leaf cell that covers every cell of the finest lattice."""
         if self._leaf_map is None:
             ndim = self.ndim
-            leaf = np.full(tuple(self._cells), -1, dtype=np.int64)
+            leaf = np.full(
+                tuple(self._cells), -1, dtype=index_type(max(self.cell_span.size, 1))
+            )
             for span in np.unique(self.cell_span):
                 cells = np.nonzero(self.cell_span == span)[0]
                 offsets = np.arange(int(span))
@@ -790,6 +996,8 @@ class CompositeNodes:
 
     def face_nodes(self, face: str) -> np.ndarray:
         """Node numbers of the nodes on a part of the boundary (see `face_pieces`)."""
+        if self._face_nodes is not None:
+            return self._face_nodes[face]
         return np.unique(self._boundary[face][0])
 
     def face_measure(self, face: str) -> np.ndarray:
@@ -967,16 +1175,20 @@ class CompositeNodes:
     def _deposit_maps(self, *, on_device: bool) -> tuple[Any, ...]:
         """The arguments of the deposit kernels that describe the mesh, on the host or device."""
         if self._maps is None:
+
+            def as64(array: np.ndarray) -> np.ndarray:
+                return np.ascontiguousarray(array, dtype=np.int64)
+
             self._maps = (
                 self._origin,
                 self._spacing,
-                self._cells,
+                as64(self._cells),
                 np.asarray(self._periodic, dtype=np.int64),
-                self._leaf_cells(),
-                self.cell_corners,
-                self.cell_lower,
-                self.cell_span,
-                self.cell_patch,
+                as64(self._leaf_cells()),
+                as64(self.cell_corners),
+                as64(self.cell_lower),
+                as64(self.cell_span),
+                as64(self.cell_patch),
             )
         if on_device:
             return self.hierarchy._device_copies.get(("deposit", id(self)), self._maps)
@@ -1251,18 +1463,16 @@ class CompositeNodes:
         the domain has weights zero.
         """
         leaf, fraction, inside = self.point_cells(points)
-        weights = np.column_stack(
-            [
-                np.prod(
-                    [
-                        fraction[axis] if upper else 1.0 - fraction[axis]
-                        for axis, upper in enumerate(corner)
-                    ],
-                    axis=0,
-                )
-                for corner in _corner_offsets(self.ndim)
-            ]
-        )
+        ndim = self.ndim
+        weights = np.empty((fraction[0].size, 1 << ndim))
+        weights[:, 0] = 1.0
+        stride = 1
+        for axis in range(ndim):
+            part = weights[:, :stride]
+            values = fraction[axis]
+            weights[:, stride : 2 * stride] = part * values[:, None]
+            part *= (1.0 - values)[:, None]
+            stride *= 2
         weights[~inside] = 0.0  # outside the domain: no value
         return self.cell_corners[leaf], weights
 
