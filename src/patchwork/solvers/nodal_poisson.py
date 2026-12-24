@@ -28,7 +28,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import cunumpy as xp
 import numpy as np
@@ -668,7 +668,7 @@ class NodalPoisson:
         enters every cell's block. Bodies and the per-edge coefficient are not
         supported on a map yet.
         """
-        nodes = self.nodes
+        nodes = cast(CompositeNodes, self.nodes)
         if self._embedded or self._edge_scale is not None:
             raise NotImplementedError(
                 "a mapped hierarchy takes no embedded bodies or per-edge coefficient"
@@ -846,7 +846,7 @@ class NodalPoisson:
             matrix=self.matrix,
             unknowns=self._unknowns,
             rows=self.rows,
-            nodes=self.nodes,
+            nodes=cast(CompositeNodes, self.nodes),
             faces=dict(self._faces),
             bodies=len(self._embedded),
             singular=not self._anchored
@@ -909,7 +909,7 @@ class NodalPoisson:
 
     def _assemble(self) -> None:
         """Build this rank's rows of the operator, the solver and the right-hand-side maps."""
-        nodes = self.nodes
+        nodes = cast(CompositeNodes, self.nodes)
         n = nodes.num_nodes
         self._classify_bodies()
         solid = self._owner >= 0
@@ -963,7 +963,7 @@ class NodalPoisson:
             else None
         )
         self._unknown_box = (
-            None if self._unknown_slice is not None else _node_box(self.nodes, unknowns)
+            None if self._unknown_slice is not None else _node_box(nodes, unknowns)
         )
         self.solver = None
         self._assemble_matrix()
@@ -1033,7 +1033,7 @@ class NodalPoisson:
                 "a coefficient takes no embedded bodies: their cut edges and "
                 "Shortley-Weller rows are those of the Laplacian"
             )
-        nodes = self.nodes
+        nodes = cast(CompositeNodes, self.nodes)
         count, ndim = nodes.cell_size.shape
         tensor = None
         if coefficient is not None:
@@ -1085,9 +1085,12 @@ class NodalPoisson:
 
     def _control_volumes(self) -> np.ndarray:
         """The control volume of every node: Cartesian, or the rings' with the cylindrical metric."""
-        nodes = self.nodes
         if self._distributed_local:
-            return nodes.gather_owned_field(nodes.local_volumes[nodes._owned_local])
+            local_nodes = cast(DistributedNodes, self.nodes)
+            return local_nodes.gather_owned_field(
+                local_nodes.local_volumes[local_nodes._owned_local]
+            )
+        nodes = cast(CompositeNodes, self.nodes)
         if self.metric != "cylindrical":
             return nodes.volumes
         corners = 2**nodes.ndim
@@ -1118,7 +1121,7 @@ class NodalPoisson:
     # Distributed local-node assembly -------------------------------------------#
     def _classify_bodies_local(self) -> None:
         """Which local nodes are inside a body, and which one (the last listed)."""
-        nodes = self.nodes
+        nodes = cast(DistributedNodes, self.nodes)
         self._owner = np.full(nodes.local_count, -1, dtype=np.int64)
         points = nodes.local_coordinates.T
         for number, body in enumerate(self._embedded):
@@ -1129,7 +1132,7 @@ class NodalPoisson:
 
     def _fractions_local(self, outside: np.ndarray, inside: np.ndarray) -> np.ndarray:
         """Fraction of each local edge from an outside node at which a surface crosses."""
-        nodes = self.nodes
+        nodes = cast(DistributedNodes, self.nodes)
         hierarchy = nodes.hierarchy
         result = np.ones(outside.size)
         for number, body in enumerate(self._embedded):
@@ -1155,7 +1158,7 @@ class NodalPoisson:
         self, outside: np.ndarray, inside: np.ndarray, fraction: np.ndarray
     ) -> np.ndarray:
         """Cosine between each local cut edge and a Neumann body's normal."""
-        nodes = self.nodes
+        nodes = cast(DistributedNodes, self.nodes)
         hierarchy = nodes.hierarchy
         result = np.full(outside.size, np.nan)
         for number, body in enumerate(self._embedded):
@@ -1192,7 +1195,7 @@ class NodalPoisson:
         cosine: np.ndarray,
     ) -> tuple[np.ndarray, tuple, tuple] | None:
         """The Shortley-Weller rows of the regular local nodes next to a body."""
-        nodes = self.nodes
+        nodes = cast(DistributedNodes, self.nodes)
         n = nodes.local_count
         ndim = nodes.ndim
         corners = 2**ndim
@@ -1303,7 +1306,7 @@ class NodalPoisson:
         self,
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
         """The local cells' operator and surface couplings, in local node numbers."""
-        nodes = self.nodes
+        nodes = cast(DistributedNodes, self.nodes)
         n = nodes.local_count
         ndim = nodes.ndim
         solid = self._owner >= 0
@@ -1391,7 +1394,7 @@ class NodalPoisson:
 
     def _react_local(self) -> None:
         """Set up the backend on this rank's rows (with the reaction, if any)."""
-        nodes = self.nodes
+        nodes = cast(DistributedNodes, self.nodes)
         if self._reaction is None:
             self.matrix = self.stiffness
             self._lift_local_effective = self._base_lift_local
@@ -1419,7 +1422,7 @@ class NodalPoisson:
             matrix=self.matrix,
             unknowns=self._unknowns,
             rows=self.rows,
-            nodes=nodes,
+            nodes=cast(CompositeNodes, nodes),
             faces=dict(self._faces),
             bodies=len(self._embedded),
             singular=not self._anchored
@@ -1441,7 +1444,7 @@ class NodalPoisson:
 
     def _assemble_distributed(self) -> None:
         """Assemble this rank's rows on the local nodes and set up the backend."""
-        nodes = self.nodes
+        nodes = cast(DistributedNodes, self.nodes)
         comm = nodes.hierarchy.comm
         L = nodes.local_count
         self._classify_bodies_local()
@@ -1542,7 +1545,7 @@ class NodalPoisson:
 
     def _update_values_distributed(self) -> None:
         """Prescribed values and constants of this rank's rows, on local nodes."""
-        nodes = self.nodes
+        nodes = cast(DistributedNodes, self.nodes)
         L = nodes.local_count
         values_local = np.zeros(L)
         coordinates = nodes.local_coordinates.T
@@ -1590,62 +1593,6 @@ class NodalPoisson:
                 - self._lift_local_effective @ values_local[self._fixed_local_idx]
             )
         self._constant = constant
-
-    def _potential_full_local(self, solution: np.ndarray) -> np.ndarray:
-        """The potential on all nodes on every rank, from the solution on the rows."""
-        nodes = self.nodes
-        base = self._local_values.copy()
-        mask = self._unknown_index_local >= 0
-        base[mask] = solution[self._unknown_index_local[mask]]
-        potential = nodes.local_reduction @ base
-        owned = potential[nodes._owned_local]
-        return nodes.gather_owned_field(owned)
-
-    def _solve_reduced_local(self, right_hand_side: np.ndarray) -> np.ndarray:
-        nodes = self.nodes
-        error = None
-        shape = getattr(right_hand_side, "shape", None)
-        if shape != (self.rows.size,):
-            error = (
-                f"expected a right-hand side of this rank's {self.rows.size} rows, "
-                f"got {shape}"
-            )
-        _collective_error(nodes.hierarchy.comm, error)
-        if xp.is_gpu(right_hand_side):
-            right_hand_side = xp.to_numpy(right_hand_side)
-        if self.solver is None:
-            return self._potential_full_local(np.zeros(0))
-        solution = self.solver.solve(right_hand_side)
-        return self._potential_full_local(solution)
-
-    def _solve_owned_local(self, charge: Any) -> np.ndarray:
-        nodes = self.nodes
-        comm = nodes.hierarchy.comm
-        owned = nodes.owned
-        error = None
-        try:
-            values = np.asarray(xp.to_numpy(charge), dtype=float).reshape(-1)
-        except (TypeError, ValueError) as problem:
-            error = (
-                f"a charge on the {owned.size} owned nodes could not be read: {problem}"
-            )
-        else:
-            if values.size != owned.size:
-                error = (
-                    f"expected a charge on the {owned.size} owned nodes, "
-                    f"got {values.size}"
-                )
-        _collective_error(comm, error)
-        potential = self._local_values.copy()
-        if self.solver is not None:
-            right_hand_side = values[self._row_charge_pos] + self._constant
-            solve_local = getattr(self.solver, "solve_local", None)
-            if callable(solve_local):
-                solution = solve_local(right_hand_side)
-            else:
-                solution = self.solver.solve(right_hand_side)
-            potential[self._row_local] = solution
-        return potential[self._owned_nonhanging_local]
 
     @sp.profile("patchwork.nodal_poisson_setup", tags=PROFILE_TAGS)
     def __init__(
@@ -1771,6 +1718,63 @@ class NodalPoisson:
         else:
             self._assemble()
             self._update_values()
+
+    def _potential_full_local(self, solution: np.ndarray) -> np.ndarray:
+        """The potential on all nodes on every rank, from the solution on the rows."""
+        nodes = cast(DistributedNodes, self.nodes)
+        base = self._local_values.copy()
+        mask = self._unknown_index_local >= 0
+        base[mask] = solution[self._unknown_index_local[mask]]
+        potential = nodes.local_reduction @ base
+        owned = potential[nodes._owned_local]
+        return nodes.gather_owned_field(owned)
+
+    def _solve_reduced_local(self, right_hand_side: np.ndarray) -> np.ndarray:
+        nodes = cast(DistributedNodes, self.nodes)
+        error = None
+        shape = getattr(right_hand_side, "shape", None)
+        if shape != (self.rows.size,):
+            error = (
+                f"expected a right-hand side of this rank's {self.rows.size} rows, "
+                f"got {shape}"
+            )
+        _collective_error(nodes.hierarchy.comm, error)
+        if xp.is_gpu(right_hand_side):
+            right_hand_side = xp.to_numpy(right_hand_side)
+        if self.solver is None:
+            return self._potential_full_local(np.zeros(0))
+        solution = self.solver.solve(right_hand_side)
+        return self._potential_full_local(solution)
+
+    def _solve_owned_local(self, charge: Any) -> np.ndarray:
+        nodes = cast(DistributedNodes, self.nodes)
+        comm = nodes.hierarchy.comm
+        owned = nodes.owned
+        error = None
+        values = np.zeros(0, dtype=float)
+        try:
+            values = np.asarray(xp.to_numpy(charge), dtype=float).reshape(-1)
+        except (TypeError, ValueError) as problem:
+            error = (
+                f"a charge on the {owned.size} owned nodes could not be read: {problem}"
+            )
+        else:
+            if values.size != owned.size:
+                error = (
+                    f"expected a charge on the {owned.size} owned nodes, "
+                    f"got {values.size}"
+                )
+        _collective_error(comm, error)
+        potential = self._local_values.copy()
+        if self.solver is not None:
+            right_hand_side = values[self._row_charge_pos] + self._constant
+            solve_local = getattr(self.solver, "solve_local", None)
+            if callable(solve_local):
+                solution = solve_local(right_hand_side)
+            else:
+                solution = self.solver.solve(right_hand_side)
+            potential[self._row_local] = solution
+        return potential[self._owned_nonhanging_local]
 
     @sp.profile("patchwork.nodal_poisson_set_reaction", tags=PROFILE_TAGS)
     def set_reaction(self, reaction: np.ndarray | float | None) -> None:
@@ -1911,6 +1915,7 @@ class NodalPoisson:
                 solution = xp.to_cupy(self.solver.solve(xp.to_numpy(right_hand_side)))
             potential[device.array("unknowns", self._unknowns)] = solution
         if self._has_hanging:
+            assert self._reduction_rows is not None
             hanging = device.array("hanging", np.nonzero(self.nodes.hanging)[0])
             potential[hanging] = device.product(
                 "reduction", self._reduction_rows, potential

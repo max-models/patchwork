@@ -34,6 +34,7 @@ from patchwork.spaces.boundaries import INNER, faces_of
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
+    from patchwork.spaces.nodes import CompositeNodes
 
 _MAX_RANK = np.iinfo(np.int64).max
 
@@ -68,59 +69,6 @@ def _decode_keys(keys: np.ndarray, cells: np.ndarray) -> np.ndarray:
 
 class DistributedNodes:
     """The local part of the composite nodes of ``hierarchy`` on every rank."""
-
-    def __init__(self, hierarchy: AMRHierarchy) -> None:
-        """Build the local leaf cells, nodes, hanging constraints and boundary."""
-        self.hierarchy = hierarchy
-        self.comm = comm = hierarchy.comm
-        self.rank = int(comm.Get_rank())
-        self.size = int(comm.Get_size())
-        self.ndim = ndim = hierarchy.ndim
-        self._finest = finest = hierarchy.max_level
-        self._cells = np.asarray(hierarchy.level_shape(finest), dtype=np.int64)
-        self._periodic = tuple(bool(p) for p in hierarchy.periodic)
-        self._spacing = np.array(hierarchy.spacing(finest), dtype=float)
-        self._origin = np.asarray(hierarchy.lower_bound, dtype=float)
-        self._ratio = ratio = int(hierarchy.refinement_ratio)
-        self.mapped = False
-        self.logical_lower = None
-        self.logical_span = None
-        self._patches = list(hierarchy.patches)
-        self._spans = np.array(
-            [ratio ** (finest - p.level) for p in self._patches], dtype=np.int64
-        )
-        self._covers: list[list[tuple[np.ndarray, np.ndarray]]] = []
-        self._row_rank: list[np.ndarray] = []
-        for patch in self._patches:
-            covers = []
-            for child in self._patches:
-                if child.level == patch.level + 1:
-                    lo = np.array(
-                        [box[0] // ratio for box in child.box], dtype=np.int64
-                    )
-                    hi = np.array(
-                        [box[1] // ratio for box in child.box], dtype=np.int64
-                    )
-                    covers.append((lo, hi))
-            self._covers.append(covers)
-            chunks = np.array_split(np.arange(patch.shape[0]), len(patch.ranks))
-            self._row_rank.append(
-                np.repeat(
-                    np.array(patch.ranks, dtype=np.int64),
-                    np.array([chunk.size for chunk in chunks], dtype=np.int64),
-                )
-            )
-        self._base_boxes = [
-            (
-                np.array([box[0] for box in patch.box], dtype=np.int64),
-                np.array([box[1] for box in patch.box], dtype=np.int64),
-            )
-            for patch in self._patches
-            if patch.level == 0
-        ]
-        self._base_span = ratio**finest
-        self._corners = _corner_offsets(ndim)
-        self._build()
 
     # Patch helpers -------------------------------------------------------------#
     def _is_leaf_indices(self, patch_number: int, idx: np.ndarray) -> np.ndarray:
@@ -712,6 +660,65 @@ class DistributedNodes:
                 result[places[owner]] = answer
         return result
 
+    def _find_boundary_local(self) -> None:
+        """The boundary pieces of the local cells (domain faces and inner gaps)."""
+        ndim = self.ndim
+        cells = self._cells
+        faces = faces_of(ndim)
+        edges: dict[str, tuple[list, list, list]] = {
+            face: ([], [], []) for face in (*faces, INNER)
+        }
+        if self.cell_lower.size:
+            base_span = self._base_span
+            centre = self.cell_lower + 0.5 * self.cell_span[:, None]
+            for face, (axis, side) in faces.items():
+                beyond = self.cell_lower[:, axis] + (
+                    self.cell_span if side else -self.cell_span
+                )
+                if self._periodic[axis]:
+                    beyond = beyond % cells[axis]
+                    at_rectangle = np.zeros(beyond.shape, dtype=bool)
+                else:
+                    at_rectangle = (beyond < 0) | (beyond >= cells[axis])
+                where = self.cell_lower.copy()
+                where[:, axis] = np.clip(beyond, 0, cells[axis] - 1)
+                base_cell = where // base_span
+                inside = np.zeros(base_cell.shape[0], dtype=bool)
+                for lo, hi in self._base_boxes:
+                    inside |= np.all((base_cell >= lo) & (base_cell < hi), axis=1)
+                outside = at_rectangle | ~inside
+                midpoint = centre.copy()
+                midpoint[:, axis] += (0.5 if side else -0.5) * self.cell_span
+                on_side = np.flatnonzero(self._corners[:, axis] == side)
+                if ndim == 1:
+                    on_side = np.repeat(on_side, 2)
+                measure = np.prod(np.delete(self.cell_size, axis, axis=1), axis=1)
+                for name, chosen in (
+                    (face, np.flatnonzero(outside & at_rectangle)),
+                    (INNER, np.flatnonzero(outside & ~at_rectangle)),
+                ):
+                    if chosen.size:
+                        edges[name][0].append(self.cell_corners[chosen][:, on_side])
+                        edges[name][1].append(measure[chosen])
+                        edges[name][2].append(
+                            self._origin + midpoint[chosen] * self._spacing
+                        )
+        width = max(2, 2 ** (ndim - 1))
+        self._boundary = {}
+        for face, (corners, measure, midpoint) in edges.items():
+            if corners:
+                self._boundary[face] = (
+                    np.concatenate(corners).reshape(-1, width),
+                    np.concatenate(measure),
+                    np.concatenate(midpoint).reshape(-1, ndim),
+                )
+            else:
+                self._boundary[face] = (
+                    np.zeros((0, width), dtype=np.int64),
+                    np.zeros(0),
+                    np.zeros((0, ndim)),
+                )
+
     def _build(self) -> None:
         ndim = self.ndim
         # the cells this rank holds, and its owned nodes from their corners
@@ -927,6 +934,61 @@ class DistributedNodes:
         )
         self._find_boundary_local()
 
+    def __init__(self, hierarchy: AMRHierarchy) -> None:
+        """Build the local leaf cells, nodes, hanging constraints and boundary."""
+        self.hierarchy = hierarchy
+        self.comm = comm = hierarchy.comm
+        self.rank = int(comm.Get_rank())
+        self.size = int(comm.Get_size())
+        self.ndim = ndim = hierarchy.ndim
+        self._finest = finest = hierarchy.max_level
+        self._cells = np.asarray(hierarchy.level_shape(finest), dtype=np.int64)
+        self._periodic = tuple(bool(p) for p in hierarchy.periodic)
+        self._spacing = np.array(hierarchy.spacing(finest), dtype=float)
+        self._origin = np.asarray(hierarchy.lower_bound, dtype=float)
+        self._ratio = ratio = int(hierarchy.refinement_ratio)
+        self.mapped = False
+        self.logical_lower: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
+        self.logical_span: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
+        self._full_to_dist = np.zeros(0, dtype=np.int64)
+        self._dist_to_full = np.zeros(0, dtype=np.int64)
+        self._patches = list(hierarchy.patches)
+        self._spans = np.array(
+            [ratio ** (finest - p.level) for p in self._patches], dtype=np.int64
+        )
+        self._covers: list[list[tuple[np.ndarray, np.ndarray]]] = []
+        self._row_rank: list[np.ndarray] = []
+        for patch in self._patches:
+            covers = []
+            for child in self._patches:
+                if child.level == patch.level + 1:
+                    lo = np.array(
+                        [box[0] // ratio for box in child.box], dtype=np.int64
+                    )
+                    hi = np.array(
+                        [box[1] // ratio for box in child.box], dtype=np.int64
+                    )
+                    covers.append((lo, hi))
+            self._covers.append(covers)
+            chunks = np.array_split(np.arange(patch.shape[0]), len(patch.ranks))
+            self._row_rank.append(
+                np.repeat(
+                    np.array(patch.ranks, dtype=np.int64),
+                    np.array([chunk.size for chunk in chunks], dtype=np.int64),
+                )
+            )
+        self._base_boxes = [
+            (
+                np.array([box[0] for box in patch.box], dtype=np.int64),
+                np.array([box[1] for box in patch.box], dtype=np.int64),
+            )
+            for patch in self._patches
+            if patch.level == 0
+        ]
+        self._base_span = ratio**finest
+        self._corners = _corner_offsets(ndim)
+        self._build()
+
     def _lookup(self, *index: np.ndarray) -> np.ndarray:
         """Local numbers of local finest-lattice points, -1 where none is here."""
         coords = np.column_stack([np.asarray(axis, dtype=np.int64) for axis in index])
@@ -943,65 +1005,6 @@ class DistributedNodes:
     def arm_lengths(self, nodes: np.ndarray, axis: int, step: np.ndarray) -> np.ndarray:
         """Physical distances from local ``nodes`` along ``axis`` by ``step`` lattice units."""
         return np.abs(np.asarray(step, dtype=float)) * self._spacing[axis]
-
-    def _find_boundary_local(self) -> None:
-        """The boundary pieces of the local cells (domain faces and inner gaps)."""
-        ndim = self.ndim
-        cells = self._cells
-        faces = faces_of(ndim)
-        edges: dict[str, tuple[list, list, list]] = {
-            face: ([], [], []) for face in (*faces, INNER)
-        }
-        if self.cell_lower.size:
-            base_span = self._base_span
-            centre = self.cell_lower + 0.5 * self.cell_span[:, None]
-            for face, (axis, side) in faces.items():
-                beyond = self.cell_lower[:, axis] + (
-                    self.cell_span if side else -self.cell_span
-                )
-                if self._periodic[axis]:
-                    beyond = beyond % cells[axis]
-                    at_rectangle = np.zeros(beyond.shape, dtype=bool)
-                else:
-                    at_rectangle = (beyond < 0) | (beyond >= cells[axis])
-                where = self.cell_lower.copy()
-                where[:, axis] = np.clip(beyond, 0, cells[axis] - 1)
-                base_cell = where // base_span
-                inside = np.zeros(base_cell.shape[0], dtype=bool)
-                for lo, hi in self._base_boxes:
-                    inside |= np.all((base_cell >= lo) & (base_cell < hi), axis=1)
-                outside = at_rectangle | ~inside
-                midpoint = centre.copy()
-                midpoint[:, axis] += (0.5 if side else -0.5) * self.cell_span
-                on_side = np.flatnonzero(self._corners[:, axis] == side)
-                if ndim == 1:
-                    on_side = np.repeat(on_side, 2)
-                measure = np.prod(np.delete(self.cell_size, axis, axis=1), axis=1)
-                for name, chosen in (
-                    (face, np.flatnonzero(outside & at_rectangle)),
-                    (INNER, np.flatnonzero(outside & ~at_rectangle)),
-                ):
-                    if chosen.size:
-                        edges[name][0].append(self.cell_corners[chosen][:, on_side])
-                        edges[name][1].append(measure[chosen])
-                        edges[name][2].append(
-                            self._origin + midpoint[chosen] * self._spacing
-                        )
-        width = max(2, 2 ** (ndim - 1))
-        self._boundary = {}
-        for face, (corners, measure, midpoint) in edges.items():
-            if corners:
-                self._boundary[face] = (
-                    np.concatenate(corners).reshape(-1, width),
-                    np.concatenate(measure),
-                    np.concatenate(midpoint).reshape(-1, ndim),
-                )
-            else:
-                self._boundary[face] = (
-                    np.zeros((0, width), dtype=np.int64),
-                    np.zeros(0),
-                    np.zeros((0, ndim)),
-                )
 
     def face_pieces(self, face: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The sides of local leaf cells on a part of the boundary (local node numbers)."""
@@ -1191,6 +1194,14 @@ class DistributedNodes:
         self._full_to_dist = full_to_dist
         self._dist_to_full = dist_to_full
 
+    def _require_full(self) -> CompositeNodes:
+        """The full `CompositeNodes` of the compatibility paths, built if needed."""
+        self._full_maps()
+        full: CompositeNodes | None = getattr(self, "_full_nodes", None)
+        if full is None:  # pragma: no cover - `_full_maps` sets it
+            raise RuntimeError("the full nodes were not built")
+        return full
+
     @property
     def owned_index(self) -> np.ndarray:
         """Every node's place in its owner's ``owned`` (-1 hanging), global node order."""
@@ -1263,8 +1274,7 @@ class DistributedNodes:
 
     def from_patches(self, name: str) -> np.ndarray:
         """Node values on all nodes from the node-centered field ``name``."""
-        self._full_maps()
-        full_values = self._full_nodes.from_patches(name)
+        full_values = self._require_full().from_patches(name)
         result = np.empty(self.total_nodes, dtype=full_values.dtype)
         result[self._full_to_dist] = full_values
         return result
@@ -1278,8 +1288,7 @@ class DistributedNodes:
         logical: bool = False,
     ) -> np.ndarray:
         """The deposited charges on all nodes, in the distributed numbering."""
-        self._full_maps()
-        values = self._full_nodes.deposit(
+        values = self._require_full().deposit(
             points, charges, patches=patches, logical=logical
         )
         result = np.empty(self.total_nodes, dtype=values.dtype)
@@ -1290,8 +1299,7 @@ class DistributedNodes:
         self, points: Any, charges: Any, *, patches: Any = None
     ) -> np.ndarray:
         """The deposited charge on this rank's non-hanging owned nodes."""
-        self._full_maps()
-        full = self._full_nodes
+        full = self._require_full()
         values = full.deposit_owned(points, charges, patches=patches)
         full_owned = full.owned
         dist_ids = self._full_to_dist[full_owned]
@@ -1316,9 +1324,8 @@ class DistributedNodes:
     def fetch(self, wanted: Any) -> Any:
         """A fetch of the values at ``wanted`` (distributed node numbers)."""
         wanted_ids = self._wanted_ids(wanted)
-        self._full_maps()
+        full = self._require_full()
         serial_wanted = self._dist_to_full[wanted_ids].astype(np.int64)
-        full = self._full_nodes
         full_fetch = full.fetch(serial_wanted)
         # from this rank's full owned order to the distributed owned order
         full_owned = full.owned
@@ -1349,13 +1356,13 @@ class DistributedNodes:
         support_ids = self._wanted_ids(support)
         if np.unique(support_ids).size != support_ids.size:
             raise ValueError("the support of a sum names a node twice")
-        self._full_maps()
+        full = self._require_full()
         serial_support = self._dist_to_full[support_ids].astype(np.int64)
-        full = self._full_nodes
         plan = full.node_sum(serial_support)
         full_owned = full.owned
         dist_ids = self._full_to_dist[full_owned]
         positions = np.searchsorted(self.owned, dist_ids)
+        owned_count = self.owned.size
 
         class _Sum:
             def __init__(self) -> None:
@@ -1383,7 +1390,7 @@ class DistributedNodes:
                     )
                 result = plan.to_owned(values)
                 # full owned order -> distributed owned order
-                out = np.empty(self.owned.size, dtype=result.dtype)
+                out = np.empty(owned_count, dtype=result.dtype)
                 out[positions] = result
                 return out
 
@@ -1391,13 +1398,12 @@ class DistributedNodes:
 
     def evaluation(self, points: np.ndarray) -> sparse.csr_matrix:
         """The composite interpolant at points, with columns in distributed node numbers."""
-        self._full_maps()
-        full = self._full_nodes
+        full = self._require_full()
         matrix = full.evaluation(points).tocoo()
         columns = self._full_to_dist[matrix.col]
         return sparse.csr_matrix(
             (matrix.data, (matrix.row, columns)),
-            shape=(matrix.shape[0], self.total_nodes),
+            shape=(int(points.shape[1]), self.total_nodes),
         )
 
     @property
@@ -1405,8 +1411,7 @@ class DistributedNodes:
         """The interpolation T in distributed global node numbers (collective, full)."""
         cached = getattr(self, "_global_reduction", None)
         if cached is None:
-            self._full_maps()
-            full = self._full_nodes
+            full = self._require_full()
             T = sparse.csr_matrix(full.reduction)
             # renumber rows and columns: serial -> distributed
             # T_dist[i_dist, j_dist] = T_serial[dist_to_full[i_dist], dist_to_full[j_dist]]
