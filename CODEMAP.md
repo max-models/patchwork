@@ -40,7 +40,8 @@ src/patchwork/
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
-    cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells
+    cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells;
+                         CellMultigrid, CellMultigridBackend, CellAutoBackend (backend="auto")
     curl_curl.py         CurlCurl on the edges (LU or hypre AMS via PETSc)
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
@@ -122,9 +123,10 @@ Solvers (`src/patchwork/solvers/`):
 - `CellOperator` (`solvers/cell_operator.py`): `-div(a grad u) + c u = f` per leaf
   cell, real or complex `c`, `component="azimuthal"` for the r-z curl-curl,
   `coarse_fine` `conservative` (default) or `symmetric` (the only one, and the
-  default, on a mapped hierarchy). Methods `solve`, `apply`,
-  `set_diffusion`, `set_reaction`, `set_conditions`, `floating_values`,
-  `face_gradients`, `gradient`, `curl`.
+  default, on a mapped hierarchy), `backend` `auto` (default; LU up to
+  `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid` (`CellMultigrid`),
+  `amg` or `petsc`. Methods `solve`, `apply`, `set_diffusion`, `set_reaction`,
+  `set_conditions`, `floating_values`, `face_gradients`, `gradient`, `curl`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
   `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
   (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.

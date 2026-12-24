@@ -1,0 +1,455 @@
+"""The iterative backends of `CellOperator`: multigrid, AMG and the auto rule."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import patchwork.solvers.cell_operator as cell_operator
+from patchwork import (
+    AMRHierarchy,
+    CellOperator,
+    Dirichlet,
+    EmbeddedDirichlet,
+    EmbeddedFloating,
+    Neumann,
+    cell_body,
+)
+from patchwork.solvers.cell_operator import CellMultigrid, CellMultigridBackend
+
+FACES = ("x_lower", "x_upper", "y_lower", "y_upper")
+
+
+def _mesh(n: int = 16, **kwargs) -> AMRHierarchy:
+    mesh = AMRHierarchy(base_shape=(n, n), **kwargs)
+    mesh.add_patch(level=1, box=((n // 2, 3 * n // 2),) * 2)
+    return mesh
+
+
+def _diffusion(x, y):
+    return 1.0 + 0.5 * np.sin(2.0 * np.pi * x) * np.sin(2.0 * np.pi * y)
+
+
+def _source(x, y):
+    return np.exp(-((x - 0.45) ** 2 + (y - 0.55) ** 2) / 0.02)
+
+
+def _close(found: np.ndarray, expected: np.ndarray, tolerance: float = 1.0e-8) -> None:
+    scale = max(float(np.abs(expected).max()), 1.0)
+    assert np.abs(found - expected).max() < tolerance * scale
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "amg"])
+@pytest.mark.parametrize("coarse_fine", ["symmetric", "conservative"])
+@pytest.mark.parametrize(
+    "faces",
+    [
+        {face: Dirichlet(0.0) for face in FACES},
+        {"x_lower": Dirichlet(0.5), "x_upper": Neumann(0.0), "y_lower": Neumann(0.0)},
+        {"x_lower": Dirichlet(1.0), "x_upper": Neumann(0.0)},
+    ],
+)
+def test_iterative_backends_match_the_lu(backend: str, coarse_fine: str, faces):
+    if backend == "amg":
+        pytest.importorskip("pyamg")
+    mesh = _mesh(12)
+    options = {
+        "diffusion": _diffusion,
+        "reaction": 1.5,
+        "faces": faces,
+        "coarse_fine": coarse_fine,
+        "rtol": 1.0e-12,
+    }
+    direct = CellOperator(mesh, backend="lu", **options)
+    iterative = CellOperator(mesh, backend=backend, **options)
+    expected = direct.solve(_source)
+    found = iterative.solve(_source)
+    assert iterative.last_solve == "iterative"
+    assert iterative._factorization is None and iterative.solver is not None
+    _close(found, expected)
+
+
+def test_multigrid_and_amg_match_on_a_periodic_axis() -> None:
+    pytest.importorskip("pyamg")
+    mesh = AMRHierarchy(base_shape=(16, 16), periodic=(False, True))
+    mesh.add_patch(level=1, box=((0, 16), (0, 32)))
+    options = {
+        "reaction": 1.0,
+        "faces": {"x_lower": Neumann(0.0), "x_upper": Dirichlet(1.0)},
+        "coarse_fine": "conservative",
+        "rtol": 1.0e-12,
+    }
+    direct = CellOperator(mesh, backend="lu", **options)
+    source = lambda x, y: np.cos(2.0 * np.pi * y) * (1.0 + x)  # noqa: E731
+    expected = direct.solve(source)
+    for backend in ("multigrid", "amg"):
+        found = CellOperator(mesh, backend=backend, **options).solve(source)
+        _close(found, expected)
+
+
+@pytest.mark.parametrize("coarse_fine", ["symmetric", "conservative"])
+def test_complex_reaction_falls_back_to_the_lu(coarse_fine: str) -> None:
+    mesh = _mesh(12)
+    options = {
+        "reaction": 1.0 + 2.0j,
+        "coarse_fine": coarse_fine,
+        "faces": {face: Dirichlet(0.0) for face in FACES},
+    }
+    direct = CellOperator(mesh, backend="lu", **options)
+    iterative = CellOperator(mesh, backend="multigrid", **options)
+    assert iterative._chosen_backend.name == "lu"
+    assert iterative._factorization is not None
+    assert iterative.solver is None
+    found = iterative.solve(_source)
+    assert np.iscomplexobj(found)
+    _close(found, direct.solve(_source))
+
+
+def test_the_lu_path_is_kept_bit_for_bit() -> None:
+    mesh = _mesh(12)
+    options = {
+        "diffusion": _diffusion,
+        "reaction": 1.0,
+        "faces": {face: Dirichlet(0.0) for face in FACES},
+    }
+    direct = CellOperator(mesh, backend="lu", **options)
+    matrix = direct.matrix.copy()
+    solution = direct.solve(_source)
+    assert direct._factorization is not None
+    assert direct.solver is None
+    assert direct.last_solve == "direct"
+    again = CellOperator(mesh, backend="lu", **options)
+    np.testing.assert_array_equal(again.matrix.toarray(), matrix.toarray())
+    np.testing.assert_array_equal(again.solve(_source), solution)
+
+
+def test_auto_takes_the_lu_below_the_threshold_and_multigrid_above(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cell_operator, "AUTO_LU_UNKNOWNS", 100)
+    small = CellOperator(AMRHierarchy(base_shape=(4, 4)), reaction=1.0)
+    assert small._chosen_backend.name == "lu"
+    assert small._factorization is not None and small.solver is None
+    large = CellOperator(_mesh(12), reaction=1.0)
+    assert large._chosen_backend.name == "multigrid"
+    assert isinstance(large.solver, CellMultigrid)
+    assert large._factorization is None
+    assert large.matrix.shape[0] > 100
+
+
+def test_multigrid_updates_coefficients_reaction_and_conditions() -> None:
+    mesh = _mesh(12)
+    body = EmbeddedDirichlet(
+        lambda p: (p[0] - 0.3) ** 2 + (p[1] - 0.6) ** 2 < 0.01, value=1.0
+    )
+    faces = {
+        "x_lower": Dirichlet(0.0),
+        "x_upper": Neumann(0.0),
+        "y_lower": Dirichlet(0.0),
+        "y_upper": Neumann(0.0),
+    }
+    options = {"embedded": [body], "coarse_fine": "symmetric", "backend": "multigrid"}
+    operator = CellOperator(mesh, diffusion=1.0, reaction=1.0, faces=faces, **options)
+    operator.solve(_source)
+    operator.set_diffusion(_diffusion)
+    operator.set_reaction(2.0)
+    found = operator.solve(_source)
+    fresh_options = {
+        "embedded": [body],
+        "diffusion": _diffusion,
+        "reaction": 2.0,
+        "faces": faces,
+        "coarse_fine": "symmetric",
+    }
+    expected = CellOperator(mesh, backend="lu", **fresh_options).solve(_source)
+    _close(found, expected)
+    # changing only the prescribed values keeps the matrix and the solver
+    solver_before = operator.solver
+    operator.set_conditions(faces={"x_lower": Dirichlet(0.25)})
+    assert operator.solver is solver_before
+    changed_faces = dict(faces) | {"x_lower": Dirichlet(0.25)}
+    expected_changed = CellOperator(
+        mesh, backend="lu", **{**fresh_options, "faces": changed_faces}
+    ).solve(_source)
+    _close(operator.solve(_source), expected_changed)
+
+
+@pytest.mark.parametrize("coarse_fine", ["symmetric", "conservative"])
+def test_embedded_bodies_with_iterative_backends(coarse_fine: str) -> None:
+    mesh = _mesh(16)
+    fixed = EmbeddedDirichlet(
+        lambda p: (p[0] - 0.3) ** 2 + (p[1] - 0.6) ** 2 < 0.01, value=1.0
+    )
+    floating = EmbeddedFloating(
+        lambda p: np.abs(p[0] - 0.32) < 0.04
+    )  # a slab crossing the x axis
+    options = {
+        "embedded": [fixed, floating],
+        "reaction": 1.0,
+        "faces": {
+            "x_lower": Dirichlet(0.0),
+            "x_upper": Dirichlet(1.0),
+            "y_lower": Neumann(0.0),
+            "y_upper": Neumann(0.0),
+        },
+        "coarse_fine": coarse_fine,
+    }
+    direct = CellOperator(mesh, backend="lu", **options)
+    iterative = CellOperator(
+        mesh, backend=CellMultigridBackend(rtol=1.0e-10), **options
+    )
+    expected = direct.solve(0.0)
+    found = iterative.solve(0.0)
+    _close(found, expected, 1.0e-7)
+    assert iterative.floating_values(found).shape == (1,)
+    np.testing.assert_allclose(
+        iterative.floating_values(found), direct.floating_values(expected), atol=1e-7
+    )
+
+
+def test_a_body_of_cells_with_the_iterative_backend() -> None:
+    mesh = _mesh(12)
+    operator = CellOperator(
+        mesh, faces={f: Dirichlet(0.0) for f in FACES}, factorize=False
+    )
+    cells = operator.cells
+    mask = (cells.centers[:, 0] > 0.7) & (cells.centers[:, 0] < 0.8)
+    body = cell_body(cells, mask, 0.5)
+    options = {
+        "faces": {f: Dirichlet(0.0) for f in FACES},
+        "embedded": [body],
+        "coarse_fine": "symmetric",
+    }
+    direct = CellOperator(mesh, backend="lu", **options).solve(_source)
+    found = CellOperator(mesh, backend="multigrid", **options).solve(_source)
+    _close(found, direct, 1.0e-7)
+
+
+def test_manufactured_solution_with_sinusoidal_diffusion_is_second_order() -> None:
+    def exact(x, y):
+        return np.sin(np.pi * x) * np.sin(np.pi * y)
+
+    def diffusion(x, y):
+        return 1.0 + 0.5 * np.sin(2.0 * np.pi * x) * np.sin(2.0 * np.pi * y)
+
+    def source(x, y):
+        u = exact(x, y)
+        ux = np.pi * np.cos(np.pi * x) * np.sin(np.pi * y)
+        uy = np.pi * np.sin(np.pi * x) * np.cos(np.pi * y)
+        ax = np.pi * np.cos(2.0 * np.pi * x) * np.sin(2.0 * np.pi * y)
+        ay = np.pi * np.sin(2.0 * np.pi * x) * np.cos(2.0 * np.pi * y)
+        return -ax * ux - ay * uy + 2.0 * np.pi**2 * diffusion(x, y) * u
+
+    errors = []
+    for n in (8, 16, 32):
+        mesh = _mesh(n)
+        options = {
+            "diffusion": diffusion,
+            "faces": {face: Dirichlet(exact) for face in FACES},
+            "coarse_fine": "conservative",
+            "backend": "multigrid",
+        }
+        solver = CellOperator(mesh, **options)
+        x, y = solver.cells.centers.T
+        difference = solver.solve(source) - exact(x, y)
+        errors.append(float(np.sqrt(np.sum(difference**2 * solver.cells.volumes))))
+    orders = np.log2(np.array(errors[:-1]) / errors[1:])
+    assert orders.min() > 1.9, (errors, orders)
+    # the conservative coarse-fine error is the LU path's
+    mesh = _mesh(32)
+    options = {
+        "diffusion": diffusion,
+        "faces": {face: Dirichlet(exact) for face in FACES},
+        "coarse_fine": "conservative",
+    }
+    direct = CellOperator(mesh, backend="lu", **options)
+    x, y = direct.cells.centers.T
+    error_lu = np.abs(direct.solve(source) - exact(x, y)).max()
+    error_mg = np.abs(
+        CellOperator(mesh, backend="multigrid", **options).solve(source) - exact(x, y)
+    ).max()
+    assert abs(error_mg - error_lu) < 1.0e-7 * max(error_lu, 1.0)
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "amg"])
+def test_singular_systems_are_refused_like_the_lu(backend: str) -> None:
+    if backend == "amg":
+        pytest.importorskip("pyamg")
+    mesh = AMRHierarchy(base_shape=(8, 8))
+    faces = {face: Neumann(0.0) for face in FACES}
+    with pytest.raises(ValueError, match="singular"):
+        CellOperator(mesh, faces=faces, backend="lu")
+    with pytest.raises(ValueError, match="singular"):
+        CellOperator(mesh, faces=faces, backend=backend)
+    periodic = AMRHierarchy(base_shape=(8, 8), periodic=(True, True))
+    with pytest.raises(ValueError, match="singular"):
+        CellOperator(periodic, backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "amg"])
+def test_zero_diffusion_parts_match_the_lu(backend: str) -> None:
+    if backend == "amg":
+        pytest.importorskip("pyamg")
+    mesh = _mesh(12)
+
+    # diffusion zero in a whole rectangle, positive elsewhere; reaction keeps it nonsingular
+    def diffusion(px, py):
+        return np.where((px > 0.35) & (px < 0.65) & (py > 0.35) & (py < 0.65), 0.0, 1.0)
+
+    options = {
+        "diffusion": diffusion,
+        "reaction": 1.0,
+        "faces": {face: Dirichlet(0.0) for face in FACES},
+        "coarse_fine": "symmetric",
+    }
+    direct = CellOperator(mesh, backend="lu", **options).solve(_source)
+    found = CellOperator(mesh, backend=backend, **options).solve(_source)
+    _close(found, direct, 1.0e-7)
+    with pytest.raises(ValueError, match="singular"):
+        CellOperator(
+            mesh,
+            diffusion=0.0,
+            faces={f: Dirichlet(0.0) for f in FACES},
+            backend=backend,
+        )
+
+
+def test_1d_and_cylindrical_cell_operators_take_the_multigrid() -> None:
+    line = AMRHierarchy(base_shape=(24,))
+    line.add_patch(level=1, box=((12, 36),))
+    options = {
+        "diffusion": lambda x: 1.0 + 0.5 * np.sin(2.0 * np.pi * x),
+        "reaction": 1.0,
+        "faces": {"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(1.0)},
+        "coarse_fine": "conservative",
+        "rtol": 1.0e-12,
+    }
+    source = lambda x: np.sin(np.pi * x)  # noqa: E731
+    direct = CellOperator(line, backend="lu", **options).solve(source)
+    found = CellOperator(line, backend="multigrid", **options).solve(source)
+    _close(found, direct)
+
+    ring = AMRHierarchy(
+        base_shape=(16, 16),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        geometry="cylindrical",
+    )
+    ring.add_patch(level=1, box=((8, 24), (8, 24)))
+    options = {
+        "reaction": 1.0,
+        "faces": {
+            "x_upper": Dirichlet(0.0),
+            "y_lower": Neumann(0.0),
+            "y_upper": Neumann(0.0),
+        },
+        "coarse_fine": "conservative",
+        "rtol": 1.0e-12,
+    }
+    source = lambda r, z: r * (1.0 - r)  # noqa: E731
+    direct = CellOperator(ring, backend="lu", **options).solve(source)
+    found = CellOperator(ring, backend="multigrid", **options).solve(source)
+    _close(found, direct)
+
+    azimuthal = {
+        "component": "azimuthal",
+        "faces": {
+            "x_upper": Dirichlet(1.0),
+            "y_lower": Neumann(0.0),
+            "y_upper": Neumann(0.0),
+        },
+        "rtol": 1.0e-12,
+    }
+    direct = CellOperator(ring, backend="lu", **azimuthal).solve(0.0)
+    found = CellOperator(ring, backend="multigrid", **azimuthal).solve(0.0)
+    _close(found, direct)
+
+
+def test_a_mapped_hierarchy_takes_the_lu_and_refuses_the_iterative() -> None:
+    mesh = AMRHierarchy(
+        (4, 8),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    options = {
+        "reaction": 1.0,
+        "faces": {"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(1.0)},
+    }
+    automatic = CellOperator(mesh, **options)
+    assert automatic._chosen_backend.name == "lu"
+    assert automatic._factorization is not None
+    automatic.solve(_source)
+    with pytest.raises(ValueError, match="mapped"):
+        CellOperator(mesh, backend="multigrid", **options)
+    with pytest.raises(ValueError, match="mapped"):
+        CellOperator(mesh, backend="amg", **options)
+
+
+def test_no_convergence_raises_instead_of_falling_back() -> None:
+    mesh = _mesh(16)
+    backend = CellMultigridBackend(rtol=1.0e-14, max_iterations=1)
+    operator = CellOperator(
+        mesh,
+        reaction=1.0,
+        coarse_fine="symmetric",
+        backend=backend,
+    )
+    with pytest.raises(RuntimeError, match="did not converge") as caught:
+        operator.solve(_source)
+    assert "relative residual" in str(caught.value)
+    assert operator._factorization is None
+    assert operator.solver is not None
+    assert operator.solver.last_residual > backend.rtol
+
+
+def test_zero_unknowns_and_one_cell_return_before_the_backend() -> None:
+    body = EmbeddedDirichlet(lambda p: np.ones(p.shape[1], dtype=bool), value=2.0)
+    filled = CellOperator(
+        AMRHierarchy(base_shape=(4, 4)),
+        embedded=[body],
+        reaction=1.0,
+        backend="multigrid",
+    )
+    assert filled._num_unknowns == 0
+    assert filled.solver is None
+    np.testing.assert_array_equal(filled.solve(0.0), 2.0)
+
+    faces = {face: Dirichlet(0.0) for face in FACES}
+    one = CellOperator(
+        AMRHierarchy(base_shape=(1, 1)),
+        faces=faces,
+        reaction=1.0,
+        backend="multigrid",
+    )
+    np.testing.assert_allclose(one.solve(1.0), [1.0 / 9.0])
+    assert one.iterations == 1
+
+
+MPIRUN = shutil.which("mpirun")
+JOB = Path(__file__).with_name("_mpi_cell_backend_job.py")
+
+
+@pytest.mark.skipif(
+    MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
+    reason="needs mpirun and mpi4py",
+)
+def test_iterative_backends_refuse_more_than_one_rank() -> None:
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    result = subprocess.run(
+        [MPIRUN, "-n", "2", "--oversubscribe", sys.executable, str(JOB)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env=env,
+    )
+    assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
