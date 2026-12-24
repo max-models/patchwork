@@ -115,7 +115,7 @@ def test_edges_match_the_composite_deposit(ndim: int) -> None:
     mesh.accumulate_halos("q")
     found = nodes.from_patches("q")
     expected = nodes.deposit(points, charges)
-    np.testing.assert_allclose(found, expected, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(found, expected, rtol=1e-14, atol=1e-14)
     # charge exact to round-off, also with negative and zero weights; the
     # markers outside the bounded face deposit nothing
     assert found.sum() == pytest.approx(float(expected.sum()), rel=1e-12, abs=1e-10)
@@ -174,6 +174,43 @@ def test_marker_dtypes_arrays_and_immutability() -> None:
     mesh.deposit(readonly[0], readonly[1], charges_readonly, "q")
     assert np.array_equal(readonly, before)
     assert np.array_equal(charges_readonly, charges)
+
+
+def test_nonfinite_and_subnormal_markers_follow_the_composite_deposit() -> None:
+    mesh = _hierarchy(2)
+    nodes = CompositeNodes(mesh)
+    # NaN and infinite positions deposit nothing; NaN and infinite charges give
+    # the same non-finite nodes as the composite path
+    points = (np.array([0.5, np.nan, np.inf, -np.inf]), np.full(4, 0.5))
+    charges = np.ones(4)
+    mesh.deposit(*points, charges, "q")
+    mesh.accumulate_halos("q")
+    np.testing.assert_allclose(
+        nodes.from_patches("q"), nodes.deposit(points, charges), equal_nan=True
+    )
+    charges = np.array([np.nan, np.inf, -np.inf, 1.0])
+    points = (np.full(4, 0.5), np.full(4, 0.5))
+    mesh.deposit(*points, charges, "q")
+    mesh.accumulate_halos("q")
+    np.testing.assert_allclose(
+        nodes.from_patches("q"), nodes.deposit(points, charges), equal_nan=True
+    )
+
+    # a negative subnormal on the periodic seam wraps like the composite path
+    line = _hierarchy(1)
+    points = (np.array([0.0, -1e-320, -1e-300, 1.0, 1e-320]),)
+    charges = np.array([1.0, -1.0, 2.0, 1.0, -2.0])
+    line.deposit(*points, charges, "q")
+    line.accumulate_halos("q")
+    np.testing.assert_allclose(
+        CompositeNodes(line).from_patches("q"),
+        CompositeNodes(line).deposit(points, charges),
+        rtol=1e-14,
+        atol=1e-14,
+    )
+    assert CompositeNodes(line).from_patches("q").sum() == pytest.approx(
+        float(charges.sum()), rel=1e-12, abs=1e-12
+    )
 
 
 def test_numpy_fallback_gives_the_same_field() -> None:
