@@ -534,12 +534,7 @@ class CompositeFaces:
             raise RuntimeError("mpifield's linear splines have no face weighting")
         blocks, cell_block = edges._patch_blocks()
         maps = self._face_maps()
-        leaf, _, inside = nodes.point_cells(points)
-        lattice = edges._lattice(points)
-        for axis in range(3):
-            if nodes._periodic[axis]:
-                lattice[axis] %= nodes._cells[axis]
-        sizes = edges._lattice_sizes(lattice)
+        leaf, lattice, sizes, inside = edges._places(points)
         field = np.zeros_like(points)
         owner = np.where(inside, cell_block[leaf], -1)
         for number in np.unique(owner[owner >= 0]):

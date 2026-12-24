@@ -1057,7 +1057,9 @@ class CompositeNodes:
 
         ``patches``, an int64 array of ``k``, gets the patch of every point in the
         same pass: what `AMRHierarchy.locate` returns for it (-1 outside the
-        domain), without a second pass over the points.
+        domain), without a second pass over the points. In 2D the compiled kernels
+        round a position otherwise than `locate`, so a point within rounding of a
+        lattice line can get the patch on the other side of the line.
 
         CuPy ``points`` and ``charges`` are deposited on the GPU by the kernel's CUDA
         version (atomic additions; float32 ones are read as they are, not copied to
@@ -1187,8 +1189,13 @@ class CompositeNodes:
 
         Returns the leaf cell (0 for a point outside the domain), the fraction
         of the cell's span from its lower corner per axis (one array per axis),
-        and whether the point is in the domain.
+        and whether the point is in the domain. A point on the wall of a gap in
+        the domain, within the rounding of its position, is in the cell at that wall.
         """
+        from patchwork.kernels.deposit_nodes_1d.deposit_nodes_1d_numpy import (
+            cells_across_walls,
+        )
+
         points = np.asarray(points, dtype=float)
         ndim = self.ndim
         if points.shape[0] != ndim:
@@ -1211,23 +1218,17 @@ class CompositeNodes:
             local.append(wrapped)
         leaf_map = self._leaf_cells()
         leaf = leaf_map[tuple(cell)]
-        # a point on a lattice line may have its cell on the lower side only
-        # (the edge of a domain that does not fill its rectangle)
-        on_line = [local[axis] == np.floor(local[axis]) for axis in range(ndim)]
-        steps = sorted(
-            (step for step in itertools.product((0, 1), repeat=ndim) if any(step)),
-            key=lambda step: (sum(step), step[::-1]),
+        # a point on the wall of a gap in the domain may have its cell in the gap
+        cells_across_walls(
+            leaf,
+            cell,
+            local,
+            leaf_map,
+            self._origin,
+            self._spacing,
+            self._cells,
+            self._periodic,
         )
-        for step in steps:
-            missing = leaf < 0
-            for axis in range(ndim):
-                if step[axis]:
-                    missing &= on_line[axis] & (cell[axis] > 0)
-            if not missing.any():
-                continue
-            leaf[missing] = leaf_map[
-                tuple(cell[axis][missing] - step[axis] for axis in range(ndim))
-            ]
         inside = leaf >= 0
         for axis in range(ndim):
             if not self._periodic[axis]:

@@ -7,8 +7,9 @@ next to this file is the NumPy version, with the same arguments. Loaded by
 
 The box version of ``deposit_nodes`` (see there): ``points`` is ``(3, n)``, ``leaf_map``
 ``(nx, ny, nz)`` (-1 outside the domain), ``cell_corners`` ``(cells, 8)`` with the x
-offset varying fastest, then y, then z. A point on a lattice plane whose cell is outside
-the domain takes a cell on the lower side: along x, y, z, then xy, xz, yz, then xyz. A
+offset varying fastest, then y, then z. A point on a lattice plane (within the rounding of
+its position) whose cell is outside the domain takes a cell across it: along x, y, z,
+then xy, xz, yz, then xyz. A
 periodic axis wraps; beyond a non-periodic face, or NaN, a point deposits nothing. Its
 charge is spread over the eight corners of its leaf cell with the trilinear weights.
 ``found`` gets the patch of every point, and OpenMP splits the points over per-thread
@@ -20,8 +21,37 @@ from math import floor
 from numpy import zeros
 from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
 
+#: The spacing of float64 at 1.
+EPSILON = 2.220446049250313e-16
+
 #: Fewest points worth the per-thread buffers.
 MIN_PARALLEL_POINTS = 20000
+
+
+def _across(
+    local: float,
+    cell: int,
+    cells: int,
+    periodic: int,
+    origin: float,
+    spacing: float,
+) -> int:
+    """The cell across the lattice plane a position is on, -1 if it is on none.
+
+    On a plane is within ``8 eps (cells + |origin| / spacing)`` of it, from either side.
+    """
+    near = floor(local + 0.5)
+    tolerance = 8.0 * EPSILON * (cells + abs(origin) / spacing)
+    if not (abs(local - near) <= tolerance):
+        return -1
+    other = int(near)
+    if cell >= other:
+        other = other - 1
+    if other < 0:
+        other = cells - 1 if periodic == 1 else -1
+    elif other > cells - 1:
+        other = 0 if periodic == 1 else -1
+    return other
 
 
 def _deposit_chunk_3d(
@@ -45,7 +75,8 @@ def _deposit_chunk_3d(
     """Deposit the points ``first`` to ``last`` into row ``row`` of ``buffer``, find their patches."""
     cell = zeros(3, dtype=int)
     local = zeros(3)
-    line = zeros(3, dtype=int)
+    across = zeros(3, dtype=int)
+    crossed = zeros(3, dtype=int)
     for point in range(first, last):
         found[point] = -1
         skip = False
@@ -69,34 +100,43 @@ def _deposit_chunk_3d(
                     index = number - 1
             cell[axis] = index
             local[axis] = wrapped
-            line[axis] = 0
-            if wrapped == floor(wrapped) and index > 0:
-                line[axis] = 1
         if skip:
             continue
-        cx = cell[0]
-        cy = cell[1]
-        cz = cell[2]
-        leaf = leaf_map[cx, cy, cz]
+        leaf = leaf_map[cell[0], cell[1], cell[2]]
         if leaf >= 0:
             found[point] = cell_patch[leaf]
-        # the lower neighbours across lattice planes, in the order of point_cells
-        if leaf < 0 and line[0] == 1:
-            leaf = leaf_map[cx - 1, cy, cz]
-        if leaf < 0 and line[1] == 1:
-            leaf = leaf_map[cx, cy - 1, cz]
-        if leaf < 0 and line[2] == 1:
-            leaf = leaf_map[cx, cy, cz - 1]
-        if leaf < 0 and line[0] == 1 and line[1] == 1:
-            leaf = leaf_map[cx - 1, cy - 1, cz]
-        if leaf < 0 and line[0] == 1 and line[2] == 1:
-            leaf = leaf_map[cx - 1, cy, cz - 1]
-        if leaf < 0 and line[1] == 1 and line[2] == 1:
-            leaf = leaf_map[cx, cy - 1, cz - 1]
-        if leaf < 0 and line[0] == 1 and line[1] == 1 and line[2] == 1:
-            leaf = leaf_map[cx - 1, cy - 1, cz - 1]
-        if leaf < 0:
-            continue
+        else:
+            # in a gap: on its wall, a cell across it, and the wall as its end
+            for axis in range(3):
+                across[axis] = _across(
+                    local[axis],
+                    cell[axis],
+                    cells[axis],
+                    periodic[axis],
+                    origin[axis],
+                    spacing[axis],
+                )
+            # the axes to cross, as bits: x, y, z, xy, xz, yz, xyz
+            for bits in (1, 2, 4, 3, 5, 6, 7):
+                if leaf < 0:
+                    possible = True
+                    for axis in range(3):
+                        crossed[axis] = cell[axis]
+                        if (bits >> axis) & 1 == 1:
+                            crossed[axis] = across[axis]
+                            if across[axis] < 0:
+                                possible = False
+                    if possible:
+                        leaf = leaf_map[crossed[0], crossed[1], crossed[2]]
+                    if leaf >= 0:
+                        for axis in range(3):
+                            if (bits >> axis) & 1 == 1:
+                                if floor(local[axis] + 0.5) <= cell[axis]:
+                                    local[axis] = across[axis] + 1.0
+                                else:
+                                    local[axis] = 1.0 * across[axis]
+            if leaf < 0:
+                continue
         span = cell_span[leaf]
         fx = (local[0] - cell_lower[leaf, 0]) / span
         fy = (local[1] - cell_lower[leaf, 1]) / span

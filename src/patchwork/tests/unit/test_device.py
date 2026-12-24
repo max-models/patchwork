@@ -9,6 +9,7 @@ the host kernels allowed.
 
 from __future__ import annotations
 
+import itertools
 import shutil
 
 import numpy as np
@@ -34,6 +35,7 @@ from patchwork.kernels import (
 )
 from patchwork.mesh import hierarchy
 from patchwork.spaces.nodes import CompositeNodes, _deposit_kernel
+from patchwork.tests.unit.test_gap_walls import gapped, wall_points
 from patchwork.tests.unit.test_kernels import _meshes, _points
 
 pytestmark = pytest.mark.skipif(shutil.which("c++") is None, reason="no C++ compiler")
@@ -111,6 +113,85 @@ def test_the_cuda_deposit_gives_what_the_host_one_gives(name: str, dtype: type) 
     assert np.array_equal(patches, patches_d)
     assert np.allclose(charge, charge_d, rtol=1e-12, atol=1e-12)
     assert charge.sum() > 0
+
+
+@pytest.mark.parametrize("periodic", [None, (0, 5), (2, 7)])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_cuda_deposit_at_the_walls_of_a_gap(ndim: int, periodic) -> None:
+    """On the walls, by rounding on either side of them, and clearly in the gap."""
+    mesh = gapped(ndim, 0.1, 1.1, 7)
+    gap = 3.5  # the middle of a cell in the gap
+    if periodic:  # the cells of the domain: the gap ends at the seam
+        gap = 5.5 if periodic[0] == 0 else 0.5
+        boxes = [(periodic, *((0, 7),) * (ndim - 1))]
+        mesh = AMRHierarchy(
+            (7,) * ndim, ((0.1, 1.2),) * ndim, periodic=(True,) * ndim, base_boxes=boxes
+        )
+    nodes = CompositeNodes(mesh)
+    walls = nodes.coordinates.T if periodic else wall_points(nodes)
+    points = np.hstack([np.nextafter(walls, to) for to in (-9.0, 9.0)] + [walls])
+    points = np.hstack([points, np.full((ndim, 1), 0.1 + 1.1 * gap / 7)])
+    count = points.shape[1]
+    charge, patches = np.zeros(nodes.num_nodes), np.empty(count, dtype=np.int64)
+    kernel_testing.emulate_cuda_kernel(
+        _deposit_kernel(ndim).cuda_kernel.instantiate(Real=float, Charge=float),
+        points,
+        np.ones(count),
+        *nodes._deposit_maps(on_device=False),
+        patches,
+        charge,
+        n_threads=count,
+    )
+    assert charge.sum() == pytest.approx(count - 1, rel=1e-12)
+    np.testing.assert_allclose(
+        charge, nodes.deposit(points, np.ones(count)), rtol=0, atol=1e-10
+    )
+    np.testing.assert_array_equal(patches, mesh.locate(*points))
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_the_cuda_deposit_at_a_corner_with_the_gap_all_around(ndim: int) -> None:
+    boxes = itertools.product(((0, 2), (0, 4)), repeat=ndim)
+    cases = [(box, False, 2.0) for box in boxes]
+    cases.append((((2, 4),) * ndim, True, 0.0))  # at the seams of all axes
+    for box, periodic, at in cases:
+        mesh = AMRHierarchy((4,) * ndim, base_boxes=[box], periodic=(periodic,) * ndim)
+        nodes = CompositeNodes(mesh)
+        cell = [1.3 if part == (0, 4) else at for part in box]
+        point = np.array(cell)[:, None] / 4
+        charge = np.zeros(nodes.num_nodes)
+        kernel_testing.emulate_cuda_kernel(
+            _deposit_kernel(ndim).cuda_kernel.instantiate(Real=float, Charge=float),
+            point,
+            np.ones(1),
+            *nodes._deposit_maps(on_device=False),
+            np.empty(1, dtype=np.int64),
+            charge,
+            n_threads=1,
+        )
+        assert np.abs(charge).sum() == pytest.approx(1.0, abs=1e-12)
+        np.testing.assert_allclose(
+            charge, nodes.deposit(point, np.ones(1)), rtol=0, atol=1e-12
+        )
+
+
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_cuda_deposit_at_an_outer_bound_beyond_a_gap(ndim: int) -> None:
+    """Without a periodic axis a charge there is not wrapped to the other end."""
+    for cells, bound in (((0, 3), 1.0), ((1, 4), 0.0)):
+        boxes = [(cells, *((0, 4),) * (ndim - 1))]
+        nodes = CompositeNodes(AMRHierarchy((4,) * ndim, base_boxes=boxes))
+        charge = np.zeros(nodes.num_nodes)
+        kernel_testing.emulate_cuda_kernel(
+            _deposit_kernel(ndim).cuda_kernel.instantiate(Real=float, Charge=float),
+            np.array([[bound], *[[0.4]] * (ndim - 1)]),
+            np.ones(1),
+            *nodes._deposit_maps(on_device=False),
+            np.empty(1, dtype=np.int64),
+            charge,
+            n_threads=1,
+        )
+        assert not charge.any()
 
 
 @pytest.mark.parametrize("name", MESHES)

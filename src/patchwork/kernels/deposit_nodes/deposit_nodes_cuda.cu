@@ -10,6 +10,26 @@
 #include <cunumpy/atomic.cuh>
 #include <cunumpy/index.cuh>
 
+// The cell across the lattice plane a position is on, -1 if it is on none: within
+// 8 eps (cells + |origin| / spacing) of it, from either side; far is the last term.
+__device__ inline long long across_plane(
+    double local, long long cell, long long cells, bool periodic, double far
+) {
+    double near = floor(local + 0.5);
+    double tolerance = 8.0 * 2.220446049250313e-16 * (cells + far);
+    if (!(fabs(local - near) <= tolerance)) return -1;
+    long long other = (long long)near;
+    if (cell >= other) other -= 1;
+    if (other < 0) return periodic ? cells - 1 : -1;
+    if (other > cells - 1) return periodic ? 0 : -1;
+    return other;
+}
+
+// That plane as an end of the cell across it.
+__device__ inline double plane_of(double local, long long cell, long long across) {
+    return floor(local + 0.5) <= (double)cell ? across + 1.0 : (double)across;
+}
+
 // A template over the element types of the points and the charges (float or double, deduced
 // by cunumpy): float32 markers are read as they are stored, with no float64 copy of them.
 // The arithmetic is in double for both.
@@ -71,12 +91,25 @@ __global__ void deposit_nodes(
     if (leaf >= 0) {
         found(point) = cell_patch(leaf);
     } else {
-        bool on_line_x = local_x == floor(local_x) && cell_x > 0;
-        bool on_line_y = local_y == floor(local_y) && cell_y > 0;
-        if (on_line_x) leaf = leaf_map(cell_x - 1, cell_y);
-        if (leaf < 0 && on_line_y) leaf = leaf_map(cell_x, cell_y - 1);
-        if (leaf < 0 && on_line_x && on_line_y) leaf = leaf_map(cell_x - 1, cell_y - 1);
+        // in a gap: on its wall, the cell across it, and the wall as its end
+        long long across_x = across_plane(local_x, cell_x, num_x, periodic(0) == 1, fabs(origin(0)) / spacing(0));
+        long long across_y = across_plane(local_y, cell_y, num_y, periodic(1) == 1, fabs(origin(1)) / spacing(1));
+        bool cross_x = false, cross_y = false;
+        if (across_x >= 0) {
+            leaf = leaf_map(across_x, cell_y);
+            cross_x = leaf >= 0;
+        }
+        if (leaf < 0 && across_y >= 0) {
+            leaf = leaf_map(cell_x, across_y);
+            cross_y = leaf >= 0;
+        }
+        if (leaf < 0 && across_x >= 0 && across_y >= 0) {
+            leaf = leaf_map(across_x, across_y);
+            cross_x = cross_y = true;
+        }
         if (leaf < 0) return;
+        if (cross_x) local_x = plane_of(local_x, cell_x, across_x);
+        if (cross_y) local_y = plane_of(local_y, cell_y, across_y);
     }
     double span = (double)cell_span(leaf);
     double fraction_x = (local_x - cell_lower(leaf, 0)) / span;

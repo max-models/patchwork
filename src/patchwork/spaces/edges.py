@@ -970,21 +970,43 @@ class CompositeEdges:
             :, None
         ]
 
-    def _lattice_sizes(self, lattice: np.ndarray) -> np.ndarray:
-        """Physical sizes ``(ndim, k)`` of the finest-lattice cells at lattice points ``(ndim, k)``."""
+    def _places(
+        self, points: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Where ``points`` ``(ndim, k)`` are, for the gathers on the patches' blocks.
+
+        Returns the leaf cell of each point, its position on the finest lattice, in or
+        on the edge of that cell, the physical sizes ``(ndim, k)`` of a finest-lattice
+        cell there, and whether it is in the domain (`CompositeNodes.point_cells`).
+        """
         nodes = self.nodes
         hierarchy = nodes.hierarchy
+        leaf, fraction, inside = nodes.point_cells(points)
+        lattice = self._lattice(points)
         sizes = np.empty_like(lattice)
+        span = nodes.cell_span[leaf]
         for axis in range(nodes.ndim):
+            if nodes._periodic[axis]:
+                lattice[axis] %= nodes._cells[axis]
+            # on the wall of a gap the position can be beyond the cell by rounding, or
+            # at the other end of a periodic axis
+            lower = nodes.cell_lower[leaf, axis]
+            beyond = (lattice[axis] < lower) | (lattice[axis] > lower + span)
+            lattice[axis] = np.where(
+                beyond, lower + fraction[axis] * span, lattice[axis]
+            )
             if hierarchy.axis_nodes[axis] is None:
                 sizes[axis] = nodes._spacing[axis]
                 continue
+            # the finest-lattice cell of the point within its leaf cell, not in the gap
             positions = hierarchy.node_positions(nodes._finest, axis)
             cell = np.clip(
-                np.floor(lattice[axis]).astype(np.int64), 0, int(nodes._cells[axis]) - 1
+                np.floor(np.where(inside, lattice[axis], lower)).astype(np.int64),
+                lower,
+                lower + span - 1,
             )
             sizes[axis] = positions[cell + 1] - positions[cell]
-        return sizes
+        return leaf, lattice, sizes, inside
 
     @method(
         equations={
@@ -1085,14 +1107,9 @@ class CompositeEdges:
         values = np.asarray(values, dtype=float)
         nodes = self.nodes
         blocks, cell_block = self._patch_blocks()
-        leaf, _, inside = nodes.point_cells(points)
-        lattice = self._lattice(points)
-        for axis in range(nodes.ndim):
-            if nodes._periodic[axis]:
-                lattice[axis] %= nodes._cells[axis]
+        leaf, lattice, sizes, inside = self._places(points)
         field = np.zeros_like(points)
         # the gathered field is per lattice unit: divide by the lattice cell's size
-        sizes = self._lattice_sizes(lattice)
         owner = np.where(inside, cell_block[leaf], -1)
         for number in np.unique(owner[owner >= 0]):
             block = blocks[number]

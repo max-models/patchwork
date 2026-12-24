@@ -6,6 +6,7 @@
  * own zeroed copy and the copies are added to the charge in thread order.
  * Taken for C-contiguous arrays; cunumpy runs the Pyccel version for strided ones.
  */
+#include <float.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <math.h>
@@ -23,6 +24,23 @@
 /* MIN_PARALLEL_POINTS of the Pyccel version */
 #define MIN_PARALLEL 20000
 
+/* The cell across the lattice plane a position is on, -1 if it is on none: within
+ * 8 eps (cells + |origin| / spacing) of it, from either side; far is the last term. */
+static int64_t across_plane(double local, int64_t cell, int64_t cells, int periodic,
+                            double far) {
+    const double near = floor(local + 0.5);
+    if (!(fabs(local - near) <= 8.0 * DBL_EPSILON * ((double)cells + far))) return -1;
+    const int64_t other = cell >= (int64_t)near ? (int64_t)near - 1 : (int64_t)near;
+    if (other < 0) return periodic ? cells - 1 : -1;
+    if (other > cells - 1) return periodic ? 0 : -1;
+    return other;
+}
+
+/* That plane as an end of the cell across it. */
+static double plane_of(double local, int64_t cell, int64_t across) {
+    return floor(local + 0.5) <= (double)cell ? (double)across + 1.0 : (double)across;
+}
+
 static void deposit(int64_t first, int64_t last, const double *restrict px,
                     const double *restrict py, const double *restrict charges,
                     const double *origin, const double *spacing, const int64_t *cells,
@@ -35,6 +53,8 @@ static void deposit(int64_t first, int64_t last, const double *restrict px,
     const double nx = (double)num_x, ny = (double)num_y;
     const double inverse_x = 1.0 / spacing[0], inverse_y = 1.0 / spacing[1];
     const double origin_x = origin[0], origin_y = origin[1];
+    /* the origin's distance from zero in cells, for the rounding of a position */
+    const double far_x = fabs(origin_x) / spacing[0], far_y = fabs(origin_y) / spacing[1];
     const int periodic_x = periodic[0] == 1, periodic_y = periodic[1] == 1;
     for (int64_t p = first; p < last; ++p) {
         found[p] = -1;
@@ -67,13 +87,25 @@ static void deposit(int64_t first, int64_t last, const double *restrict px,
         if (leaf >= 0) {
             found[p] = cell_patch[leaf];
         } else {
-            const int on_line_x = local_x == floor(local_x) && cell_x > 0;
-            const int on_line_y = local_y == floor(local_y) && cell_y > 0;
-            if (on_line_x) leaf = leaf_map[(cell_x - 1) * num_y + cell_y];
-            if (leaf < 0 && on_line_y) leaf = leaf_map[cell_x * num_y + cell_y - 1];
-            if (leaf < 0 && on_line_x && on_line_y)
-                leaf = leaf_map[(cell_x - 1) * num_y + cell_y - 1];
+            /* in a gap: on its wall, the cell across it, and the wall as its end */
+            const int64_t across_x = across_plane(local_x, cell_x, num_x, periodic_x, far_x);
+            const int64_t across_y = across_plane(local_y, cell_y, num_y, periodic_y, far_y);
+            int cross_x = 0, cross_y = 0;
+            if (across_x >= 0) {
+                leaf = leaf_map[across_x * num_y + cell_y];
+                cross_x = leaf >= 0;
+            }
+            if (leaf < 0 && across_y >= 0) {
+                leaf = leaf_map[cell_x * num_y + across_y];
+                cross_y = leaf >= 0;
+            }
+            if (leaf < 0 && across_x >= 0 && across_y >= 0) {
+                leaf = leaf_map[across_x * num_y + across_y];
+                cross_x = cross_y = 1;
+            }
             if (leaf < 0) continue;
+            if (cross_x) local_x = plane_of(local_x, cell_x, across_x);
+            if (cross_y) local_y = plane_of(local_y, cell_y, across_y);
         }
         const double span = (double)cell_span[leaf];
         const double fraction_x = (local_x - (double)cell_lower[2 * leaf]) / span;

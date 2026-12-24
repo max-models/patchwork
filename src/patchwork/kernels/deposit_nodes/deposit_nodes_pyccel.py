@@ -8,15 +8,15 @@ next to this file is the NumPy version, with the same arguments. Loaded by
 ``points`` is ``(2, m)``, of which the first ``n`` columns are deposited, ``n`` the
 length of ``charges`` (a store with room for more points needs no copy). Each point is found in the leaf cell over its cell of the
 finest lattice (``leaf_map``, ``(nx, ny)``, -1 outside the domain), as in
-``CompositeNodes.cell_weights``: a point on a lattice line whose cell is outside the
-domain takes the cell on the lower side (along x, then y, then both). A periodic axis
-wraps; beyond a non-periodic face a point deposits nothing. Its charge is spread over
+``CompositeNodes.cell_weights``: a point on a lattice line (within the rounding of
+its position) whose cell is outside the domain takes the cell across the line (along x,
+then y, then both). A periodic axis wraps; beyond a non-periodic face a point deposits nothing. Its charge is spread over
 the four corners of the leaf cell (``cell_corners``, lower-left, lower-right,
 upper-left, upper-right) with the bilinear weights of its position in the cell
 (``cell_lower`` and ``cell_span``, on the finest lattice), and added to ``charge``.
 
 ``found`` gets the patch of every point, as `AMRHierarchy.locate` finds it: the patch
-of the leaf cell over its lattice cell (``cell_patch``), before the lower-side rule,
+of the leaf cell over its lattice cell (``cell_patch``), before the rule for walls,
 and -1 for a point outside the domain.
 
 With OpenMP the points are split over the threads in contiguous chunks, each
@@ -31,8 +31,37 @@ from math import floor
 from numpy import zeros
 from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
 
+#: The spacing of float64 at 1.
+EPSILON = 2.220446049250313e-16
+
 #: Fewest points worth the per-thread buffers.
 MIN_PARALLEL_POINTS = 20000
+
+
+def _across(
+    local: float,
+    cell: int,
+    cells: int,
+    periodic: int,
+    origin: float,
+    spacing: float,
+) -> int:
+    """The cell across the lattice plane a position is on, -1 if it is on none.
+
+    On a plane is within ``8 eps (cells + |origin| / spacing)`` of it, from either side.
+    """
+    near = floor(local + 0.5)
+    tolerance = 8.0 * EPSILON * (cells + abs(origin) / spacing)
+    if not (abs(local - near) <= tolerance):
+        return -1
+    other = int(near)
+    if cell >= other:
+        other = other - 1
+    if other < 0:
+        other = cells - 1 if periodic == 1 else -1
+    elif other > cells - 1:
+        other = 0 if periodic == 1 else -1
+    return other
 
 
 def _deposit_chunk(
@@ -97,14 +126,31 @@ def _deposit_chunk(
         if leaf >= 0:
             found[point] = cell_patch[leaf]
         else:
-            on_line_x = local_x == floor(local_x) and cell_x > 0
-            on_line_y = local_y == floor(local_y) and cell_y > 0
-            if on_line_x:
-                leaf = leaf_map[cell_x - 1, cell_y]
-            if leaf < 0 and on_line_y:
-                leaf = leaf_map[cell_x, cell_y - 1]
-            if leaf < 0 and on_line_x and on_line_y:
-                leaf = leaf_map[cell_x - 1, cell_y - 1]
+            # in a gap: on its wall, the cell across it, and the wall as its end
+            across_x = _across(
+                local_x, cell_x, num_x, periodic[0], origin[0], spacing[0]
+            )
+            plane_x = 1.0 * across_x
+            if floor(local_x + 0.5) <= cell_x:
+                plane_x = across_x + 1.0
+            across_y = _across(
+                local_y, cell_y, num_y, periodic[1], origin[1], spacing[1]
+            )
+            plane_y = 1.0 * across_y
+            if floor(local_y + 0.5) <= cell_y:
+                plane_y = across_y + 1.0
+            if across_x >= 0:
+                leaf = leaf_map[across_x, cell_y]
+                if leaf >= 0:
+                    local_x = plane_x
+            if leaf < 0 and across_y >= 0:
+                leaf = leaf_map[cell_x, across_y]
+                if leaf >= 0:
+                    local_y = plane_y
+            if leaf < 0 and across_x >= 0 and across_y >= 0:
+                leaf = leaf_map[across_x, across_y]
+                local_x = plane_x
+                local_y = plane_y
             if leaf < 0:
                 continue
         span = cell_span[leaf]

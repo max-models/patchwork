@@ -43,6 +43,25 @@ MAX_GROUPS = 64
 #: 196k markers in 32 cells from 3.0 to 0.61 ms in mpifield's scatter_rows_2d).
 REPLICAS = 4
 
+#: The rule for a point whose lattice cell is in a gap of the domain, in float32.
+_HEADER = """
+// the cell across the lattice plane a position is on, -1 if it is on none: within
+// 8 eps (cells + |origin| / spacing) of it, from either side; far is the last term
+inline int across_plane(float local, int cell, int cells, bool periodic, float far) {
+    float near = metal::floor(local + 0.5f);
+    if (!(metal::abs(local - near) <= 8.0f * 1.1920929e-7f * ((float)cells + far))) return -1;
+    int other = cell >= (int)near ? (int)near - 1 : (int)near;
+    if (other < 0) return periodic ? cells - 1 : -1;
+    if (other > cells - 1) return periodic ? 0 : -1;
+    return other;
+}
+
+// that plane as an end of the cell across it
+inline float plane_of(float local, int cell, int across) {
+    return metal::floor(local + 0.5f) <= (float)cell ? (float)across + 1.0f : (float)across;
+}
+"""
+
 _SOURCE = """
     threadgroup atomic<float> local_charge[SHARED ? SHARED_NODES : 1];
     uint lid = thread_position_in_threadgroup.x;
@@ -53,6 +72,7 @@ _SOURCE = """
     int num_x = (int)cells[0], num_y = (int)cells[1];
     int map_y = (int)leaf_map_shape[1];
     float origin_x = box[0], origin_y = box[1], inverse_x = box[2], inverse_y = box[3];
+    float far_x = metal::abs(origin_x) * inverse_x, far_y = metal::abs(origin_y) * inverse_y;
     // copies of the charge in threadgroup memory, each lane adding into one: points
     // crowded into few cells share their additions out over them
     uint copies = SHARED ? metal::min((uint)REPLICAS, (uint)SHARED_NODES / nodes) : 1;
@@ -99,14 +119,25 @@ _SOURCE = """
         if (leaf >= 0) {
             atomic_store_explicit(&found[point], cell_patch[leaf], memory_order_relaxed);
         } else {
-            bool on_line_x = local_x == metal::floor(local_x) && cell_x > 0;
-            bool on_line_y = local_y == metal::floor(local_y) && cell_y > 0;
-            if (on_line_x) leaf = leaf_map[(cell_x - 1) * map_y + cell_y];
-            if (leaf < 0 && on_line_y) leaf = leaf_map[cell_x * map_y + cell_y - 1];
-            if (leaf < 0 && on_line_x && on_line_y) {
-                leaf = leaf_map[(cell_x - 1) * map_y + cell_y - 1];
+            // in a gap: on its wall, the cell across it, and the wall as its end
+            int across_x = across_plane(local_x, cell_x, num_x, periodic[0] == 1, far_x);
+            int across_y = across_plane(local_y, cell_y, num_y, periodic[1] == 1, far_y);
+            bool cross_x = false, cross_y = false;
+            if (across_x >= 0) {
+                leaf = leaf_map[across_x * map_y + cell_y];
+                cross_x = leaf >= 0;
+            }
+            if (leaf < 0 && across_y >= 0) {
+                leaf = leaf_map[cell_x * map_y + across_y];
+                cross_y = leaf >= 0;
+            }
+            if (leaf < 0 && across_x >= 0 && across_y >= 0) {
+                leaf = leaf_map[across_x * map_y + across_y];
+                cross_x = cross_y = true;
             }
             if (leaf < 0) continue;
+            if (cross_x) local_x = plane_of(local_x, cell_x, across_x);
+            if (cross_y) local_y = plane_of(local_y, cell_y, across_y);
         }
         float span = (float)cell_span[leaf];
         float fraction_x = (local_x - (float)cell_lower[2 * leaf]) / span;
@@ -160,6 +191,7 @@ _DEPOSIT = KERNEL_PACKAGE.metal_kernel(
         "num_nodes",
     ],
     ["delta", "found"],
+    header=_HEADER,
     atomic_outputs=True,
     threadgroup=THREADS,
 )
