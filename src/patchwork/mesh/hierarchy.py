@@ -2240,6 +2240,84 @@ class AMRHierarchy:
             found[part] = self._cells(self._points([a[part] for a in arrays])[0])[0]
         return found
 
+    def _key_tables(self) -> tuple[Any, ...]:
+        """The tables of `cell_key`: one block map of the finest patch of every cell."""
+        cached = self._marker_cache.get("cell_keys")
+        if cached is not None:
+            return cached
+        lower, upper, periodic, spacing, cells = self._locator()[:5]
+        finest = self.max_level
+        ratio = self.refinement_ratio
+        edges = [int(cells[axis]) for axis in range(self.ndim)]
+        spans = [ratio ** (finest - patch.level) for patch in self.patches]
+        for patch, span in zip(self.patches, spans, strict=True):
+            for lo, hi in patch.box:
+                edges.extend((int(lo * span), int(hi * span)))
+        common = 0
+        for value in edges:
+            common = math.gcd(common, value)
+        shift = (common & -common).bit_length() - 1 if common > 0 else 0
+        shape = tuple(
+            max(int(cells[axis]) >> shift, 1) if axis < self.ndim else 1
+            for axis in range(3)
+        )
+        key_map = np.full(shape, -1, dtype=np.int32)
+        order = sorted(range(len(self.patches)), key=lambda n: self.patches[n].level)
+        for number in order:
+            patch = self.patches[number]
+            span = ratio ** (finest - patch.level)
+            box = tuple(
+                slice(int(lo * span) >> shift, int(hi * span) >> shift)
+                for lo, hi in patch.box
+            )
+            key_map[box] = number
+        result = (
+            lower,
+            upper,
+            periodic,
+            spacing,
+            cells,
+            int(shift),
+            np.ascontiguousarray(key_map).reshape(-1),
+        )
+        self._marker_cache["cell_keys"] = result
+        return result
+
+    @sp.profile(
+        "patchwork.cell_key", tags=PROFILE_TAGS, work=markers, work_unit="point"
+    )
+    def cell_key(self, *coordinates: Any) -> Any:
+        """The patch-and-cell key of every point, for sorting markers.
+
+        ``cell_key(x)`` in 1D, ``cell_key(x, y)`` in 2D, ``cell_key(x, y, z)`` in 3D:
+        arrays of the same shape (physical coordinates), like `locate`. A point in the
+        domain gets ``(((patch * cells[0] + fine[0]) * cells[1] + fine[1]) * cells[2]
+        + fine[2])`` where ``patch`` is the finest patch that holds it (`locate`) and
+        ``fine`` is its cell on the finest lattice after the periodic wrap; missing axes
+        have one cell and contribute 0. A point outside the domain, in a gap or
+        non-finite gets ``-1``. One compiled ``cell_keys`` kernel over all points (chunks
+        of `LOCATE_CHUNK` if large), local to every rank, no communication.
+        """
+        flat, shape = self._points(coordinates)
+        module = xp.get_array_module(*flat)
+        size = flat[0].size
+        keys = module.empty(size, dtype=np.int64)
+        if size:
+            from patchwork.kernels.cell_keys import kernel as cell_keys
+
+            tables = self._key_tables()
+            if any(map(xp.is_gpu, flat)):
+                tables = self._device_copies.get("cell_keys", tables)
+            for start in range(0, size, LOCATE_CHUNK):
+                stop = min(start + LOCATE_CHUNK, size)
+                part = slice(start, stop)
+                logical = self.logical_points(tuple(a[part] for a in flat))
+                points = module.empty((self.ndim, stop - start), dtype=float)
+                for axis, values in enumerate(logical):
+                    points[axis] = values
+                cell_keys(points, *tables, keys[part])
+        return keys.reshape(shape)
+
     def wrap(self, points: Any) -> None:
         """Move ``points`` ``(ndim, k)`` beyond a periodic face back into the domain, in place.
 
