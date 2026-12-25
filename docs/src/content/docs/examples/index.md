@@ -60,6 +60,35 @@ Step by step, from a first hierarchy to stencils on patches:
     advected pulse with and without the flux register, and the order of the scheme with it.
 22. [Graded lines](/patchwork/examples/22-graded-lines/): `Line`, a 1D mesh of sorted nodes, for a
     sheath resolved by cells that shrink toward the wall, and the line of a refined hierarchy.
+23. [Fused deposit and gather](/patchwork/examples/23-fused-marker-deposit/): the linear
+    marker deposit and gather of all patches in one compiled call, exact charge across seam
+    and patch faces, and the adjoint identity.
+
+23. [Cut cells on patches](/patchwork/examples/23-cut-cells/): `CutCellGeometry`
+    gives leaf-cell fluid fractions, face apertures, centroids and marker membership
+    for a disc across a refined patch and a sphere in 3D.
+24. [Cut-cell diffusion](/patchwork/examples/24-cut-cell-operator/): `CutCellOperator`
+    solves diffusion around a disc with cut-face boundary conditions and conservative
+    sliver merging, showing second-order convergence, the conservation balance and the
+    solution on the fluid cut cells.
+25. [Cut-cell solvers, conductors and markers](/patchwork/examples/25-cut-cell-solvers-markers/):
+    `CellOperator` with cut cells, a floating conductor with its flux source, the LU/GMRES/PETSc
+    backends and Q0 marker deposit/gather that keeps charge only in the fluid.
+
+### Fields on uniform grids
+
+- [Getting started with fields](/patchwork/examples/getting-started/): create, fill, evaluate,
+  plot and combine fields on a uniform grid.
+- [Gather and scatter](/patchwork/examples/gather-and-scatter/): deposit markers and
+  interpolate the field at them, with linear, quadratic or your own weights.
+- [MPI and halos](/patchwork/examples/mpi-and-halos/): fields split over ranks, deposits
+  across block edges and gathers near them.
+- [The kernels](/patchwork/examples/kernels/): the compiled kernels, their versions, how one is
+  chosen and calling them directly.
+- [Prescribed fields](/patchwork/examples/prescribed-fields/): the electric field of a given
+  potential, evaluated anywhere.
+
+Complete scripts with their plots are on the [Scripts](/patchwork/example-scripts/) page.
 
 Every notebook in `tutorials/` is executed when the site is built and published here with its
 outputs. Download a notebook from its page to run the steps yourself.

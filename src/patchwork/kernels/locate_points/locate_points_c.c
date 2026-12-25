@@ -16,22 +16,14 @@
 #pragma clang fp contract(off)
 #endif
 
-/* Python's float floor division a // b (CPython's float_divmod), as the Pyccel version:
- * not floor(a / b), which can round the other way. */
-static inline double floor_divide(double a, double b) {
-    double mod = fmod(a, b);
-    double div = (a - mod) / b;
-    if (mod != 0.0 && ((b < 0.0) != (mod < 0.0))) div -= 1.0;
-    if (div == 0.0) return copysign(0.0, a / b);
-    double whole = floor(div);
-    if (div - whole > 0.5) whole += 1.0;
-    return whole;
-}
-
+/* The wrap of every version: fmod is exact and nothing is multiplied, so all of them
+ * pick the same side of a seam. A sum that rounds above the upper bound stays on it. */
 static inline double wrap(double x, double low, double high, double length) {
     if (x >= low && x < high) return x;
-    const double shifted = x - low;
-    return low + (shifted - length * floor_divide(shifted, length));
+    double rest = fmod(x - low, length);
+    if (rest < 0.0) rest += length;
+    const double wrapped = low + rest;
+    return wrapped > high ? high : wrapped; /* NaN stays NaN */
 }
 
 void locate_points(double *points, const int64_t *points_shape, double *lower,

@@ -25,7 +25,7 @@ def gradient_tags_2d(
         nx, ny = x1 - x0, y1 - y0
         stride = ny + 2 * halo_y
         start = int(offsets[p]) + halo_x * stride + halo_y
-        _sx, sy = int(tag_shapes[level, 0]), int(tag_shapes[level, 1])
+        sy = int(tag_shapes[level, 1])
         base = int(tag_offsets[level])
         for i in range(nx):
             for j in range(ny):
