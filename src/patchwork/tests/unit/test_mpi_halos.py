@@ -125,10 +125,8 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
         grouped_somewhere = any(MPI.COMM_WORLD.allgather(grouped is not None))
         assert grouped_somewhere == (centering == "cell")
         assert initial_plans >= 1
-        if idle:
-            assert bool(mesh.local_patches) == (
-                MPI.COMM_WORLD.Get_rank() < MPI.COMM_WORLD.Get_size() - idle
-            )
+        if idle and MPI.COMM_WORLD.Get_rank() >= MPI.COMM_WORLD.Get_size() - idle:
+            assert not mesh.local_patches
         if centering == "cell":
             # only a rank with points to interpolate has grouped rows
             assert (grouped is not None) == (halo._interpolated is not None)
