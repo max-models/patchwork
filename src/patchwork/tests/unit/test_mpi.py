@@ -51,6 +51,7 @@ def test_patches_on_some_ranks_give_what_one_rank_gives(ranks: int) -> None:
         "test_quadtree.py",
         "test_markers.py",
         "test_reflux.py",
+        "test_time.py",
         "test_line_patches.py",
         "test_line.py",
         "test_3d.py",

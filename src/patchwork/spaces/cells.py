@@ -172,17 +172,28 @@ class CompositeCells:
         """The leaf cell of every point ``(ndim, k)``; -1 outside the domain.
 
         Periodic axes wrap; a point on a face belongs to the cell above it, the
-        upper faces of the domain to the last cell.
+        upper faces of the domain to the last cell. Non-finite points (NaN or
+        infinity) are outside and give -1.
         """
-        points = self.hierarchy.wrapped(np.asarray(points, dtype=float))
-        points = np.array(self.hierarchy.logical_points(tuple(points)), dtype=float)
+        points = np.asarray(points, dtype=float)
+        if points.ndim != 2 or points.shape[0] != self.hierarchy.ndim:
+            raise ValueError(
+                f"points must be ({self.hierarchy.ndim}, k), got {points.shape}"
+            )
+        finite = np.all(np.isfinite(points), axis=0)
+        result = np.full(points.shape[1], -1, dtype=np.int64)
+        if not np.any(finite):
+            return result
+        selected = self.hierarchy.wrapped(points[:, finite])
+        selected = np.array(self.hierarchy.logical_points(tuple(selected)), dtype=float)
         lower = np.asarray(self.hierarchy.lower_bound, dtype=float)
         shape = np.asarray(self.owner.shape)
-        lattice = np.floor((points.T - lower) / self._spacing).astype(np.int64)
+        lattice = np.floor((selected.T - lower) / self._spacing).astype(np.int64)
         inside = np.all((lattice >= 0) & (lattice <= shape), axis=1)
         lattice = np.minimum(lattice, shape - 1)
-        result = np.full(points.shape[1], -1, dtype=np.int64)
-        result[inside] = self.owner[tuple(lattice[inside].T)]
+        found = np.full(selected.shape[1], -1, dtype=np.int64)
+        found[inside] = self.owner[tuple(lattice[inside].T)]
+        result[finite] = found
         return result
 
     def evaluate(self, value: CellValue, dtype: Any = float) -> np.ndarray:
@@ -191,6 +202,89 @@ class CompositeCells:
             value = value(*self.centers.T)
         result = np.asarray(value, dtype=dtype)
         return np.broadcast_to(result, (self.num_cells,)).copy()
+
+    def deposit(
+        self,
+        points: np.ndarray,
+        charges: np.ndarray,
+        *,
+        cut_cells: Any | None = None,
+        patches: np.ndarray | None = None,
+        comm: Any | None = None,
+    ) -> np.ndarray:
+        """Deposit point charges on the leaf cells: a Q0 pile of ``(n,)``.
+
+        A charge in a leaf cell gets the full weight one on that cell (the
+        piecewise-constant cell field); a point outside the domain deposits
+        nothing. With ``cut_cells`` (a `CutCellGeometry` on this mesh), a
+        point in the body deposits nothing as well, by the geometry's closed
+        membership rule: a point on the cut surface counts as body and a point
+        just outside it deposits its full weight. ``patches`` of length ``k``,
+        if given, receives the patch of every point in the same pass (``-1``
+        outside the domain). ``comm``, if given, sums the deposits of all
+        ranks into the same global cell field (collective).
+        """
+        points = np.asarray(points, dtype=float)
+        if points.ndim != 2 or points.shape[0] != self.hierarchy.ndim:
+            raise ValueError(
+                f"points must be ({self.hierarchy.ndim}, k), got {points.shape}"
+            )
+        charge_values = np.asarray(charges).reshape(-1)
+        count = charge_values.size
+        if count > points.shape[1]:
+            raise ValueError(f"{points.shape[1]} points but {count} charges")
+        if patches is not None:
+            if patches.shape != (count,):
+                raise ValueError(
+                    f"patches must be an array of {count}, got {patches.shape}"
+                )
+        cell = self.locate(points[:, :count])
+        inside = cell >= 0
+        keep = inside.copy()
+        if cut_cells is not None:
+            keep &= cut_cells.in_fluid(points[:, :count])
+        dtype = complex if np.iscomplexobj(charge_values) else float
+        charge = np.zeros(self.num_cells, dtype=dtype)
+        np.add.at(charge, cell[keep], charge_values[keep])
+        if patches is not None:
+            patches[:] = -1
+            patches[inside] = self.patch[cell[inside]]
+        if comm is not None and comm.Get_size() > 1:
+            from maybempi import MPI
+
+            charge = comm.allreduce(charge, op=MPI.SUM)
+        return charge
+
+    def gather(
+        self,
+        points: np.ndarray,
+        values: np.ndarray,
+        *,
+        cut_cells: Any | None = None,
+    ) -> np.ndarray:
+        """Pick the cell-field values at ``points``: a Q0 gather ``(k,)``.
+
+        A point outside the domain, and with ``cut_cells`` a point in the body
+        (closed rule), gives zero; a point in a fluid leaf cell gives that
+        cell's value with weight one.
+        """
+        points = np.asarray(points, dtype=float)
+        if points.ndim != 2 or points.shape[0] != self.hierarchy.ndim:
+            raise ValueError(
+                f"points must be ({self.hierarchy.ndim}, k), got {points.shape}"
+            )
+        values = np.asarray(values)
+        if values.shape != (self.num_cells,):
+            raise ValueError(
+                f"expected values on {self.num_cells} cells, got {values.shape}"
+            )
+        cell = self.locate(points)
+        keep = cell >= 0
+        if cut_cells is not None:
+            keep &= cut_cells.in_fluid(points)
+        result = np.zeros(points.shape[1], dtype=values.dtype)
+        result[keep] = values[cell[keep]]
+        return result
 
     def _find_segments(self, axis: int):
         """`_segments`, found on the lattice."""
