@@ -67,7 +67,7 @@ docs = [
   # the Profiling section (make profiling)
   "scope-profiler[pproc,site]",
 ]
-test = [ "hypothesis", "methodcard[symbolic]", "pytest", "pytest-cov", "patchwork-amr[pyccel,amg,hdf5,xarray]" ]
+test = [ "hypothesis", "methodcard[symbolic]", "pytest", "pytest-cov", "patchwork-amr[pyccel,amg,hdf5,xarray]", "simgeometry>=0.1.1" ]
 
 [project.urls]
 Source = "https://github.com/max-models/patchwork"
@@ -124,5 +124,6 @@ cunumpy = { git = "https://github.com/max-models/cunumpy", branch = "devel" }
 maybempi = { git = "https://github.com/max-models/maybempi", branch = "devel" }
 methodcard = { git = "https://github.com/max-models/methodcard", branch = "devel" }
 mpiarray = { git = "https://github.com/max-models/mpiarray", branch = "devel" }
-mpifield = { git = "https://github.com/max-models/mpifield", branch = "max/amrex-deposit-kernel" }
+mpifield = { git = "https://github.com/max-models/mpifield", branch = "devel" }
 scope-profiler = { git = "https://github.com/max-models/scope-profiler", branch = "devel" }
+simgeometry = { git = "https://github.com/max-models/simgeometry", branch = "devel" }
