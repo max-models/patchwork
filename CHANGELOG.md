@@ -24,6 +24,40 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   grow from `wall` at one or both walls, geometrically or along a tanh, with no two neighbours
   further apart than `max_ratio`; `Line.from_tags(line, tags)` splits the tagged cells of a
   line and grades around them within the same bound.
+- Solver setup reuse on the same mesh: `CellOperator.set_diffusion`/`set_reaction` and
+  `NodalPoisson.set_coefficient`/`set_reaction` keep the numbering, sparsity pattern and the
+  geometric multigrid spaces (the multigrid operators are recomputed on those spaces so a
+  high-contrast coefficient change still solves like a fresh solver); LU backends keep their
+  factors (`LaggedLU` while a GMRES solve reaches `LAG_RTOL` within `LAG_MAX_ITERATIONS` = 10
+  iterations and refactorize otherwise; `CellOperator`'s `reuse_factorization` defect
+  correction keeps them while the residual falls tenfold and converges within
+  `MAX_REUSE_ITERATIONS` = 8 iterations, else factorizes again). `set_conditions` updates the
+  right-hand side for value changes; a face condition kind change or new embedded bodies
+  invalidates the pattern/fixed rows and rebuilds the solver.
+  `solver_setups`, `solver_updates`, `condition_updates` and `cache_invalidations` count fresh
+  setups, reused updates, value-only updates and invalidations; `close()` evicts the cached
+  solver state (a later solve sets it up again, host or device) and `rebuild(hierarchy)`
+  builds a solver for a new hierarchy, reusing the whole setup when the patch layout is
+  unchanged (with independent copies of conditions, values and solver containers, so the
+  rebuilt and original solvers do not share mutable state) and keeping the configuration
+  (diffusion, reaction, conditions, bodies, ...) when it changed. One solver is kept per
+  `CellOperator`/`NodalPoisson`; the old solver's state is released on `rebuild` and `close`.
+  Any change of patches, levels, bounds, periodic axes, metric (including map parameters
+  changed in place) or graded axes raises `ValueError` instead of using stale numbering
+  (`solvers/reuse.py`).
+  `stiffness_blocks` uses a fast diagonal path for lumped isotropic coefficients (15x faster on
+  a 40k-cell patch hierarchy); `NodalPoisson.set_coefficient` falls from 0.15-0.22x to
+  0.05-0.08x of a fresh setup with LU, and multigrid updates reuse the V-cycle bounds and are
+  about 2-3x faster. Tutorial 18 shows the reuse.
+- `CellOperator(backend=...)`: `"auto"` (the default) takes the direct LU when the operator
+  has at most `AUTO_LU_UNKNOWNS` unknowns and `CellMultigrid` (bilinear cell-centred
+  coarsening over the hierarchy, Galerkin coarse operators, Chebyshev--Jacobi smoothing, CG
+  or GMRES, no LU factorization) above it; `"lu"` keeps the old path bit for bit,
+  `"multigrid"`, `"amg"` (`AMGBackend`) and `"petsc"` (`PetscBackend`) are the iterative
+  choices. Complex reactions fall back to the LU; mapped hierarchies take the LU and more
+  than one rank refuses the iterative backends. `set_diffusion`, `set_reaction` and
+  `set_conditions` work with the iterative path, and `bench_solve.py` passes `--backend` to
+  `CellOperator`.
 - Fields and their compiled kernels moved into patchwork from the former mpifield package:
   `patchwork.fields` holds `Field`, `Weighting` (`LINEAR`, `QUADRATIC`, `CUBIC`), `EdgeWeighting`
   (`WHITNEY`, `QUADRATIC_EDGES`, `CUBIC_EDGES`), `Splines`/`splines(p)`, `bsplines`, `BlockGrid`,
@@ -52,18 +86,34 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `AMRHierarchy.deposit` makes one compiled call (`mpifield.kernels.scatter_patches_1d`,
+- Distributed marker deposit and gather keep one fused `scatter_patches_*` or
+  `gather_patches_*` call per rank, using only the rank's local patch blocks and a single
+  collective check of the owners; no field or marker array is allgathered. `accumulate_halos`
+  now starts the halo exchanges of every local patch together (`wait=False`), moves copies
+  owned by this rank directly in the host flat field, and packs only copies owned by another
+  rank into one `Neighbor_alltoallv` of `(owner patch, node indices..., charge)` over a
+  symmetric neighbour graph (one-time allgather of the ranks' possible destinations; no
+  all-rank all-to-all per step). Charge stays exact on 1-4 ranks with uneven markers, equal or
+  unequal patch placement, periodic seams and notched domains; mpiarray creates its peer graph
+  communicator when its cached neighbour set changes. B7 markers2d deposit medians (1/2/4 ranks,
+  strong 4M / weak 16M markers, shared host) are 21.69/15.52/8.92 ms strong and
+  21.59/23.43/31.88 ms weak versus AMReX 36.56/19.41/13.45 and 40.11/44.72/50.66 ms
+  (0.59/0.80/0.66x and 0.54/0.52/0.63x); gather is 0.37-0.40x AMReX at 1-4 ranks. On 4 ranks
+  the strong/weak transport is at most 12,384/329,088 remote bytes per rank (field
+  107,736/430,944 bytes per rank). There is no fixed marker cap; a rank packs
+  `(remote copies, ndim + 2)` float64 rows and an oversized allocation raises `MemoryError`.
+
+- `AMRHierarchy.deposit` makes one compiled call (`patchwork.kernels.scatter_patches_1d`,
   `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
   patch map, the blocks' flat node arrays and their metadata, in C++ (OpenMP) or the
-  Pyccel/NumPy fallback on the CPU (mpifield also has a CUDA version of the kernels;
-  patchwork's device fields keep their existing GPU path for 5.2). The exact charge is
-  unchanged and `accumulate_halos` moves the duplicate nodes with flat indices. Patchwork
-  pins the mpifield branch that adds the kernels until it is merged.
+  Pyccel/NumPy fallback on the CPU (the kernels also have a CUDA version; patchwork's
+  device fields keep their existing GPU path for 5.2). The exact charge is unchanged and
+  `accumulate_halos` moves the duplicate nodes with flat indices.
 
 ### Added
 
 - `AMRHierarchy.interpolate` gathers the linear field at all markers and patches in one
-  compiled call (`mpifield.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
+  compiled call (`patchwork.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
   the fused deposit: same finest-lattice patch map and flat node blocks, one pass after
   `exchange_halos`, exact transpose to round-off, with the Pyccel/NumPy fallback and the
   existing per-patch path for higher splines, device arrays and measured `times`. Every

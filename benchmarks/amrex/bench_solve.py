@@ -118,6 +118,7 @@ def setup(args: argparse.Namespace, mesh: AMRHierarchy) -> tuple:
         reaction=1.0,
         cells=cells,
         coarse_fine=args.coarse_fine,
+        backend=args.backend,
     )
     sources = [
         cell_source(points, centre(r, args.repeats)) for r in range(args.repeats + 1)
