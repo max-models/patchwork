@@ -95,7 +95,7 @@ from patchwork.spaces import (
 # patchwork's profiling regions are off unless an application enables the tag
 sp.register_opt_in_tag(*PROFILE_TAGS)
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AMRHierarchy",

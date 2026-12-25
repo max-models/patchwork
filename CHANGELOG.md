@@ -5,24 +5,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Fixed
-
-- `CompositeEdges.deposit_paths` deposits a path once when it runs along a face shared by two
-  patches (it was counted twice, which broke the continuity equation), and a path that lies
-  beyond the wall of a gap by rounding deposits its current.
-- The `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a periodic
-  position the same way in C, CUDA, NumPy and Pyccel (an exact `fmod`, nothing multiplied).
-  A position a few periods out, next to a seam, could be located outside the domain, and the
-  versions could put it on opposite sides of the seam.
-- The CUDA `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a
-  position just below a periodic seam at 0, whose quotient by the length underflows (e.g.
-  `-5e-324`), into the domain, as the CPU versions do; it counted as outside before.
-
-### Changed
-
-- On a 1D mesh without gaps `CompositeEdges.deposit_paths` and `gather` run on the line kernels
-  instead of patch by patch: 1e5 paths on a three-level line take 1.5 ms instead of 9.5 ms,
-  the gather 0.6 ms instead of 4.0 ms. `gather` there also checks the number of edge values.
+## [0.3.0] - 2026-12-25
 
 ### Added
 
@@ -95,9 +78,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   domain, in a gap or non-finite). It matches `locate` and the benchmark's old Python
   key, and drives sorting markers by cell. A hierarchy whose keys would exceed int64
   raises `OverflowError` before building its block map.
-
-### Added
-
 - `AMRHierarchy.owner_mask(x, y, name=..., rank=...)`: the bool mask of markers whose
   `owner` is `rank` (default this rank), in one compiled `owner_masks` call: a map of every
   field block's owner on the finest lattice and a vectorized int32 C kernel on uniform
@@ -106,39 +86,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   path on mapped, cylindrical, graded and replicated fields. `benchmarks/amrex` uses the
   mask for the B7 marker migration owner test, where the compiled map replaces the Python
   `np.where`/comparison scan.
-
-### Changed
-
-- Distributed marker deposit and gather keep one fused `scatter_patches_*` or
-  `gather_patches_*` call per rank, using only the rank's local patch blocks and a single
-  collective check of the owners; no field or marker array is allgathered. `accumulate_halos`
-  now starts the halo exchanges of every local patch together (`wait=False`), moves copies
-  owned by this rank directly in the host flat field, and packs only copies owned by another
-  rank into one `Neighbor_alltoallv` of `(owner patch, node indices..., charge)` over a
-  symmetric neighbour graph (one-time allgather of the ranks' possible destinations; no
-  all-rank all-to-all per step). Charge stays exact on 1-4 ranks with uneven markers, equal or
-  unequal patch placement, periodic seams and notched domains; mpiarray creates its peer graph
-  communicator when its cached neighbour set changes. On free cores, B7 markers2d deposit
-  medians (1/2/4 ranks, strong 4M / weak 16M markers, 3 runs) are 19.50/10.61/5.06 ms strong
-  and 19.84/21.59/22.92 ms weak versus AMReX 34.50/19.47/10.42 and 34.76/41.82/49.58 ms
-  (0.57/0.55/0.49x and 0.57/0.52/0.46x); strong speedup 1->4 is 3.85x and weak growth 1.16x,
-  and gather is 0.39-0.66x AMReX at 1-4 ranks. The marker benchmark takes the active-marker
-  copies outside the deposit timer, `_point_matrix` reads a pooled column base without
-  copying, the CPU `accumulate_halos` dispatches without a per-step `Allreduce`, and `uv.lock`
-  uses the mpiarray graph cache. On 4 ranks the strong/weak transport is at most
-  12,384/329,088 remote bytes per rank (field 107,736/430,944 bytes per rank). There is no
-  fixed marker cap; a rank packs `(remote copies, ndim + 2)` float64 rows and an oversized
-  allocation raises `MemoryError`.
-
-- `AMRHierarchy.deposit` makes one compiled call (`patchwork.kernels.scatter_patches_1d`,
-  `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
-  patch map, the blocks' flat node arrays and their metadata, in C++ (OpenMP) or the
-  Pyccel/NumPy fallback on the CPU (the kernels also have a CUDA version; patchwork's
-  device fields keep their existing GPU path for 5.2). The exact charge is unchanged and
-  `accumulate_halos` moves the duplicate nodes with flat indices.
-
-### Added
-
 - `AMRHierarchy.interpolate` gathers the linear field at all markers and patches in one
   compiled call (`patchwork.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
   the fused deposit: same finest-lattice patch map and flat node blocks, one pass after
@@ -323,79 +270,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The AMReX drivers carry the same scope-profiler regions (C API, `profile_out=`), and the
   B2, B4 and B6 cases run both codes at every rank count (`benchmarks/amrex/run_code.py`), so
   a case page of the Profiling section compares patchwork and AMReX region by region.
-
-### Removed
-
-- `benchmarks/scaling/campaign.py`, its job scripts and efficiency tables: the profiling cases
-  and the Profiling section replace them. `bench_mhd.py` stays, for carafe's section.
-
-### Changed
-
-- `CellOperator` takes `coarse_fine="conservative"` when it is not given (it was `"symmetric"`):
-  second order in the maximum norm next to coarse-fine edges too, at the same cost. The matrix is
-  then not symmetric; ask for `"symmetric"` where conjugate gradients or an energy balance need
-  it. A mapped hierarchy takes only `"symmetric"` and uses that.
-- `add_patch` and the check of `base_boxes` look only at the patches near a new one, so building or
-  regridding a hierarchy is linear in the number of patches, not quadratic: 17 ms instead of 1.8 s
-  to add 2416 patches to 1024 (one core).
-- `regrid` moves the fields with index arrays over all patches at once instead of a loop over the
-  new patches, shared by the fields of one centering and kind of fill (`mesh/transfer.py`): 0.10 s
-  instead of 1.19 s for a cell and a node field on 2439 patches (one core), 0.11 s instead of
-  1.22 s on two ranks. The values are the same to the last bit.
-- The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
-  (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
-- The first new diagonal of the multigrid (`set_reaction`, `update_diagonal`) looks the pairs
-  of the interpolations up in the coarse matrix instead of sorting them all: 0.66 s instead of
-  2.7 with 419 000 unknowns, the same matrices bit for bit.
-- `locate_points` has a C version (`locate_points_c.c`), bit for bit the Pyccel one and 1.7
-  times faster per point (12 ns against 20 on a 2D two-level spoke case): `locate` and the
-  owner of a marker on split patches, once per marker and step in a migration.
-
-- `NodeFetch` and `NodeSum` are `Fetch` and `RankSum`, shared by the nodes, edges and faces.
-- The halo exchange and the restriction are index schedules: their geometry comes from a
-  compiled kernel (`mesh_schedules`, C++ with a Pyccel version), as rows of points, and they
-  run on one flat array per field and rank, which the patch arrays now live in
-  (`patchwork.mesh.schedules`). Between ranks the values travel in one `mpiarray.IndexPlan`.
-  On B4's meshes (one core) the first fill and restriction, schedules included, take 23 ms
-  instead of 9.9 s for 1024 patches in 2D, a halo fill 0.077 ms instead of 15 and a
-  restriction 0.10 ms instead of 8.7 (AMReX: 0.91 and 0.42); 512 patches in 3D: 0.61 and
-  0.15 ms (AMReX 1.09 and 0.15). Between ranks a coarse value is averaged on the rank of its
-  fine samples and only the mean travels.
-  The halo geometry is no longer kept across `add_patch` and `regrid`: finding it again
-  costs less than looking it up did.
-- `NodalPoisson` needs about half the memory to build. Its operator is summed edge by edge,
-  one axis at a time, with int32 indices; without a reaction `stiffness` and `matrix` are one
-  matrix, which the multigrid keeps without a copy (`CompositeMultigrid.update_operator`
-  takes `copy=`); `set_reaction` adds the reaction to the reduced stiffness, so the operator
-  on all nodes is dropped after the build. `CompositeNodes` drops its table over the finest
-  lattice once it is built and finds the domain's boundary without the leaf-cell map, which
-  is now built only for markers. Peak memory on B2 (3D, base 64, 690k unknowns): 837 MB
-  instead of 1973 with `multigrid`, 812 instead of 1938 with `amg`; B1 (2D, base 512): 563
-  instead of 796 MB; the operator is built in 0.6 s instead of 2.8. The matrices are the
-  same.
-- `CellOperator` needs less memory to assemble and to factorize again. Its sparsity pattern
-  is summed one pair of stencil columns at a time and the entries are placed in it by a
-  search, with 32-bit positions, instead of two sorts of all entries; it keeps the CSR
-  stiffness instead of the raw entries and takes the CSC free block from it. A new
-  factorization (`set_reaction`, `set_diffusion`) drops the old factors before computing
-  the new ones. `CompositeCells.owner` holds 32-bit cell numbers. On B3 (2D, base 512, LU)
-  the build peaks at 1385 MB instead of 1627 (symmetric) and 1349 instead of 1513
-  (conservative); refactorizing peaks at 1535 MB instead of 2230, and in 3D (base 32) at
-  1565 instead of 2657. The matrices are the same.
-- The multigrid's coarse levels: `CompositeNodes.evaluation` (and so the interpolations)
-  stores only the corners with a weight, `CompositeNodes` numbers its nodes without an
-  array of all corners' coordinates and with a 32-bit lattice table, and the multigrid
-  keeps the lattice coordinates of its levels only for the Gauss-Seidel smoother. B2 (3D,
-  base 64) with `multigrid`: 757 MB instead of 848; B1 (2D, base 512): 514 instead of 562.
-- The Gauss–Seidel smoother's compiled V-cycle: the kernel's concatenated level matrices
-  and transfers are filled in place, one level at a time, instead of from int64 copies of
-  every level; of the renumbered patterns only the (32-bit) positions of their values are
-  kept; and a new operator drops the last kernel arguments before building its own. B1
-  (2D, base 512) with `smoother="gauss-seidel"`: 851 MB instead of 1117, and 664 MB kept
-  instead of 769; 3D (base 48): 526 MB instead of 689. The solutions are the same.
-
-### Added
-
 - A C version of the 2D deposit kernel `deposit_nodes` (`CompositeNodes.deposit` on a 2D
   mesh): the same patches, the charge to round-off (the same bits as a Pyccel build without
   fused multiply-adds), 13-14 to 8.2 ns per point on one core
@@ -425,47 +299,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   point along the node axes, so the curl of a restricted edge potential has the fine fluxes
   through every coarse face (constrained transport on the composite mesh in 3D). Cartesian
   only. `Patch.local_coordinates` gives the points of a field of any centering.
-
-### Changed
-
-- `CompositeNodes.deposit(..., patches=out)` gives every point its patch (what
-  `AMRHierarchy.locate` returns) in the same pass as the deposit, from the new
-  `CompositeNodes.cell_patch`; and `points` may have more columns than there are charges
-  (the first are deposited), so a marker store with room to spare needs no copy. The 2D
-  and 3D deposit kernels split the points over the OpenMP threads, each into its own row of
-  a buffer summed in thread order (reproducible for a given number of threads), and
-  `locate_points` runs its loop in parallel. On picnic's 2D spoke case (570 000 markers,
-  6 patches, 4 threads) locate plus deposit took 25 ms, the fused deposit takes 3 ms.
-- Placement along a Hilbert curve (`placement="hilbert"`, cunumpy's `hilbert_encode`) next to
-  the Morton curve: `morton_ranks` is now `curve_ranks(..., curve="morton" | "hilbert")`.
-  `placement="balanced"` takes `cost` too, cut by `knapsack_ranks` (the largest cost first to
-  the least loaded rank). `cost` may also map a patch `(level, box)` to a measured cost, which
-  `deposit(..., times=...)` and `interpolate(..., times=...)` collect per patch;
-  `rebalance(cost, placement=...)` places by any of them.
-- `deposit` and `interpolate` add the markers of all patches in one pass into a buffer of the
-  blocks: cloud-in-cell by one `bincount`, the quadratic and cubic B-splines in one compiled
-  call (the new `scatter_blocks` and `gather_blocks` kernels, with mpifield's `spline_cell`;
-  10-35% faster than mpifield's kernels patch by patch); other shapes keep their kernels per
-  patch. The `accumulate_halos` schedule is built from the nodes of all local patches at once
-  (68 to 11 ms on the quadtree benchmark's 8-cell blocks); a marker's owner comes from a table where its patch is on one rank; the halo
-  signatures test all patches of a level at once.
-- `regrid(..., fields=[...])`: the fields whose values are moved (default: all); the others
-  are allocated on the new hierarchy and zero.
-- `CompositeNodes` finds the cells under finer patches from one coverage mask per level (it
-  compared every patch with every patch of the next level); the `accumulate_halos` schedule
-  takes the rank of a node's owner from a table; halo copies between two patches are kept
-  per pair across regrids; `in_domain` is a bounds check where the domain fills its box.
-- `deposit`, `interpolate`, `owner` and `migrate` group the markers by patch with one sort
-  instead of a scan of all markers per patch, and `marker_counts` histograms only the finest
-  level and sums it into the coarser ones: the quadtree benchmark's cycle 20-27% faster
-  (with mpiarray's faster `CopyPlan`).
-- `locate_points` (Pyccel) is about twice as fast (35.7 to 15.9 ns per point on a two-level
-  hierarchy of picnic's extraction case), with the same results: the cell on each level is the
-  finest cell divided by the level's span in double precision instead of Pyccel's integer floor
-  division, which takes tens of cycles per division.
-
-### Added
-
 - `exchange_halos(name, interpolation="quadratic")`: the halo points filled from the level
   below take three coarse points per axis (Lagrange, biquadratic in 2D, triquadratic in 3D,
   quadratic in 1D; one-sided next to a non-periodic wall, across periodic faces as before)
@@ -537,6 +370,133 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- On a 1D mesh without gaps `CompositeEdges.deposit_paths` and `gather` run on the line kernels
+  instead of patch by patch: 1e5 paths on a three-level line take 1.5 ms instead of 9.5 ms,
+  the gather 0.6 ms instead of 4.0 ms. `gather` there also checks the number of edge values.
+- Distributed marker deposit and gather keep one fused `scatter_patches_*` or
+  `gather_patches_*` call per rank, using only the rank's local patch blocks and a single
+  collective check of the owners; no field or marker array is allgathered. `accumulate_halos`
+  now starts the halo exchanges of every local patch together (`wait=False`), moves copies
+  owned by this rank directly in the host flat field, and packs only copies owned by another
+  rank into one `Neighbor_alltoallv` of `(owner patch, node indices..., charge)` over a
+  symmetric neighbour graph (one-time allgather of the ranks' possible destinations; no
+  all-rank all-to-all per step). Charge stays exact on 1-4 ranks with uneven markers, equal or
+  unequal patch placement, periodic seams and notched domains; mpiarray creates its peer graph
+  communicator when its cached neighbour set changes. On free cores, B7 markers2d deposit
+  medians (1/2/4 ranks, strong 4M / weak 16M markers, 3 runs) are 19.50/10.61/5.06 ms strong
+  and 19.84/21.59/22.92 ms weak versus AMReX 34.50/19.47/10.42 and 34.76/41.82/49.58 ms
+  (0.57/0.55/0.49x and 0.57/0.52/0.46x); strong speedup 1->4 is 3.85x and weak growth 1.16x,
+  and gather is 0.39-0.66x AMReX at 1-4 ranks. The marker benchmark takes the active-marker
+  copies outside the deposit timer, `_point_matrix` reads a pooled column base without
+  copying, the CPU `accumulate_halos` dispatches without a per-step `Allreduce`, and `uv.lock`
+  uses the mpiarray graph cache. On 4 ranks the strong/weak transport is at most
+  12,384/329,088 remote bytes per rank (field 107,736/430,944 bytes per rank). There is no
+  fixed marker cap; a rank packs `(remote copies, ndim + 2)` float64 rows and an oversized
+  allocation raises `MemoryError`.
+
+- `AMRHierarchy.deposit` makes one compiled call (`patchwork.kernels.scatter_patches_1d`,
+  `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
+  patch map, the blocks' flat node arrays and their metadata, in C++ (OpenMP) or the
+  Pyccel/NumPy fallback on the CPU (the kernels also have a CUDA version; patchwork's
+  device fields keep their existing GPU path for 5.2). The exact charge is unchanged and
+  `accumulate_halos` moves the duplicate nodes with flat indices.
+- `CellOperator` takes `coarse_fine="conservative"` when it is not given (it was `"symmetric"`):
+  second order in the maximum norm next to coarse-fine edges too, at the same cost. The matrix is
+  then not symmetric; ask for `"symmetric"` where conjugate gradients or an energy balance need
+  it. A mapped hierarchy takes only `"symmetric"` and uses that.
+- `add_patch` and the check of `base_boxes` look only at the patches near a new one, so building or
+  regridding a hierarchy is linear in the number of patches, not quadratic: 17 ms instead of 1.8 s
+  to add 2416 patches to 1024 (one core).
+- `regrid` moves the fields with index arrays over all patches at once instead of a loop over the
+  new patches, shared by the fields of one centering and kind of fill (`mesh/transfer.py`): 0.10 s
+  instead of 1.19 s for a cell and a node field on 2439 patches (one core), 0.11 s instead of
+  1.22 s on two ranks. The values are the same to the last bit.
+- The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
+  (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
+- The first new diagonal of the multigrid (`set_reaction`, `update_diagonal`) looks the pairs
+  of the interpolations up in the coarse matrix instead of sorting them all: 0.66 s instead of
+  2.7 with 419 000 unknowns, the same matrices bit for bit.
+- `locate_points` has a C version (`locate_points_c.c`), bit for bit the Pyccel one and 1.7
+  times faster per point (12 ns against 20 on a 2D two-level spoke case): `locate` and the
+  owner of a marker on split patches, once per marker and step in a migration.
+
+- `NodeFetch` and `NodeSum` are `Fetch` and `RankSum`, shared by the nodes, edges and faces.
+- The halo exchange and the restriction are index schedules: their geometry comes from a
+  compiled kernel (`mesh_schedules`, C++ with a Pyccel version), as rows of points, and they
+  run on one flat array per field and rank, which the patch arrays now live in
+  (`patchwork.mesh.schedules`). Between ranks the values travel in one `mpiarray.IndexPlan`.
+  On B4's meshes (one core) the first fill and restriction, schedules included, take 23 ms
+  instead of 9.9 s for 1024 patches in 2D, a halo fill 0.077 ms instead of 15 and a
+  restriction 0.10 ms instead of 8.7 (AMReX: 0.91 and 0.42); 512 patches in 3D: 0.61 and
+  0.15 ms (AMReX 1.09 and 0.15). Between ranks a coarse value is averaged on the rank of its
+  fine samples and only the mean travels.
+  The halo geometry is no longer kept across `add_patch` and `regrid`: finding it again
+  costs less than looking it up did.
+- `NodalPoisson` needs about half the memory to build. Its operator is summed edge by edge,
+  one axis at a time, with int32 indices; without a reaction `stiffness` and `matrix` are one
+  matrix, which the multigrid keeps without a copy (`CompositeMultigrid.update_operator`
+  takes `copy=`); `set_reaction` adds the reaction to the reduced stiffness, so the operator
+  on all nodes is dropped after the build. `CompositeNodes` drops its table over the finest
+  lattice once it is built and finds the domain's boundary without the leaf-cell map, which
+  is now built only for markers. Peak memory on B2 (3D, base 64, 690k unknowns): 837 MB
+  instead of 1973 with `multigrid`, 812 instead of 1938 with `amg`; B1 (2D, base 512): 563
+  instead of 796 MB; the operator is built in 0.6 s instead of 2.8. The matrices are the
+  same.
+- `CellOperator` needs less memory to assemble and to factorize again. Its sparsity pattern
+  is summed one pair of stencil columns at a time and the entries are placed in it by a
+  search, with 32-bit positions, instead of two sorts of all entries; it keeps the CSR
+  stiffness instead of the raw entries and takes the CSC free block from it. A new
+  factorization (`set_reaction`, `set_diffusion`) drops the old factors before computing
+  the new ones. `CompositeCells.owner` holds 32-bit cell numbers. On B3 (2D, base 512, LU)
+  the build peaks at 1385 MB instead of 1627 (symmetric) and 1349 instead of 1513
+  (conservative); refactorizing peaks at 1535 MB instead of 2230, and in 3D (base 32) at
+  1565 instead of 2657. The matrices are the same.
+- The multigrid's coarse levels: `CompositeNodes.evaluation` (and so the interpolations)
+  stores only the corners with a weight, `CompositeNodes` numbers its nodes without an
+  array of all corners' coordinates and with a 32-bit lattice table, and the multigrid
+  keeps the lattice coordinates of its levels only for the Gauss-Seidel smoother. B2 (3D,
+  base 64) with `multigrid`: 757 MB instead of 848; B1 (2D, base 512): 514 instead of 562.
+- The Gauss–Seidel smoother's compiled V-cycle: the kernel's concatenated level matrices
+  and transfers are filled in place, one level at a time, instead of from int64 copies of
+  every level; of the renumbered patterns only the (32-bit) positions of their values are
+  kept; and a new operator drops the last kernel arguments before building its own. B1
+  (2D, base 512) with `smoother="gauss-seidel"`: 851 MB instead of 1117, and 664 MB kept
+  instead of 769; 3D (base 48): 526 MB instead of 689. The solutions are the same.
+- `CompositeNodes.deposit(..., patches=out)` gives every point its patch (what
+  `AMRHierarchy.locate` returns) in the same pass as the deposit, from the new
+  `CompositeNodes.cell_patch`; and `points` may have more columns than there are charges
+  (the first are deposited), so a marker store with room to spare needs no copy. The 2D
+  and 3D deposit kernels split the points over the OpenMP threads, each into its own row of
+  a buffer summed in thread order (reproducible for a given number of threads), and
+  `locate_points` runs its loop in parallel. On picnic's 2D spoke case (570 000 markers,
+  6 patches, 4 threads) locate plus deposit took 25 ms, the fused deposit takes 3 ms.
+- Placement along a Hilbert curve (`placement="hilbert"`, cunumpy's `hilbert_encode`) next to
+  the Morton curve: `morton_ranks` is now `curve_ranks(..., curve="morton" | "hilbert")`.
+  `placement="balanced"` takes `cost` too, cut by `knapsack_ranks` (the largest cost first to
+  the least loaded rank). `cost` may also map a patch `(level, box)` to a measured cost, which
+  `deposit(..., times=...)` and `interpolate(..., times=...)` collect per patch;
+  `rebalance(cost, placement=...)` places by any of them.
+- `deposit` and `interpolate` add the markers of all patches in one pass into a buffer of the
+  blocks: cloud-in-cell by one `bincount`, the quadratic and cubic B-splines in one compiled
+  call (the new `scatter_blocks` and `gather_blocks` kernels, with mpifield's `spline_cell`;
+  10-35% faster than mpifield's kernels patch by patch); other shapes keep their kernels per
+  patch. The `accumulate_halos` schedule is built from the nodes of all local patches at once
+  (68 to 11 ms on the quadtree benchmark's 8-cell blocks); a marker's owner comes from a table where its patch is on one rank; the halo
+  signatures test all patches of a level at once.
+- `regrid(..., fields=[...])`: the fields whose values are moved (default: all); the others
+  are allocated on the new hierarchy and zero.
+- `CompositeNodes` finds the cells under finer patches from one coverage mask per level (it
+  compared every patch with every patch of the next level); the `accumulate_halos` schedule
+  takes the rank of a node's owner from a table; halo copies between two patches are kept
+  per pair across regrids; `in_domain` is a bounds check where the domain fills its box.
+- `deposit`, `interpolate`, `owner` and `migrate` group the markers by patch with one sort
+  instead of a scan of all markers per patch, and `marker_counts` histograms only the finest
+  level and sums it into the coarser ones: the quadtree benchmark's cycle 20-27% faster
+  (with mpiarray's faster `CopyPlan`).
+- `locate_points` (Pyccel) is about twice as fast (35.7 to 15.9 ns per point on a two-level
+  hierarchy of picnic's extraction case), with the same results: the cell on each level is the
+  finest cell divided by the level's span in double precision instead of Pyccel's integer floor
+  division, which takes tens of cycles per division.
 - `AMRHierarchy.cell_volumes(level, *index)` and `face_areas(level, axis, *index)` take one
   index array per axis (they broadcast), since the measures depend on every index on a graded
   axis.
@@ -741,9 +701,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   through restriction and regridding, and picnic's `DirichletPoisson1D` (the same
   potential to round-off) and `SheetField1D` (deposited sheets give its exact potential at
   the nodes, on refined lines too).
-
-### Changed
-
 - `stiffness_blocks` with batched products instead of one einsum: `set_coefficient` about 4x
   faster (0.3 s instead of 1.7 s for 40^3 cells).
 - Three layers (`patchwork.mesh`, `patchwork.spaces`, `patchwork.solvers`), each importing
@@ -791,8 +748,23 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `PetscSystem` gets its PETSc communicator from `maybempi.petsc_comm` (maybempi devel)
   instead of converting it by hand.
 
+### Removed
+
+- `benchmarks/scaling/campaign.py`, its job scripts and efficiency tables: the profiling cases
+  and the Profiling section replace them. `bench_mhd.py` stays, for carafe's section.
+
 ### Fixed
 
+- `CompositeEdges.deposit_paths` deposits a path once when it runs along a face shared by two
+  patches (it was counted twice, which broke the continuity equation), and a path that lies
+  beyond the wall of a gap by rounding deposits its current.
+- The `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a periodic
+  position the same way in C, CUDA, NumPy and Pyccel (an exact `fmod`, nothing multiplied).
+  A position a few periods out, next to a seam, could be located outside the domain, and the
+  versions could put it on opposite sides of the seam.
+- The CUDA `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a
+  position just below a periodic seam at 0, whose quotient by the length underflows (e.g.
+  `-5e-324`), into the domain, as the CPU versions do; it counted as outside before.
 - A marker on the wall of a gap or on a re-entrant corner of the domain (`base_boxes` that do not
   fill the rectangle) keeps its charge in `CompositeNodes.deposit`, and a point there its value in
   `evaluation` and in the edge and face gathers: rounding could put it in the gap, where it had
