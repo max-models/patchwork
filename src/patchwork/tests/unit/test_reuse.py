@@ -1053,6 +1053,49 @@ def test_a_move_without_compiled_kernels_gives_the_same_operator(kind: str) -> N
     _assert_same_matrix(first.matrix, second.matrix, kind)
 
 
+#: Rebuilds both solvers after a move, for a process that finds no compiler.
+NO_COMPILER_CHECK = """
+import numpy as np
+from patchwork import AMRHierarchy, CellOperator, NodalPoisson
+from patchwork.kernels import cells_touching, splice_cells, splice_rows, transpose_rows
+
+def mesh(last):
+    h = AMRHierarchy(base_shape=(32, 32))
+    for i in (4, 12, last):
+        h.add_patch(1, ((i, i + 4), (8, 12)))
+    return h
+
+for make in (
+    lambda h: NodalPoisson(h, backend="multigrid"),
+    lambda h: CellOperator(h, reaction=1.0, backend="multigrid"),
+):
+    old, new = mesh(20), mesh(24)
+    moved, fresh = make(old).rebuild(new), make(new)
+    assert moved.assembled_rows < fresh.assembled_rows
+    assert abs(moved.matrix - fresh.matrix).max() < 1e-12
+for module in (cells_touching, splice_cells, splice_rows, transpose_rows):
+    assert module.kernel.selected() == "numpy", module.__name__
+"""
+
+
+def test_a_move_where_there_is_no_compiler(tmp_path: Path) -> None:
+    # as in Pyodide: the kernels choose their version themselves, none is set
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("CC", "CXX", "CUNUMPY_HOST_KERNEL_IMPLEMENTATION")
+    }
+    environment |= {"PATH": str(tmp_path), "PATCHWORK_KERNEL_CACHE": str(tmp_path)}
+    result = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", NO_COMPILER_CHECK],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("implementation", ["numpy", None])
 def test_the_kernels_of_a_move_on_random_matrices(implementation: str | None) -> None:
     """Against SciPy and a loop; empty rows, no kept and no fresh rows included."""
