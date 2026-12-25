@@ -11,8 +11,12 @@ import pytest
 from cunumpy.kernel_testing import emulation_compiler
 
 JOB = r"""
+import ctypes
 import hashlib
 import json
+import multiprocessing
+import os
+import sys
 
 import numpy as np
 
@@ -93,7 +97,41 @@ for n in (16, 160):
         solves.append(
             [solver.iterations, solver.last_residual, solver.rtol, runs[0][::97].tolist()]
         )
-print(json.dumps({"digest": digest.hexdigest(), "solves": solves}))
+
+
+# The threads that a call starts, after the earlier ones have ended (Linux).
+def started(call):
+    ctypes.CDLL("libgomp.so.1").omp_pause_resource_all(2)  # omp_pause_hard
+    before = len(os.listdir("/proc/self/task"))
+    call()
+    return len(os.listdir("/proc/self/task")) - before
+
+
+def kernels(n):
+    p, dense, coarse = 3, 3 * n * n, 2 * n * n
+    a, b, c, d, e, f, g = np.ones((7, dense))
+    out, cf = np.zeros(dense), np.ones(2 * n * 8)
+    return {
+        "apply": lambda: apply_kernel(cf, a, b, c, d, e, f, out, n, p, 0, 1, 0, 0.8),
+        "transfer": lambda: transfer_kernel(a[:coarse], out, n, p, 0),
+        "vector": lambda: vector_kernel(a, b, c, out, 1.0, 1.0, 0.0, dense, 0),
+    }
+
+
+threads = {}
+if sys.platform == "linux" and os.environ["PATCHWORK_OPENMP"] == "1":
+    solver_calls = {"solve": lambda: operator.solve(source)}  # of the large mesh
+    threads["small"] = {name: started(call) for name, call in kernels(64).items()}
+    threads["large"] = {
+        name: started(call) for name, call in (kernels(256) | solver_calls).items()
+    }
+    child = multiprocessing.get_context("fork").Process(target=solver_calls["solve"])
+    child.start()
+    child.join(60)
+    exitcode = child.exitcode
+    child.kill()
+    assert exitcode == 0, "a forked child does not finish"
+print(json.dumps({"digest": digest.hexdigest(), "solves": solves, "threads": threads}))
 """
 
 
@@ -125,6 +163,9 @@ def test_the_cell_kernels_and_the_solver_do_not_depend_on_the_threads() -> None:
     for threads in ("1", "2", "4"):
         found = _run(threads)
         assert found["digest"] == serial["digest"], threads
+        if found["threads"]:
+            assert set(found["threads"]["small"].values()) == {0}
+            assert set(found["threads"]["large"].values()) == {int(threads) - 1}
         for one, two in zip(found["solves"], serial["solves"], strict=True):
             assert one[0] == two[0], threads
             assert one[1] <= one[2], threads
