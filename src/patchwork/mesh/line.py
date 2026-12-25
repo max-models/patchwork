@@ -324,11 +324,12 @@ class Line(AMRHierarchy):
         """A finer line where the cells of ``line`` are tagged, graded around them.
 
         ``tags`` is one bool per cell of ``line`` (a `Line` or a 1D hierarchy, which is
-        taken as its `AMRHierarchy.line`). Tagged cells get the size of the old cell
-        divided by ``split``; around them the size grows no faster than ``max_ratio``
-        from one cell to the next, over the seam of a periodic line too, so two
-        neighbouring cells of the result never differ by more than that factor (also
-        where ``line`` itself did). The walls, or the first node and the period, are
+        taken as its `AMRHierarchy.line`). No new cell inside a tagged one is larger than
+        the old cell divided by ``split`` (one that reaches past it may be somewhat
+        larger); around them the size grows no faster than ``max_ratio`` from one cell
+        to the next, over the seam of a periodic line too, so two neighbouring cells of
+        the result never differ by more than that factor (also where ``line`` itself
+        did). The walls, or the first node and the period, are
         kept; the other nodes move. Without a tag a line that already meets the bound
         is returned with the same nodes. Markers are positions: deposit them on the new
         line, which holds the same total charge.
