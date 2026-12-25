@@ -2618,10 +2618,11 @@ wheels = [
 [[package]]
 name = "mpiarray"
 version = "0.2.1"
-source = { git = "https://github.com/max-models/mpiarray?branch=devel#15e58c06d5b3448ff255d1fd38ab973b16bf14ac" }
+source = { git = "https://github.com/max-models/mpiarray?branch=devel#8f63c664e4c4574f1bb0c7da67aa75042a1c83cb" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
+    { name = "methodcard" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -2636,7 +2637,7 @@ mpi = [
 [[package]]
 name = "mpifield"
 version = "0.1.0"
-source = { git = "https://github.com/max-models/mpifield?branch=devel#8e964f6a65b1a21dd06df5b5942ec0b7f4bff98f" }
+source = { git = "https://github.com/max-models/mpifield?branch=devel#48d03b85a5fd149c62237a443eb5e267ab0f615e" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
@@ -2650,7 +2651,6 @@ dependencies = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "scope-profiler" },
-    { name = "simgeometry" },
     { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -3323,6 +3323,7 @@ dev = [
     { name = "pytest-cov" },
     { name = "ruff" },
     { name = "scope-profiler", extra = ["pproc", "site"] },
+    { name = "simgeometry" },
     { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -3336,6 +3337,7 @@ docs = [
     { name = "nbclient" },
     { name = "nbformat" },
     { name = "scope-profiler", extra = ["pproc", "site"] },
+    { name = "simgeometry" },
     { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -3364,6 +3366,7 @@ test = [
     { name = "pyccel" },
     { name = "pytest" },
     { name = "pytest-cov" },
+    { name = "simgeometry" },
     { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -3405,6 +3408,8 @@ requires-dist = [
     { name = "scipy" },
     { name = "scope-profiler", git = "https://github.com/max-models/scope-profiler?branch=devel" },
     { name = "scope-profiler", extras = ["pproc", "site"], marker = "extra == 'docs'", git = "https://github.com/max-models/scope-profiler?branch=devel" },
+    { name = "simgeometry", marker = "extra == 'docs'", git = "https://github.com/max-models/simgeometry?branch=devel" },
+    { name = "simgeometry", marker = "extra == 'test'", git = "https://github.com/max-models/simgeometry?branch=devel" },
     { name = "threadpoolctl", specifier = ">=3.1" },
     { name = "xarray", marker = "extra == 'xarray'" },
 ]
@@ -4965,11 +4970,12 @@ wheels = [
 
 [[package]]
 name = "simgeometry"
-version = "0.1.1"
-source = { git = "https://github.com/max-models/simgeometry?branch=devel#bf97439036e732dda769ed6e66189b2e2469399d" }
+version = "0.2.1"
+source = { git = "https://github.com/max-models/simgeometry?branch=devel#7ac2aa1d22696f1a44677aacef409db2423a761a" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
+    { name = "methodcard" },
     { name = "mpiarray" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },

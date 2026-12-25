@@ -16,6 +16,8 @@ the two ends of its leaf cell with the linear weights of its position in the cel
 
 from math import floor
 
+import numpy as np
+
 #: The spacing of float64 at 1.
 EPSILON = 2.220446049250313e-16
 
@@ -70,14 +72,19 @@ def deposit_nodes_1d(
         # NaN (and infinite) positions deposit nothing (Pyccel folds x == x to True)
         if not (position_x > -1.0e300 and position_x < 1.0e300):
             continue
-        cell_x = int(floor(position_x))
         local_x = position_x
         if periodic[0] == 1:
-            cell_x = cell_x % num_x
-            local_x = position_x - num_x * floor(position_x / num_x)
+            if not (position_x >= 0.0 and position_x < num_x):
+                local_x = position_x - num_x * np.floor(position_x / num_x)
+            cell_x = int(np.floor(local_x))
+            if cell_x > num_x - 1:
+                cell_x = num_x - 1
+            if cell_x < 0:
+                cell_x = 0
         else:
             if position_x < 0.0 or position_x > num_x:
                 continue
+            cell_x = int(floor(position_x))
             if cell_x > num_x - 1:
                 cell_x = num_x - 1
         leaf = leaf_map[cell_x]
