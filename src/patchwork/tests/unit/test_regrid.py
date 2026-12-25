@@ -1130,9 +1130,9 @@ def test_fallback_without_compiled_kernels_matches(monkeypatch) -> None:
         return mesh
 
     normal_mesh = make()
-    normal = normal_mesh.regrid(
-        gradient_tags(normal_mesh, "rho", 2.0), max_patch_size=16
-    )
+    normal_tags = gradient_tags(normal_mesh, "rho", 2.0)
+    assert isinstance(normal_tags, regrid_module._PackedTags)
+    normal = normal_mesh.regrid(normal_tags, max_patch_size=16)
     assert getattr(normal, "_deferred_patches", None) is not None
 
     def unavailable(*args, **kwargs):
