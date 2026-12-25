@@ -9,7 +9,10 @@
 
 __device__ __forceinline__ double patchwork_wrap(double x, double low, double length) {
     double shifted = x - low;
-    return low + (shifted - length * floor(shifted / length));
+    double whole = floor(shifted / length);
+    // also -0 for a negative subnormal, whose quotient underflows
+    if (whole * length > shifted) whole -= 1.0;
+    return low + (shifted - length * whole);
 }
 
 extern "C" __global__ void locate_points(
