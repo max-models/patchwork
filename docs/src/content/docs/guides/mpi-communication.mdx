@@ -427,8 +427,8 @@ the potential, which stays a 64-bit array.
 | `BlockPoisson` (`BlockFFT`)        | none                                                 | two `Alltoallv`s per split axis                                     |
 | `BlockPoisson` (`BlockMultigrid`)  | `alltoall` per level (plans, coarse rows); `allgather` of the coarsest | per V-cycle level: `Alltoallv`s of ghosts and coarse parts; `Allreduce`s of the dot products; `allgather` of the coarsest |
 
-An `Alltoallv` of an `mpiarray.IndexPlan` comes after an `Allreduce` of two flags (an input
-error, a missing graph). It is a `Neighbor_alltoallv` on a graph communicator of the peers when
+An `Alltoallv` of an `mpiarray.IndexPlan` comes after an `Allreduce` of four flags (an input
+error, a missing graph, and two that tell whether all ranks hold the same graph). It is a `Neighbor_alltoallv` on a graph communicator of the peers when
 every rank has few of them.
 
 Every row is **collective**: all ranks of the hierarchy's communicator call it, whether they

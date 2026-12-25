@@ -27,6 +27,7 @@ src/patchwork/
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
     embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes, box_surface_measures/quadrature
     grading.py           graded_nodes: base nodes of a non-uniform axis
+    line.py              Line: a 1D mesh of sorted nodes; graded_toward, from_tags
     mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap and CoreDiscMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
   time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
@@ -104,6 +105,7 @@ Mesh (`src/patchwork/mesh/`):
   serial/GPU paths keep the flat or per-move schedule.
 - `FluxRegister` (`mesh/reflux.py`): `update`, `reflux`, `reset`.
 - `graded_nodes` (`mesh/grading.py`), `plot_patches` (`mesh/plotting.py`).
+- `Line` (`mesh/line.py`): `graded_toward`, `from_tags`.
 - `EmbeddedBody`, `from_simgeometry`, `implicit_body`, `membership_body`, `embedded_body`,
   `measure_boxes` (`mesh/embedded.py`): embedded bodies (simgeometry shapes, signed level-set
   callbacks, membership callbacks) and Gauss/root-integrated box measures.
