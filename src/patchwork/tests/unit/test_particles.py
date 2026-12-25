@@ -1,7 +1,7 @@
 """The fused marker deposit: one compiled call, edges and fallbacks.
 
 The fast deposit of `AMRHierarchy.deposit` is one ``scatter_patches_*`` call of
-mpifield over the flat blocks of all patches, on the logical coordinates. These
+patchwork over the flat blocks of all patches, on the logical coordinates. These
 tests cover its edge classes, the NumPy fallback, the OpenMP builds and the
 refusals it keeps (mapped hierarchies, replicated fields).
 """
@@ -96,7 +96,7 @@ def _scatter(kernel):
 
 @SERIAL
 def test_one_compiled_call_per_deposit(monkeypatch) -> None:
-    import mpifield.kernels.scatter_patches_2d as kernel_module
+    import patchwork.kernels.scatter_patches_2d as kernel_module
 
     original = kernel_module.kernel
     spy = _scatter(original)
@@ -299,7 +299,7 @@ def test_graded_and_cylindrical_hierarchies_match_the_composite_deposit() -> Non
 
 @SERIAL
 def test_one_compiled_call_per_gather(monkeypatch) -> None:
-    import mpifield.kernels.gather_patches_2d as kernel_module
+    import patchwork.kernels.gather_patches_2d as kernel_module
 
     original = kernel_module.kernel
     spy = _scatter(original)
@@ -490,10 +490,10 @@ print(field.sum(), {charge}.sum(), gathered.sum())
     outputs = []
     gathered_outputs = []
     for name, env_add in (
-        ("serial", {"MPIFIELD_OPENMP": "0", "PATCHWORK_OPENMP": "0"}),
-        ("omp1", {"MPIFIELD_OPENMP": "1", "OMP_NUM_THREADS": "1"}),
-        ("omp2", {"MPIFIELD_OPENMP": "1", "OMP_NUM_THREADS": "2"}),
-        ("omp4", {"MPIFIELD_OPENMP": "1", "OMP_NUM_THREADS": "4"}),
+        ("serial", {"PATCHWORK_OPENMP": "0"}),
+        ("omp1", {"PATCHWORK_OPENMP": "1", "OMP_NUM_THREADS": "1"}),
+        ("omp2", {"PATCHWORK_OPENMP": "1", "OMP_NUM_THREADS": "2"}),
+        ("omp4", {"PATCHWORK_OPENMP": "1", "OMP_NUM_THREADS": "4"}),
     ):
         env = os.environ.copy()
         env.update(env_add)

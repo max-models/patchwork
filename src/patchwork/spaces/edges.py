@@ -28,8 +28,8 @@ component is constant along every edge. Then
 This is the space of the implicit, energy-conserving PIC: the field gather
 (`CompositeEdges.evaluation`, compiled in `CompositeEdges.gather`) and the current
 deposit, its transpose (`CompositeEdges.deposit`, along paths
-`CompositeEdges.deposit_paths`). The compiled ones run mpifield's block kernels
-(`mpifield.WHITNEY`) on every patch.
+`CompositeEdges.deposit_paths`). The compiled ones run patchwork's block kernels
+(`patchwork.WHITNEY`) on every patch.
 """
 
 from __future__ import annotations
@@ -143,7 +143,7 @@ class _PatchBlock:
     """A patch as the block kernels see it, on the finest lattice (its unit is one cell).
 
     Attributes:
-        grid: The `mpifield.BlockGrid` of the patch's nodes, in finest-lattice units
+        grid: The `patchwork.BlockGrid` of the patch's nodes, in finest-lattice units
             (lower corner, span, nodes), bounded on every axis.
         lower: Finest-lattice coordinates of the patch's lower corner.
         upper: Finest-lattice coordinates of its upper corner.
@@ -842,7 +842,7 @@ class CompositeEdges:
         """
         if self._blocks is not None:
             return self._blocks, self._cell_block
-        from mpifield import BlockGrid
+        from patchwork import BlockGrid
 
         nodes = self.nodes
         ndim = nodes.ndim
@@ -1016,7 +1016,7 @@ class CompositeEdges:
             "work": r"j^\top e = \sum_k q_k \int_{\mathbf{x}_0}^{\mathbf{x}_1} \mathbf{E}\cdot d\mathbf{l}",
         },
         assumptions=(
-            "straight paths, clipped to the leaf cells of every patch and integrated on the patch's block by mpifield's compiled path deposit, which cuts them at its cell faces and integrates the edge functions (linear along a piece in 2D, quadratic in 3D) exactly; `_deposit_pieces` (Simpson's rule on the finest-lattice pieces) is the NumPy reference",
+            "straight paths, clipped to the leaf cells of every patch and integrated on the patch's block by patchwork's compiled path deposit, which cuts them at its cell faces and integrates the edge functions (linear along a piece in 2D, quadratic in 3D) exactly; `_deposit_pieces` (Simpson's rule on the finest-lattice pieces) is the NumPy reference",
             r"$Q$ the bilinear node deposit (`CompositeNodes.deposit`); conserved across patch edges and periodic seams to round-off",
             "pieces outside the domain deposit nothing",
         ),
@@ -1025,7 +1025,7 @@ class CompositeEdges:
         ),
         components=(
             "patchwork.spaces.nodes.CompositeNodes.deposit",
-            "mpifield.edges.EdgeWeighting",
+            "patchwork.fields.edges.EdgeWeighting",
         ),
         symbolic=_continuity_rules,
     )
@@ -1045,14 +1045,14 @@ class CompositeEdges:
         current density times the time step, summed over a step's paths, is
         ``j``. Pieces outside the domain deposit nothing. The paths are clipped to
         the leaf cells of every patch (its box without its children's, shifted by
-        whole periods on a periodic axis), and mpifield's compiled path deposit
-        (`mpifield.WHITNEY`) integrates each part on the patch's block, whose edges
+        whole periods on a periodic axis), and patchwork's compiled path deposit
+        (`patchwork.WHITNEY`) integrates each part on the patch's block, whose edges
         are those of its leaf cells; `_deposit_pieces` is the NumPy reference.
         """
         from patchwork.spaces.mass import require_unmapped
 
         require_unmapped(self, "the path deposit")
-        from mpifield import WHITNEY
+        from patchwork import WHITNEY
 
         start = np.asarray(start, dtype=float)
         end = np.asarray(end, dtype=float)
@@ -1092,13 +1092,12 @@ class CompositeEdges:
     def gather(self, points: np.ndarray, values: np.ndarray) -> np.ndarray:
         """The field of the edge values ``values`` at ``points`` ``(ndim, k)``: ``(ndim, k)``.
 
-        `evaluation` applied to ``values``, with mpifield's compiled edge gather
-        (`mpifield.WHITNEY`) on the block of each point's patch. Apply it to values
+        `evaluation` applied to ``values``, with patchwork's compiled edge gather
+        (`patchwork.WHITNEY`) on the block of each point's patch. Apply it to values
         with their hanging edges filled (``T1 @ e``); a point outside the domain gets
         zero. A mapped hierarchy refuses it until the gather carries the map's Jacobian.
         """
-        from mpifield import WHITNEY
-
+        from patchwork import WHITNEY
         from patchwork.spaces.mass import require_unmapped
 
         require_unmapped(self, "the edge gather")

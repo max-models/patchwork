@@ -229,7 +229,7 @@ arrays, to its owner, with `mpiarray.migrate`: an `alltoall` of the row counts, 
 counted with an `allreduce` and raise on every rank (or are dropped with `outside="drop"`).
 Call it again on the hierarchy a regrid returns, for the markers whose patch changed ranks.
 
-**Deposit.** `deposit(x, y, charge, name)` is mostly local work: one fused mpifield compiled
+**Deposit.** `deposit(x, y, charge, name)` is mostly local work: one fused patchwork compiled
 call (`scatter_patches_*`) spreads the charge of every marker in this rank's blocks of the
 finest patches that hold them, halo nodes included; its tables map the finest cells to the
 local blocks only, with nothing allgathered per step. The one collective call is the check

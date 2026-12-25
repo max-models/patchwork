@@ -8,7 +8,8 @@ flat ``buffer`` of the blocks.
 """
 
 import numpy as np
-from mpifield.kernels.spline_cell_pyccel import spline_cell
+
+from patchwork.kernels.spline_cell_pyccel import spline_cell
 
 
 def gather_blocks(

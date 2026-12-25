@@ -1,7 +1,7 @@
 """The NumPy version of the ``scatter_blocks`` kernel, run when Pyccel is unavailable.
 
 Same arguments and arithmetic as ``scatter_blocks_pyccel.py``, vectorized over the
-markers with mpifield's NumPy ``spline_cell``.
+markers with patchwork's NumPy ``spline_cell``.
 """
 
 from __future__ import annotations
@@ -9,7 +9,8 @@ from __future__ import annotations
 import itertools
 
 import numpy as np
-from mpifield.kernels.spline_cell import spline_cell
+
+from patchwork.kernels.spline_cell import spline_cell
 
 
 def scatter_blocks(

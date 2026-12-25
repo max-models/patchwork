@@ -7,6 +7,14 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Fields and their compiled kernels moved into patchwork from the former mpifield package:
+  `patchwork.fields` holds `Field`, `Weighting` (`LINEAR`, `QUADRATIC`, `CUBIC`), `EdgeWeighting`
+  (`WHITNEY`, `QUADRATIC_EDGES`, `CUBIC_EDGES`), `Splines`/`splines(p)`, `bsplines`, `BlockGrid`,
+  `Bounds`, `LineGrid`, `FaceField`, `axial_potential` and `electric_field_from_potential`, and
+  all their public names are exported from `patchwork`; the kernels, shared headers and catalog
+  are in `patchwork.kernels`. Pyccel (not on Pyodide) and xarray are now core dependencies, and
+  the field tests, examples, tutorials and docs pages are part of patchwork; the old `mpifield`
+  package is no longer a dependency.
 - `AMRHierarchy.cell_key`: the patch-and-cell key of every marker in one compiled
   `cell_keys` call (C, Pyccel, NumPy fallback and CUDA): the finest patch's index and the
   finest-lattice cell after the periodic wrap, packed into one int64 (`-1` outside the
@@ -39,18 +47,17 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   different neighbour sets are cached by mpiarray so a step that alternates accumulation and
   halo exchange recreates none.
 
-- `AMRHierarchy.deposit` makes one compiled call (`mpifield.kernels.scatter_patches_1d`,
+- `AMRHierarchy.deposit` makes one compiled call (`patchwork.kernels.scatter_patches_1d`,
   `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
   patch map, the blocks' flat node arrays and their metadata, in C++ (OpenMP) or the
-  Pyccel/NumPy fallback on the CPU (mpifield also has a CUDA version of the kernels;
-  patchwork's device fields keep their existing GPU path for 5.2). The exact charge is
-  unchanged and `accumulate_halos` moves the duplicate nodes with flat indices. Patchwork
-  pins the mpifield branch that adds the kernels until it is merged.
+  Pyccel/NumPy fallback on the CPU (the kernels also have a CUDA version; patchwork's
+  device fields keep their existing GPU path for 5.2). The exact charge is unchanged and
+  `accumulate_halos` moves the duplicate nodes with flat indices.
 
 ### Added
 
 - `AMRHierarchy.interpolate` gathers the linear field at all markers and patches in one
-  compiled call (`mpifield.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
+  compiled call (`patchwork.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
   the fused deposit: same finest-lattice patch map and flat node blocks, one pass after
   `exchange_halos`, exact transpose to round-off, with the Pyccel/NumPy fallback and the
   existing per-patch path for higher splines, device arrays and measured `times`. Every

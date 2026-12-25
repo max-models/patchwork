@@ -230,8 +230,8 @@ _GATHER_TAG = 7311
 
 
 def _built_in(shape: Any) -> bool:
-    """Whether ``shape`` is one of mpifield's built-in splines (degree 1 to 3)."""
-    from mpifield.splines import SPLINES
+    """Whether ``shape`` is one of patchwork's built-in splines (degree 1 to 3)."""
+    from patchwork.fields.splines import SPLINES
 
     return any(shape is built for degree, built in SPLINES.items() if 1 <= degree <= 3)
 
@@ -2953,8 +2953,8 @@ class AMRHierarchy:
         return result
 
     def _grid(self, patch: Patch, first: Sequence[int], shape: Sequence[int]) -> Any:
-        """The `mpifield.BlockGrid` of ``shape`` nodes of ``patch`` from node ``first`` on."""
-        from mpifield import BlockGrid
+        """The `patchwork.BlockGrid` of ``shape`` nodes of ``patch`` from node ``first`` on."""
+        from patchwork import BlockGrid
 
         spacing = self.spacing(patch.level)
         lower = tuple(
@@ -2964,7 +2964,7 @@ class AMRHierarchy:
         return BlockGrid.from_geometry(lower, spacing, tuple(shape))
 
     def node_grid(self, patch: Patch) -> Any:
-        """The nodes of ``patch`` as an `mpifield.BlockGrid`: all of them, no halo.
+        """The nodes of ``patch`` as an `patchwork.BlockGrid`: all of them, no halo.
 
         The grid is in logical coordinates (`to_logical`): on a graded axis a kernel
         takes the markers' logical positions, and a gradient it computes is per unit
@@ -2979,8 +2979,8 @@ class AMRHierarchy:
     def _stored_block(self, patch: Patch, name: str) -> tuple[Any, Any]:
         """This rank's block of field ``name`` on ``patch``, halo included, and its grid.
 
-        The grid is an `mpifield.BlockGrid` of the stored nodes (the first one is
-        the first halo node), so mpifield's weightings run on the block as on a field's.
+        The grid is an `patchwork.BlockGrid` of the stored nodes (the first one is
+        the first halo node), so patchwork's weightings run on the block as on a field's.
         """
         array = patch.field(name)
         layout = array.layout
@@ -3027,7 +3027,7 @@ class AMRHierarchy:
         """The cloud-in-cell corners of all markers at once, in one buffer of the blocks.
 
         Every marker in the domain reads or writes the ``2**ndim`` corners of its cell in
-        the stored block of its patch (`_stored_block`), with the weights of mpifield's
+        the stored block of its patch (`_stored_block`), with the weights of patchwork's
         linear kernels: ``(1 - f)`` and ``f`` per axis, ``f`` the marker's place in its
         cell. The blocks of the patches with markers are laid end to end in one flat
         buffer. Returns the markers in the domain, ``(flat index, weight)`` per corner,
@@ -3105,7 +3105,7 @@ class AMRHierarchy:
         The stored blocks (`_stored_block`) of the patches with markers lie end to end
         in one buffer. A marker's stencil is on the block of `_patch_block`: the stored
         block for degree 1, without the halo nodes outside the patch for higher degrees
-        (where mpifield's ``spline_cell`` folds a stencil onto the edge nodes). Returns
+        (where patchwork's ``spline_cell`` folds a stencil onto the edge nodes). Returns
         the markers in the domain; per marker and axis its position in nodes from the
         first node of that block, the block's nodes and the buffer stride; per marker the
         buffer index of the block's first node; ``(patch number, offset, storage)`` per
@@ -3171,8 +3171,8 @@ class AMRHierarchy:
         )
 
     def _shape(self, name: str, splines: Any, what: str) -> Any:
-        """The `mpifield.Splines` of ``splines`` (a degree or one), checked against the halo."""
-        from mpifield import splines as resolve
+        """The `patchwork.Splines` of ``splines`` (a degree or one), checked against the halo."""
+        from patchwork import splines as resolve
 
         shape = resolve(splines)
         halo = self._field_specs[name]["halo"]
@@ -3201,7 +3201,7 @@ class AMRHierarchy:
         ),
         components=(
             "patchwork.mesh.accumulate.Accumulation",
-            "mpifield.splines.Splines",
+            "patchwork.fields.splines.Splines",
         ),
     )
     def deposit(
@@ -3220,11 +3220,11 @@ class AMRHierarchy:
         bilinear (cloud-in-cell) weights: the same weights as
         `CompositeNodes.deposit`,
         whose transposed interpolation the field gather is, and of
-        `interpolate`. With mpifield's built-in splines the markers of all patches are
+        `interpolate`. With patchwork's built-in splines the markers of all patches are
         deposited at once into a buffer of the blocks: the cloud-in-cell weights
-        by one ``scatter_patches_*`` compiled call of mpifield (no Python loop
+        by one ``scatter_patches_*`` compiled call of patchwork (no Python loop
         over the patches or markers; the exact charge is kept), degrees 2 and 3
-        in one compiled call (``scatter_blocks``, with mpifield's
+        in one compiled call (``scatter_blocks``, with patchwork's
         ``spline_cell``); another shape runs its own kernels patch by patch. The
         values are charges, not a density. The markers must be on the ranks that
         `owner` gives (use `migrate`), so that the corners fall in
@@ -3235,9 +3235,9 @@ class AMRHierarchy:
         halos included. Collective (the check of the owners).
 
         ``splines`` is the B-spline degree of the shape (1, the cloud-in-cell weights
-        above, 2 or 3), or an `mpifield.Splines`: the marker spreads its charge
+        above, 2 or 3), or an `patchwork.Splines`: the marker spreads its charge
         over ``(p + 1)`` nodes per axis, and the field needs a halo of at least
-        ``mpifield.splines(p).halo`` nodes (2 from degree 2 on). Where the
+        ``patchwork.fields.splines(p).halo`` nodes (2 from degree 2 on). Where the
         stencil would reach past the edge of the marker's patch it folds onto the
         patch's edge nodes, so the total is kept; such charge stays on the patch.
 
@@ -3278,13 +3278,13 @@ class AMRHierarchy:
         ):
             tables = self._deposit_tables(name)
             if tables is not None:
-                from mpifield.kernels.scatter_patches_1d import (
+                from patchwork.kernels.scatter_patches_1d import (
                     kernel as scatter_patches_1d,
                 )
-                from mpifield.kernels.scatter_patches_2d import (
+                from patchwork.kernels.scatter_patches_2d import (
                     kernel as scatter_patches_2d,
                 )
-                from mpifield.kernels.scatter_patches_3d import (
+                from patchwork.kernels.scatter_patches_3d import (
                     kernel as scatter_patches_3d,
                 )
 
@@ -3412,7 +3412,7 @@ class AMRHierarchy:
         linear or bilinear weights of `deposit`, of which this is the transpose:
         for a field computed patch by patch, such as an electric field that jumps at a
         coarse-fine edge, every marker sees the field of its own patch. With
-        mpifield's linear degree and a float64 field the markers of all patches are
+        patchwork's linear degree and a float64 field the markers of all patches are
         gathered at once by one compiled call of the ``gather_patches_*`` kernels
         (a finest-lattice patch map and the blocks' flat node arrays), with no
         Python loop over the patches or markers. The markers
@@ -3422,7 +3422,7 @@ class AMRHierarchy:
         of ``x``. Collective (the check of the owners).
 
         ``splines`` is the B-spline degree of the weights (1, 2 or 3) or an
-        `mpifield.Splines`, as for `deposit`, whose transpose this is for the same
+        `patchwork.Splines`, as for `deposit`, whose transpose this is for the same
         degree, the fold at the patch edges included.
 
         ``times`` collects the seconds spent per patch, as in `deposit`. Markers on
@@ -3448,13 +3448,13 @@ class AMRHierarchy:
         ):
             tables = self._deposit_tables(name)
             if tables is not None:
-                from mpifield.kernels.gather_patches_1d import (
+                from patchwork.kernels.gather_patches_1d import (
                     kernel as gather_patches_1d,
                 )
-                from mpifield.kernels.gather_patches_2d import (
+                from patchwork.kernels.gather_patches_2d import (
                     kernel as gather_patches_2d,
                 )
-                from mpifield.kernels.gather_patches_3d import (
+                from patchwork.kernels.gather_patches_3d import (
                     kernel as gather_patches_3d,
                 )
 

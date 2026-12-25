@@ -130,8 +130,8 @@ def main() -> None:
     mesh.interpolate(px, py, "rho")
 
     # count the fused kernels and the accumulation of one step
-    import mpifield.kernels.gather_patches_2d as gather_patches
-    import mpifield.kernels.scatter_patches_2d as scatter_patches
+    import patchwork.kernels.gather_patches_2d as gather_patches
+    import patchwork.kernels.scatter_patches_2d as scatter_patches
 
     counts = {"scatter": 0, "gather": 0, "accumulate": 0}
     scatter_original = scatter_patches.kernel
