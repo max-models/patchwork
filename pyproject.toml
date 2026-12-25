@@ -66,6 +66,7 @@ docs = [
   "nbformat>=5.11.1",
   # the Profiling section (make profiling)
   "scope-profiler[pproc,site]",
+  "simgeometry>=0.1.1",
 ]
 test = [ "hypothesis", "methodcard[symbolic]", "pytest", "pytest-cov", "patchwork-amr[pyccel,amg,hdf5,xarray]", "simgeometry>=0.1.1" ]
 
