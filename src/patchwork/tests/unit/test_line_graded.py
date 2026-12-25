@@ -121,6 +121,25 @@ def test_the_smallest_number_of_very_many_cells_comes_at_once(kind) -> None:
         Line.graded_toward(0.0, 1.0, 5, **options)
 
 
+@pytest.mark.parametrize("lower", [1.0e3, -1.0e3, 1.0e6])
+def test_a_short_line_far_from_the_origin(lower) -> None:
+    """Its length is only known to the spacing of its positions."""
+    uniform = Line.graded_toward(lower, lower + 1e-3, 10, wall=1e-4)
+    np.testing.assert_array_equal(uniform.nodes, np.linspace(lower, lower + 1e-3, 11))
+    graded = Line.graded_toward(lower, lower + 1e-3, 40, wall=5e-6, walls="lower")
+    new = Line.from_tags(graded, np.zeros(40, dtype=bool))
+    np.testing.assert_array_equal(new.nodes, graded.nodes)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_bound_far_above_what_is_needed(kind) -> None:
+    line = Line.graded_toward(0.0, 1.0, 20, wall=1e-3, kind=kind, max_ratio=1e300)
+    width = np.diff(line.nodes)
+    assert width[0] == pytest.approx(1e-3, rel=1e-9)
+    assert width[-1] == pytest.approx(1e-3, rel=1e-9)
+    assert line.nodes[-1] == 1.0 and ratio_of(line) < 200.0
+
+
 def test_one_cell_and_the_flag_of_the_hierarchy() -> None:
     line = Line.graded_toward(0.0, 1.0, 1, wall=1.0)
     np.testing.assert_array_equal(line.nodes, [0.0, 1.0])
@@ -143,7 +162,9 @@ def check_tagged(old: Line, new: Line, tags, split, ratio) -> None:
 
 
 @pytest.mark.parametrize("period", [None, 10.0])
-@pytest.mark.parametrize("tagged", [[0], [9], [4, 5], [0, 9], list(range(10))])
+@pytest.mark.parametrize(
+    "tagged", [[0], [1], [8], [9], [4, 5], [0, 9], list(range(10))]
+)
 @pytest.mark.parametrize("ratio", [1.1, 1.5])
 def test_tagged_cells_are_split_and_graded(period, tagged, ratio) -> None:
     """With a tag at one end of a periodic line the grading runs over the seam."""
@@ -152,6 +173,42 @@ def test_tagged_cells_are_split_and_graded(period, tagged, ratio) -> None:
     tags[tagged] = True
     new = Line.from_tags(old, tags, split=4, max_ratio=ratio)
     check_tagged(old, new, tags, 4, ratio)
+
+
+@pytest.mark.parametrize("period", [None, 6.0])
+def test_the_cells_divide_the_integral_of_the_limited_size(period) -> None:
+    """Against the size taken point by point: the smallest target plus slope times distance.
+
+    The unequal cells between two tags make the two ramps cross inside a cell, and one of
+    them reaches over the seam of the periodic line.
+    """
+    x = np.array([0.0, 0.5, 1.5, 2.5, 4.0, 4.4])
+    old = Line(x, period=period) if period else Line(x)
+    x = old.axis_nodes[0]
+    tags = np.zeros(x.size - 1, dtype=bool)
+    tags[[0, 2]] = True
+    ratio = 1.5
+    new = Line.from_tags(old, tags, split=2, max_ratio=ratio)
+    target = np.where(tags, np.diff(x) / 2, np.diff(x))
+    points = np.linspace(x[0], x[-1], 400_001)
+    size = np.full(points.size, np.inf)
+    for image in (-period, 0.0, period) if period else (0.0,):
+        for a, b, h in zip(x[:-1] + image, x[1:] + image, target, strict=True):
+            distance = np.maximum(np.maximum(a - points, points - b), 0.0)
+            size = np.minimum(size, h + np.log(ratio) * distance)
+    pieces = 0.5 * (1 / size[1:] + 1 / size[:-1]) * np.diff(points)
+    count = np.append(0.0, np.cumsum(pieces))
+    steps = np.diff(np.interp(new.axis_nodes[0], points, count))
+    np.testing.assert_allclose(steps, count[-1] / steps.size, rtol=1e-4)
+    assert steps.size == int(np.ceil(count[-1]))
+
+
+def test_a_bound_broken_only_over_the_seam_is_graded() -> None:
+    """Each step inside the line is within the bound, the one from the last cell is not."""
+    nodes = np.cumsum([0.0, 1.0, 1.15, 1.32])
+    old = Line(nodes, period=float(nodes[-1] + 1.52))
+    new = Line.from_tags(old, np.zeros(4, dtype=bool))
+    assert ratio_of(new) <= 1.2 * (1 + 1e-9)
 
 
 def test_cells_far_from_the_tags_keep_their_size() -> None:

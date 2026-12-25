@@ -64,6 +64,13 @@ def _march(
     return sizes, x
 
 
+def _rounding(lower: float, upper: float) -> float:
+    """The relative error that positions in ``[lower, upper]`` leave in its length."""
+    return max(
+        1e-12, 4 * float(np.spacing(max(abs(lower), abs(upper)))) / (upper - lower)
+    )
+
+
 def _smallest_cells(
     wall: float,
     growth: float,
@@ -71,12 +78,13 @@ def _smallest_cells(
     shape: Callable[[float], float],
     span: float,
     sides: int,
+    tolerance: float,
 ) -> int:
     """The smallest number of cells that cover ``span`` with the largest ``growth``."""
     if growth == 0.0:
-        return math.ceil(span / wall * (1.0 - 1e-12))
+        return math.ceil(span / wall * (1.0 - tolerance))
     x, k = 0.0, 0
-    full = span * (1.0 - 1e-12)
+    full = span * (1.0 - tolerance)
     while sides * x < full:
         share = shape(x / length)
         size = wall + growth * share
@@ -255,7 +263,8 @@ class Line(AMRHierarchy):
                 f"than the line ({span})"
             )
         wall = float(wall)
-        if not 0.0 < wall * cells <= span * (1.0 + 1e-12):
+        tolerance = _rounding(lower, upper)
+        if not 0.0 < wall * cells <= span * (1.0 + tolerance):
             raise ValueError(
                 f"the cell at the wall ({wall}) must be positive and at most "
                 f"(upper - lower) / cells = {span / cells}"
@@ -269,35 +278,36 @@ class Line(AMRHierarchy):
             return sizes, middle, (2 * x if both else x) + sum(middle)
 
         low, high = 0.0, (max_ratio - 1.0) * length
-        if fill(high)[2] < span * (1.0 - 1e-12):
-            smallest = _smallest_cells(wall, high, length, shape, span, 1 + both)
+        if fill(high)[2] < span * (1.0 - tolerance):
+            smallest = _smallest_cells(
+                wall, high, length, shape, span, 1 + both, tolerance
+            )
             advice = (
                 f"it takes at least {smallest} cells"
-                if smallest * wall <= span * (1.0 + 1e-12)
+                if smallest * wall <= span * (1.0 + tolerance)
                 else f"no number of cells does, take wall <= {span / smallest}"
             )
             raise ValueError(
                 f"{cells} cells from {wall} at the wall cannot fill {span} with "
                 f"max_ratio = {max_ratio}: {advice}"
             )
-        if wall * cells >= span * (1.0 - 1e-12):
+        if wall * cells >= span * (1.0 - tolerance):
             return cls(np.linspace(lower, upper, cells + 1))
-        for _ in range(100):
-            growth = 0.5 * (low + high)
+        # to the last bit: ``high`` can be many orders above the answer
+        while low < (growth := 0.5 * (low + high)) < high:
             if fill(growth)[2] < span:
                 low = growth
             else:
                 high = growth
-        sizes, middle, total = fill(high)
+        sizes, middle, _ = fill(high)
         widths = np.array(sizes + middle + (sizes[::-1] if both else []))
-        widths *= span / total
         if not both and sides[0] == "upper":
             nodes = upper - np.append(0.0, np.cumsum(widths))[::-1]
         else:
             nodes = lower + np.append(0.0, np.cumsum(widths))
             if both:
                 # from each wall on its own, so that rounding does not add up there
-                mirrored = np.append(0.0, np.cumsum(sizes) * (span / total))
+                mirrored = np.append(0.0, np.cumsum(sizes))
                 nodes[cells - half :] = upper - mirrored[::-1]
         nodes[0], nodes[-1] = lower, upper
         return cls(nodes)
@@ -340,7 +350,9 @@ class Line(AMRHierarchy):
         nodes = x
         pairs = np.append(width, width[0]) if periodic else width
         ratios = pairs[1:] / pairs[:-1]
-        bound = max_ratio * (1.0 + 1e-9)
+        bound = max_ratio * (
+            1.0 + max(1e-9, 2 * _rounding(x[0], x[-1]) * (x[-1] - x[0]) / width.min())
+        )
         if tagged.any() or np.any((ratios > bound) | (ratios < 1.0 / bound)):
             size = np.where(tagged, width / int(split), width)
             nodes = _equidistributed(x, size, math.log(max_ratio), periodic)
