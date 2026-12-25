@@ -18,13 +18,13 @@ MPIRUN = shutil.which("mpirun")
 pytestmark = pytest.mark.skipif(emulation_compiler() is None, reason="no C++ compiler")
 
 
-def _digest(threads: int, ranks: int = 0) -> str:
-    """The job's digest with ``threads`` threads (0: built without OpenMP)."""
+def _job(threads: int, ranks: int = 0, *arguments: str) -> str:
+    """The job's line with ``threads`` threads (0: built without OpenMP)."""
     env = os.environ | {
         "PATCHWORK_OPENMP": "1" if threads else "0",
         "OMP_NUM_THREADS": str(threads or 4),
     }
-    command = [sys.executable, str(JOB)]
+    command = [sys.executable, str(JOB), *arguments]
     if ranks:
         command = [
             str(MPIRUN),
@@ -43,7 +43,8 @@ def _digest(threads: int, ranks: int = 0) -> str:
     result = subprocess.run(
         command, capture_output=True, text=True, timeout=300, check=False, env=env
     )
-    lines = [line for line in result.stdout.splitlines() if line.startswith("DIGEST")]
+    word = "STARTED" if arguments else "DIGEST"
+    lines = [line for line in result.stdout.splitlines() if line.startswith(word)]
     assert result.returncode == 0 and len(lines) == 1, (
         result.stdout[-2000:] + result.stderr[-2000:]
     )
@@ -52,17 +53,32 @@ def _digest(threads: int, ranks: int = 0) -> str:
 
 def test_halos_and_restriction_do_not_depend_on_the_threads() -> None:
     """To the last bit: cells and nodes, 1D to 3D, small and large, periodic or not."""
-    serial = _digest(0)
+    serial = _job(0)
     for threads in (1, 2, 4):
-        assert _digest(threads) == serial, threads
+        assert _job(threads) == serial, threads
 
 
-@pytest.mark.skipif(
+@pytest.mark.skipif(sys.platform != "linux", reason="counts threads in /proc")
+def test_large_cases_start_the_threads_and_small_ones_and_forked_children_do_not() -> None:
+    assert _job(3, 0, "started") == "STARTED halo_apply local_halo restrict"
+
+
+needs_mpi = pytest.mark.skipif(
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
+
+
+@needs_mpi
+@pytest.mark.skipif(sys.platform != "linux", reason="counts threads in /proc")
+def test_the_kernels_used_between_ranks_start_the_threads_too() -> None:
+    found = _job(3, 2, "started").split()
+    assert {"halo_grouped", "restrict_means"} <= set(found)
+
+
+@needs_mpi
 def test_ranks_with_threads_agree_also_when_oversubscribed() -> None:
     """Two ranks with 1 to 4 threads; then more threads in all than cores."""
-    serial = _digest(0, ranks=2)
+    serial = _job(0, ranks=2)
     for threads in (1, 2, 4, (os.cpu_count() or 4) + 1):
-        assert _digest(threads, ranks=2) == serial, threads
+        assert _job(threads, ranks=2) == serial, threads

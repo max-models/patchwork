@@ -2,18 +2,26 @@
 
 Run by ``test_threads.py`` at several thread and rank counts; the values must not depend on
 the threads. Under MPI every rank also builds the meshes on its own and compares.
+
+With ``started`` as its argument the job prints instead ``STARTED <kernel> ...``: the kernels
+that ran on all of ``OMP_NUM_THREADS`` threads. It fails where a small case starts threads, or
+where a forked child does not finish.
 """
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import itertools
+import multiprocessing
+import os
 import sys
 
 import numpy as np
 from maybempi import MPI
 
 from patchwork import AMRHierarchy
+from patchwork.mesh import halos
 
 # (dimensions, base cells, base tile, level-1 box, fine tile, halo). The first two are far
 # above the smallest work that is threaded, the others below it.
@@ -87,6 +95,68 @@ def values(mesh: AMRHierarchy) -> dict[int, np.ndarray]:
     }
 
 
+class CountedKernel:
+    """A kernel of `halos` that notes how many threads its calls start (Linux only)."""
+
+    found: dict[str, int] = {}
+
+    def __init__(self, name: str) -> None:
+        self.name, self.kernel = name, getattr(halos, name)
+
+    def selected(self) -> str:
+        return self.kernel.selected()
+
+    def __call__(self, *args):
+        if multiprocessing.parent_process() is not None:
+            return self.kernel.resolve()(*args)
+        # ends the threads of earlier calls (2: omp_pause_hard)
+        ctypes.CDLL("libgomp.so.1").omp_pause_resource_all(2)
+        before = len(os.listdir("/proc/self/task"))
+        result = self.kernel.resolve()(*args)
+        started = len(os.listdir("/proc/self/task")) - before
+        self.found[self.name] = max(started, self.found.get(self.name, 0))
+        return result
+
+    def resolve(self) -> CountedKernel:
+        return self
+
+
+def fill_and_restrict(cases, comm) -> None:
+    for case, centering in itertools.product(cases, ("cell", "node")):
+        mesh = build(case, centering, False, comm)
+        mesh.exchange_halos("u")
+        mesh.restrict("u")
+
+
+def started() -> None:
+    comm = MPI.COMM_WORLD
+    names = ("halo_apply", "halo_grouped", "local_halo", "restrict", "restrict_means")
+    for name in names:
+        setattr(halos, f"_fast_{name}_kernel", CountedKernel(f"_fast_{name}_kernel"))
+    fill_and_restrict((*SMALL, TWO_LEVELS[1]), comm)
+    assert CountedKernel.found, "no compiled kernel ran"
+    assert not any(CountedKernel.found.values()), CountedKernel.found
+    fill_and_restrict((*LARGE, TWO_LEVELS[0]), comm)
+    others = int(os.environ["OMP_NUM_THREADS"]) - 1
+    every = {
+        name
+        for found in comm.allgather(CountedKernel.found)
+        for name, count in found.items()
+        if count == others
+    }
+    if comm.Get_size() == 1:
+        child = multiprocessing.get_context("fork").Process(
+            target=fill_and_restrict, args=(LARGE[:1], comm)
+        )
+        child.start()
+        child.join(60)
+        exitcode = child.exitcode
+        child.kill()
+        assert exitcode == 0, "a forked child does not finish"
+    if comm.Get_rank() == 0:
+        print("STARTED", *sorted(name[6:-7] for name in every), flush=True)
+
+
 def main() -> None:
     comm = MPI.COMM_WORLD
     digest = hashlib.sha256()
@@ -118,4 +188,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    started() if "started" in sys.argv[1:] else main()
