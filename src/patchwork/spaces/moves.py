@@ -17,7 +17,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from scipy import sparse
 
-from patchwork.kernels import splice_rows
+from patchwork.kernels import cells_touching, splice_rows
+from patchwork.kernels.cells_touching import cells_touching_numpy
+from patchwork.kernels.splice_rows import splice_rows_numpy
 
 if TYPE_CHECKING:
     from patchwork.spaces.nodes import CompositeNodes
@@ -156,20 +158,24 @@ class PatchMove:
         mask[tuple(lower[:, axis] // span for axis in range(lower.shape[1]))] = True
         return mask
 
-    def nodes_on(
-        self, mask: np.ndarray, lattice: np.ndarray, level: int | None = None
-    ) -> np.ndarray:
-        """Whether nodes lie in the closure of the base cells ``mask``.
+    def closure(self, mask: np.ndarray, level: int | None = None) -> Closure:
+        """The closure of the base cells ``mask``, for nodes on the lattice of ``level``.
 
-        ``lattice`` holds coordinates ``(n, ndim)`` on the lattice of ``level`` (the
-        finest one by default).
+        The finest one by default.
         """
-        span = self.ratio ** (self.finest if level is None else level)
+        level = self.finest if level is None else level
+        return Closure(mask, self.ratio**level, self.periodic)
+
+
+class Closure:
+    """The closed set of some base cells: which nodes of a lattice lie in it."""
+
+    def __init__(self, mask: np.ndarray, span: int, periodic: tuple[bool, ...]) -> None:
+        """Take the base cells ``mask``, each of ``span`` lattice cells along an axis."""
         ndim = mask.ndim
         # base nodes at the even places, what is between them at the odd ones
         closed = np.zeros(tuple(2 * n + 1 for n in mask.shape), dtype=bool)
-        inner = (slice(1, None, 2),) * ndim
-        closed[inner] = mask
+        closed[(slice(1, None, 2),) * ndim] = mask
         for axis in range(ndim):
             even = [slice(None)] * ndim
             odd = [slice(None)] * ndim
@@ -177,17 +183,22 @@ class PatchMove:
             for place in (slice(0, -1, 2), slice(2, None, 2)):
                 even[axis] = place
                 closed[tuple(even)] |= closed[tuple(odd)]
-            if self.periodic[axis]:
+            if periodic[axis]:
                 even[axis], odd[axis] = slice(0, 1), slice(-1, None)
                 ends = closed[tuple(even)] | closed[tuple(odd)]
                 closed[tuple(even)] = ends
                 closed[tuple(odd)] = ends
-        places = []
-        for axis in range(ndim):
-            steps = np.arange(mask.shape[axis] * span + 1)
-            table = 2 * (steps // span) + (steps % span != 0)
-            places.append(table[lattice[:, axis]])
-        return closed[tuple(places)]
+        self._closed = closed
+        self._places = []
+        for n in mask.shape:
+            steps = np.arange(n * span + 1)
+            self._places.append(2 * (steps // span) + (steps % span != 0))
+
+    def holds(self, lattice: np.ndarray) -> np.ndarray:
+        """Whether the nodes with the coordinates ``lattice``, ``(n, ndim)``, lie in it."""
+        return self._closed[
+            tuple(place[lattice[:, axis]] for axis, place in enumerate(self._places))
+        ]
 
 
 class NodeChange:
@@ -234,27 +245,57 @@ class NodeChange:
     ) -> np.ndarray:
         """The new nodes that the corners of the affected cells take their values from."""
         mask = np.zeros(nodes.num_nodes, dtype=bool)
-        mask[columns_of(nodes.reduction, nodes.cell_corners[new])] = True
-        gone = self.to_new[columns_of(self.old.reduction, self.old.cell_corners[old])]
+        mask[nodes.cell_corners[new]] = True
+        mask[columns_of(nodes.reduction, mask)] = True
+        before = np.zeros(self.old.num_nodes, dtype=bool)
+        before[self.old.cell_corners[old]] = True
+        gone = self.to_new[columns_of(self.old.reduction, before)]
         mask[gone[gone >= 0]] = True
         return mask
+
+    def cells_gone(self) -> np.ndarray:
+        """The old leaf cells that are gone (a mask)."""
+        gone = np.ones(self.old.cell_span.size, dtype=bool)
+        gone[self.cells_old] = False
+        return gone
 
 
 def any_corner(nodes: np.ndarray, corners: np.ndarray) -> np.ndarray:
     """Whether each cell has a corner among ``nodes`` (a mask); ``corners`` is ``(m, 2**ndim)``."""
-    # the flags of a cell's corners are the bytes of one integer
-    flags = np.ascontiguousarray(nodes[corners])
-    return flags.view(f"u{corners.shape[1]}")[:, 0] != 0
+    touching = np.empty(corners.shape[0], dtype=bool)
+    run: Any = cells_touching.kernel
+    if corners.dtype != np.int32:  # more nodes than the compiled kernel counts
+        run = cells_touching_numpy.cells_touching
+    run(nodes, corners, touching)
+    return touching
 
 
 def columns_of(matrix: sparse.csr_matrix, rows: np.ndarray) -> np.ndarray:
-    """The columns of the entries in ``rows`` (numbers of any shape, or a mask)."""
-    if rows.dtype == bool and rows.ndim == 1:
-        chosen = rows
-    else:
-        chosen = np.zeros(int(np.shape(matrix)[0]), dtype=bool)
-        chosen[rows] = True
-    return matrix.indices[np.repeat(chosen, np.diff(matrix.indptr))]
+    """The columns of the entries in ``rows`` (their numbers, or a mask)."""
+    if rows.dtype == bool:
+        rows = np.flatnonzero(rows)
+    start = matrix.indptr[rows].astype(np.int64)
+    length = matrix.indptr[rows + 1] - start
+    ends = np.cumsum(length)
+    size = int(ends[-1]) if ends.size else 0
+    return matrix.indices[np.arange(size) + np.repeat(start - ends + length, length)]
+
+
+def transposed_rows(
+    matrix: sparse.csr_matrix, columns: np.ndarray
+) -> sparse.csr_matrix:
+    """The ``columns`` (a mask) of ``matrix`` as the rows of a matrix: some rows of ``M^T``."""
+    entries = np.flatnonzero(columns[matrix.indices])
+    place = np.cumsum(columns) - 1
+    rows = np.searchsorted(matrix.indptr, entries, side="right") - 1
+    index = matrix.indices.dtype
+    return sparse.csr_matrix(
+        (
+            matrix.data[entries],
+            (place[matrix.indices[entries]].astype(index), rows.astype(index)),
+        ),
+        shape=(int(np.count_nonzero(columns)), int(np.shape(matrix)[0])),
+    )
 
 
 def rows_with(matrix: sparse.csr_matrix, columns: np.ndarray) -> np.ndarray:
@@ -299,14 +340,13 @@ def spliced(
     """
     fresh = sparse.csr_matrix(fresh)
     fresh.sort_indices()
-    lengths = np.diff(old.indptr)
-    size = int(lengths[source[source >= 0]].sum()) + int(fresh.indptr[-1])
+    size = int(old.indptr[-1]) + int(fresh.indptr[-1])  # at most
     integer = np.result_type(old.indices.dtype, fresh.indices.dtype)
     indptr = np.empty(source.size + 1, dtype=integer)
     indices, data = np.empty(size, dtype=integer), np.empty(size)
     run: Any = splice_rows.kernel
     if integer != np.int32:  # more entries than the compiled kernel counts
-        from patchwork.kernels.splice_rows.splice_rows_numpy import splice_rows as run
+        run = splice_rows_numpy.splice_rows
     run(
         old.indptr,
         old.indices,
@@ -320,6 +360,8 @@ def spliced(
         indices,
         data,
     )
+    size = int(indptr[-1])
     return sparse.csr_matrix(
-        (data, indices, indptr), shape=(source.size, int(np.shape(fresh)[1]))
+        (data[:size], indices[:size], indptr),
+        shape=(source.size, int(np.shape(fresh)[1])),
     )

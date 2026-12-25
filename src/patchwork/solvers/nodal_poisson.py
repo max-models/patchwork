@@ -170,6 +170,17 @@ def _summed(
     )
 
 
+def _expanded(matrix: sparse.csr_matrix, used: np.ndarray, n: int) -> sparse.csr_matrix:
+    """The ``(n, n)`` matrix whose rows and columns ``used`` are those of ``matrix``."""
+    index = matrix.indices.dtype
+    indptr = np.zeros(n + 1, dtype=index)
+    indptr[used + 1] = np.diff(matrix.indptr)
+    np.cumsum(indptr, out=indptr)
+    return sparse.csr_matrix(
+        (matrix.data, used.astype(index)[matrix.indices], indptr), shape=(n, n)
+    )
+
+
 def _rows_of(matrix: sparse.csr_matrix, keep: np.ndarray) -> sparse.csr_matrix:
     """``matrix`` with the rows where ``keep`` is false emptied (their entries removed)."""
     counts = np.diff(matrix.indptr)
@@ -258,7 +269,7 @@ def _node_box(
     lattice = np.asarray(nodes.lattice)
     if not unknowns.size or lattice.size == 0:
         return None
-    node_shape = tuple(int(n) for n in lattice.max(axis=0) + 1)
+    node_shape = tuple(int(values.max()) + 1 for values in lattice.T)
     if int(np.prod(node_shape)) != lattice.shape[0]:
         return None
     if not np.array_equal(
@@ -751,6 +762,16 @@ class NodalPoisson:
         # exist at once.
         ndim = nodes.ndim
         corners = nodes.cell_corners if cells is None else nodes.cell_corners[cells]
+        used = None
+        if cells is not None and solid is None:
+            # some cells: their corners numbered by themselves, so that the
+            # assembly costs what they do and not the mesh
+            mask = np.zeros(n, dtype=bool)
+            mask[corners] = True
+            used = np.flatnonzero(mask)
+            place = np.empty(n, dtype=corners.dtype)
+            place[used] = np.arange(used.size)
+            corners, n = place[corners], used.size
         lumped = self.mass == "lumped"
         # the physical cell sizes only where the assembly needs them: a uniform
         # lumped operator sums the per-axis lengths without a (cells, ndim) array
@@ -791,9 +812,8 @@ class NodalPoisson:
                 conductance = scale * factor[k, k]
                 if centre_radius is not None:
                     # 2 pi times the mean radius of the half cell next to the edge
-                    edge_radius = 0.5 * (
-                        nodes.coordinates[first, 0] + nodes.coordinates[second, 0]
-                    )
+                    radius = nodes.coordinates[slice(None) if used is None else used, 0]
+                    edge_radius = 0.5 * (radius[first] + radius[second])
                     conductance = conductance * np.pi * (edge_radius + centre_radius)
                 # A periodic axis one cell wide joins a node to itself: no coupling.
                 keep = first != second
@@ -887,6 +907,10 @@ class NodalPoisson:
         if not lumped:
             assert size is not None
             operator = operator + self._consistent_couplings(corners, size, n)
+        if used is not None:
+            n = nodes.num_nodes
+            operator = _expanded(sparse.csr_matrix(operator), used, n)
+            wall = sparse.csr_matrix((n, wall.shape[1]))  # no body
         return operator, wall
 
     def _check_layout(self) -> None:
@@ -985,9 +1009,9 @@ class NodalPoisson:
         reached = nodes_change.reached(nodes, new_cells, old_cells)
 
         unknowns = renumbering(old._unknowns, self._unknowns, to_new)
-        source = inverse(unknowns, self._unknowns.size)
-        rows = reached[self._unknowns] | (source < 0)
-        source[rows] = -1
+        before = inverse(unknowns, self._unknowns.size)
+        rows = reached[self._unknowns] | (before < 0)
+        source = np.where(rows, -1, before)
         # the leaf cells at every node that enters these rows
         picked = pick[np.flatnonzero(rows)]
         support = np.zeros(nodes.num_nodes, dtype=bool)
@@ -1009,7 +1033,7 @@ class NodalPoisson:
         bodies = np.arange(int(np.shape(old._wall)[1]))
         self._wall = spliced(old._wall, picked @ wall, source, bodies)
         self.assembled_rows = int(rows.sum())
-        return SystemChange(nodes_change, unknowns, rows)
+        return SystemChange(unknowns, before, rows, nodes_change)
 
     def _reaction_rows(self, change: SystemChange) -> np.ndarray:
         """The rows of `matrix` that changed: those of ``change``, or of a new reaction."""

@@ -12,21 +12,32 @@ if TYPE_CHECKING:
 
 
 @dataclass
-class SystemChange:
-    """How a reduced system follows from the one before some patches moved.
+class LevelChange:
+    """How the unknowns and rows of a system follow from those of the one it replaces.
+
+    Attributes:
+        unknowns: For every old unknown its new number, -1 if it is gone.
+        source: For every new unknown its old number, -1 if it is new.
+        rows: Whether each row of the new matrix is new or changed.
+    """
+
+    unknowns: np.ndarray
+    source: np.ndarray
+    rows: np.ndarray
+
+
+@dataclass
+class SystemChange(LevelChange):
+    """The change of a reduced system after some patches moved.
 
     A backend that takes it (``setup_moved``) may keep what the unchanged rows
     of the old system's solver gave.
 
     Attributes:
         nodes: The change of the nodes.
-        unknowns: For every old unknown its new number, -1 if it is gone.
-        rows: Whether each row of the new matrix is new or changed.
     """
 
     nodes: NodeChange
-    unknowns: np.ndarray
-    rows: np.ndarray
 
 
 def _array_signature(value: Any) -> tuple | None:

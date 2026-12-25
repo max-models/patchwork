@@ -52,7 +52,6 @@ The whole system is on every rank, as with ``"lu"``;
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
@@ -70,6 +69,7 @@ from patchwork.solvers.backends import (
     LinearSystem,
     one_blas_thread,
 )
+from patchwork.solvers.reuse import LevelChange
 from patchwork.spaces.boundaries import Dirichlet
 from patchwork.spaces.mass import index_type
 from patchwork.spaces.moves import (
@@ -79,6 +79,7 @@ from patchwork.spaces.moves import (
     renumbering,
     rows_with,
     spliced,
+    transposed_rows,
 )
 from patchwork.spaces.nodes import CompositeNodes
 
@@ -93,9 +94,6 @@ COARSEST_UNKNOWNS = 1000
 
 #: Power iterations for the largest eigenvalue of the Jacobi-preconditioned operator.
 POWER_ITERATIONS = 20
-
-#: The same for a level that follows one with other rows (`_moved_start`).
-MOVED_POWER_ITERATIONS = 2
 
 #: Interpolation weights below this are round-off and dropped (`prolongation`).
 ROUND_OFF_WEIGHT = 1.0e-12
@@ -551,37 +549,42 @@ def _galerkin(
     )
 
 
-@dataclass
-class LevelChange:
-    """How a level's unknowns and rows follow from those of the level it replaces.
+def _largest_eigenvalue(
+    matrix: sparse.csr_matrix, inverse_diagonal: np.ndarray, seed: int
+) -> float:
+    """The largest eigenvalue of ``D^-1 A``, by `POWER_ITERATIONS` from a random vector."""
+    vector = np.random.default_rng(seed).standard_normal(inverse_diagonal.size)
+    largest = 1.0
+    for _ in range(POWER_ITERATIONS):
+        vector /= np.linalg.norm(vector)
+        vector = inverse_diagonal * (matrix @ vector)
+        largest = float(np.linalg.norm(vector))
+    return largest
 
-    Attributes:
-        unknowns: For every old unknown its new number, -1 if it is gone.
-        rows: Whether each new row of the operator is new or changed.
+
+def _moved_bounds(
+    level: _Level, matrix: sparse.csr_matrix, rows: np.ndarray, seed: int
+) -> tuple[float, float] | None:
+    """The smoother's interval for ``matrix``, which differs from ``level``'s in ``rows``.
+
+    The interval of ``level``, widened if the changed rows alone (their block of
+    the matrix) have a larger eigenvalue: a principal block of a symmetric matrix
+    has none above the whole one's, and what the move brought is in it. ``None``
+    (an estimate from the whole matrix) if every row is new.
     """
-
-    unknowns: np.ndarray
-    rows: np.ndarray
-
-
-def _moved_start(
-    level: _Level, change: LevelChange, seed: int
-) -> tuple[np.ndarray, float] | None:
-    """Where the power iteration of a level that follows ``level`` starts.
-
-    Its last vector on the unknowns that stay, and random values of the same size on
-    the rows that changed, which may bring a larger eigenvalue of their own.
-    """
-    if level.vector is None:
+    if rows.all() or level.upper == 0.0:
         return None
-    vector = np.zeros(change.rows.size)
-    stays = change.unknowns >= 0
-    vector[change.unknowns[stays]] = level.vector[stays]
-    size = float(np.sqrt(np.mean(level.vector**2)))
-    vector[change.rows] = size * np.random.default_rng(seed).standard_normal(
-        int(change.rows.sum())
-    )
-    return vector, level.upper / 1.1
+    if not rows.any():
+        return level.lower, level.upper
+    chosen = np.flatnonzero(rows)
+    block = matrix[chosen][:, chosen]
+    largest = _largest_eigenvalue(block, 1.0 / block.diagonal(), seed)
+    return _interval(max(largest, level.upper / 1.1))
+
+
+def _interval(largest: float) -> tuple[float, float]:
+    """PETSc's default interval for a Chebyshev smoother: [0.1, 1.1] x the estimate."""
+    return 0.1 * largest, 1.1 * largest
 
 
 def _moved_galerkin(
@@ -590,34 +593,35 @@ def _moved_galerkin(
     points: np.ndarray,
     operator: sparse.csr_matrix,
     fine: LevelChange,
-    coarse: np.ndarray,
+    coarse: LevelChange,
 ) -> tuple[sparse.csr_matrix, np.ndarray]:
     """``P^T A P`` after a move, only the coarse rows that changed multiplied out.
 
     ``old`` holds the interpolation and the coarse operator before the move, ``points``
     the rows of ``interpolation`` that are new or changed (a mask), ``fine`` the change
-    of ``operator`` and ``coarse`` the new number of every old coarse unknown. A coarse
+    of ``operator`` and ``coarse`` that of the coarse unknowns. A coarse
     row is a sum over the fine rows it interpolates to: it changes if one of them came,
     went or changed, or has an entry on a point whose interpolation changed. Returns the
     coarse operator and the mask of its new or changed rows.
     """
     before, old_coarse = old
     touched = fine.rows | points
-    stay = inverse(fine.unknowns, points.size) >= 0
-    if (points & stay).any():
+    changed = points & (fine.source >= 0)
+    if changed.any():
         touched |= rows_with(operator, points)
-    rows = inverse(coarse, int(np.shape(interpolation)[1])) < 0
+    rows = coarse.source < 0
     rows[columns_of(interpolation, touched)] = True
-    gone = fine.unknowns < 0
-    gone[~gone] = points[fine.unknowns[~gone]]
-    lost = coarse[columns_of(before, gone)]
+    # the old points that are gone, or were interpolated otherwise
+    gone = np.concatenate((np.flatnonzero(fine.unknowns < 0), fine.source[changed]))
+    lost = coarse.unknowns[columns_of(before, gone)]
     rows[lost[lost >= 0]] = True
     if 2 * int(rows.sum()) > rows.size:
         return _galerkin(interpolation, operator), np.ones_like(rows)
-    picked = sparse.csr_matrix(interpolation.T)[np.flatnonzero(rows)]
-    source = inverse(coarse, rows.size)
-    source[rows] = -1
-    result = spliced(old_coarse, picked @ operator @ interpolation, source, coarse)
+    picked = transposed_rows(interpolation, rows)
+    source = np.where(rows, -1, coarse.source)
+    result = spliced(
+        old_coarse, picked @ operator @ interpolation, source, coarse.unknowns
+    )
     return _unit_diagonal_where_empty(result), rows
 
 
@@ -637,43 +641,25 @@ class _Level:
         estimate: bool = True,
         groups: list[np.ndarray] | None = None,
         bounds: tuple[float, float] | None = None,
-        start: tuple[np.ndarray, float] | None = None,
     ) -> None:
         """Estimate the largest eigenvalue of the Jacobi-preconditioned operator.
 
-        ``start`` continues the iteration of a level that differs in some rows: its
-        last vector on this level's unknowns, and its estimate.
+        ``bounds`` gives the smoother's interval instead.
         """
-        size = int(np.shape(matrix)[0])
         self.matrix = matrix
         diagonal = matrix.diagonal()
         self.inverse_diagonal = 1.0 / diagonal
         self.steps = int(steps)
         self.chebyshev = bool(estimate)
         self.groups = groups
-        #: The last vector of the power iteration, for a level that follows this one.
-        self.vector: np.ndarray | None = None
         if not estimate:
             self.lower = self.upper = 0.0
-            return
-        if bounds is not None:
+        elif bounds is not None:
             self.lower, self.upper = bounds
-            return
-        largest, iterations = 1.0, POWER_ITERATIONS
-        if start is None:
-            vector = np.random.default_rng(seed).standard_normal(size)
         else:
-            vector, largest = start
-            iterations = MOVED_POWER_ITERATIONS
-        for _ in range(iterations):
-            vector /= np.linalg.norm(vector)
-            vector = self.inverse_diagonal * (matrix @ vector)
-            estimated = float(np.linalg.norm(vector))
-            # the estimate before the move still bounds the rows that stay
-            largest = estimated if start is None else max(largest, estimated)
-        self.vector = vector
-        # PETSc's default interval for a Chebyshev smoother: [0.1, 1.1] x the estimate
-        self.lower, self.upper = 0.1 * largest, 1.1 * largest
+            self.lower, self.upper = _interval(
+                _largest_eigenvalue(matrix, self.inverse_diagonal, seed)
+            )
 
     def smooth(self, x: np.ndarray, b: np.ndarray, forward: bool = True) -> np.ndarray:
         """``steps`` Chebyshev iterations (or Gauss--Seidel sweeps) on ``A x = b`` from ``x``."""
@@ -830,11 +816,11 @@ class VCycle:
     def take_levels(
         self,
         operators: list[sparse.csr_matrix],
-        starts: list[tuple[np.ndarray, float] | None] | None = None,
+        intervals: list[tuple[float, float] | None] | None = None,
     ) -> None:
         """Take the finest levels' ``operators``; the Galerkin products below, the smoothers and the kernel.
 
-        ``starts`` are the vectors and estimates each level's smoother starts from (`_Level`).
+        ``intervals`` are the smoothers' (`_moved_bounds`), where they need no estimate.
         """
         operators = list(operators)
         for interpolation in self.interpolations[len(operators) - 1 :]:
@@ -878,12 +864,14 @@ class VCycle:
                 groups=self._groups[depth] if gauss_seidel else None,
                 bounds=(
                     (previous_levels[depth].lower, previous_levels[depth].upper)
-                    if same
+                    if intervals is None
+                    and same
                     and previous_levels is not None
                     and depth < len(previous_levels)
                     else None
+                    if intervals is None
+                    else intervals[depth]
                 ),
-                start=None if starts is None else starts[depth],
             )
             for depth, matrix in enumerate(operators[:-1])
         ]
@@ -1162,11 +1150,12 @@ class CompositeMultigrid(VCycle):
         fine, fine_unknowns = system.nodes, np.asarray(system.unknowns)
         move = change.nodes.move
         self.hierarchies = list(old.hierarchies)
-        changes = [LevelChange(change.unknowns, change.rows)]
+        changes: list[LevelChange] = [change]
+        none = np.zeros(0, dtype=bool)
         interpolations, points = [], []
         for depth, (old_coarse, old_unknowns) in enumerate(old._spaces):
             top = move.finest - 1 - depth
-            fresh = inverse(changes[-1].unknowns, fine_unknowns.size) < 0
+            fresh = changes[-1].source < 0
             if top >= move.lowest:
                 hierarchy = without_finest(fine.hierarchy, top)
                 below = NodeChange(move.restricted(top), old_coarse)
@@ -1176,7 +1165,8 @@ class CompositeMultigrid(VCycle):
                 # the base cells whose coarse cells give their points other values
                 cells, _ = below.affected(coarse, below.moved_rows)
                 region = below.move.base_cells(coarse.cell_lower[cells])
-                fresh |= move.nodes_on(region, fine.lattice[fine_unknowns], top + 1)
+                closure = move.closure(region, top + 1)
+                fresh |= closure.holds(fine.lattice[fine_unknowns])
             else:
                 coarse, coarse_unknowns = old_coarse, old_unknowns
                 if top >= 0 and not move.same_ranks:
@@ -1185,28 +1175,25 @@ class CompositeMultigrid(VCycle):
                     coarse.hierarchy = without_finest(fine.hierarchy, top)
                     coarse._cell_ranks = coarse._node_ranks = None
                 numbers = np.arange(old_unknowns.size)
+            source = inverse(numbers, coarse_unknowns.size)
             self.hierarchies[depth] = coarse.hierarchy
             before = old.interpolations[depth]
             if fresh.any():
-                source = inverse(changes[-1].unknowns, fine_unknowns.size)
-                source[fresh] = -1
                 rows = prolongation(coarse, coarse_unknowns, fine, fine_unknowns[fresh])
-                interpolations.append(spliced(before, rows, source, numbers))
+                kept = np.where(fresh, -1, changes[-1].source)
+                interpolations.append(spliced(before, rows, kept, numbers))
             else:
                 interpolations.append(before)
             points.append(fresh)
             self._spaces.append((coarse, coarse_unknowns))
-            changes.append(LevelChange(numbers, np.zeros(0, dtype=bool)))
+            changes.append(LevelChange(numbers, source, none))
             fine, fine_unknowns = coarse, coarse_unknowns
         # the lattice levels below the last hierarchy: its base level has not moved
         for interpolation in old.interpolations[len(old._spaces) :]:
             interpolations.append(interpolation)
             points.append(np.zeros(int(np.shape(interpolation)[0]), dtype=bool))
-            changes.append(
-                LevelChange(
-                    np.arange(int(np.shape(interpolation)[1])), np.zeros(0, dtype=bool)
-                )
-            )
+            numbers = np.arange(int(np.shape(interpolation)[1]))
+            changes.append(LevelChange(numbers, numbers, none))
         return interpolations, changes, points
 
     def _take_moved(
@@ -1233,19 +1220,19 @@ class CompositeMultigrid(VCycle):
                 points[depth],
                 operators[-1],
                 changes[depth],
-                changes[depth + 1].unknowns,
+                changes[depth + 1],
             )
             operators.append(coarse)
             self.coarse_rows.append(int(changes[depth + 1].rows.sum()))
         if self.interpolations:
             self._reference_coarse = operators[1]
-        starts = [
-            _moved_start(level, change, depth)
-            for depth, (level, change) in enumerate(
-                zip(old.levels, changes, strict=False)
+        intervals = [
+            _moved_bounds(level, matrix, change.rows, depth)
+            for depth, (level, matrix, change) in enumerate(
+                zip(old.levels, operators, changes, strict=False)
             )
         ]
-        self.take_levels(operators, starts)
+        self.take_levels(operators, intervals)
         if not system.reaction:
             self._stiffness = self.matrix
         self._system = system

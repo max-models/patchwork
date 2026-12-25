@@ -27,6 +27,7 @@ from methodcard import Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.kernels import splice_cells
+from patchwork.kernels.splice_cells import splice_cells_numpy
 from patchwork.spaces.boundaries import INNER, faces_of
 from patchwork.spaces.mapped import (
     cell_volumes as mapped_cell_volumes,
@@ -40,10 +41,11 @@ from patchwork.spaces.mass import (
     node_mass_blocks,
     scatter_blocks,
 )
+from patchwork.spaces.moves import any_corner
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
-    from patchwork.spaces.moves import NodeChange, PatchMove
+    from patchwork.spaces.moves import Closure, NodeChange, PatchMove
     from patchwork.spaces.owned import Fetch, OwnedDeposit, RankSum
 
 #: `CompositeNodes` numbers its nodes with a table over the finest
@@ -316,22 +318,16 @@ class CompositeNodes:
         corners = _corner_offsets(ndim)  # (2**ndim, ndim)
         ratio = self.hierarchy.refinement_ratio
         slaves, masters, weights, spans = [], [], [], []
-        for span in np.unique(self.cell_span)[::-1]:
-            if span == 1:
-                continue
-            span = int(span)
-            level = self._finest
-            step = 1
-            while step < span and level > 0:
-                step *= ratio
-                level -= 1
-            if step != span:  # pragma: no cover - spans are refinements of one
-                continue
-            cells = np.nonzero(self.cell_span == span)[0]
-            if change is not None:
-                move = change.move
-                near_region = move.near(move.region)
-                cells = cells[move.cells_in(near_region, self.cell_lower[cells])]
+        candidates = np.flatnonzero(self.cell_span > 1)
+        if change is not None:
+            move = change.move
+            at_region = move.cells_in(
+                move.near(move.region), self.cell_lower[candidates]
+            )
+            candidates = candidates[at_region]
+        for level in range(self._finest):  # the coarsest first
+            span = ratio ** (self._finest - level)
+            cells = candidates[self.cell_span[candidates] == span]
             if not cells.size:
                 continue
             if change is None:
@@ -384,7 +380,7 @@ class CompositeNodes:
         self.hanging = np.zeros(n, dtype=bool)
         near = None
         if change is not None:
-            near = change.move.nodes_on(change.move.region, self.lattice)
+            near = change.move.closure(change.move.region)
             found = self._merged_constraints(change, found, near)
         #: The hanging nodes, the corners of the cell each hangs from and their
         #: weights, before the corners that hang themselves are replaced.
@@ -454,18 +450,18 @@ class CompositeNodes:
         self,
         change: NodeChange,
         found: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
-        near: np.ndarray,
+        near: Closure,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        """The constraints ``found`` at the region of a move (nodes ``near``), the old elsewhere."""
+        """The constraints ``found`` in the closed region ``near`` of a move, the old elsewhere."""
         parts = []
         if found is not None:
-            mine = near[found[0]]
+            mine = near.holds(self.lattice[found[0]])
             parts.append(tuple(part[mine] for part in found))
         old = change.old._constraints
         if old is not None:
             slave = change.to_new[old[0]]
             keep = slave >= 0
-            keep[keep] = ~near[slave[keep]]
+            keep[keep] = ~near.holds(self.lattice[slave[keep]])
             parts.append((slave[keep], change.to_new[old[1][keep]], old[2][keep]))
         if not sum(part[0].size for part in parts):
             return None
@@ -475,16 +471,16 @@ class CompositeNodes:
         order = np.argsort(slave, kind="stable")
         return slave[order], master[order], weight[order]
 
-    def _mark_moved_rows(self, change: NodeChange, near: np.ndarray) -> None:
+    def _mark_moved_rows(self, change: NodeChange, near: Closure) -> None:
         """Mark in ``change`` the nodes whose row of `reduction` may differ from the old one.
 
         The nodes at the region that hang now or did before, and those that hang
         from one of them.
         """
-        moved = near & self.hanging
         before = change.to_new[np.flatnonzero(change.old.hanging)]
-        before = before[before >= 0]
-        moved[before] |= near[before]
+        hang = np.concatenate((np.flatnonzero(self.hanging), before[before >= 0]))
+        moved = np.zeros(self.num_nodes, dtype=bool)
+        moved[hang[near.holds(self.lattice[hang])]] = True
         if self._constraints is not None:
             slave, master, _ = self._constraints
             for _ in range(self._finest + 1):
@@ -600,8 +596,6 @@ class CompositeNodes:
         run: Any = splice_cells.kernel
         kinds = {old.cell_corners.dtype, integer, old.lattice.dtype}
         if kinds != {np.dtype(np.int32)}:  # more nodes than the compiled kernel counts
-            from patchwork.kernels.splice_cells import splice_cells_numpy
-
             run = splice_cells_numpy.splice_cells
         run(
             old.cell_lower,
@@ -940,17 +934,38 @@ class CompositeNodes:
             self._boundary = {}
             self._find_boundary_nodes()
         else:
-            self.volumes = np.bincount(
-                self.cell_corners.reshape(-1),
-                weights=np.repeat(volumes / 2**ndim, 2**ndim),
-                minlength=self.num_nodes,
-            )
+            self._share_volumes(volumes, change)
             self._find_boundary()
         # the sorted keys are only needed by `_lookup`: rebuild them from the
         # lattice when a lookup is asked for after the build
         self._keys = None
         # the distributed transports (`owned`, `deposit_owned`), made when first used
         self._owned_deposit: OwnedDeposit | None = None
+
+    def _share_volumes(self, sizes: np.ndarray, change: NodeChange | None) -> None:
+        """Set `volumes`: a share of the ``sizes`` of the cells around every node.
+
+        After a move only for the corners of the cells that came or went.
+        """
+        parts = 2**self.ndim
+        if change is None:
+            around: slice | np.ndarray = slice(None)
+        else:
+            corners = np.zeros(self.num_nodes, dtype=bool)
+            corners[self.cell_corners[change.came]] = True
+            gone = change.to_new[change.old.cell_corners[change.cells_gone()]]
+            corners[gone[gone >= 0]] = True
+            around = any_corner(corners, self.cell_corners)
+        self.volumes = np.bincount(
+            self.cell_corners[around].reshape(-1),
+            weights=np.repeat(sizes[around] / parts, parts),
+            minlength=self.num_nodes,
+        ).astype(float)  # integers where no cell changed (a move of ranks only)
+        if change is not None:
+            stays = np.flatnonzero(change.to_new >= 0)
+            place = change.to_new[stays]
+            same = ~corners[place]
+            self.volumes[place[same]] = change.old.volumes[stays[same]]
 
     # Lazy leaf-cell geometry and ranks -----------------------------------------#
     @property
