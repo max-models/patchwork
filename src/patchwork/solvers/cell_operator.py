@@ -1110,8 +1110,88 @@ class CellOperator:
         factorize: bool = True,
         reuse_factorization: bool = False,
         rtol: float = 1.0e-12,
+        cut_cells: Any = None,
+        cut_boundary: Any = None,
+        redistribution: str = "merge",
+        order: int = 6,
+        samples: int = 8,
+        backend: str = "lu",
+        maxiter: int = 200,
     ) -> None:
-        """Assemble and factorize the operator."""
+        """Assemble and factorize the operator.
+
+        With ``cut_cells`` (a 6.1 `CutCellGeometry` on ``hierarchy``) the
+        cut-cell operator is assembled on its fluid leaf cells instead of the
+        all-cell operator; ``cut_boundary`` is its embedded boundary condition
+        (`Dirichlet`, `Neumann`, `EmbeddedDirichlet`, `EmbeddedFloating` or a
+        sequence), ``redistribution="merge"`` the small-cell state
+        redistribution, and ``backend`` the solver (``"lu"``, ``"gmres"``,
+        ``"iterative"``, ``"petsc"``, ``"amg"``, ``"multigrid"``, ``"auto"``
+        or ``"distributed"``).
+        """
+        self._faces: dict[str, Any] = {}
+        if cut_cells is not None:
+            if embedded:
+                raise ValueError("give cut_cells or embedded bodies, not both")
+            if component != "scalar":
+                raise ValueError("cut cells take only component='scalar'")
+            if hierarchy.mapped or hierarchy.cylindrical:
+                raise ValueError(
+                    "cut-cell operators need a Cartesian hierarchy; mapped and "
+                    "cylindrical hierarchies are refused"
+                )
+            from patchwork.solvers.cut_cell_operator import CutCellOperator
+
+            cut = CutCellOperator(
+                hierarchy,
+                geometry=cut_cells,
+                boundary=cut_boundary,
+                faces=faces,
+                diffusion=diffusion,
+                reaction=reaction,
+                mean=mean,
+                coarse_fine="conservative" if coarse_fine is None else coarse_fine,
+                min_fraction=min_fraction,
+                redistribution=redistribution,
+                order=order,
+                samples=samples,
+                factorize=factorize,
+                backend=backend,
+                rtol=rtol,
+                maxiter=maxiter,
+            )
+            self._cut_cell = cut
+            self.cut_cell = cut
+            self.hierarchy = cut.hierarchy
+            self.cells = cut.cells
+            self.free = cut.free
+            self.solid = cut.solid
+            self.component = "scalar"
+            self.coarse_fine = cut.coarse_fine
+            self._factorize = bool(factorize)
+            self.reuse_factorization = False
+            self.rtol = float(rtol)
+            self._embedded = ()
+            self._faces = dict(cut._faces)
+            self.diffusion = cut.diffusion_cells
+            self.reaction = cut.reaction_cells
+            self.matrix = cut.matrix
+            self._stiffness = cut.stiffness
+            self._constant = cut.constant
+            self.last_solve = cut.last_solve
+            self.backend = cut.backend_requested
+            self.backend_used = cut.backend_used
+            self.solver_info = cut.solver_info
+            return
+        if (
+            cut_boundary is not None
+            or redistribution != "merge"
+            or order != 6
+            or samples != 8
+            or backend != "lu"
+            or maxiter != 200
+        ):
+            raise ValueError("cut-cell options need cut_cells")
         if coarse_fine is None:
             coarse_fine = "symmetric" if hierarchy.mapped else "conservative"
         if coarse_fine not in ("symmetric", "conservative"):
@@ -1169,8 +1249,23 @@ class CellOperator:
     @property
     def stiffness(self) -> sparse.csr_matrix:
         """The face couplings on all leaf cells (CSR), with the walls' and surfaces' diagonal terms."""
+        if hasattr(self, "_cut_cell"):
+            return self._cut_cell.stiffness
         assert self._stiffness is not None
         return self._stiffness
+
+    def _sync_cut(self) -> None:
+        """Copy the cut-cell delegate's current matrices and solver state."""
+        cut = self._cut_cell
+        self.matrix = cut.matrix
+        self._stiffness = cut.stiffness
+        self._constant = cut.constant
+        self._faces = dict(cut._faces)
+        self.diffusion = cut.diffusion_cells
+        self.reaction = cut.reaction_cells
+        self.last_solve = cut.last_solve
+        self.backend_used = cut.backend_used
+        self.solver_info = cut.solver_info
 
     # Values ---------------------------------------------------------------------#
     def _update_values(self) -> None:
@@ -1204,13 +1299,43 @@ class CellOperator:
         self,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         body_values: Sequence[complex] | None = None,
+        *,
+        boundary: Any = None,
     ) -> None:
         """Change prescribed values without assembling or factorizing again.
 
         ``faces`` replaces the values of the listed faces; each must keep its
         kind. ``body_values`` are the new values of the embedded bodies: the
-        value of a fixed one, the ``source`` of a floating one.
+        value of a fixed one, the ``source`` of a floating one. For a cut-cell
+        operator ``boundary`` replaces the embedded boundary condition.
         """
+        if hasattr(self, "_cut_cell"):
+            if body_values is not None and boundary is not None:
+                raise ValueError("give body_values or boundary, not both")
+            if body_values is not None:
+                conditions = self._cut_cell._body_conditions
+                if len(body_values) != len(conditions):
+                    raise ValueError("one value per embedded body condition is needed")
+                updated = []
+                for condition, value in zip(conditions, body_values, strict=True):
+                    if isinstance(condition, EmbeddedFloating):
+                        updated.append(EmbeddedFloating(condition.inside, value))
+                    elif isinstance(condition, EmbeddedDirichlet):
+                        updated.append(
+                            EmbeddedDirichlet(condition.inside, value)  # type: ignore[arg-type]
+                        )
+                    elif isinstance(condition, Dirichlet):
+                        updated.append(Dirichlet(value))  # type: ignore[arg-type]
+                    else:
+                        raise ValueError(
+                            "body_values needs embedded or Dirichlet body conditions"
+                        )
+                boundary = updated
+            self._cut_cell.set_conditions(faces=faces, boundary=boundary)
+            self._sync_cut()
+            return
+        if boundary is not None:
+            raise ValueError("boundary needs cut_cells")
         for face, condition in (faces or {}).items():
             if face not in self._faces:
                 raise ValueError(f"{face} takes no condition")
@@ -1281,6 +1406,10 @@ class CellOperator:
 
         A complex ``c`` makes the operator complex symmetric.
         """
+        if hasattr(self, "_cut_cell"):
+            self._cut_cell.set_reaction(reaction)
+            self._sync_cut()
+            return
         c = self.cells.evaluate(reaction, dtype=complex)
         if np.all(np.imag(c) == 0.0):
             c = np.real(c)
@@ -1317,6 +1446,10 @@ class CellOperator:
         The faces, their stencils and the sparsity pattern are those of the
         first assembly; only the coefficients change. The reaction stays.
         """
+        if hasattr(self, "_cut_cell"):
+            self._cut_cell.set_diffusion(diffusion)
+            self._sync_cut()
+            return
         values = self.cells.evaluate(diffusion)
         if np.any(values < 0.0):
             raise ValueError("the diffusion coefficient must not be negative")
@@ -1328,6 +1461,8 @@ class CellOperator:
     @property
     def constant(self) -> np.ndarray:
         """The share of the right-hand side of the unknowns that prescribed values give."""
+        if hasattr(self, "_cut_cell"):
+            return self._cut_cell.constant
         return self._constant
 
     def _preconditioned(self, right_hand_side: np.ndarray) -> np.ndarray | None:
@@ -1368,15 +1503,28 @@ class CellOperator:
         potential: str | None = None,
         *,
         integrated: np.ndarray | None = None,
+        charge: np.ndarray | None = None,
     ) -> np.ndarray:
         """Solve for a source ``f``; the solution on all leaf cells, ``(n,)``.
 
         ``source`` is a `CellValue` or the name of a cell-centered field;
-        or ``integrated`` is the source already integrated over each cell,
-        ``V f``. Body cells hold their values. With ``potential`` the result is
+        ``integrated`` is the source already integrated over each cell,
+        ``V f``; on a cut-cell operator ``charge`` is the deposited marker
+        charge. Body cells hold their values. With ``potential`` the result is
         also written to the cell-centered field of that name (allocated, complex
         if needed, on first use).
         """
+        if hasattr(self, "_cut_cell"):
+            result = self._cut_cell.solve(
+                source,
+                potential,
+                integrated=integrated,
+                charge=charge,
+            )
+            self._sync_cut()
+            return result
+        if charge is not None:
+            raise ValueError("charge needs cut_cells")
         cells = self.cells
         if (source is None) == (integrated is None):
             raise ValueError("give either a source or an integrated source")
@@ -1425,6 +1573,8 @@ class CellOperator:
         With the prescribed values in ``u``'s body cells; the residual of a
         solution is ``apply(u) - V f - constant``.
         """
+        if hasattr(self, "_cut_cell"):
+            return self._cut_cell.apply(u)
         u = np.asarray(u)
         free = self.free
         coupled = self.stiffness[free] @ u
@@ -1434,6 +1584,8 @@ class CellOperator:
 
     def floating_values(self, u: np.ndarray) -> np.ndarray:
         """The values of the floating bodies in a solution ``u`` on all cells."""
+        if hasattr(self, "_cut_cell"):
+            return self._cut_cell.floating_values(u)
         u = np.asarray(u)
         return np.array(
             [u[np.flatnonzero(self._owner == number)[0]] for number in self._floating],
@@ -1671,6 +1823,8 @@ class CellOperator:
     )
     def gradient(self, u: np.ndarray) -> np.ndarray:
         """The gradient of a scalar ``u`` on the leaf cells, ``(n, ndim)``; zero in bodies."""
+        if hasattr(self, "_cut_cell"):
+            return self._cut_cell.gradient(u)
         if self._azimuthal:
             raise ValueError("an azimuthal component has a curl, not a gradient")
         return self._derivatives(u)
@@ -1692,6 +1846,9 @@ class CellOperator:
         """
         if self.cells.hierarchy.ndim != 2:
             raise ValueError("the in-plane curl needs a 2D hierarchy")
+        if hasattr(self, "_cut_cell"):
+            gradient = self._cut_cell.gradient(u)
+            return np.stack([gradient[:, 1], -gradient[:, 0]], axis=1)
         derivatives = self._derivatives(u)
         if self._azimuthal:
             return np.stack([-derivatives[:, 1], derivatives[:, 0]], axis=1)

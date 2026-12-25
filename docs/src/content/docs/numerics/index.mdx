@@ -50,6 +50,26 @@ module by module; this one shows how they fit together.
    `coarse_fine="symmetric"`, assembled from an energy so that the matrix is symmetric, for conjugate
    gradients or an exact energy balance), with the curl-curl of an azimuthal vector
    potential in $(r, z)$ and fixed or floating bodies.
+   **Cut cells.** `CutCellOperator` (`solvers/cut_cell_operator.py`) solves the same
+   equation on the fluid part of cut leaf cells from `CutCellGeometry`, with Dirichlet/Neumann
+   conditions on the embedded boundary, second-order gradient-corrected curved/cut and
+   coarse-fine fluxes, and conservative merging of sliver cut cells (`redistribution="merge"`)
+   so the condition number stays bounded down to 1e-12 volume fractions. `CellOperator`
+   accepts the same `cut_cells=`/`cut_boundary=` geometry and exposes the cut-cell operator
+   through its usual methods; `NodalPoisson` accepts `cut_cells=` with Dirichlet/Neumann
+   embedded bodies (floating bodies belong to the cell operator). Floating conductors
+   (`EmbeddedFloating`) add one uniform-potential unknown each, with its row equal to the
+   net diffusive flux set to the conductor source (zero for an isolated body). The cut-cell
+   operator solves with LU, SciPy GMRES, PETSc Krylov/ILU or PETSc GAMG (AMG/multigrid),
+   an automatic choice, or a row-distributed GMRES on MPI ranks, including ranks with no
+   rows; absent PETSc or complex coefficients fall back to GMRES. `CutCellGeometry.deposit`
+   and `gather` (and `CompositeCells.deposit`/`gather` with `cut_cells=`) put a marker's full
+   Q0 weight on its fluid leaf cell only: markers in the body, on its surface or outside
+   deposit nothing, and the fluid charge is conserved exactly on one or more ranks.
+   Mapped/cylindrical hierarchies, non-scalar components and disconnected fluid pieces in one
+   cell are refused ([cut-cell diffusion tutorial](/patchwork/examples/24-cut-cell-operator/),
+   [cut-cell solvers, conductors and markers](/patchwork/examples/25-cut-cell-solvers-markers/),
+   [AMReX EB comparison](https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/eb_cut_cells/RESULTS.md)).
 6. **[Edge space](/patchwork/numerics/spaces-edges/).** The lowest-order (Whitney) edge interpolant on
    the leaf cells, whose lumped (consistent) mass matrix gives back the nodal operator's
    five-point stencil (its Q1 stiffness), and the current
@@ -89,12 +109,15 @@ fill its rectangle); an unlisted face is grounded.
 ## Not in the model
 
 - No time integration or particle push: the fluxes of refluxing and the markers are the caller's.
-- The cell operator has the LU only, on every rank.
+- The non-cut cell operator has the LU only, on every rank; the cut-cell operator has the
+  LU, GMRES, PETSc and row-distributed GMRES paths above.
 - No per-axis or per-level refinement ratios, no non-rectangular patches.
 - The edge space is Cartesian only (1D, 2D, 3D); the nodal Poisson solve uses Cartesian control
   volumes also on an $(r, z)$ hierarchy.
 - The Shortley-Weller rows are used only at regular nodes; elsewhere, and for the cell operator,
-  an embedded surface is a two-point flux (about first order in the maximum norm).
+  an embedded surface is a two-point flux (about first order in the maximum norm). Cut-cell
+  geometry and `CutCellOperator` are Cartesian only; cut cells with disconnected fluid pieces
+  are refused rather than split.
 
 ## Verification
 

@@ -63,6 +63,17 @@ Step by step, from a first hierarchy to stencils on patches:
 23. [Fused marker deposit](/patchwork/examples/23-fused-marker-deposit/): the linear marker deposit
     of all patches in one compiled call, and the exact charge across seam and patch faces.
 
+23. [Cut cells on patches](/patchwork/examples/23-cut-cells/): `CutCellGeometry`
+    gives leaf-cell fluid fractions, face apertures, centroids and marker membership
+    for a disc across a refined patch and a sphere in 3D.
+24. [Cut-cell diffusion](/patchwork/examples/24-cut-cell-operator/): `CutCellOperator`
+    solves diffusion around a disc with cut-face boundary conditions and conservative
+    sliver merging, showing second-order convergence, the conservation balance and the
+    solution on the fluid cut cells.
+25. [Cut-cell solvers, conductors and markers](/patchwork/examples/25-cut-cell-solvers-markers/):
+    `CellOperator` with cut cells, a floating conductor with its flux source, the LU/GMRES/PETSc
+    backends and Q0 marker deposit/gather that keeps charge only in the fluid.
+
 Every notebook in `tutorials/` is executed when the site is built and published here with its
 outputs. Download a notebook from its page to run the steps yourself.
 

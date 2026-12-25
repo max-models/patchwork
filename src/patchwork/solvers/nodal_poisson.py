@@ -25,7 +25,7 @@ across it is the exact flux between the two cells.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -47,6 +47,7 @@ from patchwork.spaces.boundaries import (
     INNER,
     Dirichlet,
     EmbeddedDirichlet,
+    EmbeddedFloating,
     EmbeddedNeumann,
     Neumann,
     _evaluate,
@@ -1075,6 +1076,8 @@ class NodalPoisson:
         *,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         embedded: Sequence[EmbeddedDirichlet | EmbeddedNeumann] = (),
+        cut_cells: Any = None,
+        cut_boundary: Any = None,
         min_fraction: float = 1.0e-3,
         nodes: CompositeNodes | None = None,
         backend: str | Backend = "lu",
@@ -1107,6 +1110,13 @@ class NodalPoisson:
         condition, the radial flux vanishing there. ``reaction`` adds
         $c\,\phi$ to the operator (see `set_reaction`).
 
+        ``cut_cells`` is a 6.1 `CutCellGeometry` on a Cartesian hierarchy; its
+        body is used as an embedded body with ``cut_boundary`` (`Dirichlet`,
+        `Neumann`, `EmbeddedDirichlet` or `EmbeddedNeumann`; ``None`` is
+        grounded Dirichlet). Floating bodies are supported by the cut-cell
+        `CellOperator`, not this node-centred solver, and are refused here.
+        Mapped and cylindrical hierarchies are refused for ``cut_cells``.
+
         ``pinned`` are node numbers held at zero besides the faces and bodies:
         an anchor for an operator that nothing else fixes (every axis periodic
         or Neumann), so that a backend which refuses a singular operator (the
@@ -1114,6 +1124,75 @@ class NodalPoisson:
         of nodes that do not hang; a boolean mask, a float or a hanging node
         raises.
         """
+        if cut_cells is not None:
+            from patchwork.spaces.cut_cells import CutCellGeometry
+
+            if not isinstance(cut_cells, CutCellGeometry):
+                raise TypeError("cut_cells must be a CutCellGeometry")
+            if hierarchy.mapped or hierarchy.cylindrical:
+                raise ValueError(
+                    "NodalPoisson cut_cells need a Cartesian hierarchy; mapped "
+                    "and cylindrical hierarchies are refused"
+                )
+            if cut_cells.hierarchy.ndim != hierarchy.ndim:
+                raise ValueError("cut_cells and hierarchy differ in dimension")
+            condition = cut_boundary
+            if condition is None:
+                condition = Dirichlet(0.0)
+            if isinstance(condition, (list, tuple)):
+                if len(condition) != 1:
+                    raise ValueError("NodalPoisson takes one cut boundary condition")
+                condition = condition[0]
+            inside = cut_cells.body.contains_points
+            if isinstance(condition, (Dirichlet, EmbeddedDirichlet)):
+                if callable(condition.value):
+                    raise NotImplementedError(
+                        "NodalPoisson cut bodies take a scalar Dirichlet value"
+                    )
+                body = EmbeddedDirichlet(inside, float(condition.value))
+            elif isinstance(condition, (Neumann, EmbeddedNeumann)):
+                if callable(condition.gradient):
+                    raise NotImplementedError(
+                        "NodalPoisson embedded Neumann takes a scalar gradient"
+                    )
+                gradient = float(condition.gradient)
+                normal_callback: Callable[[np.ndarray], np.ndarray] | None = None
+                if cut_cells.body.has_level_set:
+                    level = cut_cells.body.level_set
+
+                    def level_normal(points: np.ndarray) -> np.ndarray:
+                        points = np.asarray(points, dtype=float)
+                        step = 1.0e-5
+                        gradient_points = np.zeros_like(points)
+                        for axis in range(points.shape[0]):
+                            plus = points.copy()
+                            minus = points.copy()
+                            plus[axis] += step
+                            minus[axis] -= step
+                            gradient_points[axis] = (level(plus) - level(minus)) / (
+                                2.0 * step
+                            )
+                        length = np.linalg.norm(gradient_points, axis=0)
+                        safe = np.where(length > 0.0, length, 1.0)
+                        return gradient_points / safe
+
+                    normal_callback = level_normal
+
+                body = EmbeddedNeumann(
+                    inside, gradient=gradient, normal=normal_callback
+                )
+            elif isinstance(condition, EmbeddedFloating):
+                raise NotImplementedError(
+                    "NodalPoisson does not support floating cut bodies; use "
+                    "the cut-cell CellOperator/CutCellOperator"
+                )
+            else:
+                raise TypeError(
+                    "cut_boundary must be Dirichlet, Neumann, EmbeddedDirichlet "
+                    "or EmbeddedNeumann"
+                )
+            embedded = tuple(embedded) + (body,)
+            self.cut_cells = cut_cells
         if mass not in MASSES:
             raise ValueError(f"mass must be one of {MASSES}, got {mass!r}")
         if metric not in METRICS:

@@ -183,6 +183,9 @@ def _grid_meta(hierarchy: AMRHierarchy) -> tuple[np.ndarray, np.ndarray]:
 #: The compiled transfer kernel of the single-rank 2D fast regrid, loaded on first use.
 _FAST_TRANSFER_KERNEL: Any = None
 
+#: The compiled deposit kernels without the found patch output (2D and 3D), loaded on first use.
+_FAST_DEPOSIT_KERNELS: Any = None
+
 #: The placements a hierarchy takes by name (besides a function of the patch).
 _PLACEMENTS = ("all", "balanced", "morton", "hilbert")
 
@@ -810,7 +813,14 @@ class AMRHierarchy:
             None  # the patches sorted, see `patches`
         )
         # the boxes of each level in the order they were added, and their index
-        self._boxes: dict[int, tuple[list[IndexBox], BoxIndex]] = {0: (boxes, index)}
+        self._boxes: dict[int, tuple[list[IndexBox], BoxIndex | None]] = {
+            0: (boxes, index)
+        }
+        # cached by the single-rank fast regrid/marker paths
+        self._full_domain_2d: bool | None = None
+        self._fast_transfer_meta: tuple[np.ndarray, np.ndarray, int] | None = None
+        self._fast_halos: dict[str, tuple[int, int]] | None = None
+        self._layout_cache: dict[Any, Any] = {}
         for box, ranks in zip(boxes, base_ranks, strict=True):
             self._patches.append(self._new_patch(0, box, ranks))
 
@@ -1544,7 +1554,7 @@ class AMRHierarchy:
 
     def _fast_rebuilt_2d(
         self,
-        boxes: Mapping[int, Sequence[IndexBox]],
+        boxes: Any,
         placement: Any,
         cost: Mapping[Any, Any] | None,
         fill_halos: bool,
@@ -1604,10 +1614,7 @@ class AMRHierarchy:
         new._field_specs = {}
         new.attrs = dict(self.attrs)
         new._full_domain_2d = getattr(self, "_full_domain_2d", None)
-        new._layout_cache = getattr(self, "_layout_cache", None)
-        if new._layout_cache is None:
-            new._layout_cache = {}
-            self._layout_cache = new._layout_cache
+        new._layout_cache = self._layout_cache
         # the base patches and the refined boxes, in the order _add_patches adds them;
         # keeping them sorted by (level, box) avoids a later sort of the patches tuple
         comm = self.comm
@@ -1616,30 +1623,67 @@ class AMRHierarchy:
         new._patches = [patch_type(0, box, (0,), comm) for box in base_boxes]
         # the box index is only needed if patches are added or tested later: lazy
         new._boxes = {0: (base_boxes, None)}
-        box_rows = []
-        level_rows = []
-        shape_rows = []
-        total_cells = 0
-        for box in base_boxes:
-            (x0, x1), (y0, y1) = box
-            box_rows.append((x0, x1, y0, y1))
-            level_rows.append(0)
-            shape_rows.append((x1 - x0, y1 - y0))
-            total_cells += (x1 - x0) * (y1 - y0)
-        for level in sorted(boxes):
-            level_boxes = sorted(boxes[level])
-            for box in level_boxes:
+        if hasattr(boxes, "array"):
+            array = boxes.array
+            counts = boxes.counts.tolist()
+            nrefined = sum(counts[1 : boxes.nlevels + 1])
+            nb = len(base_boxes)
+            boxes_meta = np.empty((nb + nrefined, 4), dtype=np.int64)
+            levels_meta = np.empty(nb + nrefined, dtype=np.int64)
+            shape_rows = []
+            for number, box in enumerate(base_boxes):
                 (x0, x1), (y0, y1) = box
-                new._patches.append(patch_type(level, box, (0,), comm))
+                boxes_meta[number] = (x0, x1, y0, y1)
+                levels_meta[number] = 0
+                shape_rows.append((x1 - x0, y1 - y0))
+            number = nb
+            for level in range(1, boxes.nlevels + 1):
+                count = counts[level]
+                if count <= 0:
+                    continue
+                rows = array[level, :count].tolist()
+                boxes_meta[number : number + count] = array[level, :count]
+                levels_meta[number : number + count] = level
+                level_boxes = []
+                for row in rows:
+                    x0, x1, y0, y1 = row
+                    box = ((x0, x1), (y0, y1))
+                    level_boxes.append(box)
+                    new._patches.append(patch_type(level, box, (0,), comm))
+                    shape_rows.append((x1 - x0, y1 - y0))
+                new._boxes[level] = (level_boxes, None)
+                number += count
+            total_cells = int(
+                (
+                    (boxes_meta[:, 1] - boxes_meta[:, 0])
+                    * (boxes_meta[:, 3] - boxes_meta[:, 2])
+                ).sum()
+            )
+        else:
+            box_rows = []
+            level_rows = []
+            shape_rows = []
+            total_cells = 0
+            for box in base_boxes:
+                (x0, x1), (y0, y1) = box
                 box_rows.append((x0, x1, y0, y1))
-                level_rows.append(level)
+                level_rows.append(0)
                 shape_rows.append((x1 - x0, y1 - y0))
                 total_cells += (x1 - x0) * (y1 - y0)
-            new._boxes[level] = (level_boxes, None)
+            for level in sorted(boxes):
+                level_boxes = sorted(boxes[level])
+                for box in level_boxes:
+                    (x0, x1), (y0, y1) = box
+                    new._patches.append(patch_type(level, box, (0,), comm))
+                    box_rows.append((x0, x1, y0, y1))
+                    level_rows.append(level)
+                    shape_rows.append((x1 - x0, y1 - y0))
+                    total_cells += (x1 - x0) * (y1 - y0)
+                new._boxes[level] = (level_boxes, None)
+            boxes_meta = np.array(box_rows, dtype=np.int64)
+            levels_meta = np.array(level_rows, dtype=np.int64)
         patches = tuple(new._patches)
         new._ordered = patches
-        boxes_meta = np.array(box_rows, dtype=np.int64)
-        levels_meta = np.array(level_rows, dtype=np.int64)
         new._fast_transfer_meta = (boxes_meta, levels_meta, len(patches))
         new._cells_on_rank = [float(total_cells)]
         # one flat array per field, split into each patch's storage without a copy
@@ -1665,9 +1709,7 @@ class AMRHierarchy:
                 cache[spec_key] = shape_cache
             template = cache.get(("template", spec_key))
             halo_xy = None
-            for number, (_patch, shape) in enumerate(
-                zip(patches, shape_rows, strict=True)
-            ):
+            for number, shape in enumerate(shape_rows):
                 found = shape_cache.get(shape)
                 if found is None:
                     if template is None:
@@ -1723,7 +1765,8 @@ class AMRHierarchy:
                 if raw is None:
                     from patchwork.kernels.transfer_cells_2d import kernel
 
-                    raw = kernel.host_kernel.kernel.get("cpp")
+                    host: Any = kernel.host_kernel.kernel
+                    raw = host.get("cpp")
                     _FAST_TRANSFER_KERNEL = raw
                 old_boxes, old_levels = _grid_meta(self)
                 ratio = int(new.refinement_ratio)
@@ -1780,6 +1823,10 @@ class AMRHierarchy:
         fast = self._fast_rebuilt_2d(boxes, placement, cost, fill_halos, fields)
         if fast is not None:
             return fast
+        from patchwork.mesh.regrid import _PackedBoxes
+
+        if isinstance(boxes, _PackedBoxes):
+            boxes = boxes.as_dict()
         from patchwork.mesh.transfer import transfer
 
         base = self.patches_at_level(0)
@@ -1965,6 +2012,7 @@ class AMRHierarchy:
                 max_patch_size=max_patch_size,
                 min_patch_size=min_patch_size,
                 forbid=forbid,
+                _packed=True,
             )
         return self._rebuilt(boxes, placement, cost, fill_halos, fields)
 
@@ -2435,6 +2483,7 @@ class AMRHierarchy:
             cell_span,
             cell_patch,
         ) = nodes._deposit_maps(on_device=False)
+        cell_span = np.ascontiguousarray(cell_span, dtype=np.int64)
         result = (
             origin,
             spacing,
@@ -2443,9 +2492,10 @@ class AMRHierarchy:
             np.ascontiguousarray(leaf_map, dtype=np.int64),
             corners,
             np.ascontiguousarray(cell_lower, dtype=np.int64),
-            np.ascontiguousarray(cell_span, dtype=np.int64),
+            cell_span,
             np.ascontiguousarray(cell_patch, dtype=np.int64),
             flat,
+            1.0 / cell_span,
         )
         self._marker_cache[name] = result
         return result
@@ -3108,6 +3158,7 @@ class AMRHierarchy:
                     cell_span,
                     cell_patch,
                     flat_data,
+                    cell_inv_span,
                 ) = tables
                 if flat_data.data.dtype == np.float64:
                     values = np.zeros(flat[0].size)
