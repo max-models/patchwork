@@ -2414,7 +2414,10 @@ class AMRHierarchy:
             self._layout_cache = layout_cache
         new._layout_cache = layout_cache
         if getattr(boxes, "is_raw_boxes", False):
-            return self._fast_rebuilt_2d_raw(new, boxes, fields)
+            try:
+                return self._fast_rebuilt_2d_raw(new, boxes, fields)
+            except Exception:  # noqa: BLE001 -- fall back to the general rebuild
+                return None
         comm = self.comm
         base_boxes = [patch.box for patch in base_patches]
         dist_order: list[int] = []

@@ -1123,6 +1123,15 @@ def test_fallback_without_compiled_kernels_matches(monkeypatch) -> None:
         fallback = fallback_mesh.regrid(tags, max_patch_size=16)
     _assert_same_patches_and_fields(fallback, normal, ("rho",))
 
+    # The compiled box builder can succeed while the placement/metadata kernel
+    # is missing: that also falls back to the general rebuild.
+    with monkeypatch.context() as context:
+        context.setattr(regrid_module, "_META_KERNEL", unavailable)
+        meta_mesh = make()
+        tags = gradient_tags(meta_mesh, "rho", 2.0)
+        fallback = meta_mesh.regrid(tags, max_patch_size=16)
+    _assert_same_patches_and_fields(fallback, normal, ("rho",))
+
 
 def test_integer_and_view_edits_are_transferred_exactly() -> None:
     mesh = AMRHierarchy(
