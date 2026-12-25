@@ -465,7 +465,7 @@ def test_the_node_grid_of_a_patch_holds_its_nodes() -> None:
 def test_one_pass_deposit_and_gather_equal_the_kernels_patch_by_patch(
     periodic, degree
 ) -> None:
-    from mpifield import splines
+    from patchwork import splines
 
     mesh = AMRHierarchy(base_shape=(8, 8), periodic=periodic)
     mesh.add_patch(1, ((4, 12), (4, 12)), ranks=0)
@@ -477,7 +477,7 @@ def test_one_pass_deposit_and_gather_equal_the_kernels_patch_by_patch(
     x, y, charge = mesh.migrate(x, y, charge, name="q")
     mesh.deposit(x, y, charge, "q", splines=degree)
     gathered = mesh.interpolate(x, y, "q", splines=degree)
-    # the same with mpifield's compiled kernels, one patch at a time
+    # the same with patchwork's compiled kernels, one patch at a time
     linear = splines(degree)
     flat, _ = mesh._points((x, y))
     found, _, wrapped = mesh._cells(flat)

@@ -6,7 +6,7 @@ next to this file is the NumPy version, with the same arguments. Called by
 
 The blocks of the patches lie end to end in one flat ``buffer``. Marker ``i`` deposits
 ``values[i]`` onto the ``degree + 1`` nodes of its stencil along each of the ``ndim``
-axes (``rel.shape[0]``, 1 to 3), found by mpifield's ``spline_cell`` from ``rel[a, i]``,
+axes (``rel.shape[0]``, 1 to 3), found by patchwork's ``spline_cell`` from ``rel[a, i]``,
 its position in nodes from the first node of its block, on a bounded axis of
 ``count[a, i]`` nodes (a stencil node past the edge is the edge node). The node ``k``
 along axis ``a`` is at ``base[i] + sum_a k_a * stride[a, i]`` in the buffer. Serial:
@@ -14,7 +14,8 @@ the sums are in the order of the markers.
 """
 
 import numpy as np
-from mpifield.kernels.spline_cell_pyccel import spline_cell
+
+from patchwork.kernels.spline_cell_pyccel import spline_cell
 
 
 def scatter_blocks(

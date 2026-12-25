@@ -40,7 +40,7 @@ MAX_GROUPS = 64
 
 #: The most copies of the charge a threadgroup adds into (as many as fit in
 #: `SHARED_NODES`), for points crowded into few cells (2026-12-10: four took a deposit of
-#: 196k markers in 32 cells from 3.0 to 0.61 ms in mpifield's scatter_rows_2d).
+#: 196k markers in 32 cells from 3.0 to 0.61 ms in patchwork's scatter_rows_2d).
 REPLICAS = 4
 
 #: The rule for a point whose lattice cell is in a gap of the domain, in float32.

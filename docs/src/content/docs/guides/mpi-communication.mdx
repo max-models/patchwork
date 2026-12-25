@@ -230,7 +230,7 @@ counted with an `allreduce` and raise on every rank (or are dropped with `outsid
 Call it again on the hierarchy a regrid returns, for the markers whose patch changed ranks.
 
 **Deposit.** `deposit(x, y, charge, name)` is local work: each marker spreads its charge over
-the corners of its cell with mpifield's compiled kernels, in this rank's block of the finest
+the corners of its cell with patchwork's compiled kernels, in this rank's block of the finest
 patch that holds it, halo nodes included. Its one collective call is the check that every
 marker is on its owner (an `allreduce` of a count), so that no deposit is silently lost.
 `interpolate` is the transpose and has the same check; it needs the halos filled first.

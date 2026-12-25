@@ -75,6 +75,21 @@ Step by step, from a first hierarchy to stencils on patches:
     `CellOperator` with cut cells, a floating conductor with its flux source, the LU/GMRES/PETSc
     backends and Q0 marker deposit/gather that keeps charge only in the fluid.
 
+### Fields on uniform grids
+
+- [Getting started with fields](/patchwork/examples/getting-started/): create, fill, evaluate,
+  plot and combine fields on a uniform grid.
+- [Gather and scatter](/patchwork/examples/gather-and-scatter/): deposit markers and
+  interpolate the field at them, with linear, quadratic or your own weights.
+- [MPI and halos](/patchwork/examples/mpi-and-halos/): fields split over ranks, deposits
+  across block edges and gathers near them.
+- [The kernels](/patchwork/examples/kernels/): the compiled kernels, their versions, how one is
+  chosen and calling them directly.
+- [Prescribed fields](/patchwork/examples/prescribed-fields/): the electric field of a given
+  potential, evaluated anywhere.
+
+Complete scripts with their plots are on the [Scripts](/patchwork/example-scripts/) page.
+
 Every notebook in `tutorials/` is executed when the site is built and published here with its
 outputs. Download a notebook from its page to run the steps yourself.
 

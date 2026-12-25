@@ -7,6 +7,14 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Fields and their compiled kernels moved into patchwork from the former mpifield package:
+  `patchwork.fields` holds `Field`, `Weighting` (`LINEAR`, `QUADRATIC`, `CUBIC`), `EdgeWeighting`
+  (`WHITNEY`, `QUADRATIC_EDGES`, `CUBIC_EDGES`), `Splines`/`splines(p)`, `bsplines`, `BlockGrid`,
+  `Bounds`, `LineGrid`, `FaceField`, `axial_potential` and `electric_field_from_potential`, and
+  all their public names are exported from `patchwork`; the kernels, shared headers and catalog
+  are in `patchwork.kernels`. Pyccel (not on Pyodide) and xarray are now core dependencies, and
+  the field tests, examples, tutorials and docs pages are part of patchwork; the old `mpifield`
+  package is no longer a dependency.
 - `AMRHierarchy.cell_key`: the patch-and-cell key of every marker in one compiled
   `cell_keys` call (C, Pyccel, NumPy fallback and CUDA): the finest patch's index and the
   finest-lattice cell after the periodic wrap, packed into one int64 (`-1` outside the
