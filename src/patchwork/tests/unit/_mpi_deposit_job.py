@@ -216,6 +216,15 @@ def main() -> None:
     local_moves = int(plan[1].size)
     remote_rows = int(rows.shape[0])
     remote_bytes = int(rows.nbytes)
+    check(rows.dtype == np.float64, f"remote rows dtype is {rows.dtype}")
+    check(
+        rows.shape == (remote_rows, mesh.ndim + 2),
+        f"remote rows shape is {rows.shape}",
+    )
+    check(
+        remote_bytes == remote_rows * (mesh.ndim + 2) * 8,
+        f"remote bytes {remote_bytes} do not match {remote_rows} rows",
+    )
     print(
         f"[rank {RANK}] deposit={deposit_calls} accumulate={accumulate_calls} "
         f"gather={gather_calls} neighbours={neighbours} "

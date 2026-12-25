@@ -61,4 +61,5 @@ if __name__ == "__main__":
         kernel_testing.fake_cupy_session(),
         xp.kernels.use_device_kernel_implementation("cuda"),
     ):
+        xp.mpi.set_mpi_cuda_aware(False)
         main()

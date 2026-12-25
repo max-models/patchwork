@@ -765,6 +765,23 @@ def test_distributed_3d_deposit_and_gather_keep_the_charge(periodic, dtype) -> N
     assert work == pytest.approx(expected_work, rel=tol, abs=tol)
 
 
+def test_remote_rows_keep_every_value_and_report_memory_errors(monkeypatch) -> None:
+    """Remote rows keep (owner, indices, charge) and oversized allocations raise."""
+    from patchwork.mesh import accumulate
+
+    rows = accumulate._remote_rows(7, 3)
+    assert rows.shape == (7, 5)
+    assert rows.dtype == np.float64
+    assert rows.nbytes == 7 * 5 * 8
+
+    def fail(shape, dtype=None):
+        raise MemoryError
+
+    monkeypatch.setattr(accumulate.np, "empty", fail)
+    with pytest.raises(MemoryError, match="remote rows of 5 float64"):
+        accumulate._remote_rows(123, 3)
+
+
 @pytest.mark.parametrize("placement", ["balanced", "morton"])
 def test_rebalance_moves_markers_and_fields_before_deposit(placement) -> None:
     """The marker-weighted rebalance moves fields and markers; deposit sees each once."""

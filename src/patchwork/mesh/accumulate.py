@@ -36,6 +36,18 @@ if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
 
 
+def _remote_rows(count: int, ndim: int) -> Any:
+    """The ``(count, ndim + 2)`` float64 remote-row buffer, or a clear MemoryError."""
+    width = ndim + 2
+    try:
+        return np.empty((count, width), dtype=np.float64)
+    except MemoryError as exc:
+        raise MemoryError(
+            f"accumulation needs {count} remote rows of {width} float64 values "
+            f"({count * width * 8} bytes)"
+        ) from exc
+
+
 @method(
     equations={
         "halos": r"q_p \mathrel{+}= \sum_{\text{neighbouring blocks } b} q_p^{\mathrm{halo}(b)} \quad \text{(within a patch; dropped at its edges)}",
@@ -382,7 +394,7 @@ class Accumulation:
                 remote = ~local
                 if bool(remote.any()):
                     remote_src.append(source[remote])
-                    rows = np.empty((int(remote.sum()), ndim + 2), dtype=np.float64)
+                    rows = _remote_rows(int(remote.sum()), ndim)
                     rows[:, 0] = owner[remote]
                     for axis in range(ndim):
                         rows[:, 1 + axis] = move["node"][axis][remote]
@@ -393,11 +405,18 @@ class Accumulation:
             destinations = np.concatenate(local_dst) if local_dst else empty
             sources_remote = np.concatenate(remote_src) if remote_src else empty
             ranks = np.concatenate(remote_ranks) if remote_ranks else empty
-            rows = (
-                np.concatenate(remote_rows, axis=0)
-                if remote_rows
-                else np.empty((0, ndim + 2), dtype=np.float64)
-            )
+            if remote_rows:
+                count = sum(int(part.shape[0]) for part in remote_rows)
+                try:
+                    rows = np.concatenate(remote_rows, axis=0)
+                except MemoryError as exc:
+                    width = ndim + 2
+                    raise MemoryError(
+                        f"accumulation needs {count} remote rows of {width} float64 "
+                        f"values ({count * width * 8} bytes)"
+                    ) from exc
+            else:
+                rows = _remote_rows(0, ndim)
             local_peers = set(np.unique(ranks).tolist())
             local_peers.discard(rank)
             everyone = self._hierarchy.comm.allgather(tuple(sorted(local_peers)))
