@@ -2637,7 +2637,7 @@ mpi = [
 [[package]]
 name = "mpifield"
 version = "0.1.0"
-source = { git = "https://github.com/max-models/mpifield?branch=max%2Famrex-gather-kernel#be3f259a8bbd6395927449538b42f28ce73d6a2b" }
+source = { git = "https://github.com/max-models/mpifield?branch=devel#4f208f1a33ea894fa54d812844c37dbcfde913b9" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
@@ -3389,7 +3389,7 @@ requires-dist = [
     { name = "methodcard", extras = ["symbolic"], marker = "extra == 'test'", git = "https://github.com/max-models/methodcard?branch=devel" },
     { name = "mpiarray", git = "https://github.com/max-models/mpiarray?branch=devel" },
     { name = "mpiarray", extras = ["mpi"], marker = "extra == 'mpi'", git = "https://github.com/max-models/mpiarray?branch=devel" },
-    { name = "mpifield", git = "https://github.com/max-models/mpifield?branch=max%2Famrex-gather-kernel" },
+    { name = "mpifield", git = "https://github.com/max-models/mpifield?branch=devel" },
     { name = "nbclient", marker = "extra == 'docs'", specifier = ">=0.11.0" },
     { name = "nbformat", marker = "extra == 'docs'", specifier = ">=5.11.1" },
     { name = "numpy" },
