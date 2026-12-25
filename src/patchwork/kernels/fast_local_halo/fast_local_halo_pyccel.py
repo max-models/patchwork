@@ -2,12 +2,17 @@
 
 
 def fast_local_halo(
+    mode: int,
     ndim: int,
+    data: "float[:]",
     levels: "int[:]",
     boxes: "int[:]",
     width: int,
     offsets: "int[:]",
-    data: "float[:]",
+    plan_dst: "int[:]",
+    plan_src: "int[:]",
+    plan_geom: "int[:]",
+    counts: "int[:]",
 ) -> None:
-    """Copy same-level halos between local patches in place."""
+    """Build the same-level local halo copy plan (mode 0) or apply it (mode 1)."""
     raise NotImplementedError("the compiled fast_local_halo kernel is unavailable")

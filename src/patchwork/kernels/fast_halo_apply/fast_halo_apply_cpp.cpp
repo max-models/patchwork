@@ -126,22 +126,22 @@ inline double fraction_value(const double* f, const i64* index,
     } else if constexpr (D == 2) {
         const double fx0 = 1.0 - f[0], fx1 = f[0];
         const double fy0 = 1.0 - f[1], fy1 = f[1];
-        return source[index[0]] * (fx0 * fy0) +
-               source[index[1]] * (fx0 * fy1) +
-               source[index[2]] * (fx1 * fy0) +
-               source[index[3]] * (fx1 * fy1);
+        return (source[index[0]] * (fx0 * fy0) +
+                source[index[1]] * (fx0 * fy1)) +
+               (source[index[2]] * (fx1 * fy0) +
+                source[index[3]] * (fx1 * fy1));
     } else {
         const double fx0 = 1.0 - f[0], fx1 = f[0];
         const double fy0 = 1.0 - f[1], fy1 = f[1];
         const double fz0 = 1.0 - f[2], fz1 = f[2];
-        return source[index[0]] * (fx0 * fy0 * fz0) +
-               source[index[1]] * (fx0 * fy0 * fz1) +
-               source[index[2]] * (fx0 * fy1 * fz0) +
-               source[index[3]] * (fx0 * fy1 * fz1) +
-               source[index[4]] * (fx1 * fy0 * fz0) +
-               source[index[5]] * (fx1 * fy0 * fz1) +
-               source[index[6]] * (fx1 * fy1 * fz0) +
-               source[index[7]] * (fx1 * fy1 * fz1);
+        return (source[index[0]] * (fx0 * fy0 * fz0) +
+                source[index[1]] * (fx0 * fy0 * fz1) +
+                source[index[2]] * (fx0 * fy1 * fz0) +
+                source[index[3]] * (fx0 * fy1 * fz1)) +
+               (source[index[4]] * (fx1 * fy0 * fz0) +
+                source[index[5]] * (fx1 * fy0 * fz1) +
+                source[index[6]] * (fx1 * fy1 * fz0) +
+                source[index[7]] * (fx1 * fy1 * fz1));
     }
 }
 

@@ -1,4 +1,4 @@
-// Copy same-level cell-centred halo cells between local patches, row by row.
+// Same-level halo copies between local cell-centred patches: plan and apply.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -32,7 +32,6 @@ struct Mesh {
     const i64* boxes;
     const i64* offsets;
     i64 count;
-    double* data;
 
     Box own(i64 p) const {
         Box b;
@@ -52,81 +51,6 @@ struct Mesh {
         return b;
     }
 };
-
-inline void copy_run(double* __restrict dst, const double* __restrict src,
-                     i64 run) {
-    if (run == 1) {
-        dst[0] = src[0];
-        return;
-    }
-    i64 k = 0;
-#if defined(__AVX2__)
-    for (; k + 4 <= run; k += 4)
-        _mm256_storeu_pd(dst + k, _mm256_loadu_pd(src + k));
-#endif
-    for (; k < run; ++k) dst[k] = src[k];
-}
-
-void copy_leveled(Mesh& mesh, i64 p, i64 q, const Box& target,
-                  const Box& source) {
-    (void)source;
-    const Box p_store = mesh.storage(p);
-    const Box q_store = mesh.storage(q);
-    const i64 p_off = mesh.offsets[p];
-    const i64 q_off = mesh.offsets[q];
-    if (mesh.ndim == 1) {
-        const i64 run = target.hi[0] - target.lo[0];
-        const i64 t0 = p_off + (target.lo[0] - p_store.lo[0]);
-        const i64 s0 = q_off + (target.lo[0] - q_store.lo[0]);
-        copy_run(mesh.data + t0, mesh.data + s0, run);
-        return;
-    }
-    if (mesh.ndim == 2) {
-        const i64 py = p_store.hi[1] - p_store.lo[1];
-        const i64 qy = q_store.hi[1] - q_store.lo[1];
-        const i64 run = target.hi[1] - target.lo[1];
-        const i64 t_base =
-            p_off + (target.lo[0] - p_store.lo[0]) * py +
-            (target.lo[1] - p_store.lo[1]);
-        const i64 s_base =
-            q_off + (target.lo[0] - q_store.lo[0]) * qy +
-            (target.lo[1] - q_store.lo[1]);
-        for (i64 x = 0; x < target.hi[0] - target.lo[0]; ++x)
-            copy_run(mesh.data + t_base + x * py,
-                     mesh.data + s_base + x * qy, run);
-        return;
-    }
-    const i64 py = p_store.hi[1] - p_store.lo[1];
-    const i64 pz = p_store.hi[2] - p_store.lo[2];
-    const i64 qy = q_store.hi[1] - q_store.lo[1];
-    const i64 qz = q_store.hi[2] - q_store.lo[2];
-    const i64 run = target.hi[2] - target.lo[2];
-    const i64 t_base =
-        p_off + ((target.lo[0] - p_store.lo[0]) * py +
-                 (target.lo[1] - p_store.lo[1])) *
-                    pz +
-        (target.lo[2] - p_store.lo[2]);
-    const i64 s_base =
-        q_off + ((target.lo[0] - q_store.lo[0]) * qy +
-                 (target.lo[1] - q_store.lo[1])) *
-                    qz +
-        (target.lo[2] - q_store.lo[2]);
-    const i64 nx = target.hi[0] - target.lo[0];
-    const i64 ny = target.hi[1] - target.lo[1];
-    for (i64 x = 0; x < nx; ++x) {
-        i64 t_x = t_base + x * py * pz;
-        i64 s_x = s_base + x * qy * qz;
-        for (i64 y = 0; y < ny; ++y) {
-            if (y + 3 < ny) {
-                __builtin_prefetch(mesh.data + t_x + 3 * pz, 1, 2);
-                __builtin_prefetch(mesh.data + s_x + 3 * qz, 0, 2);
-            }
-            copy_run(mesh.data + t_x, mesh.data + s_x, run);
-            t_x += pz;
-            s_x += qz;
-        }
-    }
-}
 
 struct Grid {
     i64 lo[D3], size[D3];
@@ -225,29 +149,14 @@ struct Grid {
     }
 };
 
-}  // namespace
-
-extern "C" void fast_local_halo(
-    int64_t ndim, int64_t* levels, const int64_t* levels_shape,
-    int64_t* boxes, const int64_t* boxes_shape, int64_t width,
-    int64_t* offsets, const int64_t* offsets_shape, double* data,
-    const int64_t* data_shape) {
-    (void)boxes_shape;
-    (void)offsets_shape;
-    (void)data_shape;
-    Mesh mesh;
-    mesh.ndim = ndim;
-    mesh.width = width;
-    mesh.levels = levels;
-    mesh.boxes = boxes;
-    mesh.offsets = offsets;
-    mesh.count = levels_shape[0];
-    mesh.data = data;
+void build_plan(const Mesh& mesh, i64 capacity, i64* plan_dst,
+                i64* plan_src, i64* plan_geom, i64* counts) {
     Grid grid;
     grid.build(mesh, mesh.count);
     std::vector<i64> candidates;
     std::vector<int> stamp(static_cast<size_t>(mesh.count), 0);
     int query = 0;
+    i64 nrect = 0;
     for (i64 p = 0; p < mesh.count; ++p) {
         if (mesh.offsets[p] < 0) continue;
         const Box p_store = mesh.storage(p);
@@ -265,11 +174,112 @@ extern "C" void fast_local_halo(
                 if (q != p && mesh.levels[q] == level) candidates.push_back(q);
             }
         });
+        const i64 py = p_store.hi[1] - p_store.lo[1];
+        const i64 pz = p_store.hi[2] - p_store.lo[2];
         for (i64 q : candidates) {
-            const Box own_q = mesh.own(q);
+            const Box q_own = mesh.own(q);
             Box part;
-            if (!overlap(p_store, own_q, part)) continue;
-            copy_leveled(mesh, p, q, part, own_q);
+            if (!overlap(p_store, q_own, part)) continue;
+            const Box q_store = mesh.storage(q);
+            const i64 qy = q_store.hi[1] - q_store.lo[1];
+            const i64 qz = q_store.hi[2] - q_store.lo[2];
+            if (nrect < capacity) {
+                plan_dst[nrect] =
+                    mesh.offsets[p] +
+                    ((part.lo[0] - p_store.lo[0]) * py +
+                     (part.lo[1] - p_store.lo[1])) *
+                        pz +
+                    (part.lo[2] - p_store.lo[2]);
+                plan_src[nrect] =
+                    mesh.offsets[q] +
+                    ((part.lo[0] - q_store.lo[0]) * qy +
+                     (part.lo[1] - q_store.lo[1])) *
+                        qz +
+                    (part.lo[2] - q_store.lo[2]);
+                i64* g = plan_geom + nrect * 7;
+                g[0] = part.hi[0] - part.lo[0];
+                g[1] = part.hi[1] - part.lo[1];
+                g[2] = part.hi[2] - part.lo[2];
+                g[3] = pz;
+                g[4] = py * pz;
+                g[5] = qz;
+                g[6] = qy * qz;
+            }
+            ++nrect;
         }
     }
+    counts[0] = nrect;
+}
+
+inline void copy_run(double* __restrict dst, const double* __restrict src,
+                     i64 run) {
+    if (run == 1) {
+        dst[0] = src[0];
+        return;
+    }
+    i64 k = 0;
+#if defined(__AVX2__)
+    for (; k + 8 <= run; k += 8) {
+        _mm256_storeu_pd(dst + k, _mm256_loadu_pd(src + k));
+        _mm256_storeu_pd(dst + k + 4, _mm256_loadu_pd(src + k + 4));
+    }
+    for (; k + 4 <= run; k += 4)
+        _mm256_storeu_pd(dst + k, _mm256_loadu_pd(src + k));
+#endif
+    for (; k < run; ++k) dst[k] = src[k];
+}
+
+void apply_plan(double* data, const i64* plan_dst, const i64* plan_src,
+                const i64* plan_geom, i64 nrect) {
+    for (i64 r = 0; r < nrect; ++r) {
+        const i64* g = plan_geom + r * 7;
+        const i64 nx = g[0], ny = g[1], nz = g[2];
+        const i64 dys = g[3], dxs = g[4], sys = g[5], sxs = g[6];
+        i64 d = plan_dst[r];
+        i64 s = plan_src[r];
+        for (i64 x = 0; x < nx; ++x) {
+            i64 dd = d;
+            i64 ss = s;
+            for (i64 y = 0; y < ny; ++y) {
+                copy_run(data + dd, data + ss, nz);
+                dd += dys;
+                ss += sys;
+            }
+            d += dxs;
+            s += sxs;
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" void fast_local_halo(
+    int64_t mode, int64_t ndim, double* data, const int64_t* data_shape,
+    int64_t* levels,
+    const int64_t* levels_shape, int64_t* boxes, const int64_t* boxes_shape,
+    int64_t width, int64_t* offsets, const int64_t* offsets_shape,
+    int64_t* plan_dst, const int64_t* plan_dst_shape, int64_t* plan_src,
+    const int64_t* plan_src_shape, int64_t* plan_geom,
+    const int64_t* plan_geom_shape, int64_t* counts,
+    const int64_t* counts_shape) {
+    (void)data_shape;
+    (void)boxes_shape;
+    (void)offsets_shape;
+    (void)plan_src_shape;
+    (void)plan_geom_shape;
+    (void)counts_shape;
+    if (counts_shape[0] == 0) return;
+    if (mode == 0) {
+        Mesh mesh;
+        mesh.ndim = ndim;
+        mesh.width = width;
+        mesh.levels = levels;
+        mesh.boxes = boxes;
+        mesh.offsets = offsets;
+        mesh.count = levels_shape[0];
+        build_plan(mesh, plan_dst_shape[0], plan_dst, plan_src, plan_geom,
+                   counts);
+        return;
+    }
+    apply_plan(data, plan_dst, plan_src, plan_geom, counts[0]);
 }

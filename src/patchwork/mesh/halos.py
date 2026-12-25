@@ -24,9 +24,10 @@ as rows of points, and they run on the field's flat array on each rank
 (`patchwork.mesh.schedules`): a few gathers and scatters over all patches at once.
 All transport is one ``Alltoallv`` per execution (`mpiarray.IndexPlan`) over the
 hierarchy's communicator. On one rank, whole-domain non-periodic hierarchies run
-the compiled flat-buffer path (`fast_schedules`/`fast_halo_apply`/`fast_restrict`)
-with one kernel call for the halo fill and one for the restriction; the row-based
-Python/NumPy path remains the fallback when the compiled kernels are unavailable.
+the compiled flat-buffer path (`fast_schedules`/`fast_halo_apply`/`fast_halo_grouped`/
+`fast_local_halo`/`fast_restrict`) with one kernel call for the halo fill and one for the
+restriction; the row-based Python/NumPy path remains the fallback when the compiled
+kernels are unavailable.
 """
 
 from __future__ import annotations
@@ -40,8 +41,8 @@ import mpiarray as mpa
 import numpy as np
 from methodcard import ConvergenceProblem, method
 
-from patchwork.kernels.fast_fraction_apply import kernel as _fast_fraction_apply_kernel
 from patchwork.kernels.fast_halo_apply import kernel as _fast_halo_apply_kernel
+from patchwork.kernels.fast_halo_grouped import kernel as _fast_halo_grouped_kernel
 from patchwork.kernels.fast_index_transfer import kernel as _fast_index_transfer_kernel
 from patchwork.kernels.fast_local_halo import kernel as _fast_local_halo_kernel
 from patchwork.kernels.fast_restrict import kernel as _fast_restrict_kernel
@@ -72,16 +73,21 @@ try:
 except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy/Python fallback runs
     pass
 
-# Load and warm the structured local-halo kernel once, with the module.
+# Load and warm the structured local-halo plan and apply kernel once, with the module.
 try:
     _fast_local_halo_kernel.selected()
     _fast_local_halo_kernel(
+        0,
         1,
+        np.zeros(1, dtype=np.float64),
         np.zeros(1, dtype=np.int64),
         np.array([0, 1, 0, 1, 0, 1], dtype=np.int64),
         1,
         np.array([-1], dtype=np.int64),
-        np.zeros(1, dtype=np.float64),
+        np.zeros(1, dtype=np.int64),
+        np.zeros(1, dtype=np.int64),
+        np.zeros(7, dtype=np.int64),
+        np.zeros(1, dtype=np.int64),
     )
 except Exception:  # noqa: BLE001 -- no compiled kernel: the flat apply path runs
     pass
@@ -100,20 +106,6 @@ try:
         np.zeros(1, dtype=np.float64),
     )
 except Exception:  # noqa: BLE001 -- no compiled kernel: the uniform row path runs
-    pass
-
-# Load and warm the compact fractional interpolation kernel once, with the module.
-try:
-    _fast_fraction_apply_kernel.selected()
-    _fast_fraction_apply_kernel(
-        1,
-        np.zeros(1, dtype=np.float64),
-        np.empty(0, dtype=np.int32),
-        np.empty(0, dtype=np.int32),
-        np.empty(0, dtype=np.int32),
-        np.zeros(1, dtype=np.float64),
-    )
-except Exception:  # noqa: BLE001 -- no compiled kernel: the flat apply path runs
     pass
 
 # Load and warm the flat-index transfer and uniform mean kernels once, with the module.
@@ -166,6 +158,21 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
+
+# Load and warm the grouped interpolation kernel once, with the module.
+try:
+    _fast_halo_grouped_kernel.selected()
+    _fast_halo_grouped_kernel(
+        3,
+        np.zeros(1, dtype=np.float64),
+        np.zeros(8, dtype=np.int32),
+        np.array([0, 0], dtype=np.int32),
+        np.zeros(1, dtype=np.int32),
+        np.zeros(1, dtype=np.int32),
+        np.zeros(1, dtype=np.float64),
+    )
+except Exception:  # noqa: BLE001 -- no compiled kernel: the row apply path runs
+    pass
 
 # Load and warm the direct restriction kernel once, with the module.
 try:
@@ -911,11 +918,10 @@ class HaloExchange:
         self._local_transfer: Any = None
         self._local_kernel: Any = None
         self._local_kernel_checked = False
-        self._fraction_apply: Any = None
-        self._fraction_checked = False
-        self._fraction_args: Any = None
         self._local_boxes: Any = None
         self._local_offsets: dict[str, np.ndarray] = {}
+        self._local_plans: dict[str, tuple] = {}
+        self._grouped_fill: Any = None
         self._mpi_fill: Any = None
         self._shared: list[Any] = []
         if not self._width:
@@ -1148,7 +1154,7 @@ class HaloExchange:
         ]
 
     def _apply_local_halo(self, data: Any, field_name: str) -> bool:
-        """Copy the same-level local halos with the structured kernel, if it applies."""
+        """Copy the same-level local halos from the cached flat copy plan."""
         if (
             not self._fast_geometry
             or not self._cell_centered
@@ -1185,8 +1191,66 @@ class HaloExchange:
             )
             self._local_offsets[field_name] = offsets
         ndim, levels, boxes_flat, width = self._local_boxes
+        plan = self._local_plans.get(field_name)
+        if plan is None:
+            capacity = max(self._local_copy_count, 1)
+            dst = np.empty(capacity, dtype=np.int64)
+            src = np.empty(capacity, dtype=np.int64)
+            geom = np.empty(capacity * 7, dtype=np.int64)
+            counts = np.zeros(1, dtype=np.int64)
+            try:
+                self._local_kernel(
+                    0,
+                    ndim,
+                    data,
+                    levels,
+                    boxes_flat,
+                    width,
+                    offsets,
+                    dst,
+                    src,
+                    geom,
+                    counts,
+                )
+                needed = int(counts[0])
+                if needed > capacity:
+                    capacity = max(needed, 1)
+                    dst = np.empty(capacity, dtype=np.int64)
+                    src = np.empty(capacity, dtype=np.int64)
+                    geom = np.empty(capacity * 7, dtype=np.int64)
+                    self._local_kernel(
+                        0,
+                        ndim,
+                        data,
+                        levels,
+                        boxes_flat,
+                        width,
+                        offsets,
+                        dst,
+                        src,
+                        geom,
+                        counts,
+                    )
+            except Exception:  # noqa: BLE001 -- flat apply fallback
+                self._local_kernel = None
+                return False
+            plan = (dst, src, geom, counts)
+            self._local_plans[field_name] = plan
+        dst, src, geom, counts = plan
         try:
-            self._local_kernel(ndim, levels, boxes_flat, width, offsets, data)
+            self._local_kernel(
+                1,
+                ndim,
+                data,
+                levels,
+                boxes_flat,
+                width,
+                offsets,
+                dst,
+                src,
+                geom,
+                counts,
+            )
         except Exception:  # noqa: BLE001 -- flat apply fallback
             self._local_kernel = None
             return False
@@ -1216,6 +1280,7 @@ class HaloExchange:
     def _prepare_mpi_fill(self) -> None:
         """Flatten the local copies and interpolation rows for the compiled kernel."""
         self._apply_kernel = _fast_halo_apply_kernel.resolve()
+        self._grouped_fill = None
         if self._local_same is not None and self._local_same[0].size:
             copy_to = np.ascontiguousarray(self._local_same[0], dtype=np.int64)
             copy_from = np.ascontiguousarray(self._local_same[1], dtype=np.int64)
@@ -1256,6 +1321,53 @@ class HaloExchange:
                 compact_fraction = True
             slots_flat = slots.reshape(-1)
             weights_flat = weights.reshape(-1)
+            if (
+                compact_fraction
+                and self._cell_centered
+                and ndim in (2, 3)
+                and target.size
+                and columns == 1 << ndim
+                and int(slots.min()) >= 0
+                and int(slots.max()) <= 2**31 - 1
+                and int(target.min()) >= 0
+                and int(target.max()) <= 2**31 - 1
+                and np.all(((weights == 0.25) | (weights == 0.75)).reshape(-1))
+            ):
+                try:
+                    if _fast_halo_grouped_kernel.selected() == "cpp":
+                        masks = np.zeros(target.size, dtype=np.int32)
+                        for axis in range(ndim):
+                            masks |= (weights[:, axis] == 0.75).astype(np.int32) << (
+                                ndim - 1 - axis
+                            )
+                        keys = tuple(slots[:, k] for k in range(columns - 1, -1, -1))
+                        order = np.lexsort(keys)
+                        sorted_slots = slots[order]
+                        sorted_target = target[order]
+                        sorted_mask = masks[order]
+                        new = np.empty(target.size, dtype=bool)
+                        new[0] = True
+                        new[1:] = np.any(sorted_slots[1:] != sorted_slots[:-1], axis=1)
+                        starts = np.flatnonzero(new)
+                        sizes = np.diff(np.r_[starts, target.size])
+                        offsets = np.r_[0, np.cumsum(sizes)].astype(np.int32)
+                        group_slots = np.ascontiguousarray(
+                            sorted_slots[starts].reshape(-1), dtype=np.int32
+                        )
+                        member_target = np.ascontiguousarray(
+                            sorted_target, dtype=np.int32
+                        )
+                        member_mask = np.ascontiguousarray(sorted_mask, dtype=np.int32)
+                        self._grouped_fill = (
+                            _fast_halo_grouped_kernel.resolve(),
+                            ndim,
+                            group_slots,
+                            offsets,
+                            member_target,
+                            member_mask,
+                        )
+                except Exception:  # noqa: BLE001 -- row apply fallback
+                    self._grouped_fill = None
         else:
             target = np.empty(0, dtype=np.int64)
             slots_flat = np.empty(0, dtype=np.int64)
@@ -1274,45 +1386,6 @@ class HaloExchange:
             (2 if compact_fraction else 0) | (4 if self._cell_centered else 0),
             ndim if compact_fraction else 0,
         )
-        if (
-            compact_fraction
-            and self._cell_centered
-            and self._interpolated is not None
-            and isinstance(target, np.ndarray)
-            and isinstance(weights_flat, np.ndarray)
-        ):
-            if not self._fraction_checked:
-                self._fraction_checked = True
-                try:
-                    if _fast_fraction_apply_kernel.selected() == "cpp":
-                        self._fraction_apply = _fast_fraction_apply_kernel.resolve()
-                except Exception:  # noqa: BLE001 -- flat apply fallback
-                    self._fraction_apply = None
-            if (
-                self._fraction_apply is not None
-                and slots_flat.size
-                and int(slots_flat.min()) >= 0
-                and int(slots_flat.max()) <= 2**31 - 1
-                and target.size
-                and int(target.max()) <= 2**31 - 1
-                and self._hierarchy.refinement_ratio == 2
-                and weights.ndim == 2
-                and weights.size == target.size * ndim
-            ):
-                weights = weights.reshape(target.size, ndim)
-                quarters = np.rint(weights * 4.0).astype(np.int32)
-                if np.array_equal(quarters, weights * 4.0) and np.all(
-                    (quarters >= -127) & (quarters <= 127)
-                ):
-                    packed = np.zeros(target.size, dtype=np.int32)
-                    for axis in range(ndim):
-                        packed |= (quarters[:, axis] + 128) << (8 * axis)
-                    self._fraction_args = (
-                        ndim,
-                        target.astype(np.int32),
-                        np.ascontiguousarray(slots_flat.astype(np.int32)),
-                        packed,
-                    )
 
     def execute(self, name: str | None = None, below: str | None = None) -> None:
         """Fill the halos. Collective over the hierarchy's communicator."""
@@ -1500,25 +1573,34 @@ class HaloExchange:
                     copy_to = copy_from = _NO_INDEX
                     copy_count = 0
                 if (
-                    local_done
-                    and self._fraction_args is not None
-                    and isinstance(data, np.ndarray)
-                    and data.dtype == np.float64
+                    self._grouped_fill is not None
+                    and local_done
+                    and xp.get_backend() == "numpy"
                     and isinstance(self._scratch, np.ndarray)
                     and self._scratch.dtype == np.float64
                 ):
-                    ndim_frac, frac_target, frac_slots, fractions = self._fraction_args
-                    if frac_target.size:
-                        self._fraction_apply(
-                            ndim_frac,
+                    (
+                        grouped_kernel,
+                        grouped_ndim,
+                        group_slots,
+                        group_offsets,
+                        member_target,
+                        member_mask,
+                    ) = self._grouped_fill
+                    try:
+                        grouped_kernel(
+                            grouped_ndim,
                             self._scratch,
-                            frac_target,
-                            frac_slots,
-                            fractions,
+                            group_slots,
+                            group_offsets,
+                            member_target,
+                            member_mask,
                             data,
                         )
-                    applied_fill = True
-                else:
+                        applied_fill = True
+                    except Exception:  # noqa: BLE001 -- row apply fallback
+                        self._grouped_fill = None
+                if not applied_fill:
                     self._apply_kernel(
                         fill_ndim,
                         self._scratch,
