@@ -25,7 +25,7 @@ across it is the exact flux between the two cells.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -45,6 +45,7 @@ from patchwork.solvers.backends import (
 )
 from patchwork.solvers.reuse import (
     coefficient_shape_key,
+    copy_solver,
     hierarchy_layout,
     require_layout,
 )
@@ -52,6 +53,7 @@ from patchwork.spaces.boundaries import (
     INNER,
     Dirichlet,
     EmbeddedDirichlet,
+    EmbeddedFloating,
     EmbeddedNeumann,
     Neumann,
     _evaluate,
@@ -1135,6 +1137,8 @@ class NodalPoisson:
         *,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         embedded: Sequence[EmbeddedDirichlet | EmbeddedNeumann] = (),
+        cut_cells: Any = None,
+        cut_boundary: Any = None,
         min_fraction: float = 1.0e-3,
         nodes: CompositeNodes | None = None,
         backend: str | Backend = "lu",
@@ -1167,6 +1171,13 @@ class NodalPoisson:
         condition, the radial flux vanishing there. ``reaction`` adds
         $c\,\phi$ to the operator (see `set_reaction`).
 
+        ``cut_cells`` is a 6.1 `CutCellGeometry` on a Cartesian hierarchy; its
+        body is used as an embedded body with ``cut_boundary`` (`Dirichlet`,
+        `Neumann`, `EmbeddedDirichlet` or `EmbeddedNeumann`; ``None`` is
+        grounded Dirichlet). Floating bodies are supported by the cut-cell
+        `CellOperator`, not this node-centred solver, and are refused here.
+        Mapped and cylindrical hierarchies are refused for ``cut_cells``.
+
         ``pinned`` are node numbers held at zero besides the faces and bodies:
         an anchor for an operator that nothing else fixes (every axis periodic
         or Neumann), so that a backend which refuses a singular operator (the
@@ -1174,6 +1185,75 @@ class NodalPoisson:
         of nodes that do not hang; a boolean mask, a float or a hanging node
         raises.
         """
+        if cut_cells is not None:
+            from patchwork.spaces.cut_cells import CutCellGeometry
+
+            if not isinstance(cut_cells, CutCellGeometry):
+                raise TypeError("cut_cells must be a CutCellGeometry")
+            if hierarchy.mapped or hierarchy.cylindrical:
+                raise ValueError(
+                    "NodalPoisson cut_cells need a Cartesian hierarchy; mapped "
+                    "and cylindrical hierarchies are refused"
+                )
+            if cut_cells.hierarchy.ndim != hierarchy.ndim:
+                raise ValueError("cut_cells and hierarchy differ in dimension")
+            condition = cut_boundary
+            if condition is None:
+                condition = Dirichlet(0.0)
+            if isinstance(condition, (list, tuple)):
+                if len(condition) != 1:
+                    raise ValueError("NodalPoisson takes one cut boundary condition")
+                condition = condition[0]
+            inside = cut_cells.body.contains_points
+            if isinstance(condition, (Dirichlet, EmbeddedDirichlet)):
+                if callable(condition.value):
+                    raise NotImplementedError(
+                        "NodalPoisson cut bodies take a scalar Dirichlet value"
+                    )
+                body = EmbeddedDirichlet(inside, float(condition.value))
+            elif isinstance(condition, (Neumann, EmbeddedNeumann)):
+                if callable(condition.gradient):
+                    raise NotImplementedError(
+                        "NodalPoisson embedded Neumann takes a scalar gradient"
+                    )
+                gradient = float(condition.gradient)
+                normal_callback: Callable[[np.ndarray], np.ndarray] | None = None
+                if cut_cells.body.has_level_set:
+                    level = cut_cells.body.level_set
+
+                    def level_normal(points: np.ndarray) -> np.ndarray:
+                        points = np.asarray(points, dtype=float)
+                        step = 1.0e-5
+                        gradient_points = np.zeros_like(points)
+                        for axis in range(points.shape[0]):
+                            plus = points.copy()
+                            minus = points.copy()
+                            plus[axis] += step
+                            minus[axis] -= step
+                            gradient_points[axis] = (level(plus) - level(minus)) / (
+                                2.0 * step
+                            )
+                        length = np.linalg.norm(gradient_points, axis=0)
+                        safe = np.where(length > 0.0, length, 1.0)
+                        return gradient_points / safe
+
+                    normal_callback = level_normal
+
+                body = EmbeddedNeumann(
+                    inside, gradient=gradient, normal=normal_callback
+                )
+            elif isinstance(condition, EmbeddedFloating):
+                raise NotImplementedError(
+                    "NodalPoisson does not support floating cut bodies; use "
+                    "the cut-cell CellOperator/CutCellOperator"
+                )
+            else:
+                raise TypeError(
+                    "cut_boundary must be Dirichlet, Neumann, EmbeddedDirichlet "
+                    "or EmbeddedNeumann"
+                )
+            embedded = tuple(embedded) + (body,)
+            self.cut_cells = cut_cells
         if mass not in MASSES:
             raise ValueError(f"mass must be one of {MASSES}, got {mass!r}")
         if metric not in METRICS:
@@ -1202,6 +1282,10 @@ class NodalPoisson:
         self.condition_updates = 0
         self._coefficient_shape = coefficient_shape_key(coefficient, edge_coefficient)
         self.cache_invalidations = 0
+        self._coefficient_arg = coefficient
+        self._edge_coefficient_arg = edge_coefficient
+        self._reaction_arg = reaction
+        self._pinned_arg = pinned
         self._pinned = _pinned_nodes(self.nodes, pinned)
         self._embedded = tuple(embedded)
         self._min_fraction = float(min_fraction)
@@ -1252,6 +1336,7 @@ class NodalPoisson:
         nothing is assembled or reduced again.
         """
         self._check_layout()
+        self._reaction_arg = reaction
         self._reaction = self._reaction_of(reaction)
         self._react()
         self._update_values()
@@ -1296,6 +1381,8 @@ class NodalPoisson:
         self._tensor, self._edge_scale = self._coefficients(
             coefficient, edge_coefficient
         )
+        self._coefficient_arg = coefficient
+        self._edge_coefficient_arg = edge_coefficient
         if shape != self._coefficient_shape:
             self.cache_invalidations += 1
         self._coefficient_shape = shape
@@ -1314,10 +1401,12 @@ class NodalPoisson:
         """Build a solver for ``hierarchy``, reusing the setup when the layout is unchanged.
 
         For the same patch layout the nodes, matrices and backend solver are
-        shared (only the hierarchy binding is replaced), so the setup is a
-        shallow copy; for a changed layout a fresh solver is assembled with the
-        same configuration and ``options`` (the coefficients must be given
-        again if the cell count changed).
+        reused with independent copies of the mutable conditions, values and
+        solver containers (only the hierarchy binding is replaced). For a
+        changed layout a fresh solver is assembled with the same configuration
+        (conditions, bodies, coefficient, reaction, mass, metric, ...), overridden
+        by ``options``; ``pinned`` node numbers and coefficient arrays whose shape
+        depends on the old layout must be given again in ``options``.
         """
         self._check_layout()
         if not options and hierarchy_layout(hierarchy) == self._layout:
@@ -1327,16 +1416,35 @@ class NodalPoisson:
             nodes = copy(self.nodes)
             nodes.hierarchy = hierarchy
             new.nodes = nodes
+            new._faces = dict(self._faces)
+            new._embedded = tuple(self._embedded)
+            new._values = self._values.copy()
+            new._constant = self._constant.copy()
+            new._reaction = None if self._reaction is None else self._reaction.copy()
+            new._tensor = None if self._tensor is None else self._tensor.copy()
+            new._edge_scale = (
+                None if self._edge_scale is None else self._edge_scale.copy()
+            )
+            new._device = DeviceOperators()
             if self.solver is not None:
-                new.solver = copy(self.solver)
+                new.solver = copy_solver(self.solver)
             return new
+        if self._pinned.size and "pinned" not in options:
+            raise ValueError(
+                "pinned node numbers belong to the old layout: pass pinned again "
+                "to rebuild on a changed layout"
+            )
         defaults: dict[str, Any] = {
             "faces": dict(self._faces),
             "embedded": self._embedded,
+            "min_fraction": self._min_fraction,
             "backend": self.backend,
             "mass": self.mass,
             "metric": self.metric,
-            "pinned": self._pinned,
+            "coefficient": self._coefficient_arg,
+            "edge_coefficient": self._edge_coefficient_arg,
+            "reaction": self._reaction_arg,
+            "pinned": (),
         }
         defaults.update(options)
         return NodalPoisson(hierarchy, **defaults)
@@ -1345,21 +1453,30 @@ class NodalPoisson:
         self,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         body_values: Sequence[float] | None = None,
+        *,
+        embedded: Sequence[EmbeddedDirichlet | EmbeddedNeumann] | None = None,
     ) -> None:
-        """Change prescribed values without assembling or factorizing again.
+        """Change prescribed values, or the conditions' rows, and update the solver.
 
-        ``faces`` replaces the values of the listed faces; each must keep its
-        kind (Dirichlet or Neumann). ``body_values`` are the new potentials of
-        the embedded bodies, in their order (the normal derivative of an
+        ``faces`` replaces the conditions of the listed faces; a change of kind
+        (Dirichlet to Neumann or back) and ``embedded`` (new bodies) change the
+        fixed nodes and rows and invalidate the assembled operator and solver,
+        which are rebuilt with a fresh setup. A value change on the same faces
+        and bodies only updates the right-hand side without assembling,
+        reducing or factorizing again. ``body_values`` are the new potentials
+        of the embedded bodies, in their order (the normal derivative of an
         `EmbeddedNeumann` body).
         """
         self._check_layout()
+        kind_changed = False
         for face, condition in (faces or {}).items():
             if face not in self._faces:
                 raise ValueError(f"{face} takes no condition")
-            if type(condition) is not type(self._faces[face]):
-                raise ValueError(f"{face} cannot change its kind of condition")
+            kind_changed |= type(condition) is not type(self._faces[face])
             self._faces[face] = condition
+        embedded_changed = embedded is not None
+        if embedded is not None:
+            self._embedded = tuple(embedded)
         if body_values is not None:
             if len(body_values) != len(self._embedded):
                 raise ValueError("one potential per embedded body is needed")
@@ -1369,7 +1486,13 @@ class NodalPoisson:
                 else replace(body, value=float(value))
                 for body, value in zip(self._embedded, body_values, strict=True)
             )
-        self._update_values()
+        if kind_changed or embedded_changed:
+            self.cache_invalidations += 1
+            self._device = DeviceOperators()
+            self._assemble()
+            self._update_values()
+        else:
+            self._update_values()
         self.condition_updates += 1
 
     # Solving -------------------------------------------------------------------#
@@ -1434,10 +1557,10 @@ class NodalPoisson:
         """
         self._check_layout()
         nodes = self.nodes
-        if xp.is_gpu(right_hand_side):
-            return self._solve_on_device(right_hand_side)
         if self.solver is None and self.free.size:
             self._react()
+        if xp.is_gpu(right_hand_side):
+            return self._solve_on_device(right_hand_side)
         potential = self._values.copy()
         if self.solver is not None:
             solution = self.solver.solve(right_hand_side)
