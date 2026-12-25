@@ -22,7 +22,8 @@ def splice_rows(
     """Write row ``source[i]`` of the old matrix, or the next fresh row, as row ``i``.
 
     ``source`` is -1 for a fresh row (in order), ``columns`` the new number of every old
-    column; ``indptr``, ``indices`` and ``data`` have the size of the result.
+    column; ``indices`` and ``data`` have room for the entries of both matrices, the
+    first ``indptr[-1]`` are the result.
     """
     rows, more = old_indptr.size - 1, fresh_indptr.size - 1
     renumbered = columns.astype(old_indices.dtype)[old_indices]
@@ -39,5 +40,5 @@ def splice_rows(
     take[source < 0] = rows + np.arange(more)
     result = stacked[take]
     indptr[:] = result.indptr
-    indices[:] = result.indices
-    data[:] = result.data
+    indices[: result.indices.size] = result.indices
+    data[: result.data.size] = result.data

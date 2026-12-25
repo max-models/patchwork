@@ -66,26 +66,93 @@ class CompositeCells:
             domain (``AMRHierarchy(base_boxes=...)``).
     """
 
-    def __init__(
-        self, hierarchy: AMRHierarchy, *, change: CellChange | None = None
-    ) -> None:
-        """Keep the hierarchy; the leaf-cell arrays are built on first use.
+    def _patch_boxes(self) -> tuple[np.ndarray, np.ndarray]:
+        """The lower corners and the shapes of the patches, ``(patches, ndim)``."""
+        if "boxes" not in self._cache:
+            flat = itertools.chain.from_iterable
+            bounds = list(flat(flat([one.box for one in self.hierarchy.patches])))
+            boxes = np.array(bounds, dtype=np.int64)
+            boxes = boxes.reshape(-1, self.hierarchy.ndim, 2)
+            self._cache["boxes"] = boxes[:, :, 0], boxes[:, :, 1] - boxes[:, :, 0]
+        return self._cache["boxes"]
 
-        With ``change`` (the old cells and the patches that moved since) the arrays
-        that the old cells have are taken over outside the region of the move.
-        """
-        self.hierarchy = hierarchy
-        finest = hierarchy.max_level
-        self.mapped = bool(hierarchy.mapped)
-        self._spacing = np.asarray(hierarchy.spacing(finest), dtype=float)
-        self._positions = tuple(
-            np.asarray(hierarchy.node_positions(finest, axis))
-            for axis in range(hierarchy.ndim)
-        )
-        self._cache: dict[str, Any] = {}
-        self._segment_cache: dict[int, tuple[np.ndarray, ...]] = {}
-        if change is not None:
-            self._splice(change)
+    def _order_keys(
+        self, patch: np.ndarray, lower: np.ndarray, span: np.ndarray
+    ) -> np.ndarray:
+        """Integers that increase with the numbering: by patch, then in C order within it."""
+        first, sizes = self._patch_boxes()
+        # the key of a cell: its steps along the axes from the start of its patch
+        steps = np.ones_like(sizes)
+        steps[:, :-1] = np.cumprod(sizes[:, :0:-1], axis=1)[:, ::-1]
+        cells = sizes.prod(axis=1)
+        key = (np.cumsum(cells) - cells - (first * steps).sum(axis=1))[patch]
+        for axis in range(self.hierarchy.ndim):
+            key += lower[:, axis] // span * steps[patch, axis]
+        return key
+
+    # The geometry of cells with the finest-lattice corners ``lattice`` and spans ``span``
+    def _logical(
+        self, lattice: np.ndarray, span: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The logical lower corners and spans of cells."""
+        lower = np.asarray(self.hierarchy.lower_bound, dtype=float)
+        return lower + lattice * self._spacing, span[:, None] * self._spacing
+
+    def _logical_centers(
+        self, lattice: np.ndarray, span: np.ndarray
+    ) -> tuple[np.ndarray, ...]:
+        """The logical centres of cells, one array per axis."""
+        lower, size = self._logical(lattice, span)
+        return tuple((lower + 0.5 * size).T)
+
+    def _find_centers(self, lattice: np.ndarray, span: np.ndarray) -> np.ndarray:
+        """The physical centres of cells."""
+        hierarchy = self.hierarchy
+        if self.mapped:
+            return np.column_stack(
+                hierarchy.physical_points(self._logical_centers(lattice, span))
+            )
+        centers = np.empty(lattice.shape)
+        for axis, positions in enumerate(self._positions):
+            first = lattice[:, axis]
+            if hierarchy.axis_nodes[axis] is None:
+                lower = float(hierarchy.lower_bound[axis])
+                centers[:, axis] = lower + (first + 0.5 * span) * self._spacing[axis]
+            else:
+                centers[:, axis] = 0.5 * (positions[first] + positions[first + span])
+        return centers
+
+    def _find_sizes(self, lattice: np.ndarray, span: np.ndarray) -> np.ndarray:
+        """The physical edge lengths of cells."""
+        hierarchy = self.hierarchy
+        if self.mapped:
+            jacobian = hierarchy.map.jacobian(  # type: ignore[union-attr]
+                self._logical_centers(lattice, span)
+            )
+            return (
+                self._logical(lattice, span)[1] * np.sqrt(np.sum(jacobian**2, axis=0)).T
+            )
+        sizes = np.empty(lattice.shape)
+        for axis, positions in enumerate(self._positions):
+            first = lattice[:, axis]
+            if hierarchy.axis_nodes[axis] is None:
+                sizes[:, axis] = span * self._spacing[axis]
+            else:
+                sizes[:, axis] = positions[first + span] - positions[first]
+        return sizes
+
+    def _find_volumes(self, lattice: np.ndarray, span: np.ndarray) -> np.ndarray:
+        """The volumes of cells."""
+        if self.mapped:
+            from patchwork.spaces.mapped import cell_volumes as mapped_volumes
+
+            mapping = self.hierarchy.map
+            assert mapping is not None
+            return mapped_volumes(mapping, *self._logical(lattice, span))
+        volumes = np.prod(self._find_sizes(lattice, span), axis=1)
+        if self.hierarchy.cylindrical:
+            volumes *= 2.0 * np.pi * self._find_centers(lattice, span)[:, 0]
+        return volumes
 
     def _splice(self, change: CellChange) -> None:
         """The leaf cells after a move: the old ones outside its region, new in it."""
@@ -118,29 +185,26 @@ class CompositeCells:
             if name in old._cache:
                 cache[name] = change.take(old._cache[name], compute(lower, span))
 
-    def _patch_boxes(self) -> tuple[np.ndarray, np.ndarray]:
-        """The lower corners and the shapes of the patches, ``(patches, ndim)``."""
-        if "boxes" not in self._cache:
-            flat = itertools.chain.from_iterable
-            bounds = list(flat(flat([one.box for one in self.hierarchy.patches])))
-            boxes = np.array(bounds, dtype=np.int64)
-            boxes = boxes.reshape(-1, self.hierarchy.ndim, 2)
-            self._cache["boxes"] = boxes[:, :, 0], boxes[:, :, 1] - boxes[:, :, 0]
-        return self._cache["boxes"]
+    def __init__(
+        self, hierarchy: AMRHierarchy, *, change: CellChange | None = None
+    ) -> None:
+        """Keep the hierarchy; the leaf-cell arrays are built on first use.
 
-    def _order_keys(
-        self, patch: np.ndarray, lower: np.ndarray, span: np.ndarray
-    ) -> np.ndarray:
-        """Integers that increase with the numbering: by patch, then in C order within it."""
-        first, sizes = self._patch_boxes()
-        # the key of a cell: its steps along the axes from the start of its patch
-        steps = np.ones_like(sizes)
-        steps[:, :-1] = np.cumprod(sizes[:, :0:-1], axis=1)[:, ::-1]
-        cells = sizes.prod(axis=1)
-        key = (np.cumsum(cells) - cells - (first * steps).sum(axis=1))[patch]
-        for axis in range(self.hierarchy.ndim):
-            key += lower[:, axis] // span * steps[patch, axis]
-        return key
+        With ``change`` (the old cells and the patches that moved since) the arrays
+        that the old cells have are taken over outside the region of the move.
+        """
+        self.hierarchy = hierarchy
+        finest = hierarchy.max_level
+        self.mapped = bool(hierarchy.mapped)
+        self._spacing = np.asarray(hierarchy.spacing(finest), dtype=float)
+        self._positions = tuple(
+            np.asarray(hierarchy.node_positions(finest, axis))
+            for axis in range(hierarchy.ndim)
+        )
+        self._cache: dict[str, Any] = {}
+        self._segment_cache: dict[int, tuple[np.ndarray, ...]] = {}
+        if change is not None:
+            self._splice(change)
 
     def _list(self) -> None:
         """Find the patch, corner and span of every leaf cell."""
@@ -247,70 +311,6 @@ class CompositeCells:
         if "volumes" not in self._cache:
             self._cache["volumes"] = self._find_volumes(self.lattice, self.span)
         return self._cache["volumes"]
-
-    # The geometry of cells with the finest-lattice corners ``lattice`` and spans ``span``
-    def _logical(
-        self, lattice: np.ndarray, span: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """The logical lower corners and spans of cells."""
-        lower = np.asarray(self.hierarchy.lower_bound, dtype=float)
-        return lower + lattice * self._spacing, span[:, None] * self._spacing
-
-    def _logical_centers(
-        self, lattice: np.ndarray, span: np.ndarray
-    ) -> tuple[np.ndarray, ...]:
-        """The logical centres of cells, one array per axis."""
-        lower, size = self._logical(lattice, span)
-        return tuple((lower + 0.5 * size).T)
-
-    def _find_centers(self, lattice: np.ndarray, span: np.ndarray) -> np.ndarray:
-        """The physical centres of cells."""
-        hierarchy = self.hierarchy
-        if self.mapped:
-            return np.column_stack(
-                hierarchy.physical_points(self._logical_centers(lattice, span))
-            )
-        centers = np.empty(lattice.shape)
-        for axis, positions in enumerate(self._positions):
-            first = lattice[:, axis]
-            if hierarchy.axis_nodes[axis] is None:
-                lower = float(hierarchy.lower_bound[axis])
-                centers[:, axis] = lower + (first + 0.5 * span) * self._spacing[axis]
-            else:
-                centers[:, axis] = 0.5 * (positions[first] + positions[first + span])
-        return centers
-
-    def _find_sizes(self, lattice: np.ndarray, span: np.ndarray) -> np.ndarray:
-        """The physical edge lengths of cells."""
-        hierarchy = self.hierarchy
-        if self.mapped:
-            jacobian = hierarchy.map.jacobian(  # type: ignore[union-attr]
-                self._logical_centers(lattice, span)
-            )
-            return (
-                self._logical(lattice, span)[1] * np.sqrt(np.sum(jacobian**2, axis=0)).T
-            )
-        sizes = np.empty(lattice.shape)
-        for axis, positions in enumerate(self._positions):
-            first = lattice[:, axis]
-            if hierarchy.axis_nodes[axis] is None:
-                sizes[:, axis] = span * self._spacing[axis]
-            else:
-                sizes[:, axis] = positions[first + span] - positions[first]
-        return sizes
-
-    def _find_volumes(self, lattice: np.ndarray, span: np.ndarray) -> np.ndarray:
-        """The volumes of cells."""
-        if self.mapped:
-            from patchwork.spaces.mapped import cell_volumes as mapped_volumes
-
-            mapping = self.hierarchy.map
-            assert mapping is not None
-            return mapped_volumes(mapping, *self._logical(lattice, span))
-        volumes = np.prod(self._find_sizes(lattice, span), axis=1)
-        if self.hierarchy.cylindrical:
-            volumes *= 2.0 * np.pi * self._find_centers(lattice, span)[:, 0]
-        return volumes
 
     def locate(self, points: np.ndarray) -> np.ndarray:
         """The leaf cell of every point ``(ndim, k)``; -1 outside the domain.

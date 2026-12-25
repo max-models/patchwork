@@ -914,9 +914,34 @@ class NodalPoisson:
             wall = sparse.csr_matrix((n, wall.shape[1]))  # no body
         return operator, wall
 
-    def _check_layout(self) -> None:
-        """Raise if the hierarchy changed since the solver was built."""
-        require_layout(self.nodes.hierarchy, self._layout, "NodalPoisson")
+    def _reaction_rows(self, change: SystemChange) -> np.ndarray:
+        """The rows of `matrix` that changed: those of ``change``, or of a new reaction."""
+        assert self._moved is not None
+        old = self._moved[0]
+        if self._reaction is None and old._reaction is None:
+            return change.rows
+        if self._reaction is None or old._reaction is None:
+            return np.ones_like(change.rows)
+        nodes = cast(CompositeNodes, self.nodes)
+        before = np.full(nodes.num_nodes, np.nan)
+        kept = np.flatnonzero(change.nodes.to_new >= 0)
+        before[change.nodes.to_new[kept]] = (old.volumes * old._reaction)[kept]
+        differs = before != self.volumes * self._reaction
+        reached = np.zeros(nodes.num_nodes, dtype=bool)
+        reached[columns_of(nodes.reduction, differs)] = True
+        return change.rows | reached[self._unknowns]
+
+    def _set_up(self, change: SystemChange | None) -> Any:
+        """The backend's solver of `system`, from the old one after a move where it can be."""
+        if change is not None and self._moved is not None:
+            old = self._moved[0]
+            from_old = getattr(self.backend, "setup_moved", None)
+            if callable(from_old) and old.solver is not None:
+                change = replace(change, rows=self._reaction_rows(change))
+                solver = from_old(self.system, old.solver, old.system, change)
+                if solver is not None:
+                    return solver
+        return self.backend.setup(self.system)
 
     def _react(self, change: SystemChange | None = None) -> None:
         """`matrix` and the lift: `stiffness` plus the reaction, if any; set up the backend.
@@ -965,18 +990,6 @@ class NodalPoisson:
         else:
             self.solver = self._set_up(change)
             self.solver_setups += 1
-
-    def _set_up(self, change: SystemChange | None) -> Any:
-        """The backend's solver of `system`, from the old one after a move where it can be."""
-        if change is not None and self._moved is not None:
-            old = self._moved[0]
-            from_old = getattr(self.backend, "setup_moved", None)
-            if callable(from_old) and old.solver is not None:
-                change = replace(change, rows=self._reaction_rows(change))
-                solver = from_old(self.system, old.solver, old.system, change)
-                if solver is not None:
-                    return solver
-        return self.backend.setup(self.system)
 
     def _splice_rows(self, pick: sparse.csr_matrix) -> SystemChange | None:
         """The reduced operator after a move: the old rows that stay, the others assembled.
@@ -1039,23 +1052,6 @@ class NodalPoisson:
         )
         self.assembled_rows = int(rows.sum())
         return SystemChange(unknowns, before, rows, nodes_change)
-
-    def _reaction_rows(self, change: SystemChange) -> np.ndarray:
-        """The rows of `matrix` that changed: those of ``change``, or of a new reaction."""
-        assert self._moved is not None
-        old = self._moved[0]
-        if self._reaction is None and old._reaction is None:
-            return change.rows
-        if self._reaction is None or old._reaction is None:
-            return np.ones_like(change.rows)
-        nodes = cast(CompositeNodes, self.nodes)
-        before = np.full(nodes.num_nodes, np.nan)
-        kept = np.flatnonzero(change.nodes.to_new >= 0)
-        before[change.nodes.to_new[kept]] = (old.volumes * old._reaction)[kept]
-        differs = before != self.volumes * self._reaction
-        reached = np.zeros(nodes.num_nodes, dtype=bool)
-        reached[columns_of(nodes.reduction, differs)] = True
-        return change.rows | reached[self._unknowns]
 
     def _reduce(self) -> None:
         """Reduce the assembled operator to this rank's rows; add the reaction, set up the backend.
@@ -2020,6 +2016,10 @@ class NodalPoisson:
             self._assemble()
             self._moved = None
             self._update_values()
+
+    def _check_layout(self) -> None:
+        """Raise if the hierarchy changed since the solver was built."""
+        require_layout(self.nodes.hierarchy, self._layout, "NodalPoisson")
 
     def _potential_full_local(self, solution: np.ndarray) -> np.ndarray:
         """The potential on all nodes on every rank, from the solution on the rows."""

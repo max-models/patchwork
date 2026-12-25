@@ -368,58 +368,6 @@ class CellMultigrid:
         last_residual: The last relative residual computed.
     """
 
-    def __init__(
-        self,
-        system: CellSystem,
-        *,
-        rtol: float = 1.0e-10,
-        max_iterations: int = 200,
-        smoothing_steps: int = 1,
-        coarsest_unknowns: int = 65536,
-        smoother: str = "chebyshev",
-        num_threads: int | None = None,
-        _moved: tuple[CellMultigrid, CellSystemChange] | None = None,
-    ) -> None:
-        """Build the coarse spaces, interpolations and Galerkin operators."""
-        if system.complex or np.iscomplexobj(system.matrix):
-            raise ValueError("geometric multigrid solves real operators")
-        self.rtol = float(rtol)
-        self.max_iterations = int(max_iterations)
-        if self.max_iterations < 1:
-            raise ValueError("max_iterations must be at least 1")
-        self.matrix = sparse.csr_matrix(system.matrix, dtype=float)
-        self.symmetric = bool(system.symmetric)
-        self.iterations = 0
-        self.updates = 0
-        self.residuals: list[float] = []
-        self.last_residual = 0.0
-        #: The cells and free cells of the coarse spaces, the finest first: what a
-        #: solver on a moved hierarchy takes over.
-        self._spaces: list[tuple[CompositeCells, np.ndarray]] = []
-        #: The rows of every coarse operator that were multiplied out, the finest
-        #: first: fewer than all after a move, none listed for a fresh setup.
-        self.coarse_rows: list[int] = []
-        changes: list[LevelChange] = []
-        points: list[np.ndarray] = []
-        if _moved is None:
-            interpolations = self._build_spaces(system, coarsest_unknowns)
-        else:
-            interpolations, changes, points = self._move_spaces(system, *_moved)
-        coordinates: list[Any] = (
-            [None] * (len(interpolations) + 1) if smoother == "gauss-seidel" else []
-        )
-        self.vcycle = VCycle(
-            interpolations,
-            coordinates,
-            smoother=smoother,
-            smoothing_steps=int(smoothing_steps),
-            num_threads=_num_threads() if num_threads is None else int(num_threads),
-        )
-        if _moved is None:
-            self.vcycle.take_levels([self.matrix])
-        else:
-            self._take_moved(_moved[0], changes, points)
-
     def _build_spaces(
         self, system: CellSystem, coarsest_unknowns: int
     ) -> list[sparse.csr_matrix]:
@@ -541,6 +489,58 @@ class CellMultigrid:
             )
         ]
         self.vcycle.take_levels(operators, intervals)
+
+    def __init__(
+        self,
+        system: CellSystem,
+        *,
+        rtol: float = 1.0e-10,
+        max_iterations: int = 200,
+        smoothing_steps: int = 1,
+        coarsest_unknowns: int = 65536,
+        smoother: str = "chebyshev",
+        num_threads: int | None = None,
+        _moved: tuple[CellMultigrid, CellSystemChange] | None = None,
+    ) -> None:
+        """Build the coarse spaces, interpolations and Galerkin operators."""
+        if system.complex or np.iscomplexobj(system.matrix):
+            raise ValueError("geometric multigrid solves real operators")
+        self.rtol = float(rtol)
+        self.max_iterations = int(max_iterations)
+        if self.max_iterations < 1:
+            raise ValueError("max_iterations must be at least 1")
+        self.matrix = sparse.csr_matrix(system.matrix, dtype=float)
+        self.symmetric = bool(system.symmetric)
+        self.iterations = 0
+        self.updates = 0
+        self.residuals: list[float] = []
+        self.last_residual = 0.0
+        #: The cells and free cells of the coarse spaces, the finest first: what a
+        #: solver on a moved hierarchy takes over.
+        self._spaces: list[tuple[CompositeCells, np.ndarray]] = []
+        #: The rows of every coarse operator that were multiplied out, the finest
+        #: first: fewer than all after a move, none listed for a fresh setup.
+        self.coarse_rows: list[int] = []
+        changes: list[LevelChange] = []
+        points: list[np.ndarray] = []
+        if _moved is None:
+            interpolations = self._build_spaces(system, coarsest_unknowns)
+        else:
+            interpolations, changes, points = self._move_spaces(system, *_moved)
+        coordinates: list[Any] = (
+            [None] * (len(interpolations) + 1) if smoother == "gauss-seidel" else []
+        )
+        self.vcycle = VCycle(
+            interpolations,
+            coordinates,
+            smoother=smoother,
+            smoothing_steps=int(smoothing_steps),
+            num_threads=_num_threads() if num_threads is None else int(num_threads),
+        )
+        if _moved is None:
+            self.vcycle.take_levels([self.matrix])
+        else:
+            self._take_moved(_moved[0], changes, points)
 
     def update(self, system: CellSystem) -> None:
         """Take a new operator on the same unknowns, keeping the multigrid spaces.
@@ -1441,6 +1441,13 @@ class CellOperator:
             self._float_self.append((strength * wall_weight**2)[floating])
             self._float_body.append(column[floating])
 
+    def _face_geometry(self, axis: int) -> tuple[dict, tuple]:
+        """The faces normal to ``axis`` between two cells, and their metric."""
+        faces = self.cells.faces(axis, self._part)
+        return faces, self.cells.face_metric(
+            axis, faces["plane"], faces["start"], faces["count"]
+        )
+
     def _interior(
         self,
         axis: int,
@@ -1573,13 +1580,6 @@ class CellOperator:
                 "fc_distance": fc_distance,
                 "fc_position": fc_position,
             }
-
-    def _face_geometry(self, axis: int) -> tuple[dict, tuple]:
-        """The faces normal to ``axis`` between two cells, and their metric."""
-        faces = self.cells.faces(axis, self._part)
-        return faces, self.cells.face_metric(
-            axis, faces["plane"], faces["start"], faces["count"]
-        )
 
     @staticmethod
     def _face_names(axis: int, boundary: dict[str, np.ndarray]) -> np.ndarray:
@@ -1774,6 +1774,40 @@ class CellOperator:
             self._domain_boundary(axis, diagonal)
         return stencil_cells, stencil_weights, strengths, diagonal
 
+    def _reduce(self) -> None:
+        """The stiffness of the free cells and the couplings of the floating bodies."""
+        cells = self.cells
+        n = cells.num_cells
+        self.free = np.nonzero(~self.solid)[0]
+        self._symmetric = not self._one_sided.any()
+        assert self._stiffness is not None
+        if self.free.size == n:
+            # no bodies: the free block is the whole matrix, kept as CSC for the LU
+            self._stiffness_free = self._stiffness.tocsc()
+        else:
+            self._stiffness_free = self._stiffness[self.free][:, self.free].tocsc()
+        self._volumes_free = cells.volumes[self.free]
+        self._position = np.full(n, -1, dtype=np.int64)
+        self._position[self.free] = np.arange(self.free.size)
+        count = len(self._floating)
+        if self._float_cells:
+            rows = self._position[np.concatenate(self._float_cells)]
+            cols = np.concatenate(self._float_body)
+            cross = -np.concatenate(self._float_cross)
+            own = np.bincount(
+                cols, weights=np.concatenate(self._float_self), minlength=count
+            )
+        else:
+            rows = cols = np.zeros(0, dtype=np.int64)
+            cross, own = np.zeros(0), np.zeros(count)
+        if count and np.any(own <= 0.0):
+            lonely = [self._floating[k] for k in np.flatnonzero(own <= 0.0)]
+            raise ValueError(f"floating bodies {lonely} touch no free cell")
+        self.floating_coupling = sparse.csr_matrix(
+            (cross, (rows, cols)), shape=(self.free.size, count)
+        )
+        self._floating_self = sparse.diags(own) if count else sparse.csr_matrix((0, 0))
+
     def _assemble(self) -> None:
         """The face energy (real, symmetric) and the boundary couplings."""
         cells = self.cells
@@ -1810,49 +1844,6 @@ class CellOperator:
         del vals
         self.assembled_rows = n
         self._reduce()
-
-    def _assemble_moved(self, old: CellOperator, change: CellChange) -> bool:
-        """The couplings after some patches moved: those of ``old`` away from them.
-
-        The stencil of a face looks no further than the base cells next to those of its
-        two cells: only the rows of the cells in and next to the region of the move
-        change, with ``coarse_fine="symmetric"``, where a coarse cell's neighbours have
-        a share of its faces, also those next to them. A kept cell whose diffusion
-        changed counts as moved. ``False`` (nothing is done) if that is most of the
-        domain.
-        """
-        cells, move = self.cells, change.move
-        stays = np.flatnonzero(change.source >= 0)
-        other = self.diffusion[stays] != old.diffusion[change.source[stays]]
-        region = move.region
-        if other.any():
-            region = region | move.base_cells(cells.lattice[stays[other]])
-        around = near = move.near(region)
-        if self.coarse_fine == "symmetric":
-            near = move.near(near)
-            around = move.near(near)
-        if near.mean() > MAX_ASSEMBLED_SHARE:
-            return False
-        rows = move.cells_in(near, cells.lattice)
-        self._part = rows if around is near else move.cells_in(around, cells.lattice)
-        try:
-            fresh = self._entries_of(rows, *self._couplings())
-        finally:
-            self._part = None
-        source = np.where(rows, -1, change.source)
-        self._stiffness = spliced(old.stiffness, fresh, source, change.to_new)
-        self._one_sided = change.take(old._one_sided, False)
-        self._one_sided[rows] = False
-        for one_sided, _, _ in self._unsymmetric:
-            self._one_sided[one_sided[rows[one_sided]]] = True
-        self._unsymmetric = []
-        kept = np.where(change.to_new >= 0, change.to_new, 0)
-        kept[(change.to_new < 0) | rows[kept]] = -1
-        self._splice_walls(old, kept, rows)
-        self.assembled_rows = int(rows.sum())
-        self._reduce()
-        self._changed_rows = rows
-        return True
 
     def _entries_of(
         self,
@@ -1929,39 +1920,48 @@ class CellOperator:
             lambda part: "floating",
         )
 
-    def _reduce(self) -> None:
-        """The stiffness of the free cells and the couplings of the floating bodies."""
-        cells = self.cells
-        n = cells.num_cells
-        self.free = np.nonzero(~self.solid)[0]
-        self._symmetric = not self._one_sided.any()
-        assert self._stiffness is not None
-        if self.free.size == n:
-            # no bodies: the free block is the whole matrix, kept as CSC for the LU
-            self._stiffness_free = self._stiffness.tocsc()
-        else:
-            self._stiffness_free = self._stiffness[self.free][:, self.free].tocsc()
-        self._volumes_free = cells.volumes[self.free]
-        self._position = np.full(n, -1, dtype=np.int64)
-        self._position[self.free] = np.arange(self.free.size)
-        count = len(self._floating)
-        if self._float_cells:
-            rows = self._position[np.concatenate(self._float_cells)]
-            cols = np.concatenate(self._float_body)
-            cross = -np.concatenate(self._float_cross)
-            own = np.bincount(
-                cols, weights=np.concatenate(self._float_self), minlength=count
-            )
-        else:
-            rows = cols = np.zeros(0, dtype=np.int64)
-            cross, own = np.zeros(0), np.zeros(count)
-        if count and np.any(own <= 0.0):
-            lonely = [self._floating[k] for k in np.flatnonzero(own <= 0.0)]
-            raise ValueError(f"floating bodies {lonely} touch no free cell")
-        self.floating_coupling = sparse.csr_matrix(
-            (cross, (rows, cols)), shape=(self.free.size, count)
-        )
-        self._floating_self = sparse.diags(own) if count else sparse.csr_matrix((0, 0))
+    def _assemble_moved(self, old: CellOperator, change: CellChange) -> bool:
+        """The couplings after some patches moved: those of ``old`` away from them.
+
+        The stencil of a face looks no further than the base cells next to those of its
+        two cells: only the rows of the cells in and next to the region of the move
+        change, with ``coarse_fine="symmetric"``, where a coarse cell's neighbours have
+        a share of its faces, also those next to them. A kept cell whose diffusion
+        changed counts as moved. ``False`` (nothing is done) if that is most of the
+        domain.
+        """
+        cells, move = self.cells, change.move
+        stays = np.flatnonzero(change.source >= 0)
+        other = self.diffusion[stays] != old.diffusion[change.source[stays]]
+        region = move.region
+        if other.any():
+            region = region | move.base_cells(cells.lattice[stays[other]])
+        around = near = move.near(region)
+        if self.coarse_fine == "symmetric":
+            near = move.near(near)
+            around = move.near(near)
+        if near.mean() > MAX_ASSEMBLED_SHARE:
+            return False
+        rows = move.cells_in(near, cells.lattice)
+        self._part = rows if around is near else move.cells_in(around, cells.lattice)
+        try:
+            fresh = self._entries_of(rows, *self._couplings())
+        finally:
+            self._part = None
+        source = np.where(rows, -1, change.source)
+        self._stiffness = spliced(old.stiffness, fresh, source, change.to_new)
+        self._one_sided = change.take(old._one_sided, False)
+        self._one_sided[rows] = False
+        for one_sided, _, _ in self._unsymmetric:
+            self._one_sided[one_sided[rows[one_sided]]] = True
+        self._unsymmetric = []
+        kept = np.where(change.to_new >= 0, change.to_new, 0)
+        kept[(change.to_new < 0) | rows[kept]] = -1
+        self._splice_walls(old, kept, rows)
+        self.assembled_rows = int(rows.sum())
+        self._reduce()
+        self._changed_rows = rows
+        return True
 
     def _fast_backend(self) -> Any | None:
         """The multigrid options of the selected backend, or None for LU/AMG."""
@@ -2745,6 +2745,14 @@ class CellOperator:
         self._solver_matrix = None
         self._solver_backend_name = None
 
+    def _same_kinds(self, faces: Mapping[str, Dirichlet | Neumann]) -> bool:
+        """Whether ``faces`` give the same stencils: only the values may differ."""
+        return all(
+            type(condition) is type(faces.get(face, Dirichlet(0.0)))
+            and _is_symmetry(condition) == _is_symmetry(faces.get(face, Dirichlet(0.0)))
+            for face, condition in self._faces.items()
+        )
+
     def rebuild(self, hierarchy: AMRHierarchy, **options: Any) -> CellOperator:
         """Build an operator for ``hierarchy``, reusing the setup if the layout is unchanged.
 
@@ -2822,14 +2830,6 @@ class CellOperator:
             if move is not None:
                 defaults["_moved"] = (self, move)
         return CellOperator(hierarchy, **defaults)
-
-    def _same_kinds(self, faces: Mapping[str, Dirichlet | Neumann]) -> bool:
-        """Whether ``faces`` give the same stencils: only the values may differ."""
-        return all(
-            type(condition) is type(faces.get(face, Dirichlet(0.0)))
-            and _is_symmetry(condition) == _is_symmetry(faces.get(face, Dirichlet(0.0)))
-            for face, condition in self._faces.items()
-        )
 
     @sp.profile("patchwork.cell_operator_factorize", tags=PROFILE_TAGS)
     def set_reaction(self, reaction: CellValue) -> None:

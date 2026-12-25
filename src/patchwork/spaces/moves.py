@@ -33,6 +33,40 @@ if TYPE_CHECKING:
 MAX_MOVED_SHARE = 0.4
 
 
+class Closure:
+    """The closed set of some base cells: which nodes of a lattice lie in it."""
+
+    def __init__(self, mask: np.ndarray, span: int, periodic: tuple[bool, ...]) -> None:
+        """Take the base cells ``mask``, each of ``span`` lattice cells along an axis."""
+        ndim = mask.ndim
+        # base nodes at the even places, what is between them at the odd ones
+        closed = np.zeros(tuple(2 * n + 1 for n in mask.shape), dtype=bool)
+        closed[(slice(1, None, 2),) * ndim] = mask
+        for axis in range(ndim):
+            even = [slice(None)] * ndim
+            odd = [slice(None)] * ndim
+            odd[axis] = slice(1, None, 2)
+            for place in (slice(0, -1, 2), slice(2, None, 2)):
+                even[axis] = place
+                closed[tuple(even)] |= closed[tuple(odd)]
+            if periodic[axis]:
+                even[axis], odd[axis] = slice(0, 1), slice(-1, None)
+                ends = closed[tuple(even)] | closed[tuple(odd)]
+                closed[tuple(even)] = ends
+                closed[tuple(odd)] = ends
+        self._closed = closed
+        self._places = []
+        for n in mask.shape:
+            steps = np.arange(n * span + 1)
+            self._places.append(2 * (steps // span) + (steps % span != 0))
+
+    def holds(self, lattice: np.ndarray) -> np.ndarray:
+        """Whether the nodes with the coordinates ``lattice``, ``(n, ndim)``, lie in it."""
+        return self._closed[
+            tuple(place[lattice[:, axis]] for axis, place in enumerate(self._places))
+        ]
+
+
 class PatchMove:
     """The patches that differ between two hierarchies of the same domain and levels.
 
@@ -44,6 +78,15 @@ class PatchMove:
         layouts: The two layouts (`hierarchy_layout`).
         same_ranks: Whether the patches that stay are on the same ranks.
     """
+
+    def _base_bounds(self, patches: Sequence[tuple]) -> tuple[np.ndarray, np.ndarray]:
+        """The base cells under ``patches`` (their level and box first), as lower and upper corners."""
+        flat = itertools.chain.from_iterable
+        bounds = list(flat(flat([entry[1] for entry in patches])))
+        boxes = np.array(bounds, dtype=np.int64).reshape(-1, len(self.base_shape), 2)
+        levels = np.array([entry[0] for entry in patches], dtype=np.int64)
+        scale = self.ratio ** levels[:, None]
+        return boxes[:, :, 0] // scale, -(-boxes[:, :, 1] // scale)
 
     def __init__(
         self, old: tuple, new: tuple, changed: list[tuple], same_ranks: bool = True
@@ -67,15 +110,6 @@ class PatchMove:
         for axis in range(ndim):
             np.cumsum(steps, axis=axis, out=steps)
         self.region = steps[(slice(-1),) * ndim] > 0
-
-    def _base_bounds(self, patches: Sequence[tuple]) -> tuple[np.ndarray, np.ndarray]:
-        """The base cells under ``patches`` (their level and box first), as lower and upper corners."""
-        flat = itertools.chain.from_iterable
-        bounds = list(flat(flat([entry[1] for entry in patches])))
-        boxes = np.array(bounds, dtype=np.int64).reshape(-1, len(self.base_shape), 2)
-        levels = np.array([entry[0] for entry in patches], dtype=np.int64)
-        scale = self.ratio ** levels[:, None]
-        return boxes[:, :, 0] // scale, -(-boxes[:, :, 1] // scale)
 
     @classmethod
     def between(cls, old: tuple, new: tuple) -> PatchMove | None:
@@ -178,38 +212,25 @@ class PatchMove:
         return Closure(mask, self.ratio**level, self.periodic)
 
 
-class Closure:
-    """The closed set of some base cells: which nodes of a lattice lie in it."""
+def any_corner(nodes: np.ndarray, corners: np.ndarray) -> np.ndarray:
+    """Whether each cell has a corner among ``nodes`` (a mask); ``corners`` is ``(m, 2**ndim)``."""
+    touching = np.empty(corners.shape[0], dtype=bool)
+    run: Any = cells_touching.kernel
+    if corners.dtype != np.int32:  # more nodes than the compiled kernel counts
+        run = cells_touching_numpy.cells_touching
+    run(nodes, corners, touching)
+    return touching
 
-    def __init__(self, mask: np.ndarray, span: int, periodic: tuple[bool, ...]) -> None:
-        """Take the base cells ``mask``, each of ``span`` lattice cells along an axis."""
-        ndim = mask.ndim
-        # base nodes at the even places, what is between them at the odd ones
-        closed = np.zeros(tuple(2 * n + 1 for n in mask.shape), dtype=bool)
-        closed[(slice(1, None, 2),) * ndim] = mask
-        for axis in range(ndim):
-            even = [slice(None)] * ndim
-            odd = [slice(None)] * ndim
-            odd[axis] = slice(1, None, 2)
-            for place in (slice(0, -1, 2), slice(2, None, 2)):
-                even[axis] = place
-                closed[tuple(even)] |= closed[tuple(odd)]
-            if periodic[axis]:
-                even[axis], odd[axis] = slice(0, 1), slice(-1, None)
-                ends = closed[tuple(even)] | closed[tuple(odd)]
-                closed[tuple(even)] = ends
-                closed[tuple(odd)] = ends
-        self._closed = closed
-        self._places = []
-        for n in mask.shape:
-            steps = np.arange(n * span + 1)
-            self._places.append(2 * (steps // span) + (steps % span != 0))
 
-    def holds(self, lattice: np.ndarray) -> np.ndarray:
-        """Whether the nodes with the coordinates ``lattice``, ``(n, ndim)``, lie in it."""
-        return self._closed[
-            tuple(place[lattice[:, axis]] for axis, place in enumerate(self._places))
-        ]
+def columns_of(matrix: sparse.csr_matrix, rows: np.ndarray) -> np.ndarray:
+    """The columns of the entries in ``rows`` (their numbers, or a mask)."""
+    if rows.dtype == bool:
+        rows = np.flatnonzero(rows)
+    start = matrix.indptr[rows].astype(np.int64)
+    length = matrix.indptr[rows + 1] - start
+    ends = np.cumsum(length)
+    size = int(ends[-1]) if ends.size else 0
+    return matrix.indices[np.arange(size) + np.repeat(start - ends + length, length)]
 
 
 class NodeChange:
@@ -295,27 +316,6 @@ class CellChange:
         new[stays] = old[self.source[stays]]
         new[~stays] = came
         return new
-
-
-def any_corner(nodes: np.ndarray, corners: np.ndarray) -> np.ndarray:
-    """Whether each cell has a corner among ``nodes`` (a mask); ``corners`` is ``(m, 2**ndim)``."""
-    touching = np.empty(corners.shape[0], dtype=bool)
-    run: Any = cells_touching.kernel
-    if corners.dtype != np.int32:  # more nodes than the compiled kernel counts
-        run = cells_touching_numpy.cells_touching
-    run(nodes, corners, touching)
-    return touching
-
-
-def columns_of(matrix: sparse.csr_matrix, rows: np.ndarray) -> np.ndarray:
-    """The columns of the entries in ``rows`` (their numbers, or a mask)."""
-    if rows.dtype == bool:
-        rows = np.flatnonzero(rows)
-    start = matrix.indptr[rows].astype(np.int64)
-    length = matrix.indptr[rows + 1] - start
-    ends = np.cumsum(length)
-    size = int(ends[-1]) if ends.size else 0
-    return matrix.indices[np.arange(size) + np.repeat(start - ends + length, length)]
 
 
 def transposed_rows(

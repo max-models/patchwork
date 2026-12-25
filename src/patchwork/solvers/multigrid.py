@@ -562,78 +562,9 @@ def _largest_eigenvalue(
     return largest
 
 
-def _moved_bounds(
-    level: _Level,
-    matrix: sparse.csr_matrix,
-    rows: np.ndarray,
-    seed: int,
-) -> tuple[float, float] | None:
-    """The smoother's interval for ``matrix``, which differs from ``level``'s in ``rows``.
-
-    The interval of ``level``, widened if the changed rows alone (their block of
-    the matrix) have a larger eigenvalue: a principal block of a symmetric matrix
-    has none above the whole one's, and what the move brought is in it. ``None``
-    (an estimate from the whole matrix) if every row is new.
-    """
-    if rows.all() or level.upper == 0.0:
-        return None
-    if not rows.any():
-        return level.lower, level.upper
-    chosen = np.flatnonzero(rows)
-    block = matrix[chosen]
-    row = np.repeat(np.arange(chosen.size), np.diff(block.indptr))
-    on = np.flatnonzero(block.indices == chosen[row])
-    inverse_diagonal = np.zeros(chosen.size)
-    inverse_diagonal[row[on]] = 1.0 / block.data[on]
-    sums = np.add.reduceat(np.abs(block.data), block.indptr[:-1])
-    if (sums * inverse_diagonal).max() <= level.upper:
-        return level.lower, level.upper  # Gershgorin: no eigenvalue of the block above
-    block = block[:, chosen]
-    largest = _largest_eigenvalue(block, inverse_diagonal, seed)
-    return _interval(max(largest, level.upper / 1.1))
-
-
 def _interval(largest: float) -> tuple[float, float]:
     """PETSc's default interval for a Chebyshev smoother: [0.1, 1.1] x the estimate."""
     return 0.1 * largest, 1.1 * largest
-
-
-def _moved_galerkin(
-    old: tuple[sparse.csr_matrix, sparse.csr_matrix],
-    interpolation: sparse.csr_matrix,
-    points: np.ndarray,
-    operator: sparse.csr_matrix,
-    fine: LevelChange,
-    coarse: LevelChange,
-) -> tuple[sparse.csr_matrix, np.ndarray]:
-    """``P^T A P`` after a move, only the coarse rows that changed multiplied out.
-
-    ``old`` holds the interpolation and the coarse operator before the move, ``points``
-    the rows of ``interpolation`` that are new or changed (a mask), ``fine`` the change
-    of ``operator`` and ``coarse`` that of the coarse unknowns. A coarse
-    row is a sum over the fine rows it interpolates to: it changes if one of them came,
-    went or changed, or has an entry on a point whose interpolation changed. Returns the
-    coarse operator and the mask of its new or changed rows.
-    """
-    before, old_coarse = old
-    touched = fine.rows | points
-    changed = points & (fine.source >= 0)
-    if changed.any():
-        touched |= rows_with(operator, points)
-    rows = coarse.source < 0
-    rows[columns_of(interpolation, touched)] = True
-    # the old points that are gone, or were interpolated otherwise
-    gone = np.concatenate((np.flatnonzero(fine.unknowns < 0), fine.source[changed]))
-    lost = coarse.unknowns[columns_of(before, gone)]
-    rows[lost[lost >= 0]] = True
-    if 2 * int(rows.sum()) > rows.size:
-        return _galerkin(interpolation, operator), np.ones_like(rows)
-    picked = transposed_rows(interpolation, rows)
-    source = np.where(rows, -1, coarse.source)
-    result = spliced(
-        old_coarse, picked @ operator @ interpolation, source, coarse.unknowns
-    )
-    return _unit_diagonal_where_empty(result), rows
 
 
 class _Level:
@@ -703,6 +634,75 @@ class _Level:
             )
             rho = rho_next
         return x
+
+
+def _moved_bounds(
+    level: _Level,
+    matrix: sparse.csr_matrix,
+    rows: np.ndarray,
+    seed: int,
+) -> tuple[float, float] | None:
+    """The smoother's interval for ``matrix``, which differs from ``level``'s in ``rows``.
+
+    The interval of ``level``, widened if the changed rows alone (their block of
+    the matrix) have a larger eigenvalue: a principal block of a symmetric matrix
+    has none above the whole one's, and what the move brought is in it. ``None``
+    (an estimate from the whole matrix) if every row is new.
+    """
+    if rows.all() or level.upper == 0.0:
+        return None
+    if not rows.any():
+        return level.lower, level.upper
+    chosen = np.flatnonzero(rows)
+    block = matrix[chosen]
+    row = np.repeat(np.arange(chosen.size), np.diff(block.indptr))
+    on = np.flatnonzero(block.indices == chosen[row])
+    inverse_diagonal = np.zeros(chosen.size)
+    inverse_diagonal[row[on]] = 1.0 / block.data[on]
+    sums = np.add.reduceat(np.abs(block.data), block.indptr[:-1])
+    if (sums * inverse_diagonal).max() <= level.upper:
+        return level.lower, level.upper  # Gershgorin: no eigenvalue of the block above
+    block = block[:, chosen]
+    largest = _largest_eigenvalue(block, inverse_diagonal, seed)
+    return _interval(max(largest, level.upper / 1.1))
+
+
+def _moved_galerkin(
+    old: tuple[sparse.csr_matrix, sparse.csr_matrix],
+    interpolation: sparse.csr_matrix,
+    points: np.ndarray,
+    operator: sparse.csr_matrix,
+    fine: LevelChange,
+    coarse: LevelChange,
+) -> tuple[sparse.csr_matrix, np.ndarray]:
+    """``P^T A P`` after a move, only the coarse rows that changed multiplied out.
+
+    ``old`` holds the interpolation and the coarse operator before the move, ``points``
+    the rows of ``interpolation`` that are new or changed (a mask), ``fine`` the change
+    of ``operator`` and ``coarse`` that of the coarse unknowns. A coarse
+    row is a sum over the fine rows it interpolates to: it changes if one of them came,
+    went or changed, or has an entry on a point whose interpolation changed. Returns the
+    coarse operator and the mask of its new or changed rows.
+    """
+    before, old_coarse = old
+    touched = fine.rows | points
+    changed = points & (fine.source >= 0)
+    if changed.any():
+        touched |= rows_with(operator, points)
+    rows = coarse.source < 0
+    rows[columns_of(interpolation, touched)] = True
+    # the old points that are gone, or were interpolated otherwise
+    gone = np.concatenate((np.flatnonzero(fine.unknowns < 0), fine.source[changed]))
+    lost = coarse.unknowns[columns_of(before, gone)]
+    rows[lost[lost >= 0]] = True
+    if 2 * int(rows.sum()) > rows.size:
+        return _galerkin(interpolation, operator), np.ones_like(rows)
+    picked = transposed_rows(interpolation, rows)
+    source = np.where(rows, -1, coarse.source)
+    result = spliced(
+        old_coarse, picked @ operator @ interpolation, source, coarse.unknowns
+    )
+    return _unit_diagonal_where_empty(result), rows
 
 
 class VCycle:
@@ -1046,80 +1046,6 @@ class CompositeMultigrid(VCycle):
             shape, flat[fine_unknowns], system, coarsest_unknowns
         )
 
-    @sp.profile("patchwork.multigrid_setup", tags=PROFILE_TAGS)
-    def __init__(
-        self,
-        system: LinearSystem,
-        rtol: float = 1.0e-10,
-        max_iterations: int = 200,
-        smoothing_steps: int = 2,
-        coarsest_unknowns: int = COARSEST_UNKNOWNS,
-        smoother: str = "chebyshev",
-        num_threads: int | None = None,
-        _moved: tuple[CompositeMultigrid, SystemChange] | None = None,
-    ) -> None:
-        """Build the coarse spaces and their interpolations, then the levels."""
-        self.rtol = float(rtol)
-        self.max_iterations = int(max_iterations)
-        self._reference: sparse.csr_matrix | None = None
-        self._diagonal_map: sparse.csr_matrix | None = None
-        self._diagonal_positions: np.ndarray | None = None
-        self._off_diagonal: np.ndarray | None = None
-        self._diagonal_ready = False
-        self._stiffness: sparse.csr_matrix | None = None
-        self._reaction_maps: (
-            list[tuple[sparse.csr_matrix, sparse.csr_matrix]] | None
-        ) = None
-        # all nodes from the unknowns (hanging nodes interpolated), for
-        # `update_reaction`: built when a reaction map is first asked for
-        self._node_transfer: sparse.csr_matrix | None = None
-        self._reaction_nodes = (system.nodes, np.asarray(system.unknowns))
-        #: The system whose operator this is; ``None`` once it has taken another one.
-        self._system: LinearSystem | None = None
-        fine = system.nodes
-        fine_unknowns = np.asarray(system.unknowns)
-        # lattice coordinates of every level's unknowns, for the colours of the
-        # Gauss-Seidel smoother (none for Chebyshev)
-        colours = smoother == "gauss-seidel"
-        self._coarsest_unknowns = int(coarsest_unknowns)
-        #: The nodes and unknowns of the coarse spaces, the finest first: what a
-        #: solver on a moved hierarchy takes over.
-        self._spaces: list[tuple[CompositeNodes, np.ndarray]] = []
-        changes: list[LevelChange] = []
-        points: list[np.ndarray] = []
-        if _moved is None:
-            interpolations, more_coordinates = self._build_spaces(system)
-        else:
-            interpolations, changes, points = self._move_spaces(system, *_moved)
-            more_coordinates = _moved[0]._lattice_coordinates
-        self._lattice_coordinates = more_coordinates
-        coordinates = []
-        if colours:
-            coordinates = [
-                np.asarray(nodes.lattice)[unknowns]
-                for nodes, unknowns in ((fine, fine_unknowns), *self._spaces)
-            ] + more_coordinates
-        super().__init__(
-            interpolations,
-            coordinates,
-            smoother=smoother,
-            smoothing_steps=smoothing_steps,
-            num_threads=_num_threads() if num_threads is None else num_threads,
-        )
-        # the control volumes of the hanging nodes go to the nodes they hang from:
-        # sum_p V_p phi_p over all nodes, phi on the unknowns
-        nodes = system.nodes
-        self._volumes = (nodes.reduction.T @ nodes.volumes)[system.unknowns]
-        self.iterations = 0
-        self.residuals: list[float] = []
-        #: The rows of every level's operator that were multiplied out, the finest
-        #: coarse level first: fewer than all after a move (`setup_moved`).
-        self.coarse_rows: list[int] = []
-        if _moved is None:
-            self.update(system)
-        else:
-            self._take_moved(system, _moved[0], changes, points)
-
     def _build_spaces(
         self, system: LinearSystem
     ) -> tuple[list[sparse.csr_matrix], list[np.ndarray]]:
@@ -1247,6 +1173,80 @@ class CompositeMultigrid(VCycle):
         if not system.reaction:
             self._stiffness = self.matrix
         self._system = system
+
+    @sp.profile("patchwork.multigrid_setup", tags=PROFILE_TAGS)
+    def __init__(
+        self,
+        system: LinearSystem,
+        rtol: float = 1.0e-10,
+        max_iterations: int = 200,
+        smoothing_steps: int = 2,
+        coarsest_unknowns: int = COARSEST_UNKNOWNS,
+        smoother: str = "chebyshev",
+        num_threads: int | None = None,
+        _moved: tuple[CompositeMultigrid, SystemChange] | None = None,
+    ) -> None:
+        """Build the coarse spaces and their interpolations, then the levels."""
+        self.rtol = float(rtol)
+        self.max_iterations = int(max_iterations)
+        self._reference: sparse.csr_matrix | None = None
+        self._diagonal_map: sparse.csr_matrix | None = None
+        self._diagonal_positions: np.ndarray | None = None
+        self._off_diagonal: np.ndarray | None = None
+        self._diagonal_ready = False
+        self._stiffness: sparse.csr_matrix | None = None
+        self._reaction_maps: (
+            list[tuple[sparse.csr_matrix, sparse.csr_matrix]] | None
+        ) = None
+        # all nodes from the unknowns (hanging nodes interpolated), for
+        # `update_reaction`: built when a reaction map is first asked for
+        self._node_transfer: sparse.csr_matrix | None = None
+        self._reaction_nodes = (system.nodes, np.asarray(system.unknowns))
+        #: The system whose operator this is; ``None`` once it has taken another one.
+        self._system: LinearSystem | None = None
+        fine = system.nodes
+        fine_unknowns = np.asarray(system.unknowns)
+        # lattice coordinates of every level's unknowns, for the colours of the
+        # Gauss-Seidel smoother (none for Chebyshev)
+        colours = smoother == "gauss-seidel"
+        self._coarsest_unknowns = int(coarsest_unknowns)
+        #: The nodes and unknowns of the coarse spaces, the finest first: what a
+        #: solver on a moved hierarchy takes over.
+        self._spaces: list[tuple[CompositeNodes, np.ndarray]] = []
+        changes: list[LevelChange] = []
+        points: list[np.ndarray] = []
+        if _moved is None:
+            interpolations, more_coordinates = self._build_spaces(system)
+        else:
+            interpolations, changes, points = self._move_spaces(system, *_moved)
+            more_coordinates = _moved[0]._lattice_coordinates
+        self._lattice_coordinates = more_coordinates
+        coordinates = []
+        if colours:
+            coordinates = [
+                np.asarray(nodes.lattice)[unknowns]
+                for nodes, unknowns in ((fine, fine_unknowns), *self._spaces)
+            ] + more_coordinates
+        super().__init__(
+            interpolations,
+            coordinates,
+            smoother=smoother,
+            smoothing_steps=smoothing_steps,
+            num_threads=_num_threads() if num_threads is None else num_threads,
+        )
+        # the control volumes of the hanging nodes go to the nodes they hang from:
+        # sum_p V_p phi_p over all nodes, phi on the unknowns
+        nodes = system.nodes
+        self._volumes = (nodes.reduction.T @ nodes.volumes)[system.unknowns]
+        self.iterations = 0
+        self.residuals: list[float] = []
+        #: The rows of every level's operator that were multiplied out, the finest
+        #: coarse level first: fewer than all after a move (`setup_moved`).
+        self.coarse_rows: list[int] = []
+        if _moved is None:
+            self.update(system)
+        else:
+            self._take_moved(system, _moved[0], changes, points)
 
     @sp.profile("patchwork.multigrid_update", tags=PROFILE_TAGS)
     def update(self, system: LinearSystem) -> None:

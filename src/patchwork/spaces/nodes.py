@@ -366,6 +366,50 @@ class CompositeNodes:
         first = np.concatenate(([True], slave[1:] != slave[:-1]))
         return slave[first], master[first], weight[first]
 
+    def _merged_constraints(
+        self,
+        change: NodeChange,
+        found: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+        near: Closure,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """The constraints ``found`` in the closed region ``near`` of a move, the old elsewhere."""
+        parts = []
+        if found is not None:
+            mine = near.holds(self.lattice[found[0]])
+            parts.append(tuple(part[mine] for part in found))
+        old = change.old._constraints
+        if old is not None:
+            slave = change.to_new[old[0]]
+            keep = slave >= 0
+            keep[keep] = ~near.holds(self.lattice[slave[keep]])
+            parts.append((slave[keep], change.to_new[old[1][keep]], old[2][keep]))
+        if not sum(part[0].size for part in parts):
+            return None
+        slave, master, weight = (
+            np.concatenate(part) for part in zip(*parts, strict=True)
+        )
+        order = np.argsort(slave, kind="stable")
+        return slave[order], master[order], weight[order]
+
+    def _mark_moved_rows(self, change: NodeChange, near: Closure) -> None:
+        """Mark in ``change`` the nodes whose row of `reduction` may differ from the old one.
+
+        The nodes at the region that hang now or did before, and those that hang
+        from one of them.
+        """
+        before = change.to_new[np.flatnonzero(change.old.hanging)]
+        hang = np.concatenate((np.flatnonzero(self.hanging), before[before >= 0]))
+        moved = np.zeros(self.num_nodes, dtype=bool)
+        moved[hang[near.holds(self.lattice[hang])]] = True
+        if self._constraints is not None:
+            slave, master, _ = self._constraints
+            for _ in range(self._finest + 1):
+                more = moved[master].any(axis=1) & ~moved[slave]
+                if not more.any():
+                    break
+                moved[slave[more]] = True
+        change.moved_rows = moved
+
     def _find_hanging_nodes(self, change: NodeChange | None) -> None:
         """Set `hanging` and the interpolation `reduction`, keeping the rows a move leaves."""
         n = self.num_nodes
@@ -439,49 +483,19 @@ class CompositeNodes:
             assert near is not None
             self._mark_moved_rows(change, near)
 
-    def _merged_constraints(
-        self,
-        change: NodeChange,
-        found: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
-        near: Closure,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        """The constraints ``found`` in the closed region ``near`` of a move, the old elsewhere."""
-        parts = []
-        if found is not None:
-            mine = near.holds(self.lattice[found[0]])
-            parts.append(tuple(part[mine] for part in found))
-        old = change.old._constraints
-        if old is not None:
-            slave = change.to_new[old[0]]
-            keep = slave >= 0
-            keep[keep] = ~near.holds(self.lattice[slave[keep]])
-            parts.append((slave[keep], change.to_new[old[1][keep]], old[2][keep]))
-        if not sum(part[0].size for part in parts):
-            return None
-        slave, master, weight = (
-            np.concatenate(part) for part in zip(*parts, strict=True)
-        )
-        order = np.argsort(slave, kind="stable")
-        return slave[order], master[order], weight[order]
-
-    def _mark_moved_rows(self, change: NodeChange, near: Closure) -> None:
-        """Mark in ``change`` the nodes whose row of `reduction` may differ from the old one.
-
-        The nodes at the region that hang now or did before, and those that hang
-        from one of them.
-        """
-        before = change.to_new[np.flatnonzero(change.old.hanging)]
-        hang = np.concatenate((np.flatnonzero(self.hanging), before[before >= 0]))
-        moved = np.zeros(self.num_nodes, dtype=bool)
-        moved[hang[near.holds(self.lattice[hang])]] = True
-        if self._constraints is not None:
-            slave, master, _ = self._constraints
-            for _ in range(self._finest + 1):
-                more = moved[master].any(axis=1) & ~moved[slave]
-                if not more.any():
-                    break
-                moved[slave[more]] = True
-        change.moved_rows = moved
+    def _corner_keys(self, cells: np.ndarray | slice) -> np.ndarray:
+        """The lattice keys (`_key`) of the corners of ``cells``, ``(m, 2**ndim)``."""
+        offsets = _corner_offsets(self.ndim)
+        lower, span = self.cell_lower[cells], self.cell_span[cells]
+        keys = np.zeros((lower.shape[0], offsets.shape[0]), dtype=np.int64)
+        for axis in range(self.ndim):
+            values = lower[:, None, axis] + span[:, None] * (offsets[None, :, axis])
+            if self._periodic[axis]:
+                values %= self._cells[axis]
+            keys *= int(self._cells[axis]) + 1
+            keys += values
+            del values
+        return keys
 
     def _splice_cells(self, change: NodeChange) -> None:
         """The leaf cells and nodes after a move: the old ones outside its region, new in it."""
@@ -550,20 +564,6 @@ class CompositeNodes:
         change.came[came] = True
         self._table = self._keys = None
         self._by_table = False
-
-    def _corner_keys(self, cells: np.ndarray | slice) -> np.ndarray:
-        """The lattice keys (`_key`) of the corners of ``cells``, ``(m, 2**ndim)``."""
-        offsets = _corner_offsets(self.ndim)
-        lower, span = self.cell_lower[cells], self.cell_span[cells]
-        keys = np.zeros((lower.shape[0], offsets.shape[0]), dtype=np.int64)
-        for axis in range(self.ndim):
-            values = lower[:, None, axis] + span[:, None] * (offsets[None, :, axis])
-            if self._periodic[axis]:
-                values %= self._cells[axis]
-            keys *= int(self._cells[axis]) + 1
-            keys += values
-            del values
-        return keys
 
     def _mapped_geometry(self) -> tuple[np.ndarray, np.ndarray]:
         r"""The physical edge lengths and centres of the mapped leaf cells.
@@ -748,6 +748,31 @@ class CompositeNodes:
             ):
                 self._spacing[axis] = np.nextafter(self._spacing[axis], np.inf)
 
+    def _share_volumes(self, sizes: np.ndarray, change: NodeChange | None) -> None:
+        """Set `volumes`: a share of the ``sizes`` of the cells around every node.
+
+        After a move only for the corners of the cells that came or went.
+        """
+        parts = 2**self.ndim
+        if change is None:
+            around: slice | np.ndarray = slice(None)
+        else:
+            corners = np.zeros(self.num_nodes, dtype=bool)
+            corners[self.cell_corners[change.came]] = True
+            gone = change.to_new[change.old.cell_corners[change.cells_gone()]]
+            corners[gone[gone >= 0]] = True
+            around = any_corner(corners, self.cell_corners)
+        self.volumes = np.bincount(
+            self.cell_corners[around].reshape(-1),
+            weights=np.repeat(sizes[around] / parts, parts),
+            minlength=self.num_nodes,
+        ).astype(float)  # integers where no cell changed (a move of ranks only)
+        if change is not None:
+            stays = np.flatnonzero(change.to_new >= 0)
+            place = change.to_new[stays]
+            same = ~corners[place]
+            self.volumes[place[same]] = change.old.volumes[stays[same]]
+
     @sp.profile("patchwork.composite_nodes", tags=PROFILE_TAGS)
     def __init__(
         self,
@@ -857,31 +882,6 @@ class CompositeNodes:
         self._keys = None
         # the distributed transports (`owned`, `deposit_owned`), made when first used
         self._owned_deposit: OwnedDeposit | None = None
-
-    def _share_volumes(self, sizes: np.ndarray, change: NodeChange | None) -> None:
-        """Set `volumes`: a share of the ``sizes`` of the cells around every node.
-
-        After a move only for the corners of the cells that came or went.
-        """
-        parts = 2**self.ndim
-        if change is None:
-            around: slice | np.ndarray = slice(None)
-        else:
-            corners = np.zeros(self.num_nodes, dtype=bool)
-            corners[self.cell_corners[change.came]] = True
-            gone = change.to_new[change.old.cell_corners[change.cells_gone()]]
-            corners[gone[gone >= 0]] = True
-            around = any_corner(corners, self.cell_corners)
-        self.volumes = np.bincount(
-            self.cell_corners[around].reshape(-1),
-            weights=np.repeat(sizes[around] / parts, parts),
-            minlength=self.num_nodes,
-        ).astype(float)  # integers where no cell changed (a move of ranks only)
-        if change is not None:
-            stays = np.flatnonzero(change.to_new >= 0)
-            place = change.to_new[stays]
-            same = ~corners[place]
-            self.volumes[place[same]] = change.old.volumes[stays[same]]
 
     # Lazy leaf-cell geometry and ranks -----------------------------------------#
     @property

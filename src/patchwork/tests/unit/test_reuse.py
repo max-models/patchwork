@@ -12,9 +12,11 @@ import time
 import weakref
 from pathlib import Path
 
+import cunumpy as xp
 import numpy as np
 import pytest
 from cunumpy import kernel_testing
+from scipy import sparse
 
 from patchwork import (
     AMRHierarchy,
@@ -24,8 +26,13 @@ from patchwork import (
     Neumann,
     NodalPoisson,
 )
+from patchwork.mesh.mapping import AnnulusMap
 from patchwork.solvers.multigrid import MultigridBackend
 from patchwork.solvers.reuse import hierarchy_layout
+from patchwork.spaces.boundaries import EmbeddedFloating, EmbeddedNeumann
+from patchwork.spaces.cells import CompositeCells
+from patchwork.spaces.moves import any_corner, spliced, transposed_rows
+from patchwork.spaces.nodes import CompositeNodes
 
 FACES = ("x_lower", "x_upper", "y_lower", "y_upper")
 
@@ -276,8 +283,6 @@ def test_layout_changes_invalidate_the_cached_solver() -> None:
         reaction=1.0,
         faces={"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(1.0)},
     )
-    from patchwork.mesh.mapping import AnnulusMap
-
     mapped.map = AnnulusMap(2)
     with pytest.raises(ValueError, match="hierarchy changed"):
         mapped_solver.solve(1.0)
@@ -706,6 +711,378 @@ def test_repeated_lu_set_calls_keep_one_factorization_object() -> None:
             factors.add(id(factor))
             operator.solve(1.0)
     assert len(factors) <= 2
+
+
+# Regrids that move some patches ------------------------------------------------#
+def _blocks(
+    shape: tuple[int, ...],
+    levels: int,
+    rng: np.random.Generator,
+    before: list[np.ndarray] | None = None,
+    share: float = 0.02,
+    **options,
+) -> tuple[AMRHierarchy, list[np.ndarray]]:
+    """A hierarchy of patches of 4 cells per axis, and its blocks per level.
+
+    From ``before`` (the blocks of another one) a ``share`` of the blocks come or go,
+    at least one.
+    """
+    under = np.ones(tuple(n // 2 for n in shape), dtype=bool)
+    masks = []
+    for level in range(levels):
+        if before is None:
+            mask = rng.random(under.shape) < 0.4
+        else:
+            mask = before[level] ^ (rng.random(under.shape) < share)
+            if level == 0:
+                spot = tuple(rng.integers(0, n) for n in under.shape)
+                mask[spot] = not before[level][spot]
+        mask &= under
+        masks.append(mask)
+        # the next level stays away from the edges of this one
+        inner = mask.copy()
+        for axis in range(len(shape)):
+            for step in (1, -1):
+                inner &= np.roll(mask, step, axis)
+        under = inner
+        for axis in range(len(shape)):
+            under = np.repeat(under, 2, axis)
+    mesh = AMRHierarchy(base_shape=shape, **options)
+    for level, mask in enumerate(masks, start=1):
+        for block in np.argwhere(mask):
+            mesh.add_patch(level, tuple((4 * int(b), 4 * int(b) + 4) for b in block))
+    return mesh, masks
+
+
+def _assert_same_matrix(found, expected, what: str) -> None:
+    found, expected = found.copy(), expected.copy()
+    found.sort_indices()
+    expected.sort_indices()
+    np.testing.assert_array_equal(found.indptr, expected.indptr, err_msg=what)
+    np.testing.assert_array_equal(found.indices, expected.indices, err_msg=what)
+    scale = max(float(np.abs(expected.data).max(initial=0.0)), 1.0)
+    np.testing.assert_allclose(
+        found.data, expected.data, rtol=0.0, atol=1.0e-12 * scale, err_msg=what
+    )
+
+
+def _varying(*x):
+    return 1.0 + np.sin(5.0 * x[0]) ** 2 + x[-1]
+
+
+def _disc(p):
+    return (p[0] - 0.5) ** 2 + (p[1] - 0.45) ** 2 < 0.03
+
+
+SQUARE, CUBE = (32, 32), (12, 12, 12)
+GRADED = {"axis_nodes": (np.linspace(0.0, 1.0, 33) ** 1.3, None)}
+RZ = {"geometry": "cylindrical"}
+ANNULUS = {
+    "bounds": ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+    "periodic": (False, True),
+    "map": AnnulusMap(2),  # the same map object, as `AMRHierarchy.regrid` keeps it
+}
+MIXED = {
+    "x_lower": Dirichlet(1.0),
+    "x_upper": Neumann(0.3),
+    "y_lower": Neumann(0.0),
+    "y_upper": Dirichlet(0.0),
+}
+FLOATING = [EmbeddedFloating(_disc, 1.0)]
+#: Every case: the base shape, the refined levels, the mesh's and the solver's options.
+NODAL_MOVES = {
+    "plain": (SQUARE, 1, {}, {}),
+    "three levels": ((48, 48), 2, {}, {}),
+    "mixed faces": (SQUARE, 2, {}, {"faces": MIXED}),
+    "periodic": (SQUARE, 2, {"periodic": (True, False)}, {}),
+    "singular": (SQUARE, 1, {"periodic": (True, True)}, {}),
+    "coefficient": (SQUARE, 2, {}, {"coefficient": _varying, "reaction": 2.0}),
+    "consistent": (SQUARE, 2, {}, {"mass": "consistent"}),
+    "body": (SQUARE, 2, {}, {"embedded": [EmbeddedDirichlet(_disc, 1.0)]}),
+    "surface": (SQUARE, 2, {}, {"embedded": [EmbeddedNeumann(_disc, 1.0)]}),
+    "r-z": (SQUARE, 2, RZ, {"metric": "cylindrical"}),
+    "graded": (SQUARE, 2, GRADED, {}),
+    "mapped": (SQUARE, 1, ANNULUS, {}),
+    "3D": (CUBE, 1, {}, {}),
+    "1D": ((128,), 2, {}, {}),
+}
+CELL_MOVES = {
+    "plain": (SQUARE, 1, {}, {}),
+    "three levels": ((48, 48), 2, {}, {}),
+    "mixed faces": (SQUARE, 2, {}, {"faces": MIXED}),
+    "symmetric": (SQUARE, 2, {}, {"faces": MIXED, "coarse_fine": "symmetric"}),
+    "periodic": (SQUARE, 2, {"periodic": (True, False)}, {}),
+    "coefficient": (SQUARE, 2, {}, {"diffusion": _varying, "reaction": _varying}),
+    "body": (SQUARE, 2, {}, {"embedded": [EmbeddedDirichlet(_disc, 1.0)]}),
+    "floating": (SQUARE, 2, {}, {"embedded": FLOATING}),
+    "floating symmetric": (
+        SQUARE,
+        2,
+        {},
+        {"embedded": FLOATING, "coarse_fine": "symmetric"},
+    ),
+    "r-z": (SQUARE, 2, RZ, {}),
+    "azimuthal": (SQUARE, 2, RZ, {"component": "azimuthal"}),
+    "graded": (SQUARE, 2, GRADED, {}),
+    "graded symmetric": (SQUARE, 2, GRADED, {"coarse_fine": "symmetric"}),
+    "mapped": (SQUARE, 1, ANNULUS, {}),
+    "3D": (CUBE, 1, {}, {}),
+    "3D symmetric": (CUBE, 1, {}, {"coarse_fine": "symmetric"}),
+    "1D": ((128,), 2, {}, {}),
+}
+
+
+def _solver_of(kind: str, mesh: AMRHierarchy, options: dict, backend: str):
+    """A solver on ``mesh`` and the arguments a rebuild must be given again."""
+    if kind == "cells":
+        tight = {"rtol": 1.0e-12}
+        return CellOperator(mesh, backend=backend, **tight, **options), {}
+    given = {}
+    chosen = MultigridBackend(rtol=1.0e-12) if backend == "multigrid" else backend
+    if callable(options.get("coefficient")):
+        centers = CompositeNodes(mesh).cell_centers
+        given = {"coefficient": options["coefficient"](*centers.T)}
+    return NodalPoisson(mesh, backend=chosen, **{**options, **given}), given
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "lu"])
+@pytest.mark.parametrize(
+    ("kind", "case"),
+    [("nodal", case) for case in NODAL_MOVES]
+    + [("cells", case) for case in CELL_MOVES],
+)
+def test_moved_patches_give_the_operator_of_a_fresh_solver(
+    kind: str, case: str, backend: str
+) -> None:
+    """Regrid after regrid the rebuilt operator is the fresh one, most rows kept."""
+    shape, levels, mesh_options, options = (
+        NODAL_MOVES if kind == "nodal" else CELL_MOVES
+    )[case]
+    if case == "mapped" and backend == "multigrid":
+        pytest.skip("geometric multigrid takes no mapped mesh")
+    if case == "singular" and backend == "lu":
+        pytest.skip("the LU takes no singular operator")
+    rng = np.random.default_rng(len(case))
+    mesh, blocks = _blocks(shape, levels, rng, **mesh_options)
+    solver, _ = _solver_of(kind, mesh, options, backend)
+    kept = 0
+    for _ in range(5):
+        mesh, blocks = _blocks(shape, levels, rng, blocks, **mesh_options)
+        fresh, given = _solver_of(kind, mesh, options, backend)
+        solver = solver.rebuild(mesh, **given)
+        kept += solver.assembled_rows < fresh.assembled_rows
+        _assert_same_matrix(solver.matrix, fresh.matrix, case)
+        np.testing.assert_allclose(solver._constant, fresh._constant, atol=1.0e-11)
+        if kind == "nodal":
+            source = rng.standard_normal(fresh.nodes.num_nodes)
+            _assert_same_matrix(solver.nodes.reduction, fresh.nodes.reduction, case)
+        else:
+            source = rng.standard_normal(fresh.cells.num_cells)
+            for name in ("patch", "index", "owner", "centers", "volumes"):
+                found, expected = (getattr(s.cells, name) for s in (solver, fresh))
+                np.testing.assert_array_equal(found, expected, err_msg=name)
+        assert _relative(solver.solve(source), fresh.solve(source)) < 1.0e-10
+        if backend == "multigrid":
+            rows = solver.solver.coarse_rows
+            assert bool(rows) == (solver.assembled_rows < fresh.assembled_rows)
+            # in 1D the count jumps by several with round-off in the operator
+            slack = 1 if len(shape) > 1 else 20
+            assert solver.solver.iterations <= fresh.solver.iterations + slack
+    assert kept >= 3, "the moves were not reused"
+
+
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+def test_a_rebuild_starts_from_the_solvers_present_operator(kind: str) -> None:
+    """What was set since the setup (coefficient, reaction, a closed solver) is kept or redone."""
+    rng = np.random.default_rng(5)
+    mesh, blocks = _blocks(SQUARE, 2, rng)
+    solver, _ = _solver_of(kind, mesh, {"reaction": 1.0}, "multigrid")
+    changes = [
+        lambda one: one.set_reaction(3.0),
+        lambda one: one.set_conditions(faces={"x_lower": Dirichlet(0.25)}),
+        lambda one: one.set_conditions(faces={"x_upper": Neumann(0.0)}),
+        lambda one: one.close(),
+        lambda one: (one.set_coefficient if kind == "nodal" else one.set_diffusion)(
+            2.0
+        ),
+    ]
+    options = [
+        {"reaction": 3.0, "faces": {}},
+        {"reaction": 3.0, "faces": {"x_lower": Dirichlet(0.25)}},
+    ]
+    last = {"x_lower": Dirichlet(0.25), "x_upper": Neumann(0.0)}
+    options += [{"reaction": 3.0, "faces": last}] * 2
+    name = "coefficient" if kind == "nodal" else "diffusion"
+    options.append({"reaction": 3.0, "faces": last, name: 2.0})
+    for change, expected in zip(changes, options, strict=True):
+        change(solver)
+        mesh, blocks = _blocks(SQUARE, 2, rng, blocks)
+        solver = solver.rebuild(mesh)
+        fresh, _ = _solver_of(kind, mesh, expected, "multigrid")
+        assert solver.assembled_rows < fresh.assembled_rows
+        _assert_same_matrix(solver.matrix, fresh.matrix, str(expected))
+        source = np.ones(np.size(fresh._values))
+        assert _relative(solver.solve(source), fresh.solve(source)) < 1.0e-10
+
+
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+def test_other_conditions_and_bodies_at_a_move_give_a_fresh_answer(kind: str) -> None:
+    rng = np.random.default_rng(6)
+    mesh, blocks = _blocks(SQUARE, 2, rng)
+    body = EmbeddedDirichlet(_disc, 1.0)
+    options = {"reaction": 1.0, "embedded": [body]}
+    solver, _ = _solver_of(kind, mesh, options, "multigrid")
+    moved, _ = _blocks(SQUARE, 2, rng, blocks)
+    other = EmbeddedDirichlet(lambda p: (p[0] - 0.7) ** 2 + p[1] ** 2 < 0.05, 2.0)
+    for given in (
+        {"faces": {"x_lower": Dirichlet(3.0)}},
+        {"faces": {"y_lower": Neumann(0.0)}},
+        {"faces": {"y_lower": Neumann(1.0)}},
+        {"embedded": [other]},
+        {"embedded": []},
+        {"backend": "lu"},
+        {"reaction": 4.0},
+    ):
+        rebuilt = solver.rebuild(moved, **given)
+        changed = {key: value for key, value in given.items() if key != "backend"}
+        fresh, _ = _solver_of(kind, moved, options | changed, "lu")
+        source = np.ones(np.size(fresh._values))
+        assert _relative(rebuilt.solve(source), fresh.solve(source)) < 1.0e-9
+
+
+def test_an_array_of_the_old_layout_must_be_given_again() -> None:
+    """Also when the new layout has as many cells: the values would sit in the wrong places."""
+    meshes = []
+    for column in (2, 3):
+        mesh = AMRHierarchy(base_shape=(16, 16))
+        mesh.add_patch(1, ((4 * column, 4 * column + 4), (8, 12)))
+        meshes.append(mesh)
+    old, new = meshes
+    count = CompositeCells(old).num_cells
+    assert count == CompositeCells(new).num_cells
+    values = 1.0 + np.arange(count) / count
+    cells = CellOperator(old, diffusion=values, reaction=values)
+    with pytest.raises(ValueError, match="diffusion array belongs to the old layout"):
+        cells.rebuild(new, reaction=1.0)
+    with pytest.raises(ValueError, match="reaction array belongs to the old layout"):
+        cells.rebuild(new, diffusion=1.0)
+    rebuilt = cells.rebuild(new, diffusion=values[::-1], reaction=2.0)
+    fresh = CellOperator(new, diffusion=values[::-1], reaction=2.0)
+    assert _relative(rebuilt.solve(1.0), fresh.solve(1.0)) < 1.0e-10
+    nodal = NodalPoisson(old, coefficient=values)
+    with pytest.raises(ValueError, match="coefficient array belongs to the old layout"):
+        nodal.rebuild(new)
+    # a function is evaluated on the new cells, also after `set_diffusion`
+    cells = CellOperator(old, diffusion=1.0, reaction=_varying)
+    cells.set_diffusion(_varying)
+    fresh = CellOperator(new, diffusion=_varying, reaction=_varying)
+    assert _relative(cells.rebuild(new).solve(1.0), fresh.solve(1.0)) < 1.0e-10
+
+
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+def test_a_move_without_compiled_kernels_gives_the_same_operator(kind: str) -> None:
+    rng = np.random.default_rng(7)
+    mesh, blocks = _blocks(SQUARE, 2, rng)
+    moved, _ = _blocks(SQUARE, 2, rng, blocks)
+    found = []
+    for implementation in ("numpy", None):
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            solver, _ = _solver_of(kind, mesh, {"reaction": 1.0}, "multigrid")
+            found.append(solver.rebuild(moved))
+    first, second = found
+    assert first.assembled_rows == second.assembled_rows < first.free.size
+    assert first.solver.coarse_rows == second.solver.coarse_rows
+    _assert_same_matrix(first.matrix, second.matrix, kind)
+
+
+@pytest.mark.parametrize("implementation", ["numpy", None])
+def test_the_kernels_of_a_move_on_random_matrices(implementation: str | None) -> None:
+    """Against SciPy and a loop; empty rows, no kept and no fresh rows included."""
+    rng = np.random.default_rng(8)
+
+    def random(rows: int, columns: int) -> sparse.csr_matrix:
+        dense = rng.random((rows, columns)) * (rng.random((rows, columns)) < 0.3)
+        return sparse.csr_matrix(dense)
+
+    with xp.kernels.use_host_kernel_implementation(implementation):
+        for kept_share in (0.0, 0.6, 1.0):
+            old = random(20, 15)
+            stay = np.flatnonzero(rng.random(20) < kept_share)
+            # 25 new rows and 18 new columns, all old columns kept
+            source = np.full(25, -1, dtype=np.int64)
+            source[np.sort(rng.permutation(25)[: stay.size])] = stay
+            columns = np.sort(rng.permutation(18)[:15]).astype(np.int64)
+            fresh = random(25 - stay.size, 18)
+            expected = np.zeros((25, 18))
+            expected[np.flatnonzero(source < 0)] = fresh.toarray()
+            for row in np.flatnonzero(source >= 0):
+                expected[row, columns] = old.toarray()[source[row]]
+            found = spliced(old, fresh, source, columns)
+            np.testing.assert_array_equal(found.toarray(), expected)
+            assert found.nnz == np.count_nonzero(expected)
+
+            chosen = rng.random(15) < kept_share
+            np.testing.assert_array_equal(
+                transposed_rows(old, chosen).toarray(), old.toarray()[:, chosen].T
+            )
+            for corners in (2, 4, 8):
+                cells = rng.integers(0, 30, (40, corners)).astype(np.int32)
+                marked = rng.random(30) < 0.1 + 0.1 * kept_share
+                np.testing.assert_array_equal(
+                    any_corner(marked, cells), marked[cells].any(axis=1)
+                )
+
+
+def _moving_disc(n: int, step: int) -> AMRHierarchy:
+    """A disc refined in blocks of four cells, ``step`` blocks to the right."""
+    blocks = n // 4
+    x = (np.arange(blocks) + 0.5) / blocks
+    inside = (x[:, None] - 0.5 - step / blocks) ** 2 + (x - 0.5) ** 2 < 0.09
+    tags = np.repeat(np.repeat(inside, 4, axis=0), 4, axis=1)
+    return AMRHierarchy(base_shape=(n, n)).regrid(
+        {0: tags}, method="quadtree", block_size=4
+    )
+
+
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+def test_a_small_move_costs_a_third_of_a_fresh_setup(kind: str) -> None:
+    before, after = _moving_disc(512, 0), _moving_disc(512, 1)
+    boxes = [{patch.box for patch in mesh.patches} for mesh in (before, after)]
+    assert 0.0 < len(boxes[1] - boxes[0]) / len(boxes[1]) <= 0.1
+    solver, _ = _solver_of(kind, before, {"reaction": 1.0}, "multigrid")
+    times: dict[str, list[float]] = {"fresh": [], "moved": []}
+    for _ in range(3):  # one after the other, so that a slow spell hits both
+        start = time.perf_counter()
+        fresh, _ = _solver_of(kind, after, {"reaction": 1.0}, "multigrid")
+        middle = time.perf_counter()
+        moved = solver.rebuild(after)
+        times["fresh"].append(middle - start)
+        times["moved"].append(time.perf_counter() - middle)
+    assert moved.assembled_rows < 0.1 * fresh.free.size
+    source = np.random.default_rng(0).standard_normal(np.size(fresh._values))
+    assert _relative(moved.solve(source), fresh.solve(source)) < 1.0e-10
+    assert min(times["moved"]) <= min(times["fresh"]) / 3.0, times
+
+
+@pytest.mark.skipif(not Path("/proc/self/statm").exists(), reason="reads /proc")
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+def test_the_memory_stays_flat_over_ten_moves(kind: str) -> None:
+    """The process grows by less than one more solver would take."""
+
+    def resident() -> float:
+        gc.collect()
+        pages = int(Path("/proc/self/statm").read_text().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE") / 2**20
+
+    meshes = [_moving_disc(64, step) for step in (0, 1)]
+    solver, _ = _solver_of(kind, meshes[0], {"reaction": 1.0}, "multigrid")
+    for step in range(1, 5):  # the caches and the allocator settle
+        solver = solver.rebuild(meshes[step % 2])
+    before = resident()
+    for step in range(5, 15):
+        solver = solver.rebuild(meshes[step % 2])
+        assert solver.assembled_rows < solver.free.size
+    assert resident() - before < 5.0  # MB; ten solvers of 8000 unknowns take over 50
 
 
 def test_ten_regrid_rebuilds_release_the_old_solver_state() -> None:
