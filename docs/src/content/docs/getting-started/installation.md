@@ -45,8 +45,9 @@ run.
 
 ## The compiled kernels
 
-The CPU kernels are Python files compiled with [Pyccel](https://github.com/pyccel/pyccel) the
-first time they run, with OpenMP, and cached on disk:
+The CPU kernels are C++ files compiled the first time they run, with OpenMP, and cached on
+disk. Each also has a version for [Pyccel](https://github.com/pyccel/pyccel)
+(`cunumpy.kernels.set_host_kernel_implementation("pyccel")`):
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -54,7 +55,7 @@ first time they run, with OpenMP, and cached on disk:
 | `PATCHWORK_OPENMP` | `1` | `0` builds them without OpenMP |
 | `OMP_NUM_THREADS` | all cores | threads per process; under MPI, the cores per rank |
 
-Compiling needs a C compiler. Without one, run the NumPy versions:
+Compiling needs a C++ compiler. Without one, run the NumPy versions:
 `cunumpy.kernels.set_host_kernel_implementation("numpy")`. The fields and their kernels are
 documented under [Fields](/patchwork/fields/).
 

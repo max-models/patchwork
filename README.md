@@ -93,11 +93,11 @@ distributed array with halo nodes. It interpolates the field at marker
 positions (`Field.gather`) and deposits marker values onto the nodes
 (`Field.scatter`) with linear (cloud-in-cell), quadratic or cubic
 B-spline weights, or a weighting of your own, through kernels compiled
-with Pyccel (CPU, OpenMP), CUDA (CuPy arrays) or Metal (Apple-silicon
-GPUs), with NumPy versions as the fallback. `Weighting` holds a pair of
-deposit and gather kernels; `splines(p)` returns the matching node and
-edge weightings for any degree, `edge_weighting` (`WHITNEY`) handles
-edge fields and current paths, `LineGrid` lines of graded nodes, and
+as C++ (CPU, OpenMP), CUDA (CuPy arrays) or Metal (Apple-silicon GPUs),
+with NumPy versions as the fallback. `Weighting` holds a pair of deposit
+and gather kernels; `splines(p)` returns the matching node and edge
+weightings for any degree, `edge_weighting` (`WHITNEY`) handles edge
+fields and current paths, `LineGrid` lines of graded nodes, and
 `FaceField` a divergence-free magnetic field on faces from its vector
 potential. Fields support arithmetic and ufuncs, gradients, smoothing,
 reductions, `deposit_density` with `node_volumes`, evaluation to xarray,

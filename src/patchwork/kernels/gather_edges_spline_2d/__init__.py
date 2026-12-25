@@ -1,7 +1,7 @@
-"""The gather_edges_spline_2d kernel: Pyccel, NumPy and CUDA versions with the same arguments.
+"""The gather_edges_spline_2d kernel: C++, Pyccel, NumPy and CUDA versions with the same arguments.
 
-``kernel(...)`` runs the CUDA version when the arrays are CuPy arrays, and
-otherwise the Pyccel version, or the NumPy version if Pyccel is unavailable
+``kernel(...)`` runs the CUDA version when the arrays are CuPy arrays, and otherwise the
+C++ version, the Pyccel version, or the NumPy version if the compiler is unavailable
 (see ``cunumpy.kernels.set_host_kernel_implementation`` to choose).
 """
 
