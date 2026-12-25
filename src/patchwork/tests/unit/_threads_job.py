@@ -106,6 +106,9 @@ class CountedKernel:
     def selected(self) -> str:
         return self.kernel.selected()
 
+    def resolve(self) -> CountedKernel:
+        return self
+
     def __call__(self, *args):
         if multiprocessing.parent_process() is not None:
             return self.kernel.resolve()(*args)
@@ -116,9 +119,6 @@ class CountedKernel:
         started = len(os.listdir("/proc/self/task")) - before
         self.found[self.name] = max(started, self.found.get(self.name, 0))
         return result
-
-    def resolve(self) -> CountedKernel:
-        return self
 
 
 def fill_and_restrict(cases, comm) -> None:
