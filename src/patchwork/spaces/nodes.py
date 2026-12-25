@@ -26,6 +26,7 @@ import scope_profiler as sp
 from methodcard import Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
+from patchwork.kernels import splice_cells
 from patchwork.spaces.boundaries import INNER, faces_of
 from patchwork.spaces.mapped import (
     cell_volumes as mapped_cell_volumes,
@@ -42,6 +43,7 @@ from patchwork.spaces.mass import (
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
+    from patchwork.spaces.moves import NodeChange, PatchMove
     from patchwork.spaces.owned import Fetch, OwnedDeposit, RankSum
 
 #: `CompositeNodes` numbers its nodes with a table over the finest
@@ -56,6 +58,14 @@ def _corner_offsets(ndim: int) -> np.ndarray:
     return np.array(
         [[(k >> axis) & 1 for axis in range(ndim)] for k in range(2**ndim)],
         dtype=np.int64,
+    )
+
+
+def _boxes_cells(lower: np.ndarray, shape: tuple[int, ...]) -> tuple[np.ndarray, ...]:
+    """The cells of boxes of one ``shape`` with the ``lower`` corners, box by box, in C order."""
+    steps = np.indices(shape).reshape(len(shape), -1)
+    return tuple(
+        (lower[:, axis, None] + steps[axis]).reshape(-1) for axis in range(len(shape))
     )
 
 
@@ -239,8 +249,52 @@ class CompositeNodes:
             )
         self.num_nodes = int(self._keys.size)
 
-    def _find_hanging_nodes(self) -> None:
-        """Find the nodes on coarser cells' edges and faces and their interpolation.
+    def _next_to_finer(self, cells: np.ndarray, span: int, level: int) -> np.ndarray:
+        """Which of the leaf ``cells`` of ``level`` touch a finer patch (at a corner too)."""
+        ndim, ratio = self.ndim, self.hierarchy.refinement_ratio
+        # cells of this level under a finer patch
+        shape = tuple(int(n) for n in self.hierarchy.level_shape(level))
+        covered = np.zeros(shape, dtype=bool)
+        for patch in self.hierarchy.patches:
+            if patch.level <= level:
+                continue
+            scale = ratio ** (patch.level - level)
+            index = tuple(
+                slice(
+                    max(int(np.floor(lo / scale)), 0),
+                    min(int(np.ceil(hi / scale)), n),
+                )
+                for (lo, hi), n in zip(patch.box, shape, strict=True)
+            )
+            covered[index] = True
+        if not covered.any():
+            return np.zeros(cells.size, dtype=bool)
+        # the coarse cells that touch a covered cell (also at an edge or corner)
+        padded = covered
+        for axis in range(ndim):
+            width = [(0, 0)] * ndim
+            width[axis] = (1, 1)
+            padded = np.pad(
+                padded,
+                width,
+                mode="wrap" if self._periodic[axis] else "constant",
+            )
+        near = np.zeros(shape, dtype=bool)
+        for shift in itertools.product((-1, 0, 1), repeat=ndim):
+            if not any(shift):
+                continue
+            near |= padded[
+                tuple(
+                    slice(1 + d, 1 + d + n) for d, n in zip(shift, shape, strict=True)
+                )
+            ]
+        local = np.asarray(self.cell_lower[cells], dtype=np.int64) // span
+        return near[tuple(local.T)]
+
+    def _find_constraints(
+        self, change: NodeChange | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Find the nodes on coarser cells' edges and faces, and what each hangs from.
 
         A node on the boundary of a coarser leaf cell (not one of its corners)
         hangs: it takes the multilinear interpolant of that cell's corners, from
@@ -251,11 +305,13 @@ class CompositeNodes:
         Only the coarse cells next to a finer patch can carry a hanging node:
         the boundary points of the other coarse cells are corners of no leaf
         cell. Their edge and face points are looked up in the node numbering.
+        After a move (``change``) only the cells at its region are looked at.
+
+        Returns the hanging nodes (increasing), and for each the corners of its
+        cell and their weights, which may hang themselves; ``None`` if none hangs.
         """
         if self.ndim == 1:
-            self.hanging = np.zeros(self.num_nodes, dtype=bool)
-            self.reduction = sparse.csr_matrix(sparse.identity(self.num_nodes))
-            return
+            return None
         ndim = self.ndim
         corners = _corner_offsets(ndim)  # (2**ndim, ndim)
         ratio = self.hierarchy.refinement_ratio
@@ -272,47 +328,14 @@ class CompositeNodes:
             if step != span:  # pragma: no cover - spans are refinements of one
                 continue
             cells = np.nonzero(self.cell_span == span)[0]
+            if change is not None:
+                move = change.move
+                near_region = move.near(move.region)
+                cells = cells[move.cells_in(near_region, self.cell_lower[cells])]
             if not cells.size:
                 continue
-            # cells of this level under a finer patch
-            shape = tuple(int(n) for n in self.hierarchy.level_shape(level))
-            covered = np.zeros(shape, dtype=bool)
-            for patch in self.hierarchy.patches:
-                if patch.level <= level:
-                    continue
-                scale = ratio ** (patch.level - level)
-                index = tuple(
-                    slice(
-                        max(int(np.floor(lo / scale)), 0),
-                        min(int(np.ceil(hi / scale)), n),
-                    )
-                    for (lo, hi), n in zip(patch.box, shape, strict=True)
-                )
-                covered[index] = True
-            if not covered.any():
-                continue
-            # the coarse cells that touch a covered cell (also at an edge or corner)
-            padded = covered
-            for axis in range(ndim):
-                width = [(0, 0)] * ndim
-                width[axis] = (1, 1)
-                padded = np.pad(
-                    padded,
-                    width,
-                    mode="wrap" if self._periodic[axis] else "constant",
-                )
-            near = np.zeros(shape, dtype=bool)
-            for shift in itertools.product((-1, 0, 1), repeat=ndim):
-                if not any(shift):
-                    continue
-                near |= padded[
-                    tuple(
-                        slice(1 + d, 1 + d + n)
-                        for d, n in zip(shift, shape, strict=True)
-                    )
-                ]
-            local = np.asarray(self.cell_lower[cells], dtype=np.int64) // span
-            cells = cells[near[tuple(local.T)]]
+            if change is None:
+                cells = cells[self._next_to_finer(cells, span, level)]
             if not cells.size:
                 continue
             # the lattice points on the cell's boundary that are not its corners
@@ -342,11 +365,8 @@ class CompositeNodes:
                 masters.append(self.cell_corners[cells[found]])
                 weights.append(np.broadcast_to(row, (int(found.sum()), row.size)))
                 spans.append(np.full(int(found.sum()), span))
-        self.hanging = np.zeros(self.num_nodes, dtype=bool)
-        identity = sparse.csr_matrix(sparse.identity(self.num_nodes))
-        if not slaves or not sum(part.size for part in slaves):
-            self.reduction = identity
-            return
+        if not slaves:
+            return None
         slave = np.concatenate(slaves)
         master = np.concatenate(masters)  # (k, 2**ndim)
         weight = np.concatenate(weights)  # (k, 2**ndim)
@@ -355,36 +375,287 @@ class CompositeNodes:
         order = np.lexsort((-span, slave))
         slave, master, weight = slave[order], master[order], weight[order]
         first = np.concatenate(([True], slave[1:] != slave[:-1]))
-        slave, master, weight = slave[first], master[first], weight[first]
+        return slave[first], master[first], weight[first]
+
+    def _find_hanging_nodes(self, change: NodeChange | None) -> None:
+        """Set `hanging` and the interpolation `reduction`, keeping the rows a move leaves."""
+        n = self.num_nodes
+        found = self._find_constraints(change)
+        self.hanging = np.zeros(n, dtype=bool)
+        near = None
+        if change is not None:
+            near = change.move.nodes_on(change.move.region, self.lattice)
+            found = self._merged_constraints(change, found, near)
+        #: The hanging nodes, the corners of the cell each hangs from and their
+        #: weights, before the corners that hang themselves are replaced.
+        self._constraints = found
+        if found is None:
+            self.reduction = sparse.csr_matrix(sparse.identity(n))
+            if change is not None:
+                assert near is not None
+                change.moved_rows = np.zeros(n, dtype=bool)
+                self._mark_moved_rows(change, near)
+            return
+        slave, master, weight = found
         self.hanging[slave] = True
-        free = np.nonzero(~self.hanging)[0]
         nonzero = weight != 0.0
-        reduction = sparse.csr_matrix(
-            sparse.coo_matrix(
+        index = index_type(n)
+        # the rows of the hanging nodes alone: the others are the identity
+        rows = sparse.csr_matrix(
+            (
+                weight[nonzero],
                 (
-                    np.concatenate((np.ones(free.size), weight[nonzero])),
-                    (
-                        np.concatenate(
-                            (
-                                free,
-                                np.broadcast_to(slave[:, None], weight.shape)[nonzero],
-                            )
-                        ),
-                        np.concatenate((free, master[nonzero])),
-                    ),
+                    np.repeat(np.arange(slave.size, dtype=index), nonzero.sum(axis=1)),
+                    master[nonzero].astype(index),
                 ),
-                shape=(self.num_nodes, self.num_nodes),
-            )
+            ),
+            shape=(slave.size, n),
         )
+        place = np.zeros(n, dtype=index)
+        place[slave] = np.arange(slave.size, dtype=index)
         # an end of the edge may itself hang on a still coarser cell
         for _ in range(self._finest + 1):
-            if not reduction[:, slave].nnz:
+            hangs = self.hanging[rows.indices]
+            if not hangs.any():
                 break
-            reduction = sparse.csr_matrix(reduction @ reduction)
-            reduction.eliminate_zeros()
+            free = sparse.csr_matrix(
+                (np.where(hangs, 0.0, rows.data), rows.indices, rows.indptr),
+                shape=rows.shape,
+            )
+            free.eliminate_zeros()
+            counts = np.concatenate(([0], np.cumsum(hangs)))[rows.indptr]
+            chain = sparse.csr_matrix(
+                (rows.data[hangs], place[rows.indices[hangs]], counts),
+                shape=(slave.size, slave.size),
+            )
+            rows = sparse.csr_matrix(free + chain @ rows)
+            rows.eliminate_zeros()
         else:
             raise RuntimeError("the hanging-node constraints do not close")
-        self.reduction = reduction
+        rows.sort_indices()
+        counts = np.ones(n, dtype=np.int64)
+        counts[slave] = np.diff(rows.indptr)
+        indptr = np.concatenate(([0], np.cumsum(counts)))
+        filled = np.repeat(self.hanging, counts)
+        integer = index_type(max(n, int(indptr[-1])))
+        indices = np.empty(filled.size, dtype=integer)
+        data = np.ones(filled.size)
+        indices[filled] = rows.indices
+        data[filled] = rows.data
+        indices[~filled] = np.flatnonzero(~self.hanging)
+        self.reduction = sparse.csr_matrix(
+            (data, indices, indptr.astype(integer)), shape=(n, n)
+        )
+        if change is not None:
+            assert near is not None
+            self._mark_moved_rows(change, near)
+
+    def _merged_constraints(
+        self,
+        change: NodeChange,
+        found: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+        near: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """The constraints ``found`` at the region of a move (nodes ``near``), the old elsewhere."""
+        parts = []
+        if found is not None:
+            mine = near[found[0]]
+            parts.append(tuple(part[mine] for part in found))
+        old = change.old._constraints
+        if old is not None:
+            slave = change.to_new[old[0]]
+            keep = slave >= 0
+            keep[keep] = ~near[slave[keep]]
+            parts.append((slave[keep], change.to_new[old[1][keep]], old[2][keep]))
+        if not sum(part[0].size for part in parts):
+            return None
+        slave, master, weight = (
+            np.concatenate(part) for part in zip(*parts, strict=True)
+        )
+        order = np.argsort(slave, kind="stable")
+        return slave[order], master[order], weight[order]
+
+    def _mark_moved_rows(self, change: NodeChange, near: np.ndarray) -> None:
+        """Mark in ``change`` the nodes whose row of `reduction` may differ from the old one.
+
+        The nodes at the region that hang now or did before, and those that hang
+        from one of them.
+        """
+        moved = near & self.hanging
+        before = change.to_new[np.flatnonzero(change.old.hanging)]
+        before = before[before >= 0]
+        moved[before] |= near[before]
+        if self._constraints is not None:
+            slave, master, _ = self._constraints
+            for _ in range(self._finest + 1):
+                more = moved[master].any(axis=1) & ~moved[slave]
+                if not more.any():
+                    break
+                moved[slave[more]] = True
+        change.moved_rows = moved
+
+    def _leaves(
+        self, move: PatchMove | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The lower corners, spans and patches of the leaf cells, patch by patch.
+
+        With ``move`` only those in its region. The patches of one level and shape
+        are taken together.
+        """
+        hierarchy = self.hierarchy
+        ratio, finest = hierarchy.refinement_ratio, self._finest
+        patches = hierarchy.patches
+        numbers = range(len(patches)) if move is None else move.patches_over_region()
+        groups: dict[tuple, list[int]] = {}
+        for number in numbers:
+            patch = patches[number]
+            groups.setdefault((patch.level, patch.shape), []).append(number)
+        corners = {
+            key: np.array([[lo for lo, _ in patches[k].box] for k in members])
+            for key, members in groups.items()
+        }
+        # the cells of every level under a finer patch (one may lie over several patches)
+        under = [
+            np.zeros(hierarchy.level_shape(level), dtype=bool)
+            for level in range(finest)
+        ]
+        for (level, shape), low in corners.items():
+            if level:
+                cells = _boxes_cells(low // ratio, tuple(n // ratio for n in shape))
+                under[level - 1][cells] = True
+        # an empty start: a move that only changes the ranks has no region
+        lowers = [np.zeros((0, self.ndim), dtype=np.int32)]
+        spans = [np.zeros(0, dtype=np.int32)]
+        patch_of = [np.zeros(0, dtype=np.int32)]
+        for (level, shape), members in groups.items():
+            low = corners[level, shape]
+            if len(members) == 1:
+                # one patch, often most of the domain: only its open cells are listed
+                box = tuple(slice(i, i + n) for i, n in zip(low[0], shape, strict=True))
+                open_cells = np.ones(shape, dtype=bool)
+                if level < finest:
+                    open_cells = ~under[level][box]
+                if move is not None:
+                    scale = ratio**level
+                    steps = (np.arange(i.start, i.stop) // scale for i in box)
+                    open_cells &= move.region[np.ix_(*steps)]
+                cells = tuple(
+                    values + i
+                    for values, i in zip(np.nonzero(open_cells), low[0], strict=True)
+                )
+                number = np.full(cells[0].size, members[0], dtype=np.int32)
+            else:
+                cells = _boxes_cells(low, shape)
+                keep = np.ones(cells[0].size, dtype=bool)
+                if level < finest:
+                    keep = ~under[level][cells]
+                if move is not None:
+                    keep &= move.region[tuple(c // ratio**level for c in cells)]
+                number = np.repeat(
+                    np.array(members, dtype=np.int32), int(np.prod(shape))
+                )
+                if not keep.all():
+                    cells = tuple(values[keep] for values in cells)
+                    number = number[keep]
+            span = ratio ** (finest - level)
+            # the finest-lattice numbers fit 32 bits (one cell corner is one node)
+            lower = np.empty((number.size, self.ndim), dtype=np.int32)
+            for axis, values in enumerate(cells):
+                lower[:, axis] = values * span
+            lowers.append(lower)
+            spans.append(np.full(number.size, span, dtype=np.int32))
+            patch_of.append(number)
+        lower, span, patch = (
+            np.concatenate(part) for part in (lowers, spans, patch_of)
+        )
+        if (patch[1:] < patch[:-1]).any():  # patches of several shapes on a level
+            order = np.argsort(patch, kind="stable")
+            lower, span, patch = lower[order], span[order], patch[order]
+        return lower, span, patch
+
+    def _splice_cells(self, change: NodeChange) -> None:
+        """The leaf cells and nodes after a move: the old ones outside its region, new in it."""
+        move, old = change.move, change.old
+        lower, span, patch = self._leaves(move)
+        # the new cells' corners: the distinct ones in the order of the numbering
+        self.cell_lower, self.cell_span = lower, span
+        keys, inverse = np.unique(self._corner_keys(slice(None)), return_inverse=True)
+        cells, corners = old.cell_corners.shape[0] + span.size, 2**self.ndim
+        nodes = old.num_nodes + keys.size
+        shape = tuple(int(n) + 1 for n in self._cells)
+        points = np.empty((keys.size, self.ndim), dtype=old.lattice.dtype)
+        for axis, values in enumerate(np.unravel_index(keys, shape)):
+            points[:, axis] = values
+        integer = np.dtype(index_type(nodes))
+        self.cell_lower = np.empty((cells, self.ndim), dtype=np.int32)
+        self.cell_span = np.empty(cells, dtype=np.int32)
+        self.cell_patch = np.empty(cells, dtype=np.int32)
+        self.cell_corners = np.empty((cells, corners), dtype=integer)
+        self.lattice = np.empty((nodes, self.ndim), dtype=old.lattice.dtype)
+        change.to_new = np.empty(old.num_nodes, dtype=np.int64)
+        change.cells_old = np.empty(old.cell_span.size, dtype=np.int64)
+        change.cells_new = np.empty(old.cell_span.size, dtype=np.int64)
+        came = np.empty(span.size, dtype=np.int64)
+        counts = np.empty(3, dtype=np.int64)
+        run: Any = splice_cells.kernel
+        kinds = {old.cell_corners.dtype, integer, old.lattice.dtype}
+        if kinds != {np.dtype(np.int32)}:  # more nodes than the compiled kernel counts
+            from patchwork.kernels.splice_cells import splice_cells_numpy
+
+            run = splice_cells_numpy.splice_cells
+        run(
+            old.cell_lower,
+            old.cell_span,
+            old.cell_patch,
+            old.cell_corners,
+            old.lattice,
+            move.region.astype(np.int64).reshape(-1),
+            np.array(move.region.shape, dtype=np.int64),
+            move.ratio**move.finest,
+            move.new_numbers(),
+            lower,
+            span,
+            patch,
+            points,
+            inverse.reshape(-1, corners).astype(np.int64),
+            self.cell_lower,
+            self.cell_span,
+            self.cell_patch,
+            self.cell_corners,
+            self.lattice,
+            change.to_new,
+            change.cells_old,
+            change.cells_new,
+            came,
+            counts,
+        )
+        cells, stay, self.num_nodes = (int(count) for count in counts)
+        # the arrays were made for the old and the new cells together
+        self.cell_lower = self.cell_lower[:cells]
+        self.cell_span = self.cell_span[:cells]
+        self.cell_patch = self.cell_patch[:cells]
+        self.cell_corners = self.cell_corners[:cells]
+        self.lattice = self.lattice[: self.num_nodes]
+        change.cells_old = change.cells_old[:stay]
+        change.cells_new = change.cells_new[:stay]
+        change.came = np.zeros(cells, dtype=bool)
+        change.came[came] = True
+        self._table = self._keys = None
+        self._by_table = False
+
+    def _corner_keys(self, cells: np.ndarray | slice) -> np.ndarray:
+        """The lattice keys (`_key`) of the corners of ``cells``, ``(m, 2**ndim)``."""
+        offsets = _corner_offsets(self.ndim)
+        lower, span = self.cell_lower[cells], self.cell_span[cells]
+        keys = np.zeros((lower.shape[0], offsets.shape[0]), dtype=np.int64)
+        for axis in range(self.ndim):
+            values = lower[:, None, axis] + span[:, None] * (offsets[None, :, axis])
+            if self._periodic[axis]:
+                values %= self._cells[axis]
+            keys *= int(self._cells[axis]) + 1
+            keys += values
+            del values
+        return keys
 
     def _mapped_geometry(self) -> tuple[np.ndarray, np.ndarray]:
         r"""The physical edge lengths and centres of the mapped leaf cells.
@@ -410,6 +681,31 @@ class CompositeNodes:
         ).reshape(logical.shape)
 
     # The boundary ----------------------------------------------------------------#
+    def _outer_cells(
+        self, domain: np.ndarray, base_span: int, axis: int, side: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The leaf cells with no cell beyond their ``side`` along ``axis``.
+
+        Those on the bounding box, and those at a gap of ``domain`` (the base cells in
+        the domain, of ``base_span`` finest cells).
+        """
+        lower, span = self.cell_lower, self.cell_span
+        size = int(self._cells[axis])
+        beyond = lower[:, axis] + span if side else lower[:, axis] - 1
+        none = np.zeros(0, dtype=np.int64)
+        on_face = none
+        if not self._periodic[axis]:
+            on_face = np.flatnonzero(beyond >= size if side else beyond < 0)
+        if domain.all():
+            return on_face, none
+        where = [lower[:, a] for a in range(self.ndim)]
+        where[axis] = (
+            beyond % size if self._periodic[axis] else np.clip(beyond, 0, size - 1)
+        )
+        gap = ~domain[tuple(w // base_span for w in where)]
+        gap[on_face] = False
+        return on_face, np.flatnonzero(gap)
+
     def _find_boundary_nodes(self) -> None:
         """The node numbers on every part of the boundary, without its pieces."""
         hierarchy = self.hierarchy
@@ -418,28 +714,19 @@ class CompositeNodes:
         for patch in hierarchy.patches_at_level(0):
             domain[tuple(slice(i0, i1) for i0, i1 in patch.box)] = True
         offsets = _corner_offsets(self.ndim)
-        lower = self.cell_lower
-        span = self.cell_span
         empty = np.zeros(0, dtype=self.cell_corners.dtype)
         nodes: dict[str, np.ndarray] = {}
         inner: list[np.ndarray] = []
         for face, (axis, side) in faces_of(self.ndim).items():
-            beyond = lower[:, axis] + (span if side else -1)
-            at_rectangle = (beyond < 0) | (beyond >= self._cells[axis])
-            if self._periodic[axis]:
-                beyond = beyond % self._cells[axis]
-                at_rectangle[:] = False
-            where = [lower[:, a] for a in range(self.ndim)]
-            where[axis] = np.clip(beyond, 0, self._cells[axis] - 1)
-            outside = at_rectangle | ~domain[tuple(w // base_span for w in where)]
+            on_face, inside = self._outer_cells(domain, base_span, axis, side)
             on_side = np.flatnonzero(offsets[:, axis] == side)
-            cells = np.nonzero(outside & at_rectangle)[0]
+            cells = on_face
             nodes[face] = (
                 np.unique(self.cell_corners[cells][:, on_side].reshape(-1))
                 if cells.size
                 else empty
             )
-            cells = np.nonzero(outside & ~at_rectangle)[0]
+            cells = inside
             if cells.size:
                 inner.append(
                     np.unique(self.cell_corners[cells][:, on_side].reshape(-1))
@@ -477,22 +764,15 @@ class CompositeNodes:
         lower = self.cell_lower
         span = self.cell_span
         for face, (axis, side) in faces.items():
-            beyond = lower[:, axis] + (span if side else -1)
-            at_rectangle = (beyond < 0) | (beyond >= self._cells[axis])
-            if self._periodic[axis]:
-                beyond = beyond % self._cells[axis]
-                at_rectangle[:] = False
-            where = [lower[:, a] for a in range(self.ndim)]
-            where[axis] = np.clip(beyond, 0, self._cells[axis] - 1)
-            outside = at_rectangle | ~domain[tuple(w // base_span for w in where)]
+            on_face, inside = self._outer_cells(domain, base_span, axis, side)
             # the corners on that side of a cell, the lowest first: its two ends
             # in 2D (one node twice in 1D), the four corners of a face in 3D
             on_side = np.flatnonzero(offsets[:, axis] == side)
             if self.ndim == 1:
                 on_side = np.repeat(on_side, 2)
             for name, cells in (
-                (face, np.nonzero(outside & at_rectangle)[0]),
-                (INNER, np.nonzero(outside & ~at_rectangle)[0]),
+                (face, on_face),
+                (INNER, inside),
             ):
                 if self.mapped:
                     from patchwork.mesh.mapping import face_measures
@@ -561,15 +841,22 @@ class CompositeNodes:
                 self._spacing[axis] = np.nextafter(self._spacing[axis], np.inf)
 
     @sp.profile("patchwork.composite_nodes", tags=PROFILE_TAGS)
-    def __init__(self, hierarchy: AMRHierarchy, *, coarse: bool = False) -> None:
+    def __init__(
+        self,
+        hierarchy: AMRHierarchy,
+        *,
+        coarse: bool = False,
+        change: NodeChange | None = None,
+    ) -> None:
         """Number the nodes of ``hierarchy`` and find its leaf cells and hanging nodes.
 
         ``coarse`` builds the pieces a multigrid coarse level needs: no control
         volumes and only the boundary node sets (not the pieces, measures and
-        midpoints).
+        midpoints). ``change`` takes what a regrid left from the nodes of the
+        hierarchy before it, and gets the maps between the two; the result is
+        that of a fresh numbering.
         """
         self.hierarchy = hierarchy
-        ratio = hierarchy.refinement_ratio
         finest = hierarchy.max_level
         self.ndim = ndim = hierarchy.ndim
         self._finest = finest
@@ -581,40 +868,10 @@ class CompositeNodes:
         # the mesh arguments of the deposit kernels (`_deposit_maps`)
         self._maps: tuple[Any, ...] | None = None
 
-        # the cells of every level under a finer patch (one may lie over several patches)
-        under = {}
-        for level in range(finest):
-            mask = np.zeros(hierarchy.level_shape(level), dtype=bool)
-            for child in hierarchy.patches_at_level(level + 1):
-                mask[tuple(slice(c0 // ratio, c1 // ratio) for c0, c1 in child.box)] = (
-                    True
-                )
-            under[level] = mask
-        lowers, spans, patch_of = [], [], []
-        for number, patch in enumerate(hierarchy.patches):
-            span = ratio ** (finest - patch.level)
-            if patch.level in under:
-                covered = under[patch.level][
-                    tuple(slice(i0, i1) for i0, i1 in patch.box)
-                ]
-            else:
-                covered = np.zeros(patch.shape, dtype=bool)
-            index = np.nonzero(~covered)
-            lowers.append(
-                np.column_stack(
-                    [
-                        (values + i0) * span
-                        for values, (i0, _) in zip(index, patch.box, strict=True)
-                    ]
-                )
-            )
-            spans.append(np.full(index[0].size, span, dtype=np.int32))
-            patch_of.append(np.full(index[0].size, number, dtype=np.int32))
-        # the finest-lattice numbers fit 32 bits (one cell corner is one node)
-        self.cell_lower = np.concatenate(lowers).astype(np.int32)
-        self.cell_span = np.concatenate(spans)
-        #: The patch of every leaf cell: its index in ``hierarchy.patches``.
-        self.cell_patch = np.concatenate(patch_of)
+        if change is None:
+            self.cell_lower, self.cell_span, self.cell_patch = self._leaves(None)
+        else:
+            self._splice_cells(change)
         self._cell_ranks: np.ndarray | None = None
         self._node_ranks: np.ndarray | None = None
         #: Whether a coordinate map takes the logical cells to the physical domain.
@@ -624,30 +881,18 @@ class CompositeNodes:
         self._cell_size: np.ndarray | None = None
         self._cell_centers: np.ndarray | None = None
 
-        # the lattice keys of the cells' corners (`_key`), (m, 2**ndim), one axis
-        # at a time
-        offsets = _corner_offsets(ndim)
-        keys = np.zeros((self.cell_lower.shape[0], offsets.shape[0]), dtype=np.int64)
-        for axis in range(ndim):
-            values = (
-                self.cell_lower[:, None, axis]
-                + self.cell_span[:, None] * (offsets[None, :, axis])
-            )
-            if self._periodic[axis]:
-                values %= self._cells[axis]
-            keys *= int(self._cells[axis]) + 1
-            keys += values
-            del values
-        self._number(keys)
-        del keys
-        assert self._keys is not None
-        # the lattice table has served the numbering: `_lookup` searches the
-        # sorted keys from here on (a coarser level's nodes are found by
-        # their lattice coordinates and the leaf map, not the table)
-        self._table = None
-        self.lattice = np.column_stack(
-            np.unravel_index(self._keys, tuple(int(n) + 1 for n in self._cells))
-        ).astype(index_type(int(self._cells.max()) + 1))
+        if change is None:
+            # the lattice table of the numbering serves the lookups of the
+            # hanging nodes too
+            self._number(self._corner_keys(slice(None)))
+            assert self._keys is not None
+            # the lattice table has served the numbering: `_lookup` searches the
+            # sorted keys from here on (a coarser level's nodes are found by
+            # their lattice coordinates and the leaf map, not the table)
+            self._table = None
+            self.lattice = np.column_stack(
+                np.unravel_index(self._keys, tuple(int(n) + 1 for n in self._cells))
+            ).astype(index_type(int(self._cells.max()) + 1))
         if hierarchy.mapped:
             self.coordinates = self._physical(
                 self._origin + self.lattice * self._spacing
@@ -685,7 +930,7 @@ class CompositeNodes:
                     np.prod(self._spacing)
                 )
         self._leaf_map: np.ndarray | None = None
-        self._find_hanging_nodes()
+        self._find_hanging_nodes(change)
         self._patch_nodes: dict[tuple, np.ndarray] = {}
         self._reads: list | None = None
         self._outside: dict[int, np.ndarray | None] = {}

@@ -45,10 +45,12 @@ from patchwork.solvers.backends import (
     backend_of,
 )
 from patchwork.solvers.reuse import (
+    SystemChange,
     coefficient_shape_key,
     copy_solver,
     hierarchy_layout,
     require_layout,
+    require_scalars,
 )
 from patchwork.spaces.boundaries import (
     INNER,
@@ -71,6 +73,15 @@ from patchwork.spaces.mass import (
     index_type,
     scatter_blocks,
     stiffness_blocks,
+)
+from patchwork.spaces.moves import (
+    NodeChange,
+    PatchMove,
+    any_corner,
+    columns_of,
+    inverse,
+    renumbering,
+    spliced,
 )
 from patchwork.spaces.nodes import CompositeNodes
 
@@ -882,8 +893,11 @@ class NodalPoisson:
         """Raise if the hierarchy changed since the solver was built."""
         require_layout(self.nodes.hierarchy, self._layout, "NodalPoisson")
 
-    def _react(self) -> None:
-        """`matrix` and the lift: `stiffness` plus the reaction, if any; set up the backend."""
+    def _react(self, change: SystemChange | None = None) -> None:
+        """`matrix` and the lift: `stiffness` plus the reaction, if any; set up the backend.
+
+        ``change`` relates the rows of `stiffness` to those of the solver this one follows.
+        """
         fixed = self._fixed_nodes
         if self._reaction is None:
             # the same matrices: no copy
@@ -916,7 +930,6 @@ class NodalPoisson:
         reason = self.backend.unsupported(self.system)
         if reason is not None:
             raise ValueError(reason)
-        self._check_layout()
         if not self.free.size:
             self.solver = None
         elif self.solver is not None and callable(
@@ -925,8 +938,95 @@ class NodalPoisson:
             update(self.system)
             self.solver_updates += 1
         else:
-            self.solver = self.backend.setup(self.system)
+            self.solver = self._set_up(change)
             self.solver_setups += 1
+
+    def _set_up(self, change: SystemChange | None) -> Any:
+        """The backend's solver of `system`, from the old one after a move where it can be."""
+        if change is not None and self._moved is not None:
+            old = self._moved[0]
+            from_old = getattr(self.backend, "setup_moved", None)
+            if callable(from_old) and old.solver is not None:
+                change = replace(change, rows=self._reaction_rows(change))
+                solver = from_old(self.system, old.solver, old.system, change)
+                if solver is not None:
+                    return solver
+        return self.backend.setup(self.system)
+
+    def _splice_rows(self, pick: sparse.csr_matrix) -> SystemChange | None:
+        """The reduced operator after a move: the old rows that stay, the others assembled.
+
+        ``pick`` is ``T^T`` for the unknowns. A row of ``T^T A T`` is a sum over the leaf
+        cells whose corners take a value from its unknown: it changes only if one of them
+        came, went, has another coefficient, or has a corner whose row of ``T`` or whose
+        condition changed. Sets `stiffness`, the lift and the wall couplings; ``None``
+        (nothing set) if the old rows cannot serve.
+        """
+        assert self._moved is not None
+        old, nodes_change = self._moved
+        nodes = cast(CompositeNodes, self.nodes)
+        cells = np.zeros(nodes.cell_span.size, dtype=bool)
+        for new_values, old_values in (
+            (self._tensor, old._tensor),
+            (self._edge_scale, old._edge_scale),
+        ):
+            if (new_values is None) != (old_values is None):
+                return None
+            if new_values is None or old_values is None:
+                continue
+            stays = nodes_change.cells_new
+            differs = new_values[stays] != old_values[nodes_change.cells_old]
+            cells[stays] |= differs.reshape(stays.size, -1).any(axis=1)
+        to_new = nodes_change.to_new
+        kept = np.flatnonzero(to_new >= 0)
+        moved = nodes_change.moved_rows.copy()
+        moved[to_new[kept]] |= self.fixed[to_new[kept]] != old.fixed[kept]
+        new_cells, old_cells = nodes_change.affected(nodes, moved, cells)
+        reached = nodes_change.reached(nodes, new_cells, old_cells)
+
+        unknowns = renumbering(old._unknowns, self._unknowns, to_new)
+        source = inverse(unknowns, self._unknowns.size)
+        rows = reached[self._unknowns] | (source < 0)
+        source[rows] = -1
+        # the leaf cells at every node that enters these rows
+        picked = pick[np.flatnonzero(rows)]
+        support = np.zeros(nodes.num_nodes, dtype=bool)
+        support[picked.indices] = True
+        around = np.flatnonzero(any_corner(support, nodes.cell_corners))
+        self._weighted_scatter = None
+        operator, wall = self._operator(around)
+        self._weighted_scatter = None  # the pattern of these cells only
+        reduced = sparse.csr_matrix(picked @ operator @ nodes.reduction)
+        self.stiffness = spliced(
+            old.stiffness, reduced[:, self._unknowns], source, unknowns
+        )
+        self._stiffness_lift = spliced(
+            old._stiffness_lift,
+            reduced[:, self._fixed_nodes],
+            source,
+            renumbering(old._fixed_nodes, self._fixed_nodes, to_new),
+        )
+        bodies = np.arange(int(np.shape(old._wall)[1]))
+        self._wall = spliced(old._wall, picked @ wall, source, bodies)
+        self.assembled_rows = int(rows.sum())
+        return SystemChange(nodes_change, unknowns, rows)
+
+    def _reaction_rows(self, change: SystemChange) -> np.ndarray:
+        """The rows of `matrix` that changed: those of ``change``, or of a new reaction."""
+        assert self._moved is not None
+        old = self._moved[0]
+        if self._reaction is None and old._reaction is None:
+            return change.rows
+        if self._reaction is None or old._reaction is None:
+            return np.ones_like(change.rows)
+        nodes = cast(CompositeNodes, self.nodes)
+        before = np.full(nodes.num_nodes, np.nan)
+        kept = np.flatnonzero(change.nodes.to_new >= 0)
+        before[change.nodes.to_new[kept]] = (old.volumes * old._reaction)[kept]
+        differs = before != self.volumes * self._reaction
+        reached = np.zeros(nodes.num_nodes, dtype=bool)
+        reached[columns_of(nodes.reduction, differs)] = True
+        return change.rows | reached[self._unknowns]
 
     def _reduce(self) -> None:
         """Reduce the assembled operator to this rank's rows; add the reaction, set up the backend.
@@ -937,23 +1037,24 @@ class NodalPoisson:
         nodes = self.nodes
         fixed = self._fixed_nodes
         reduction = nodes.reduction
-        operator, wall = self._operator_and_wall
-        del self._operator_and_wall
-
         # rows of T^T A T for the unknowns this rank holds
         pick = sparse.csr_matrix(reduction[:, self.rows].T)
-        reduced = sparse.csr_matrix(pick @ operator @ reduction)
-        del operator
-        self.stiffness = reduced[:, self._unknowns].tocsr()
-        self._stiffness_lift = reduced[:, fixed].tocsr()
-        del reduced
-        self._wall = sparse.csr_matrix(pick @ wall)
+        change = None if self._moved is None else self._splice_rows(pick)
+        if change is None:
+            operator, wall = self._operator(self._cells)
+            reduced = sparse.csr_matrix(pick @ operator @ reduction)
+            del operator
+            self.stiffness = reduced[:, self._unknowns].tocsr()
+            self._stiffness_lift = reduced[:, fixed].tocsr()
+            del reduced
+            self._wall = sparse.csr_matrix(pick @ wall)
+            self.assembled_rows = int(self.rows.size)
         # a source already integrated over the control volumes (a deposited charge)
         self._integral_load = pick
         # the matrix from a source on the nodes, made when asked for
         self._load = None
         self._reduction_rows = reduction[np.nonzero(nodes.hanging)[0]].tocsr()
-        self._react()
+        self._react(change)
 
     def _assemble_matrix(self) -> None:
         """This rank's rows of the operator and the right-hand-side maps; set up the backend.
@@ -961,7 +1062,6 @@ class NodalPoisson:
         A solver that can take a new operator of the same structure
         (``update``, as the multigrid's) keeps what it built from the mesh.
         """
-        self._operator_and_wall = self._operator(self._cells)
         self._reduce()
 
     def _assemble(self) -> None:
@@ -1683,6 +1783,7 @@ class NodalPoisson:
         metric: str = "cartesian",
         reaction: np.ndarray | float | None = None,
         pinned: Any = (),
+        _moved: tuple[NodalPoisson, PatchMove] | None = None,
     ) -> None:
         r"""Assemble the operator and set up its backend.
 
@@ -1821,13 +1922,24 @@ class NodalPoisson:
             and reaction is None
         )
         self._device = DeviceOperators()  # the maps on the GPU, for CuPy sources
+        self._moved: tuple[NodalPoisson, NodeChange] | None = None
+        #: The rows of the operator assembled last: fewer than all after a `rebuild`
+        #: that kept the others.
+        self.assembled_rows = 0
         if self._distributed_local:
             self.nodes = DistributedNodes(hierarchy)
             self._pinned = _pinned_nodes_distributed(self.nodes, pinned)
         else:
+            if _moved is not None:
+                change = NodeChange(_moved[1], cast(CompositeNodes, _moved[0].nodes))
+                nodes = CompositeNodes(hierarchy, change=change)
+                # the solver this one follows, while this one is built (`rebuild`)
+                self._moved = (_moved[0], change)
             self.nodes = CompositeNodes(hierarchy) if nodes is None else nodes
             self._pinned = _pinned_nodes(self.nodes, pinned)
-        self._layout = hierarchy_layout(hierarchy)
+        self._layout = (
+            hierarchy_layout(hierarchy) if _moved is None else _moved[1].layouts[1]
+        )
         self.solver_setups = 0
         self.solver_updates = 0
         self.condition_updates = 0
@@ -1875,6 +1987,7 @@ class NodalPoisson:
             self._update_values_distributed()
         else:
             self._assemble()
+            self._moved = None
             self._update_values()
 
     def _potential_full_local(self, solution: np.ndarray) -> np.ndarray:
@@ -2024,13 +2137,18 @@ class NodalPoisson:
         For the same patch layout the nodes, matrices and backend solver are
         reused with independent copies of the mutable conditions, values and
         solver containers (only the hierarchy binding is replaced). For a
-        changed layout a fresh solver is assembled with the same configuration
+        changed layout a solver is assembled with the same configuration
         (conditions, bodies, coefficient, reaction, mass, metric, ...), overridden
-        by ``options``; ``pinned`` node numbers and coefficient arrays whose shape
-        depends on the old layout must be given again in ``options``.
+        by ``options``. If only some patches came or went (`PatchMove`), the
+        numbering, the rows of the operator and, with ``backend="multigrid"``, the
+        interpolations and coarse operators away from them are kept and only the
+        rest is built (`assembled_rows`); the result is that of a fresh solver.
+        ``pinned`` node numbers and coefficient or reaction arrays belong to the
+        old layout: they must be given again in ``options``.
         """
         self._check_layout()
-        if not options and hierarchy_layout(hierarchy) == self._layout:
+        layout = hierarchy_layout(hierarchy)
+        if not options and layout == self._layout:
             from copy import copy  # noqa: PLC0415
 
             new = copy(self)
@@ -2055,6 +2173,13 @@ class NodalPoisson:
                 "pinned node numbers belong to the old layout: pass pinned again "
                 "to rebuild on a changed layout"
             )
+        kept: dict[str, Any] = {
+            "coefficient": self._coefficient_arg,
+            "edge_coefficient": self._edge_coefficient_arg,
+            "reaction": self._reaction_arg,
+        }
+        if layout != self._layout:
+            require_scalars(kept, options)
         defaults: dict[str, Any] = {
             "faces": dict(self._faces),
             "embedded": self._embedded,
@@ -2062,12 +2187,21 @@ class NodalPoisson:
             "backend": self.backend,
             "mass": self.mass,
             "metric": self.metric,
-            "coefficient": self._coefficient_arg,
-            "edge_coefficient": self._edge_coefficient_arg,
-            "reaction": self._reaction_arg,
+            **kept,
             "pinned": (),
         }
         defaults.update(options)
+        same = set(options) <= {*kept, "faces", "pinned"}
+        ranks = hierarchy.comm.Get_size()
+        if (
+            same
+            and not self._distributed_local
+            and ranks == self.nodes.hierarchy.comm.Get_size()
+            and not (self.backend.distributed and ranks > 1)
+        ):
+            move = PatchMove.between(self._layout, layout)
+            if move is not None:
+                defaults["_moved"] = (self, move)
         return NodalPoisson(hierarchy, **defaults)
 
     def set_conditions(

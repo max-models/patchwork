@@ -1,0 +1,325 @@
+"""What stays of a space when a regrid moves some patches, and the rows of a matrix that stay.
+
+A leaf cell depends only on the patches over it. The base cells under a patch
+that came or went are the *region* of a move: outside it the leaf cells of the
+two hierarchies are the same, in the same order, and so are the nodes away from
+its closure. Everything here is decided from the patch list, which every rank
+holds, so that all ranks of a communicator decide alike.
+"""
+
+from __future__ import annotations
+
+import itertools
+from bisect import bisect_left
+from collections import Counter
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from scipy import sparse
+
+from patchwork.kernels import splice_rows
+
+if TYPE_CHECKING:
+    from patchwork.spaces.nodes import CompositeNodes
+
+#: The share of the base cells in the region of a move above which nothing is
+#: reused: rebuilding most rows costs more than a fresh setup.
+MAX_MOVED_SHARE = 0.4
+
+
+class PatchMove:
+    """The patches that differ between two hierarchies of the same domain and levels.
+
+    Attributes:
+        region: The base cells under the patches that came or went.
+        ratio: The refinement ratio.
+        finest: The finest level of both hierarchies.
+        lowest: The coarsest level on which a patch came or went.
+        layouts: The two layouts (`hierarchy_layout`).
+        same_ranks: Whether the patches that stay are on the same ranks.
+    """
+
+    def __init__(
+        self, old: tuple, new: tuple, changed: list[tuple], same_ranks: bool = True
+    ) -> None:
+        """Mark the base cells of ``changed``, a list of ``(level, box)``."""
+        self.base_shape = tuple(new[0])
+        self.ratio = int(new[1])
+        self.periodic = tuple(new[3])
+        self._changed = changed
+        self.layouts = (old, new)
+        self.finest = int(new[-1][-1][0])
+        self.lowest = min((level for level, _ in changed), default=self.finest + 1)
+        self.same_ranks = same_ranks
+        self.region = np.zeros(self.base_shape, dtype=bool)
+        for level, box in changed:
+            scale = self.ratio**level
+            self.region[
+                tuple(slice(lo // scale, -(-hi // scale)) for lo, hi in box)
+            ] = True
+
+    @classmethod
+    def between(cls, old: tuple, new: tuple) -> PatchMove | None:
+        """The move between two layouts (`hierarchy_layout`); ``None`` if a fresh setup is due.
+
+        That is when the domain, its metric or map, the levels or the base
+        boxes differ, or the move touches more than `MAX_MOVED_SHARE` of the base.
+        """
+        # the patches are in the order of their levels
+        if old[:-1] != new[:-1] or old[-1][-1][0] != new[-1][-1][0]:
+            return None
+        # a patch that only changed its ranks is on both sides: twice in the list
+        parts = sorted(
+            entry[:2] for entry in set(old[-1]).symmetric_difference(new[-1])
+        )
+        changed = [part for part, count in Counter(parts).items() if count == 1]
+        if any(level == 0 for level, _ in changed):
+            return None
+        move = cls(old, new, changed, 2 * len(changed) == len(parts) + len(changed))
+        return move if move.region.mean() <= MAX_MOVED_SHARE else None
+
+    def patches_over_region(self) -> list[int]:
+        """The numbers of the new patches with a cell in the region."""
+        entries = self.layouts[1][-1]
+        ndim = self.region.ndim
+        scale = self.ratio ** np.array([level for level, _, _ in entries])[:, None]
+        flat = itertools.chain.from_iterable
+        bounds = list(flat(flat([box for _, box, _ in entries])))
+        boxes = np.array(bounds, dtype=np.int64).reshape(-1, ndim, 2)
+        lower = boxes[:, :, 0] // scale
+        upper = -(-boxes[:, :, 1] // scale)
+        # the region's cells in a box, from its summed-area table
+        table = np.zeros(tuple(n + 1 for n in self.region.shape), dtype=np.int64)
+        table[(slice(1, None),) * self.region.ndim] = self.region
+        for axis in range(self.region.ndim):
+            np.cumsum(table, axis=axis, out=table)
+        count = np.zeros(len(entries), dtype=np.int64)
+        for ends in itertools.product((0, 1), repeat=self.region.ndim):
+            sign = (-1) ** (self.region.ndim - sum(ends))
+            count += (
+                sign
+                * table[
+                    tuple(
+                        (upper if end else lower)[:, axis]
+                        for axis, end in enumerate(ends)
+                    )
+                ]
+            )
+        return np.flatnonzero(count).tolist()
+
+    def restricted(self, top: int) -> PatchMove:
+        """The move of the hierarchies without their levels above ``top``."""
+        old, new = (
+            (*layout[:-1], tuple(entry for entry in layout[-1] if entry[0] <= top))
+            for layout in self.layouts
+        )
+        changed = [part for part in self._changed if part[0] <= top]
+        return PatchMove(old, new, changed, self.same_ranks)
+
+    def new_numbers(self) -> np.ndarray:
+        """The new number of every old patch that stays (of the others, any)."""
+        old = self.layouts[0][-1]
+        # both lists are sorted: the numbers shift where a patch came or went
+        shift = np.zeros(len(old) + 1, dtype=np.int64)
+        for part in self._changed:
+            at = bisect_left(old, part)
+            gone = at < len(old) and old[at][:2] == part
+            shift[at] += -1 if gone else 1
+        return np.arange(len(old)) + np.cumsum(shift[:-1])
+
+    def near(self, cells: np.ndarray) -> np.ndarray:
+        """The base cells that touch ``cells`` (a mask), those included."""
+        result = cells
+        for axis in range(cells.ndim):
+            grown = result.copy()
+            lead = [slice(None)] * cells.ndim
+            trail = [slice(None)] * cells.ndim
+            lead[axis], trail[axis] = slice(1, None), slice(None, -1)
+            grown[tuple(lead)] |= result[tuple(trail)]
+            grown[tuple(trail)] |= result[tuple(lead)]
+            if self.periodic[axis]:
+                lead[axis], trail[axis] = slice(0, 1), slice(-1, None)
+                grown[tuple(lead)] |= result[tuple(trail)]
+                grown[tuple(trail)] |= result[tuple(lead)]
+            result = grown
+        return result
+
+    def cells_in(self, mask: np.ndarray, lower: np.ndarray) -> np.ndarray:
+        """Whether the cells with the finest-lattice corners ``lower`` lie in base cells ``mask``."""
+        span = self.ratio**self.finest
+        return mask[tuple(lower[:, axis] // span for axis in range(lower.shape[1]))]
+
+    def base_cells(self, lower: np.ndarray) -> np.ndarray:
+        """The base cells (a mask) of the cells with the finest-lattice corners ``lower``."""
+        span = self.ratio**self.finest
+        mask = np.zeros(self.base_shape, dtype=bool)
+        mask[tuple(lower[:, axis] // span for axis in range(lower.shape[1]))] = True
+        return mask
+
+    def nodes_on(
+        self, mask: np.ndarray, lattice: np.ndarray, level: int | None = None
+    ) -> np.ndarray:
+        """Whether nodes lie in the closure of the base cells ``mask``.
+
+        ``lattice`` holds coordinates ``(n, ndim)`` on the lattice of ``level`` (the
+        finest one by default).
+        """
+        span = self.ratio ** (self.finest if level is None else level)
+        ndim = mask.ndim
+        # base nodes at the even places, what is between them at the odd ones
+        closed = np.zeros(tuple(2 * n + 1 for n in mask.shape), dtype=bool)
+        inner = (slice(1, None, 2),) * ndim
+        closed[inner] = mask
+        for axis in range(ndim):
+            even = [slice(None)] * ndim
+            odd = [slice(None)] * ndim
+            odd[axis] = slice(1, None, 2)
+            for place in (slice(0, -1, 2), slice(2, None, 2)):
+                even[axis] = place
+                closed[tuple(even)] |= closed[tuple(odd)]
+            if self.periodic[axis]:
+                even[axis], odd[axis] = slice(0, 1), slice(-1, None)
+                ends = closed[tuple(even)] | closed[tuple(odd)]
+                closed[tuple(even)] = ends
+                closed[tuple(odd)] = ends
+        places = []
+        for axis in range(ndim):
+            steps = np.arange(mask.shape[axis] * span + 1)
+            table = 2 * (steps // span) + (steps % span != 0)
+            places.append(table[lattice[:, axis]])
+        return closed[tuple(places)]
+
+
+class NodeChange:
+    """How the nodes and leaf cells of a moved hierarchy follow from the old ones.
+
+    Attributes:
+        move: The patches that came and went.
+        old: The old nodes; dropped with this object once the new solver is built.
+        to_new: For every old node its new number, -1 if it is gone.
+        cells_old: The old leaf cells that stay, in order.
+        cells_new: The same cells in the new numbering.
+        came: Whether a new leaf cell came with the move.
+        moved_rows: The new nodes whose row of the reduction changed.
+    """
+
+    def __init__(self, move: PatchMove, old: CompositeNodes) -> None:
+        """Start from the old nodes; `CompositeNodes` fills in the rest."""
+        self.move = move
+        self.old = old
+        empty = np.zeros(0, dtype=np.int64)
+        self.to_new = empty
+        self.cells_old = empty
+        self.cells_new = empty
+        self.came = np.zeros(0, dtype=bool)
+        self.moved_rows = np.zeros(0, dtype=bool)
+
+    def affected(
+        self, nodes: CompositeNodes, moved: np.ndarray, cells: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The new and the old leaf cells (masks) whose share of an operator changed.
+
+        Those that came or went, those with a corner in ``moved`` (a mask of the
+        new nodes) and the new cells ``cells``.
+        """
+        new = self.came | any_corner(moved, nodes.cell_corners)
+        if cells is not None:
+            new |= cells
+        old = np.ones(self.old.cell_span.size, dtype=bool)
+        old[self.cells_old] = new[self.cells_new]
+        return new, old
+
+    def reached(
+        self, nodes: CompositeNodes, new: np.ndarray, old: np.ndarray
+    ) -> np.ndarray:
+        """The new nodes that the corners of the affected cells take their values from."""
+        mask = np.zeros(nodes.num_nodes, dtype=bool)
+        mask[columns_of(nodes.reduction, nodes.cell_corners[new])] = True
+        gone = self.to_new[columns_of(self.old.reduction, self.old.cell_corners[old])]
+        mask[gone[gone >= 0]] = True
+        return mask
+
+
+def any_corner(nodes: np.ndarray, corners: np.ndarray) -> np.ndarray:
+    """Whether each cell has a corner among ``nodes`` (a mask); ``corners`` is ``(m, 2**ndim)``."""
+    # the flags of a cell's corners are the bytes of one integer
+    flags = np.ascontiguousarray(nodes[corners])
+    return flags.view(f"u{corners.shape[1]}")[:, 0] != 0
+
+
+def columns_of(matrix: sparse.csr_matrix, rows: np.ndarray) -> np.ndarray:
+    """The columns of the entries in ``rows`` (numbers of any shape, or a mask)."""
+    if rows.dtype == bool and rows.ndim == 1:
+        chosen = rows
+    else:
+        chosen = np.zeros(int(np.shape(matrix)[0]), dtype=bool)
+        chosen[rows] = True
+    return matrix.indices[np.repeat(chosen, np.diff(matrix.indptr))]
+
+
+def rows_with(matrix: sparse.csr_matrix, columns: np.ndarray) -> np.ndarray:
+    """The rows (a mask) with an entry in one of the ``columns`` (a mask)."""
+    entries = np.flatnonzero(columns[matrix.indices])
+    mask = np.zeros(int(np.shape(matrix)[0]), dtype=bool)
+    mask[np.searchsorted(matrix.indptr, entries, side="right") - 1] = True
+    return mask
+
+
+def renumbering(old: np.ndarray, new: np.ndarray, to_new: np.ndarray) -> np.ndarray:
+    """For each of the ``old`` numbers its place among the ``new`` ones, -1 if it is gone.
+
+    ``old`` and ``new`` are increasing subsets of a numbering and of the next one,
+    ``to_new`` the map between the two.
+    """
+    size = int(max(new.max(initial=-1), to_new.max(initial=-1))) + 1
+    place = np.full(size + 1, -1, dtype=np.int64)  # the last for the ones that are gone
+    place[new] = np.arange(new.size)
+    return place[to_new[old]]
+
+
+def inverse(to_new: np.ndarray, size: int) -> np.ndarray:
+    """For each of ``size`` new numbers its old one, -1 if it is new."""
+    result = np.full(size, -1, dtype=np.int64)
+    stays = np.flatnonzero(to_new >= 0)
+    result[to_new[stays]] = stays
+    return result
+
+
+def spliced(
+    old: sparse.csr_matrix,
+    fresh: sparse.csr_matrix,
+    source: np.ndarray,
+    columns: np.ndarray,
+) -> sparse.csr_matrix:
+    """The matrix with the rows ``source`` of ``old``, and those of ``fresh`` where it is -1.
+
+    ``columns`` is the new number of every column of ``old`` (increasing, -1 for
+    the columns that are gone, which no kept row may use); ``fresh`` has the
+    new columns and one row for every -1, in order.
+    """
+    fresh = sparse.csr_matrix(fresh)
+    fresh.sort_indices()
+    lengths = np.diff(old.indptr)
+    size = int(lengths[source[source >= 0]].sum()) + int(fresh.indptr[-1])
+    integer = np.result_type(old.indices.dtype, fresh.indices.dtype)
+    indptr = np.empty(source.size + 1, dtype=integer)
+    indices, data = np.empty(size, dtype=integer), np.empty(size)
+    run: Any = splice_rows.kernel
+    if integer != np.int32:  # more entries than the compiled kernel counts
+        from patchwork.kernels.splice_rows.splice_rows_numpy import splice_rows as run
+    run(
+        old.indptr,
+        old.indices,
+        old.data,
+        fresh.indptr,
+        fresh.indices,
+        fresh.data,
+        source,
+        columns,
+        indptr,
+        indices,
+        data,
+    )
+    return sparse.csr_matrix(
+        (data, indices, indptr), shape=(source.size, int(np.shape(fresh)[1]))
+    )

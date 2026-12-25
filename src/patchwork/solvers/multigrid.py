@@ -51,6 +51,8 @@ The whole system is on every rank, as with ``"lu"``;
 
 from __future__ import annotations
 
+from copy import copy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
@@ -70,18 +72,30 @@ from patchwork.solvers.backends import (
 )
 from patchwork.spaces.boundaries import Dirichlet
 from patchwork.spaces.mass import index_type
+from patchwork.spaces.moves import (
+    NodeChange,
+    columns_of,
+    inverse,
+    renumbering,
+    rows_with,
+    spliced,
+)
 from patchwork.spaces.nodes import CompositeNodes
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
 
     from patchwork.mesh.hierarchy import AMRHierarchy
+    from patchwork.solvers.reuse import SystemChange
 
 #: Stop coarsening the base level once a level has at most this many unknowns.
 COARSEST_UNKNOWNS = 1000
 
 #: Power iterations for the largest eigenvalue of the Jacobi-preconditioned operator.
 POWER_ITERATIONS = 20
+
+#: The same for a level that follows one with other rows (`_moved_start`).
+MOVED_POWER_ITERATIONS = 2
 
 #: Interpolation weights below this are round-off and dropped (`prolongation`).
 ROUND_OFF_WEIGHT = 1.0e-12
@@ -185,6 +199,17 @@ def _halved(hierarchy: AMRHierarchy) -> AMRHierarchy | None:
     return _rebuilt(hierarchy, tuple(n // 2 for n in shape), base, [], axis_nodes)
 
 
+def without_finest(hierarchy: AMRHierarchy, top: int) -> AMRHierarchy:
+    """``hierarchy`` without its levels above ``top``."""
+    base = [(patch.box, patch.ranks) for patch in hierarchy.patches_at_level(0)]
+    patches = [
+        (patch.level, patch.box, patch.ranks)
+        for patch in hierarchy.patches
+        if 0 < patch.level <= top
+    ]
+    return _rebuilt(hierarchy, hierarchy.base_shape, base, patches)
+
+
 def coarser_hierarchies(
     hierarchy: AMRHierarchy, unknowns: int = COARSEST_UNKNOWNS
 ) -> list[AMRHierarchy]:
@@ -195,15 +220,9 @@ def coarser_hierarchies(
     while it has more than ``unknowns`` nodes and its boxes allow it.
     ``hierarchy`` itself is not in the list.
     """
-    base = [(patch.box, patch.ranks) for patch in hierarchy.patches_at_level(0)]
-    result = []
-    for top in range(hierarchy.max_level - 1, -1, -1):
-        patches = [
-            (patch.level, patch.box, patch.ranks)
-            for patch in hierarchy.patches
-            if 0 < patch.level <= top
-        ]
-        result.append(_rebuilt(hierarchy, hierarchy.base_shape, base, patches))
+    result = [
+        without_finest(hierarchy, top) for top in range(hierarchy.max_level - 1, -1, -1)
+    ]
     current = result[-1] if result else hierarchy
     while int(np.prod([n + 1 for n in current.base_shape])) > unknowns:
         coarser = _halved(current)
@@ -523,6 +542,85 @@ def _unit_diagonal_where_empty(matrix: sparse.csr_matrix) -> sparse.csr_matrix:
     return sparse.csr_matrix(matrix + sparse.diags(empty.astype(float)))
 
 
+def _galerkin(
+    interpolation: sparse.csr_matrix, operator: sparse.csr_matrix
+) -> sparse.csr_matrix:
+    """The coarse operator ``P^T A P``, with a one on the diagonal of its empty rows."""
+    return _unit_diagonal_where_empty(
+        sparse.csr_matrix(interpolation.T @ operator @ interpolation)
+    )
+
+
+@dataclass
+class LevelChange:
+    """How a level's unknowns and rows follow from those of the level it replaces.
+
+    Attributes:
+        unknowns: For every old unknown its new number, -1 if it is gone.
+        rows: Whether each new row of the operator is new or changed.
+    """
+
+    unknowns: np.ndarray
+    rows: np.ndarray
+
+
+def _moved_start(
+    level: _Level, change: LevelChange, seed: int
+) -> tuple[np.ndarray, float] | None:
+    """Where the power iteration of a level that follows ``level`` starts.
+
+    Its last vector on the unknowns that stay, and random values of the same size on
+    the rows that changed, which may bring a larger eigenvalue of their own.
+    """
+    if level.vector is None:
+        return None
+    vector = np.zeros(change.rows.size)
+    stays = change.unknowns >= 0
+    vector[change.unknowns[stays]] = level.vector[stays]
+    size = float(np.sqrt(np.mean(level.vector**2)))
+    vector[change.rows] = size * np.random.default_rng(seed).standard_normal(
+        int(change.rows.sum())
+    )
+    return vector, level.upper / 1.1
+
+
+def _moved_galerkin(
+    old: tuple[sparse.csr_matrix, sparse.csr_matrix],
+    interpolation: sparse.csr_matrix,
+    points: np.ndarray,
+    operator: sparse.csr_matrix,
+    fine: LevelChange,
+    coarse: np.ndarray,
+) -> tuple[sparse.csr_matrix, np.ndarray]:
+    """``P^T A P`` after a move, only the coarse rows that changed multiplied out.
+
+    ``old`` holds the interpolation and the coarse operator before the move, ``points``
+    the rows of ``interpolation`` that are new or changed (a mask), ``fine`` the change
+    of ``operator`` and ``coarse`` the new number of every old coarse unknown. A coarse
+    row is a sum over the fine rows it interpolates to: it changes if one of them came,
+    went or changed, or has an entry on a point whose interpolation changed. Returns the
+    coarse operator and the mask of its new or changed rows.
+    """
+    before, old_coarse = old
+    touched = fine.rows | points
+    stay = inverse(fine.unknowns, points.size) >= 0
+    if (points & stay).any():
+        touched |= rows_with(operator, points)
+    rows = inverse(coarse, int(np.shape(interpolation)[1])) < 0
+    rows[columns_of(interpolation, touched)] = True
+    gone = fine.unknowns < 0
+    gone[~gone] = points[fine.unknowns[~gone]]
+    lost = coarse[columns_of(before, gone)]
+    rows[lost[lost >= 0]] = True
+    if 2 * int(rows.sum()) > rows.size:
+        return _galerkin(interpolation, operator), np.ones_like(rows)
+    picked = sparse.csr_matrix(interpolation.T)[np.flatnonzero(rows)]
+    source = inverse(coarse, rows.size)
+    source[rows] = -1
+    result = spliced(old_coarse, picked @ operator @ interpolation, source, coarse)
+    return _unit_diagonal_where_empty(result), rows
+
+
 class _Level:
     """One level of the V-cycle: its operator and its smoother.
 
@@ -539,8 +637,13 @@ class _Level:
         estimate: bool = True,
         groups: list[np.ndarray] | None = None,
         bounds: tuple[float, float] | None = None,
+        start: tuple[np.ndarray, float] | None = None,
     ) -> None:
-        """Estimate the largest eigenvalue of the Jacobi-preconditioned operator."""
+        """Estimate the largest eigenvalue of the Jacobi-preconditioned operator.
+
+        ``start`` continues the iteration of a level that differs in some rows: its
+        last vector on this level's unknowns, and its estimate.
+        """
         size = int(np.shape(matrix)[0])
         self.matrix = matrix
         diagonal = matrix.diagonal()
@@ -548,18 +651,27 @@ class _Level:
         self.steps = int(steps)
         self.chebyshev = bool(estimate)
         self.groups = groups
+        #: The last vector of the power iteration, for a level that follows this one.
+        self.vector: np.ndarray | None = None
         if not estimate:
             self.lower = self.upper = 0.0
             return
         if bounds is not None:
             self.lower, self.upper = bounds
             return
-        vector = np.random.default_rng(seed).standard_normal(size)
-        largest = 1.0
-        for _ in range(POWER_ITERATIONS):
+        largest, iterations = 1.0, POWER_ITERATIONS
+        if start is None:
+            vector = np.random.default_rng(seed).standard_normal(size)
+        else:
+            vector, largest = start
+            iterations = MOVED_POWER_ITERATIONS
+        for _ in range(iterations):
             vector /= np.linalg.norm(vector)
             vector = self.inverse_diagonal * (matrix @ vector)
-            largest = float(np.linalg.norm(vector))
+            estimated = float(np.linalg.norm(vector))
+            # the estimate before the move still bounds the rows that stay
+            largest = estimated if start is None else max(largest, estimated)
+        self.vector = vector
         # PETSc's default interval for a Chebyshev smoother: [0.1, 1.1] x the estimate
         self.lower, self.upper = 0.1 * largest, 1.1 * largest
 
@@ -715,15 +827,18 @@ class VCycle:
             "colours": colours,
         }
 
-    def take_levels(self, operators: list[sparse.csr_matrix]) -> None:
-        """Take the finest levels' ``operators``; the Galerkin products below, the smoothers and the kernel."""
+    def take_levels(
+        self,
+        operators: list[sparse.csr_matrix],
+        starts: list[tuple[np.ndarray, float] | None] | None = None,
+    ) -> None:
+        """Take the finest levels' ``operators``; the Galerkin products below, the smoothers and the kernel.
+
+        ``starts`` are the vectors and estimates each level's smoother starts from (`_Level`).
+        """
         operators = list(operators)
         for interpolation in self.interpolations[len(operators) - 1 :]:
-            operators.append(
-                _unit_diagonal_where_empty(
-                    sparse.csr_matrix(interpolation.T @ operators[-1] @ interpolation)
-                )
-            )
+            operators.append(_galerkin(interpolation, operators[-1]))
         patterns = [(m.indptr, m.indices) for m in operators]
         old = self._patterns
         same = old is not None and len(old) == len(patterns)
@@ -768,6 +883,7 @@ class VCycle:
                     and depth < len(previous_levels)
                     else None
                 ),
+                start=None if starts is None else starts[depth],
             )
             for depth, matrix in enumerate(operators[:-1])
         ]
@@ -941,6 +1057,7 @@ class CompositeMultigrid(VCycle):
         coarsest_unknowns: int = COARSEST_UNKNOWNS,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
+        _moved: tuple[CompositeMultigrid, SystemChange] | None = None,
     ) -> None:
         """Build the coarse spaces and their interpolations, then the levels."""
         self.rtol = float(rtol)
@@ -958,32 +1075,31 @@ class CompositeMultigrid(VCycle):
         # `update_reaction`: built when a reaction map is first asked for
         self._node_transfer: sparse.csr_matrix | None = None
         self._reaction_nodes = (system.nodes, np.asarray(system.unknowns))
+        #: The system whose operator this is; ``None`` once it has taken another one.
+        self._system: LinearSystem | None = None
         fine = system.nodes
         fine_unknowns = np.asarray(system.unknowns)
-        self.hierarchies = coarser_hierarchies(fine.hierarchy, coarsest_unknowns)
-        interpolations: list[sparse.csr_matrix] = []
         # lattice coordinates of every level's unknowns, for the colours of the
         # Gauss-Seidel smoother (none for Chebyshev)
         colours = smoother == "gauss-seidel"
-        coordinates = [np.asarray(fine.lattice)[fine_unknowns]] if colours else []
-        for hierarchy in self.hierarchies:
-            coarse = CompositeNodes(hierarchy, coarse=True)
-            coarse_unknowns = _unknowns(coarse, system)
-            if not coarse_unknowns.size:
-                break
-            interpolations.append(
-                prolongation(coarse, coarse_unknowns, fine, fine_unknowns)
-            )
-            if colours:
-                coordinates.append(np.asarray(coarse.lattice)[coarse_unknowns])
-            fine, fine_unknowns = coarse, coarse_unknowns
+        self._coarsest_unknowns = int(coarsest_unknowns)
+        #: The nodes and unknowns of the coarse spaces, the finest first: what a
+        #: solver on a moved hierarchy takes over.
+        self._spaces: list[tuple[CompositeNodes, np.ndarray]] = []
+        changes: list[LevelChange] = []
+        points: list[np.ndarray] = []
+        if _moved is None:
+            interpolations, more_coordinates = self._build_spaces(system)
         else:
-            more, more_coordinates = self._lattice_levels(
-                fine, fine_unknowns, system, coarsest_unknowns
-            )
-            interpolations += more
-            if colours:
-                coordinates += more_coordinates
+            interpolations, changes, points = self._move_spaces(system, *_moved)
+            more_coordinates = _moved[0]._lattice_coordinates
+        self._lattice_coordinates = more_coordinates
+        coordinates = []
+        if colours:
+            coordinates = [
+                np.asarray(nodes.lattice)[unknowns]
+                for nodes, unknowns in ((fine, fine_unknowns), *self._spaces)
+            ] + more_coordinates
         super().__init__(
             interpolations,
             coordinates,
@@ -997,7 +1113,142 @@ class CompositeMultigrid(VCycle):
         self._volumes = (nodes.reduction.T @ nodes.volumes)[system.unknowns]
         self.iterations = 0
         self.residuals: list[float] = []
-        self.update(system)
+        #: The rows of every level's operator that were multiplied out, the finest
+        #: coarse level first: fewer than all after a move (`setup_moved`).
+        self.coarse_rows: list[int] = []
+        if _moved is None:
+            self.update(system)
+        else:
+            self._take_moved(system, _moved[0], changes, points)
+
+    def _build_spaces(
+        self, system: LinearSystem
+    ) -> tuple[list[sparse.csr_matrix], list[np.ndarray]]:
+        """The coarse spaces and the interpolations between them, all built.
+
+        Returns the interpolations and the lattice coordinates of the levels below
+        the last hierarchy (`_lattice_levels`).
+        """
+        fine, fine_unknowns = system.nodes, np.asarray(system.unknowns)
+        self.hierarchies = coarser_hierarchies(fine.hierarchy, self._coarsest_unknowns)
+        interpolations: list[sparse.csr_matrix] = []
+        for hierarchy in self.hierarchies:
+            coarse = CompositeNodes(hierarchy, coarse=True)
+            coarse_unknowns = _unknowns(coarse, system)
+            if not coarse_unknowns.size:
+                return interpolations, []
+            interpolations.append(
+                prolongation(coarse, coarse_unknowns, fine, fine_unknowns)
+            )
+            self._spaces.append((coarse, coarse_unknowns))
+            fine, fine_unknowns = coarse, coarse_unknowns
+        more, coordinates = self._lattice_levels(
+            fine, fine_unknowns, system, self._coarsest_unknowns
+        )
+        return interpolations + more, coordinates
+
+    def _move_spaces(
+        self, system: LinearSystem, old: CompositeMultigrid, change: SystemChange
+    ) -> tuple[list[sparse.csr_matrix], list[LevelChange], list[np.ndarray]]:
+        """The coarse spaces after some patches moved, from those of ``old``.
+
+        A coarse space without a patch that came or went is the old one. The
+        interpolation to a point changes only if the point is new, or lies at a coarse
+        cell that came or went or whose corners' values are interpolated otherwise.
+        Returns the interpolations, the change of every level's unknowns (the finest
+        first; the rows of the coarse ones are filled in by `_take_moved`) and the new or
+        changed rows of every interpolation.
+        """
+        fine, fine_unknowns = system.nodes, np.asarray(system.unknowns)
+        move = change.nodes.move
+        self.hierarchies = list(old.hierarchies)
+        changes = [LevelChange(change.unknowns, change.rows)]
+        interpolations, points = [], []
+        for depth, (old_coarse, old_unknowns) in enumerate(old._spaces):
+            top = move.finest - 1 - depth
+            fresh = inverse(changes[-1].unknowns, fine_unknowns.size) < 0
+            if top >= move.lowest:
+                hierarchy = without_finest(fine.hierarchy, top)
+                below = NodeChange(move.restricted(top), old_coarse)
+                coarse = CompositeNodes(hierarchy, coarse=True, change=below)
+                coarse_unknowns = _unknowns(coarse, system)
+                numbers = renumbering(old_unknowns, coarse_unknowns, below.to_new)
+                # the base cells whose coarse cells give their points other values
+                cells, _ = below.affected(coarse, below.moved_rows)
+                region = below.move.base_cells(coarse.cell_lower[cells])
+                fresh |= move.nodes_on(region, fine.lattice[fine_unknowns], top + 1)
+            else:
+                coarse, coarse_unknowns = old_coarse, old_unknowns
+                if top >= 0 and not move.same_ranks:
+                    # the same nodes on patches of other ranks
+                    coarse = copy(old_coarse)
+                    coarse.hierarchy = without_finest(fine.hierarchy, top)
+                    coarse._cell_ranks = coarse._node_ranks = None
+                numbers = np.arange(old_unknowns.size)
+            self.hierarchies[depth] = coarse.hierarchy
+            before = old.interpolations[depth]
+            if fresh.any():
+                source = inverse(changes[-1].unknowns, fine_unknowns.size)
+                source[fresh] = -1
+                rows = prolongation(coarse, coarse_unknowns, fine, fine_unknowns[fresh])
+                interpolations.append(spliced(before, rows, source, numbers))
+            else:
+                interpolations.append(before)
+            points.append(fresh)
+            self._spaces.append((coarse, coarse_unknowns))
+            changes.append(LevelChange(numbers, np.zeros(0, dtype=bool)))
+            fine, fine_unknowns = coarse, coarse_unknowns
+        # the lattice levels below the last hierarchy: its base level has not moved
+        for interpolation in old.interpolations[len(old._spaces) :]:
+            interpolations.append(interpolation)
+            points.append(np.zeros(int(np.shape(interpolation)[0]), dtype=bool))
+            changes.append(
+                LevelChange(
+                    np.arange(int(np.shape(interpolation)[1])), np.zeros(0, dtype=bool)
+                )
+            )
+        return interpolations, changes, points
+
+    def _take_moved(
+        self,
+        system: LinearSystem,
+        old: CompositeMultigrid,
+        changes: list[LevelChange],
+        points: list[np.ndarray],
+    ) -> None:
+        """The levels of ``system``'s operator, from those of ``old`` outside the changed rows."""
+        operator = sparse.csr_matrix(system.matrix, dtype=float)
+        operator.sum_duplicates()
+        self.symmetric, self.singular = bool(system.symmetric), bool(system.singular)
+        self.matrix = self._reference = operator
+        operators = [operator]
+        old_operators = [
+            *(level.matrix for level in old.levels),
+            old._coarsest_operator,
+        ]
+        for depth, interpolation in enumerate(self.interpolations):
+            coarse, changes[depth + 1].rows = _moved_galerkin(
+                (old.interpolations[depth], old_operators[depth + 1]),
+                interpolation,
+                points[depth],
+                operators[-1],
+                changes[depth],
+                changes[depth + 1].unknowns,
+            )
+            operators.append(coarse)
+            self.coarse_rows.append(int(changes[depth + 1].rows.sum()))
+        if self.interpolations:
+            self._reference_coarse = operators[1]
+        starts = [
+            _moved_start(level, change, depth)
+            for depth, (level, change) in enumerate(
+                zip(old.levels, changes, strict=False)
+            )
+        ]
+        self.take_levels(operators, starts)
+        if not system.reaction:
+            self._stiffness = self.matrix
+        self._system = system
 
     @sp.profile("patchwork.multigrid_update", tags=PROFILE_TAGS)
     def update(self, system: LinearSystem) -> None:
@@ -1020,10 +1271,12 @@ class CompositeMultigrid(VCycle):
             self._stiffness = self.matrix
             self._reaction_maps = None
         self._reaction_nodes = (system.nodes, np.asarray(system.unknowns))
+        self._system = system
 
     def _take(self, operator: sparse.csr_matrix, change: np.ndarray | None) -> None:
         """The levels of ``operator``: the reference's plus a diagonal ``change``, or new."""
         self.matrix = operator
+        self._system = None
         if change is None:
             self._reference = operator
             self._off_diagonal = None
@@ -1034,9 +1287,7 @@ class CompositeMultigrid(VCycle):
             if change is None:
                 self._diagonal_map = None
                 first = self.interpolations[0]
-                coarse = _unit_diagonal_where_empty(
-                    sparse.csr_matrix(first.T @ operator @ first)
-                )
+                coarse = _galerkin(first, operator)
                 self._reference_coarse = coarse
             else:
                 if self._diagonal_map is None:
@@ -1079,9 +1330,7 @@ class CompositeMultigrid(VCycle):
             maps = [_galerkin_of_diagonal(transfer, stiffness)]
             if self.interpolations:
                 first = self.interpolations[0]
-                coarse = _unit_diagonal_where_empty(
-                    sparse.csr_matrix(first.T @ stiffness @ first)
-                )
+                coarse = _galerkin(first, stiffness)
                 maps.append(
                     _galerkin_of_diagonal(sparse.csr_matrix(transfer @ first), coarse)
                 )
@@ -1095,6 +1344,7 @@ class CompositeMultigrid(VCycle):
             for base, mapping in self._reaction_maps
         ]
         self.matrix = operators[0]
+        self._system = None
         self.take_levels(operators)
 
     def _find_diagonal_positions(self) -> None:
@@ -1330,6 +1580,30 @@ class MultigridBackend(Backend):
     def setup(self, system: LinearSystem) -> CompositeMultigrid:
         """Build the levels."""
         return CompositeMultigrid(system, **self.options)
+
+    def setup_moved(
+        self, system: LinearSystem, solver: Any, old: LinearSystem, change: SystemChange
+    ) -> CompositeMultigrid | None:
+        """The levels of ``system`` from ``solver``'s of ``old``, before some patches moved.
+
+        ``None`` if they cannot serve: the solver has taken another operator since, or
+        the Dirichlet faces (the coarse unknowns) differ.
+        """
+        faces = [
+            {
+                face
+                for face, condition in one.faces.items()
+                if isinstance(condition, Dirichlet)
+            }
+            for one in (old, system)
+        ]
+        if (
+            type(solver) is not CompositeMultigrid
+            or solver._system is not old
+            or faces[0] != faces[1]
+        ):
+            return None
+        return CompositeMultigrid(system, **self.options, _moved=(solver, change))
 
     def __repr__(self) -> str:
         """The backend and its options."""
