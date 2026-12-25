@@ -329,6 +329,8 @@ def test_interpolation_is_the_composite_interpolant_and_the_deposit_s_transpose(
 
     nx, ny, nq = mesh.migrate(*share(x, y, q), name="q")
     found = mesh.interpolate(nx, ny, "q")
+    old = mesh.interpolate(nx, ny, "q", times={})
+    np.testing.assert_allclose(found, old, rtol=1e-14, atol=1e-14)
 
     expected = nodes.evaluation(np.array([nx, ny])) @ values
     assert found.shape == nx.shape

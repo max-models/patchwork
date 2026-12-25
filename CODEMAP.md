@@ -54,7 +54,7 @@ src/patchwork/
   kernels/               compiled kernels, one folder each (see below)
     locate_points/  deposit_nodes/  deposit_nodes_1d/  deposit_nodes_3d/
     scatter_blocks/  gather_blocks/  multigrid_vcycle/
-    (the fused patch deposit kernels scatter_patches_* live in mpifield)
+    (the fused patch kernels scatter_patches_* and gather_patches_* live in mpifield)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
 examples/                short scripts, each saves a PNG next to itself
 tutorials/               01..23 Jupyter notebooks, published as the docs' examples

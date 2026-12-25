@@ -256,10 +256,21 @@ def test_graded_and_cylindrical_hierarchies_match_the_composite_deposit() -> Non
     points, charges = _markers(2, 300)
     graded.deposit(*points, charges, "q")
     graded.accumulate_halos("q")
+    graded_nodes = CompositeNodes(graded)
     np.testing.assert_allclose(
-        CompositeNodes(graded).from_patches("q"),
-        CompositeNodes(graded).deposit(points, charges),
-        atol=1e-12,
+        graded_nodes.from_patches("q"),
+        graded_nodes.deposit(points, charges),
+        rtol=1e-14,
+        atol=1e-14,
+    )
+    values = np.random.default_rng(17).normal(size=graded_nodes.num_nodes)
+    graded_nodes.to_patches(values, "q")
+    graded.exchange_halos("q")
+    np.testing.assert_allclose(
+        graded.interpolate(*points, "q"),
+        graded_nodes.evaluation(points) @ values,
+        rtol=1e-14,
+        atol=1e-14,
     )
 
     rings = AMRHierarchy((8, 8), ((0.0, 1.0), (0.0, 2.0)), geometry="cylindrical")
@@ -268,10 +279,149 @@ def test_graded_and_cylindrical_hierarchies_match_the_composite_deposit() -> Non
     points, charges = _markers(2, 300)
     rings.deposit(*points, charges, "q")
     rings.accumulate_halos("q")
+    ring_nodes = CompositeNodes(rings)
     np.testing.assert_allclose(
-        CompositeNodes(rings).from_patches("q"),
-        CompositeNodes(rings).deposit(points, charges),
-        atol=1e-12,
+        ring_nodes.from_patches("q"),
+        ring_nodes.deposit(points, charges),
+        rtol=1e-14,
+        atol=1e-14,
+    )
+    values = np.random.default_rng(19).normal(size=ring_nodes.num_nodes)
+    ring_nodes.to_patches(values, "q")
+    rings.exchange_halos("q")
+    np.testing.assert_allclose(
+        rings.interpolate(*points, "q"),
+        ring_nodes.evaluation(points) @ values,
+        rtol=1e-14,
+        atol=1e-14,
+    )
+
+
+@SERIAL
+def test_one_compiled_call_per_gather(monkeypatch) -> None:
+    import mpifield.kernels.gather_patches_2d as kernel_module
+
+    original = kernel_module.kernel
+    spy = _scatter(original)
+    monkeypatch.setattr(kernel_module, "kernel", spy)
+    mesh = _hierarchy(2)
+    points, _ = _markers(2)
+    nodes = CompositeNodes(mesh)
+    nodes.to_patches(np.arange(1.0, nodes.num_nodes + 1.0), "q")
+    mesh.exchange_halos("q")
+    mesh.interpolate(*points, "q")
+    assert len(spy.calls) == 1
+    mesh.interpolate(*points, "q", times={})
+    assert len(spy.calls) == 1  # times falls back to the per-patch path
+
+
+@SERIAL
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_gather_matches_evaluation_is_the_transpose_and_falls_back(ndim: int) -> None:
+    mesh = _hierarchy(ndim)
+    nodes = CompositeNodes(mesh)
+    rng = np.random.default_rng(13)
+    values = rng.normal(size=nodes.num_nodes)
+    nodes.to_patches(values, "q")
+    mesh.exchange_halos("q")
+    points, charges = _markers(ndim)
+    got = mesh.interpolate(*points, "q")
+    expected = nodes.evaluation(points) @ values
+    np.testing.assert_allclose(got, expected, rtol=1e-14, atol=1e-14)
+
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        fallback = mesh.interpolate(*points, "q")
+    np.testing.assert_allclose(fallback, got, rtol=1e-14, atol=1e-14)
+
+    seconds: dict = {}
+    timed = mesh.interpolate(*points, "q", times=seconds)
+    assert seconds
+    np.testing.assert_allclose(timed, got, rtol=1e-14, atol=1e-14)
+
+    mesh.deposit(*points, charges, "q")
+    mesh.accumulate_halos("q")
+    deposited = nodes.from_patches("q")
+    assert float(charges @ got) == pytest.approx(
+        float(deposited @ values), rel=1e-12, abs=1e-12
+    )
+
+
+@SERIAL
+def test_gather_periodic_subnormal_and_huge_positions() -> None:
+    line = AMRHierarchy((4,), bounds=((0.0, 4.0),), periodic=(True,))
+    line.allocate_field("q", centering="node", halo=1)
+    nodes = CompositeNodes(line)
+    values = np.arange(1.0, nodes.num_nodes + 1.0)
+    nodes.to_patches(values, "q")
+    line.exchange_halos("q")
+    points = np.array(
+        [
+            np.nextafter(0.0, -1.0),
+            -1e-323,
+            -1e-16,
+            1e100,
+            1e299,
+            1e300,
+            -1e300,
+            np.nan,
+            np.inf,
+        ]
+    )
+    got = line.interpolate(points, "q")
+    expected = nodes.evaluation(points[None, :7]) @ values
+    np.testing.assert_allclose(got[:7], expected, rtol=1e-14, atol=1e-14)
+    assert got[7] == 0.0  # non-finite positions gather zero
+    assert got[8] == 0.0
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        fast_np = line.interpolate(points, "q")
+    np.testing.assert_allclose(fast_np, got, rtol=1e-14, atol=1e-14)
+    timed = line.interpolate(points, "q", times={})
+    np.testing.assert_allclose(timed, got, rtol=1e-14, atol=1e-14)
+
+
+@SERIAL
+def test_gather_empty_one_layouts_and_float32_field() -> None:
+    mesh = _hierarchy(2)
+    nodes = CompositeNodes(mesh)
+    rng = np.random.default_rng(15)
+    values = rng.normal(size=nodes.num_nodes)
+    nodes.to_patches(values, "q")
+    mesh.exchange_halos("q")
+    empty = np.empty((2, 0))
+    assert mesh.interpolate(*empty, "q").shape == (0,)
+    one = np.array([[0.5], [0.5]])
+    np.testing.assert_allclose(
+        mesh.interpolate(*one, "q"),
+        nodes.evaluation(one) @ values,
+        rtol=1e-14,
+        atol=1e-14,
+    )
+    points, _ = _markers(2)
+    got = mesh.interpolate(*points, "q")
+    fortran = np.asfortranarray(points)
+    np.testing.assert_allclose(
+        mesh.interpolate(fortran[0], fortran[1], "q"), got, rtol=1e-14, atol=1e-14
+    )
+    padded = np.zeros((2, points.shape[1] + 4))
+    padded[:, : points.shape[1]] = points
+    strided = padded[:, : points.shape[1]]
+    np.testing.assert_allclose(
+        mesh.interpolate(strided[0], strided[1], "q"), got, rtol=1e-14, atol=1e-14
+    )
+    readonly = points.copy()
+    readonly.flags.writeable = False
+    np.testing.assert_allclose(
+        mesh.interpolate(readonly[0], readonly[1], "q"), got, rtol=1e-14, atol=1e-14
+    )
+    mesh.allocate_field("q32", centering="node", halo=1, dtype=np.float32)
+    values32 = values.astype(np.float32)
+    nodes.to_patches(values32, "q32")
+    mesh.exchange_halos("q32")
+    np.testing.assert_allclose(
+        mesh.interpolate(*points, "q32"),
+        nodes.evaluation(points) @ values32,
+        rtol=1e-6,
+        atol=1e-6,
     )
 
 
@@ -288,6 +438,8 @@ def test_mapped_hierarchy_logical_deposit_still_works_and_hierarchy_refuses() ->
     charges = np.array([1.0, -0.5])
     with pytest.raises(NotImplementedError, match="mapped"):
         mesh.deposit(*points, charges, "q")
+    with pytest.raises(NotImplementedError, match="mapped"):
+        mesh.interpolate(points[0], points[1], "q")
     nodes = CompositeNodes(mesh)
     deposited = nodes.deposit(points, charges, logical=True)
     assert deposited.sum() == pytest.approx(charges.sum(), rel=1e-13)
@@ -300,6 +452,7 @@ def test_openmp_builds_and_threads_agree(ndim: int, tmp_path: Path) -> None:
         setup = HIERARCHY
         deposit = "mesh.deposit(x, y, q, 'q')"
         charge = "q"
+        coordinates = "x, y"
     else:
         setup = """
 import numpy as np
@@ -315,6 +468,7 @@ q = rng.normal(size=40000)
 """
         deposit = "mesh.deposit(x, y, z, q, 'q')"
         charge = "q"
+        coordinates = "x, y, z"
     script = tmp_path / "run.py"
     script.write_text(
         setup
@@ -325,12 +479,16 @@ from patchwork.spaces.nodes import CompositeNodes
 {deposit}
 mesh.accumulate_halos("q")
 field = CompositeNodes(mesh).from_patches("q")
+mesh.exchange_halos("q")
+gathered = mesh.interpolate({coordinates}, name="q")
 np.save(sys.argv[1], field)
-print(field.sum(), {charge}.sum())
+np.save(sys.argv[2], gathered)
+print(field.sum(), {charge}.sum(), gathered.sum())
 """
     )
     src = str(Path(patchwork.__file__).resolve().parents[1])
     outputs = []
+    gathered_outputs = []
     for name, env_add in (
         ("serial", {"MPIFIELD_OPENMP": "0", "PATCHWORK_OPENMP": "0"}),
         ("omp1", {"MPIFIELD_OPENMP": "1", "OMP_NUM_THREADS": "1"}),
@@ -341,18 +499,23 @@ print(field.sum(), {charge}.sum())
         env.update(env_add)
         env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
         out = tmp_path / f"{name}.npy"
+        out_g = tmp_path / f"{name}_gather.npy"
         result = subprocess.run(
-            [sys.executable, str(script), str(out)],
+            [sys.executable, str(script), str(out), str(out_g)],
             env=env,
             capture_output=True,
             text=True,
             check=True,
         )
-        charge, total = (float(v) for v in result.stdout.split())
-        assert charge == pytest.approx(total, rel=1e-12, abs=1e-10)
+        charge_v, total, total_g = (float(v) for v in result.stdout.split())
+        assert charge_v == pytest.approx(total, rel=1e-12, abs=1e-10)
+        assert np.isfinite(total_g)
         outputs.append(np.load(out))
+        gathered_outputs.append(np.load(out_g))
     for other in outputs[1:]:
         np.testing.assert_allclose(other, outputs[0], rtol=1e-12, atol=1e-12)
+    for other in gathered_outputs[1:]:
+        np.testing.assert_allclose(other, gathered_outputs[0], rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.skipif(SIZE == 1, reason="needs several ranks")
@@ -378,6 +541,49 @@ def test_more_ranks_than_patches_and_empty_markers() -> None:
     own = sum(float(p.field("q").local.sum()) for p in mesh.local_patches)
     total = WORLD.allreduce(own, op=MPI.SUM)
     assert total == pytest.approx(float(q.sum()), rel=1e-12, abs=1e-10)
+    values = rng.normal(size=nodes.num_nodes)
+    nodes.to_patches(values, "q")
+    mesh.exchange_halos("q")
+    if WORLD.Get_rank() == 0:
+        gathered = mesh.interpolate(x, y, "q")
+        np.testing.assert_allclose(
+            gathered,
+            nodes.evaluation(np.array([x, y])) @ values,
+            rtol=1e-14,
+            atol=1e-14,
+        )
+    else:
+        empty = mesh.interpolate(np.empty(0), np.empty(0), "q")
+        assert empty.shape == (0,)
+
+
+@pytest.mark.skipif(SIZE == 1, reason="needs several ranks")
+def test_gather_does_not_exchange_stale_halos() -> None:
+    mesh = AMRHierarchy(base_shape=(16, 12), periodic=(False, True), comm=WORLD)
+    mesh.add_patch(level=1, box=((0, 32), (0, 24)), ranks=tuple(range(SIZE)))
+    mesh.allocate_field("q", centering="node", halo=1)
+    nodes = CompositeNodes(mesh)
+    values = np.random.default_rng(23).normal(size=nodes.num_nodes)
+    nodes.to_patches(values, "q")
+    xg, yg = np.meshgrid(np.linspace(0.0, 1.0, 81), np.linspace(0.0, 1.0, 61))
+    x, y = xg.ravel(), yg.ravel()
+    mine = mesh.owner(x, y, "q") == WORLD.Get_rank()
+    lx, ly = x[mine], y[mine]
+    before = mesh.interpolate(lx, ly, "q")
+    mesh.exchange_halos("q")
+    after = mesh.interpolate(lx, ly, "q")
+    old = mesh.interpolate(lx, ly, "q", times={})
+    np.testing.assert_allclose(after, old, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(
+        after,
+        nodes.evaluation(np.array([lx, ly])) @ values,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    diff = WORLD.allreduce(
+        float(np.max(np.abs(before - after))) if before.size else 0.0, op=MPI.MAX
+    )
+    assert diff > 1e-12
 
 
 @pytest.mark.skipif(SIZE == 1, reason="needs several ranks")
@@ -411,3 +617,5 @@ def test_a_replicated_field_is_refused_by_the_fused_deposit() -> None:
     point = np.array([[0.3], [0.4]])
     with pytest.raises(ValueError, match="replicated"):
         mesh.deposit(*point, np.ones(1), "q")
+    with pytest.raises(ValueError, match="replicated"):
+        mesh.interpolate(point[0], point[1], "q")

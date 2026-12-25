@@ -3111,7 +3111,11 @@ class AMRHierarchy:
         reads the corners of its cell in the finest patch that holds it, with the
         linear or bilinear weights of `deposit`, of which this is the transpose:
         for a field computed patch by patch, such as an electric field that jumps at a
-        coarse-fine edge, every marker sees the field of its own patch. The markers
+        coarse-fine edge, every marker sees the field of its own patch. With
+        mpifield's linear degree and a float64 field the markers of all patches are
+        gathered at once by one compiled call of the ``gather_patches_*`` kernels
+        (a finest-lattice patch map and the blocks' flat node arrays), with no
+        Python loop over the patches or markers. The markers
         must be on the ranks that `owner` gives (use `migrate`) and the
         halos filled (`exchange_halos`), since a cell's upper corners may be in
         the halo. A marker outside the domain gets zero. Returns an array of the shape
@@ -3136,63 +3140,76 @@ class AMRHierarchy:
         flat, shape = self._points(coordinates)
         module = xp.get_array_module(*flat)
         if (
-            not any(map(xp.is_gpu, flat))
-            and self.ndim in (2, 3)
+            times is None
+            and not any(map(xp.is_gpu, flat))
             and _built_in(weights)
             and weights.degree == 1
             and np.dtype(self._field_specs[name]["dtype"]) == np.dtype(float)
         ):
-            tables = self._marker_tables(name)
+            tables = self._deposit_tables(name)
             if tables is not None:
-                from patchwork.kernels.gather_nodes import kernel as gather_nodes
-                from patchwork.kernels.gather_nodes_3d import kernel as gather_nodes_3d
+                from mpifield.kernels.gather_patches_1d import (
+                    kernel as gather_patches_1d,
+                )
+                from mpifield.kernels.gather_patches_2d import (
+                    kernel as gather_patches_2d,
+                )
+                from mpifield.kernels.gather_patches_3d import (
+                    kernel as gather_patches_3d,
+                )
 
                 (
                     origin,
                     spacing,
                     cells,
                     periodic,
-                    leaf_map,
-                    corners,
-                    cell_lower,
-                    cell_span,
-                    cell_patch,
+                    block_shift,
+                    patch_map,
+                    patch_base,
+                    patch_strides,
+                    patch_shift,
+                    patch_inv_span,
                     flat_data,
-                    cell_inv_span,
                 ) = tables
-                if flat_data.data.dtype == np.float64:
-                    values = np.zeros(flat[0].size)
-                    if flat[0].size:
+                gather_patches = (
+                    gather_patches_1d,
+                    gather_patches_2d,
+                    gather_patches_3d,
+                )[self.ndim - 1]
+                size = flat[0].size
+                # the kernel writes every entry, zeros included
+                values = np.empty(size)
+                status = np.zeros(1, dtype=np.int64)
+                if size:
+                    if self.graded:
+                        points = self._point_matrix(self.logical_points(tuple(flat)))
+                    else:
                         points = self._point_matrix(flat)
-                        if self.ndim == 2:
-                            gather_nodes(
-                                points,
-                                origin,
-                                spacing,
-                                cells,
-                                periodic,
-                                leaf_map,
-                                corners,
-                                cell_lower,
-                                cell_span,
-                                flat_data.data,
-                                values,
-                            )
-                        else:
-                            gather_nodes_3d(
-                                points,
-                                origin,
-                                spacing,
-                                cells,
-                                periodic,
-                                leaf_map,
-                                corners,
-                                cell_lower,
-                                cell_span,
-                                flat_data.data,
-                                values,
-                            )
-                    return values.reshape(shape)
+                    gather_patches(
+                        points,
+                        origin,
+                        spacing,
+                        cells,
+                        periodic,
+                        block_shift,
+                        patch_map,
+                        patch_base,
+                        patch_strides,
+                        patch_shift,
+                        patch_inv_span,
+                        flat_data.data,
+                        values,
+                        status,
+                    )
+                wrong = int(status[0])
+                if self.comm.Get_size() > 1:
+                    wrong = self.comm.allreduce(wrong, op=MPI.SUM)
+                if wrong:
+                    raise ValueError(
+                        "markers must be on the rank that owns them "
+                        "(see owner and migrate)"
+                    )
+                return values.reshape(shape)
         found, cell, wrapped = self._cells(flat)
         wrong = (found >= 0) & (self._owners(found, cell, name) != self.comm.Get_rank())
         if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):

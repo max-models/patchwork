@@ -2637,7 +2637,7 @@ mpi = [
 [[package]]
 name = "mpifield"
 version = "0.1.0"
-source = { git = "https://github.com/max-models/mpifield?branch=devel#48d03b85a5fd149c62237a443eb5e267ab0f615e" }
+source = { git = "https://github.com/max-models/mpifield?branch=devel#4f208f1a33ea894fa54d812844c37dbcfde913b9" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
