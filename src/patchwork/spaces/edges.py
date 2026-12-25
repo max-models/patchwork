@@ -1106,27 +1106,6 @@ class CompositeEdges:
             sizes[axis] = positions[cell + 1] - positions[cell]
         return leaf, lattice, sizes, inside
 
-    @method(
-        equations={
-            "pieces": r"j_\mathrm{lower} \mathrel{+}= q\,\frac{\Delta x}{h_x}(1 - \eta_\mathrm{mid}), \qquad j_\mathrm{upper} \mathrel{+}= q\,\frac{\Delta x}{h_x}\,\eta_\mathrm{mid}, \qquad \text{likewise for the } y\text{-edges}",
-            "continuity": r"(G T)^\top j = T^\top\big(Q(\mathbf{x}_1) - Q(\mathbf{x}_0)\big)",
-            "product": r"a_1 b_1 - a_0 b_0 = \Delta a\,\bar b + \bar a\,\Delta b \quad \text{for linear } a(t), b(t)",
-            "work": r"j^\top e = \sum_k q_k \int_{\mathbf{x}_0}^{\mathbf{x}_1} \mathbf{E}\cdot d\mathbf{l}",
-        },
-        assumptions=(
-            "on a 1D mesh without gaps the leaf cells are a line of sorted nodes (`patchwork.LineGrid`), and the kernel ``deposit_paths_line_1d`` integrates every path on it; otherwise: straight paths, clipped to the leaf cells of every patch (a path in the plane of a patch face instead goes, piece by piece, to the one leaf cell of each midpoint) and integrated on the patch's block by patchwork's compiled path deposit, which cuts them at its cell faces and integrates the edge functions (linear along a piece in 2D, quadratic in 3D) exactly; `_deposit_pieces` (Simpson's rule on the finest-lattice pieces) is the NumPy reference",
-            r"$Q$ the bilinear node deposit (`CompositeNodes.deposit`); conserved across patch edges and periodic seams to round-off",
-            "pieces outside the domain deposit nothing",
-        ),
-        references=(
-            "[Villasenor and Buneman, Comput. Phys. Commun. 69, 306 (1992)](https://doi.org/10.1016/0010-4655(92)90169-Y)",
-        ),
-        components=(
-            "patchwork.spaces.nodes.CompositeNodes.deposit",
-            "patchwork.fields.edges.EdgeWeighting",
-        ),
-        symbolic=_continuity_rules,
-    )
     # Lines -------------------------------------------------------------------------#
     def _line_grid(self) -> LineGrid | None:
         """The leaf cells as the `LineGrid` of the line kernels, built at the first use.
@@ -1160,6 +1139,27 @@ class CompositeEdges:
             self._line = line
         return self._line
 
+    @method(
+        equations={
+            "pieces": r"j_\mathrm{lower} \mathrel{+}= q\,\frac{\Delta x}{h_x}(1 - \eta_\mathrm{mid}), \qquad j_\mathrm{upper} \mathrel{+}= q\,\frac{\Delta x}{h_x}\,\eta_\mathrm{mid}, \qquad \text{likewise for the } y\text{-edges}",
+            "continuity": r"(G T)^\top j = T^\top\big(Q(\mathbf{x}_1) - Q(\mathbf{x}_0)\big)",
+            "product": r"a_1 b_1 - a_0 b_0 = \Delta a\,\bar b + \bar a\,\Delta b \quad \text{for linear } a(t), b(t)",
+            "work": r"j^\top e = \sum_k q_k \int_{\mathbf{x}_0}^{\mathbf{x}_1} \mathbf{E}\cdot d\mathbf{l}",
+        },
+        assumptions=(
+            "on a 1D mesh without gaps the leaf cells are a line of sorted nodes (`patchwork.LineGrid`), and the kernel ``deposit_paths_line_1d`` integrates every path on it; otherwise: straight paths, clipped to the leaf cells of every patch (a path in the plane of a patch face instead goes, piece by piece, to the one leaf cell of each midpoint) and integrated on the patch's block by patchwork's compiled path deposit, which cuts them at its cell faces and integrates the edge functions (linear along a piece in 2D, quadratic in 3D) exactly; `_deposit_pieces` (Simpson's rule on the finest-lattice pieces) is the NumPy reference",
+            r"$Q$ the bilinear node deposit (`CompositeNodes.deposit`); conserved across patch edges and periodic seams to round-off",
+            "pieces outside the domain deposit nothing",
+        ),
+        references=(
+            "[Villasenor and Buneman, Comput. Phys. Commun. 69, 306 (1992)](https://doi.org/10.1016/0010-4655(92)90169-Y)",
+        ),
+        components=(
+            "patchwork.spaces.nodes.CompositeNodes.deposit",
+            "patchwork.fields.edges.EdgeWeighting",
+        ),
+        symbolic=_continuity_rules,
+    )
     def deposit_paths(
         self, start: np.ndarray, end: np.ndarray, charges: np.ndarray
     ) -> np.ndarray:

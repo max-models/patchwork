@@ -5,6 +5,7 @@ from __future__ import annotations
 import cunumpy as xp
 import numpy as np
 import pytest
+from methodcard import card
 
 from patchwork import AMRHierarchy, CompositeEdges, CompositeNodes, Line
 from patchwork.spaces import edges as edges_module
@@ -141,6 +142,13 @@ def test_no_paths_no_points_and_other_arrays(space) -> None:
     np.testing.assert_array_equal(
         space.gather(wide[0], values), space.gather(start.astype(float), values)
     )
+
+
+def test_the_method_card_is_on_the_path_deposit() -> None:
+    """The docs render it by this name."""
+    assert card(CompositeEdges.deposit_paths).equations
+    with pytest.raises(LookupError):
+        card(CompositeEdges._line_grid)
 
 
 def test_columns_picked_by_a_mask(space) -> None:
