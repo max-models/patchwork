@@ -151,6 +151,19 @@ def test_a_path_that_is_not_finite_deposits_nothing(space) -> None:
     assert np.all(space.deposit_paths(start, end, np.ones(3)) == 0.0)
 
 
+@pytest.mark.parametrize("far", [1e12, 1e300, np.finfo(float).max])
+def test_a_far_end_of_a_bounded_line_is_cut_at_the_wall(far) -> None:
+    space = CompositeEdges(CompositeNodes(_three_levels(False)))
+    start = np.array([[0.2, 0.2, -far]])
+    end = np.array([[-far, far, far]])
+    charges = np.array([1.0, 2.0, 3.0])
+    cut = space.deposit_paths(
+        np.array([[0.2, 0.2, -0.5]]), np.array([[-0.5, 1.5, 1.5]]), charges
+    )
+    assert np.abs(cut).max() > 1.0
+    np.testing.assert_array_equal(space.deposit_paths(start, end, charges), cut)
+
+
 def test_wrong_shapes_are_refused(space) -> None:
     values = np.zeros(space.num_edges)
     with pytest.raises(ValueError, match="points of a 1D mesh"):

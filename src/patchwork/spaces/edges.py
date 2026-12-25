@@ -1204,6 +1204,14 @@ class CompositeEdges:
         if line is not None:
             # one entry per node, the last one unused on a bounded line
             cells = np.zeros((line.num_nodes, 1))
+            if not line.periodic:
+                # the kernel takes an end of about 1e300 for infinite and drops the
+                # path: cut the finite ends at the walls here
+                walls = line.points[0], line.points[-1]
+                start, end = (
+                    np.where(np.isfinite(x), np.clip(x, *walls), x)
+                    for x in (start, end)
+                )
             deposit_paths_line_1d(
                 _c_order(start),
                 _c_order(end),
