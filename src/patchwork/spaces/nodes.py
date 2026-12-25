@@ -466,7 +466,7 @@ class CompositeNodes:
         else:
             raise RuntimeError("the hanging-node constraints do not close")
         rows.sort_indices()
-        counts = np.ones(n, dtype=np.int64)
+        counts = np.ones(n, dtype=np.intp)  # 32 bits in Pyodide: `repeat` takes no more
         counts[slave] = np.diff(rows.indptr)
         indptr = np.concatenate(([0], np.cumsum(counts)))
         filled = np.repeat(self.hanging, counts)
@@ -791,6 +791,12 @@ class CompositeNodes:
         self.hierarchy = hierarchy
         finest = hierarchy.max_level
         self.ndim = ndim = hierarchy.ndim
+        self.cell_lower: np.ndarray
+        self.cell_span: np.ndarray
+        self.cell_patch: np.ndarray
+        self.cell_corners: np.ndarray
+        self.lattice: np.ndarray
+        self.volumes: np.ndarray
         self._finest = finest
         self._cells = np.asarray(hierarchy.level_shape(finest), dtype=np.int64)
         self._periodic = tuple(hierarchy.periodic)

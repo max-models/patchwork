@@ -27,8 +27,12 @@ from patchwork import (
     NodalPoisson,
 )
 from patchwork.mesh.mapping import AnnulusMap
-from patchwork.solvers.multigrid import MultigridBackend
-from patchwork.solvers.reuse import hierarchy_layout
+from patchwork.solvers.multigrid import (
+    MultigridBackend,
+    _galerkin,
+    _moved_galerkin,
+)
+from patchwork.solvers.reuse import LevelChange, hierarchy_layout
 from patchwork.spaces.boundaries import EmbeddedFloating, EmbeddedNeumann
 from patchwork.spaces.cells import CompositeCells
 from patchwork.spaces.moves import any_corner, spliced, transposed_rows
@@ -766,6 +770,23 @@ def _assert_same_matrix(found, expected, what: str) -> None:
     )
 
 
+def _assert_same_levels(found, expected, what: str) -> None:
+    """The interpolations and coarse operators: a wrong one only costs iterations."""
+    cycles = [getattr(solver, "vcycle", solver) for solver in (found, expected)]
+    first, second = (
+        [
+            *cycle.interpolations,
+            *(level.matrix for level in cycle.levels),
+            cycle._coarsest_operator,
+        ]
+        for cycle in cycles
+    )
+    for one, other in zip(first, second, strict=True):
+        assert one.shape == other.shape, what
+        # by value: a product leaves out an entry that happens to cancel exactly
+        assert abs(one - other).max() <= 1.0e-12 * abs(other).max(), what
+
+
 def _varying(*x):
     return 1.0 + np.sin(5.0 * x[0]) ** 2 + x[-1]
 
@@ -878,11 +899,13 @@ def test_moved_patches_give_the_operator_of_a_fresh_solver(
             _assert_same_matrix(solver.nodes.reduction, fresh.nodes.reduction, case)
         else:
             source = rng.standard_normal(fresh.cells.num_cells)
+            np.testing.assert_array_equal(solver._one_sided, fresh._one_sided)
             for name in ("patch", "index", "owner", "centers", "volumes"):
                 found, expected = (getattr(s.cells, name) for s in (solver, fresh))
                 np.testing.assert_array_equal(found, expected, err_msg=name)
         assert _relative(solver.solve(source), fresh.solve(source)) < 1.0e-10
         if backend == "multigrid":
+            _assert_same_levels(solver.solver, fresh.solver, case)
             rows = solver.solver.coarse_rows
             assert bool(rows) == (solver.assembled_rows < fresh.assembled_rows)
             # in 1D the count jumps by several with round-off in the operator
@@ -921,6 +944,41 @@ def test_a_rebuild_starts_from_the_solvers_present_operator(kind: str) -> None:
         fresh, _ = _solver_of(kind, mesh, expected, "multigrid")
         assert solver.assembled_rows < fresh.assembled_rows
         _assert_same_matrix(solver.matrix, fresh.matrix, str(expected))
+        _assert_same_levels(solver.solver, fresh.solver, str(expected))
+        source = np.ones(np.size(fresh._values))
+        assert _relative(solver.solve(source), fresh.solve(source)) < 1.0e-10
+
+
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+def test_coefficients_that_change_away_from_a_move_are_taken(kind: str) -> None:
+    """Fields that follow a front, on cells and nodes that stay as well."""
+    rng = np.random.default_rng(9)
+    mesh, blocks = _blocks(SQUARE, 2, rng)
+
+    def fields(mesh: AMRHierarchy, front: float) -> dict:
+        def coefficient(x, y):
+            return np.where((x - front) ** 2 + (y - 0.5) ** 2 < 0.01, 3.0, 1.0)
+
+        def reaction(x, y):
+            return np.where((x - 0.5) ** 2 + (y - front) ** 2 < 0.01, 50.0, 1.0)
+
+        if kind == "cells":
+            return {"diffusion": coefficient, "reaction": reaction}
+        nodes = CompositeNodes(mesh)
+        return {
+            "coefficient": coefficient(*nodes.cell_centers.T),
+            "reaction": reaction(*nodes.coordinates.T),
+        }
+
+    solver, _ = _solver_of(kind, mesh, fields(mesh, 0.3), "multigrid")
+    for front in (0.4, 0.6, 0.7):
+        mesh, blocks = _blocks(SQUARE, 2, rng, blocks)
+        given = fields(mesh, front)
+        solver = solver.rebuild(mesh, **given)
+        fresh, _ = _solver_of(kind, mesh, given, "multigrid")
+        assert solver.assembled_rows < fresh.assembled_rows
+        _assert_same_matrix(solver.matrix, fresh.matrix, kind)
+        _assert_same_levels(solver.solver, fresh.solver, kind)
         source = np.ones(np.size(fresh._values))
         assert _relative(solver.solve(source), fresh.solve(source)) < 1.0e-10
 
@@ -1031,6 +1089,62 @@ def test_the_kernels_of_a_move_on_random_matrices(implementation: str | None) ->
                 np.testing.assert_array_equal(
                     any_corner(marked, cells), marked[cells].any(axis=1)
                 )
+
+
+def test_the_coarse_product_after_a_move_is_the_full_one() -> None:
+    """On random operators and interpolations, unsymmetric, unknowns coming and going."""
+    rng = np.random.default_rng(10)
+
+    def random(rows: int, columns: int, entries: int) -> np.ndarray:
+        return rng.random((rows, columns)) * (
+            rng.random((rows, columns)) < entries / 80
+        )
+
+    def renumbered(old: int, gone: int, came: int) -> tuple[np.ndarray, np.ndarray]:
+        """Old to new and new to old numbers, both increasing, -1 for none."""
+        stay = np.sort(rng.permutation(old)[gone:])
+        at = np.sort(rng.permutation(stay.size + came)[came:])
+        to_new = np.full(old, -1, dtype=np.int64)
+        source = np.full(stay.size + came, -1, dtype=np.int64)
+        to_new[stay], source[at] = at, stay
+        return to_new, source
+
+    def carried(old, rows, columns, changed):
+        """``old`` in the new numbers, the ``changed`` rows (and what came) at random."""
+        new = random(rows[1].size, columns[1].size, 2)
+        kept = np.flatnonzero((rows[1] >= 0) & ~changed)
+        there = columns[1] >= 0
+        new[kept] = 0.0
+        new[np.ix_(kept, there)] = old[np.ix_(rows[1][kept], columns[1][there])]
+        # a kept row has no entry in a column that is gone
+        gone = columns[0] < 0
+        old[np.ix_(rows[1][kept], gone)] = 0.0
+        return new
+
+    reused = 0
+    for _ in range(20):
+        fine, coarse = renumbered(80, 3, 4), renumbered(30, 1, 2)
+        operator = random(80, 80, 2) + np.eye(80)
+        interpolation = random(80, 30, 2)
+        points = (fine[1] < 0) | (rng.random(fine[1].size) < 0.02)
+        rows = (fine[1] < 0) | (rng.random(fine[1].size) < 0.02)
+        new_interpolation = carried(interpolation, fine, coarse, points)
+        new_operator = carried(operator, fine, fine, rows)
+        before = sparse.csr_matrix(interpolation)
+        found, built = _moved_galerkin(
+            (before, _galerkin(before, sparse.csr_matrix(operator))),
+            sparse.csr_matrix(new_interpolation),
+            points,
+            sparse.csr_matrix(new_operator),
+            LevelChange(*fine, rows),
+            LevelChange(*coarse, np.zeros(0, dtype=bool)),
+        )
+        expected = new_interpolation.T @ new_operator @ new_interpolation
+        empty = np.diag(expected) == 0.0
+        expected[empty, empty] = 1.0
+        np.testing.assert_allclose(found.toarray(), expected, rtol=0.0, atol=1.0e-13)
+        reused += not built.all()
+    assert reused > 5
 
 
 def _moving_disc(n: int, step: int) -> AMRHierarchy:

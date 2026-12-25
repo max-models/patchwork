@@ -226,7 +226,7 @@ def columns_of(matrix: sparse.csr_matrix, rows: np.ndarray) -> np.ndarray:
     """The columns of the entries in ``rows`` (their numbers, or a mask)."""
     if rows.dtype == bool:
         rows = np.flatnonzero(rows)
-    start = matrix.indptr[rows].astype(np.int64)
+    start = matrix.indptr[rows].astype(np.intp)  # what `repeat` takes
     length = matrix.indptr[rows + 1] - start
     ends = np.cumsum(length)
     size = int(ends[-1]) if ends.size else 0

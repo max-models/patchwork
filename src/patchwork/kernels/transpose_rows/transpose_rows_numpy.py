@@ -20,7 +20,7 @@ def transpose_rows(
     first ``out_indptr[-1]`` are the result, by row, then by column.
     """
     entries = np.flatnonzero(place[indices] >= 0)
-    rows = place[indices[entries]]
+    rows = place[indices[entries]].astype(np.intp)  # what `bincount` takes
     order = np.argsort(rows, kind="stable")
     entries = entries[order]
     out_indptr[0] = 0

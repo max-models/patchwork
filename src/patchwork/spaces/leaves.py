@@ -51,7 +51,7 @@ def leaf_cells(
             cells = boxes_cells(low // ratio, tuple(n // ratio for n in shape))
             under[level - 1][cells] = True
     # an empty start: a move that only changes the ranks has no region
-    lowers = [np.zeros((0, ndim), dtype=np.int32)]
+    lowers: list[np.ndarray] = [np.zeros((0, ndim), dtype=np.int32)]
     spans = [np.zeros(0, dtype=np.int32)]
     patch_of = [np.zeros(0, dtype=np.int32)]
     for (level, shape), members in groups.items():

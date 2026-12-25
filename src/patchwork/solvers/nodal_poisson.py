@@ -911,7 +911,7 @@ class NodalPoisson:
         if used is not None:
             n = nodes.num_nodes
             operator = _expanded(sparse.csr_matrix(operator), used, n)
-            wall = sparse.csr_matrix((n, wall.shape[1]))  # no body
+            wall = sparse.csr_matrix((n, max(num_bodies, 1)))  # no body
         return operator, wall
 
     def _reaction_rows(self, change: SystemChange) -> np.ndarray:

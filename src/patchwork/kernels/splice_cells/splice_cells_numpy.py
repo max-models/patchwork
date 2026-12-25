@@ -62,8 +62,8 @@ def splice_cells(
     used = np.zeros(old_lattice.shape[0], dtype=bool)
     used[old_corners[stays]] = True
     kept = np.flatnonzero(used)
-    old_keys = np.ravel_multi_index(tuple(old_lattice[kept].T), shape)
-    keys = np.ravel_multi_index(tuple(points.T), shape)
+    old_keys = np.asarray(np.ravel_multi_index(tuple(old_lattice[kept].T), shape))
+    keys = np.asarray(np.ravel_multi_index(tuple(points.T), shape))
     fresh = np.flatnonzero(~np.isin(keys, old_keys))
     old_at, new_at = _merged(old_keys, keys[fresh])
     nodes = kept.size + fresh.size
