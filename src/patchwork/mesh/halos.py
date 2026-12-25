@@ -1905,20 +1905,21 @@ class Restriction:
         self._steps: list[tuple] = []
         self._direct: tuple | None = None
         self._restrict_apply: Any = None
+        max_level = hierarchy.max_level
         self._uniform = not (hierarchy.cylindrical or hierarchy.mapped)
         self._structured_ok = bool(
             self._uniform
             and spec["centering"] == "cell"
             and hierarchy.ndim == 3
             and hierarchy.refinement_ratio == 2
-            and hierarchy.max_level == 1
+            and max_level == 1
         )
         self._structured_kernel: Any = None
         self._structured_checked = False
         self._structured_boxes: Any = None
         self._structured_offsets: dict[str, np.ndarray] = {}
         self._structured_counts: dict[str, tuple[int, bool]] = {}
-        if hierarchy.max_level == 0:
+        if max_level == 0:
             return  # no finer patch to restrict from
         comm = hierarchy.comm
         fast = fast_capable(hierarchy)

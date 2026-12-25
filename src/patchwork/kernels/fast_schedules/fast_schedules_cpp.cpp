@@ -272,8 +272,9 @@ struct SlotMap {
     int64_t used = 0;
 
     explicit SlotMap(int64_t hint) {
+        if (hint <= 0) return;
         size_t capacity = 1024;
-        const size_t wanted = hint > 0 ? static_cast<size_t>(hint) : 0;
+        const size_t wanted = static_cast<size_t>(hint);
         while (capacity < wanted) capacity <<= 1;
         table.resize(capacity);
         for (auto& entry : table) entry.patch = -1;
@@ -343,7 +344,9 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
     const i64 r = mesh.ratio;
     constexpr i64 corners = i64(1) << D;
     std::vector<i64> candidates, coarse_patch, coarse_index, slot_of;
-    SlotMap global_slots(slot_capacity);
+    // The map is only used to share slots across ranks; single-rank schedules write
+    // the flat indices directly, so do not allocate its table there.
+    SlotMap global_slots(single_rank ? 0 : slot_capacity);
     std::vector<uint8_t> covered;
     std::vector<i64> axis_lower[D3];
     std::vector<double> axis_fraction[D3];
