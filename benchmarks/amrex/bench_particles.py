@@ -121,6 +121,8 @@ def run(args: argparse.Namespace, comm) -> dict:
             comm.Barrier()
         t1 = time.perf_counter()
         x, w = store.active_positions(), store.active_weights()
+        comm.Barrier()
+        deposit_start = time.perf_counter()
         with part("deposit", repeat, store):
             mesh.deposit(*x, w, name="rho")
             mesh.accumulate_halos("rho")
@@ -138,7 +140,7 @@ def run(args: argparse.Namespace, comm) -> dict:
         t4 = time.perf_counter()
         if repeat:
             for name, value in zip(
-                timings, (t1 - t0, t2 - t1, t3 - t2, t4 - t3), strict=True
+                timings, (t1 - t0, t2 - deposit_start, t3 - t2, t4 - t3), strict=True
             ):
                 timings[name].append(value)
     return {

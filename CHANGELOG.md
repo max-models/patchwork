@@ -118,13 +118,17 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   symmetric neighbour graph (one-time allgather of the ranks' possible destinations; no
   all-rank all-to-all per step). Charge stays exact on 1-4 ranks with uneven markers, equal or
   unequal patch placement, periodic seams and notched domains; mpiarray creates its peer graph
-  communicator when its cached neighbour set changes. B7 markers2d deposit medians (1/2/4 ranks,
-  strong 4M / weak 16M markers, shared host) are 21.69/15.52/8.92 ms strong and
-  21.59/23.43/31.88 ms weak versus AMReX 36.56/19.41/13.45 and 40.11/44.72/50.66 ms
-  (0.59/0.80/0.66x and 0.54/0.52/0.63x); gather is 0.37-0.40x AMReX at 1-4 ranks. On 4 ranks
-  the strong/weak transport is at most 12,384/329,088 remote bytes per rank (field
-  107,736/430,944 bytes per rank). There is no fixed marker cap; a rank packs
-  `(remote copies, ndim + 2)` float64 rows and an oversized allocation raises `MemoryError`.
+  communicator when its cached neighbour set changes. On free cores, B7 markers2d deposit
+  medians (1/2/4 ranks, strong 4M / weak 16M markers, 3 runs) are 19.50/10.61/5.06 ms strong
+  and 19.84/21.59/22.92 ms weak versus AMReX 34.50/19.47/10.42 and 34.76/41.82/49.58 ms
+  (0.57/0.55/0.49x and 0.57/0.52/0.46x); strong speedup 1->4 is 3.85x and weak growth 1.16x,
+  and gather is 0.39-0.66x AMReX at 1-4 ranks. The marker benchmark takes the active-marker
+  copies outside the deposit timer, `_point_matrix` reads a pooled column base without
+  copying, the CPU `accumulate_halos` dispatches without a per-step `Allreduce`, and `uv.lock`
+  uses the mpiarray graph cache. On 4 ranks the strong/weak transport is at most
+  12,384/329,088 remote bytes per rank (field 107,736/430,944 bytes per rank). There is no
+  fixed marker cap; a rank packs `(remote copies, ndim + 2)` float64 rows and an oversized
+  allocation raises `MemoryError`.
 
 - `AMRHierarchy.deposit` makes one compiled call (`patchwork.kernels.scatter_patches_1d`,
   `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
