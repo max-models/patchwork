@@ -203,6 +203,7 @@ class Accumulation:
                 )
                 self._local[number] = (array, offset)
         self._serial: tuple[list, list, list] | None = None
+        self._flat_plan: tuple[Any, Any, Any] | None = None
         self._copies = xp.memory.DeviceCopies()
 
     def _serial_plan(self) -> tuple[list, list, list]:
@@ -221,7 +222,10 @@ class Accumulation:
             halos.append((array, frame))
         moves, owners, nodes = [], [], []
         for move in self._moves:
-            moves.append((move["array"], move["storage"]))
+            array = move["array"]
+            shape = array.local_with_halos.shape
+            flat = np.ravel_multi_index(move["storage"], shape)
+            moves.append((array, flat))
             owners.append(move["owner"])
             nodes.append(move["node"])
         targets = []
@@ -243,6 +247,57 @@ class Accumulation:
                 targets.append((array, unique, inverse.reshape(-1), chosen))
         return halos, moves, targets
 
+    def _flat_plan_cpu(self) -> tuple[Any, Any, Any]:
+        """The source, owner and halo flat indices of the serial accumulate (one rank)."""
+        if self._flat_plan is None:
+            from patchwork.mesh.schedules import flat_field
+
+            flat = flat_field(self._hierarchy, self._name)
+            sources, destinations = [], []
+            for move in self._moves:
+                array = move["array"]
+                shape = array.local_with_halos.shape
+                sources.append(
+                    np.ravel_multi_index(move["storage"], shape)
+                    + int(flat.offsets[move["patch"]])
+                )
+                owner = move["owner"]
+                dest_move = np.empty(owner.size, dtype=np.int64)
+                for held in np.unique(owner):
+                    chosen = owner == held
+                    oarray, offset = self._local[int(held)]
+                    shape_o = oarray.local_with_halos.shape
+                    where = tuple(
+                        node[chosen] + o
+                        for node, o in zip(move["node"], offset, strict=True)
+                    )
+                    dest_move[chosen] = np.ravel_multi_index(where, shape_o) + int(
+                        flat.offsets[int(held)]
+                    )
+                destinations.append(dest_move)
+            src = np.concatenate(sources) if sources else np.empty(0, dtype=np.int64)
+            dest = (
+                np.concatenate(destinations)
+                if destinations
+                else np.empty(0, dtype=np.int64)
+            )
+            self._flat_plan = (flat.data, src, dest)
+        return self._flat_plan
+
+    def _execute_serial_flat(self) -> None:
+        """The serial accumulate on the flat field of one rank, in three array passes.
+
+        The sources, their owner copies and the halo cells are flat indices in
+        `patchwork.mesh.schedules.flat_field`, so the copies move without a
+        Python loop over the nodes.
+        """
+        data, src, dest = self._flat_plan_cpu()
+        if not src.size:
+            return
+        values = data[src]
+        data[src] = 0.0
+        np.add.at(data, dest, values)
+
     def _execute_serial(self) -> None:
         """`execute` on one rank: every patch is one block, nothing to send.
 
@@ -261,13 +316,15 @@ class Accumulation:
             on_gpu = xp.is_gpu(storage)
             for part in frame:
                 storage[part] = 0.0
-        if on_gpu:  # fields on the device: the paths copied there once
-            moves, targets = self._copies.get("serial", (tuple(moves), tuple(targets)))
+        if not on_gpu:
+            self._execute_serial_flat()
+            return
+        moves, targets = self._copies.get("serial", (tuple(moves), tuple(targets)))
         charges = []
         for array, where in moves:
-            storage = array.local_with_halos
-            charges.append(storage[where])
-            storage[where] = 0.0  # the copy is emptied before the sum is made
+            flat = array.local_with_halos.reshape(-1)
+            charges.append(flat[where])
+            flat[where] = 0.0  # the copy is emptied before the sum is made
         charge = module.concatenate(charges) if charges else module.empty(0)
         for array, unique, inverse, chosen in targets:
             sums = module.bincount(

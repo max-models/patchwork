@@ -498,7 +498,7 @@ class CompositeFaces:
         },
         assumptions=(
             "the lowest-order Raviart–Thomas interpolant of each point's leaf cell, as `evaluation`",
-            "3D: mpifield's linear face weighting on the block of each point's patch; 2D: the compiled edge gather (`CompositeEdges.gather`) on the rotated field",
+            "3D: patchwork's linear face weighting on the block of each point's patch; 2D: the compiled edge gather (`CompositeEdges.gather`) on the rotated field",
             "apply to face values with their hanging faces filled (``T2 f``); a point outside the domain gets zero",
         ),
     )
@@ -507,7 +507,7 @@ class CompositeFaces:
 
         `evaluation` applied to ``values``, compiled: in 2D the edge gather of
         the field rotated by a quarter turn (a face is an edge, its flux the
-        line integral of the rotated field), in 3D mpifield's face weighting
+        line integral of the rotated field), in 3D patchwork's face weighting
         on the block of each point's patch. Apply it to values with their
         hanging faces filled (``T2 @ f``). A mapped hierarchy refuses it until
         the gather carries the map's Jacobian.
@@ -527,11 +527,11 @@ class CompositeFaces:
             rotated[self._rotated_edges()] = values
             field = edges.gather(points, rotated)
             return field[::-1].copy()
-        from mpifield.splines import SPLINES
+        from patchwork.fields.splines import SPLINES
 
         faces = SPLINES[1].faces
-        if faces is None:  # pragma: no cover - mpifield's degree 1 has faces
-            raise RuntimeError("mpifield's linear splines have no face weighting")
+        if faces is None:  # pragma: no cover - patchwork's degree 1 has faces
+            raise RuntimeError("patchwork's linear splines have no face weighting")
         blocks, cell_block = edges._patch_blocks()
         maps = self._face_maps()
         leaf, lattice, sizes, inside = edges._places(points)

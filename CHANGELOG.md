@@ -41,6 +41,51 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   than one rank refuses the iterative backends. `set_diffusion`, `set_reaction` and
   `set_conditions` work with the iterative path, and `bench_solve.py` passes `--backend` to
   `CellOperator`.
+- Fields and their compiled kernels moved into patchwork from the former mpifield package:
+  `patchwork.fields` holds `Field`, `Weighting` (`LINEAR`, `QUADRATIC`, `CUBIC`), `EdgeWeighting`
+  (`WHITNEY`, `QUADRATIC_EDGES`, `CUBIC_EDGES`), `Splines`/`splines(p)`, `bsplines`, `BlockGrid`,
+  `Bounds`, `LineGrid`, `FaceField`, `axial_potential` and `electric_field_from_potential`, and
+  all their public names are exported from `patchwork`; the kernels, shared headers and catalog
+  are in `patchwork.kernels`. Pyccel (not on Pyodide) and xarray are now core dependencies, and
+  the field tests, examples, tutorials and docs pages are part of patchwork; the old `mpifield`
+  package is no longer a dependency.
+- `AMRHierarchy.cell_key`: the patch-and-cell key of every marker in one compiled
+  `cell_keys` call (C, Pyccel, NumPy fallback and CUDA): the finest patch's index and the
+  finest-lattice cell after the periodic wrap, packed into one int64 (`-1` outside the
+  domain, in a gap or non-finite). It matches `locate` and the benchmark's old Python
+  key, and drives sorting markers by cell. A hierarchy whose keys would exceed int64
+  raises `OverflowError` before building its block map.
+
+### Added
+
+- `AMRHierarchy.owner_mask(x, y, name=..., rank=...)`: the bool mask of markers whose
+  `owner` is `rank` (default this rank), in one compiled `owner_masks` call: a map of every
+  field block's owner on the finest lattice and a vectorized int32 C kernel on uniform
+  non-periodic 2D/3D grids, with Pyccel, NumPy and CUDA versions. `owner` itself now runs a
+  compiled `owner_points` kernel from the same block map; both fall back to the general
+  path on mapped, cylindrical, graded and replicated fields. `benchmarks/amrex` uses the
+  mask for the B7 marker migration owner test, where the compiled map replaces the Python
+  `np.where`/comparison scan.
+
+### Changed
+
+- `AMRHierarchy.deposit` makes one compiled call (`mpifield.kernels.scatter_patches_1d`,
+  `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
+  patch map, the blocks' flat node arrays and their metadata, in C++ (OpenMP) or the
+  Pyccel/NumPy fallback on the CPU (mpifield also has a CUDA version of the kernels;
+  patchwork's device fields keep their existing GPU path for 5.2). The exact charge is
+  unchanged and `accumulate_halos` moves the duplicate nodes with flat indices. Patchwork
+  pins the mpifield branch that adds the kernels until it is merged.
+
+### Added
+
+- `AMRHierarchy.interpolate` gathers the linear field at all markers and patches in one
+  compiled call (`mpifield.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
+  the fused deposit: same finest-lattice patch map and flat node blocks, one pass after
+  `exchange_halos`, exact transpose to round-off, with the Pyccel/NumPy fallback and the
+  existing per-patch path for higher splines, device arrays and measured `times`. Every
+  finite position matches the existing per-patch path; non-finite positions gather zero.
+
 - `patchwork.time.TimeStepper` and `patchwork.time.AmrLevel`: an AMR time-stepping driver without
   physics, matching AMReX's `Amr`/`AmrLevel` loop. A user callback `advance(level, dt)` takes the
   fields and step on each level; the driver fills each level's halos at its time from the level

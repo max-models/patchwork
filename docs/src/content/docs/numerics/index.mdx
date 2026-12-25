@@ -97,6 +97,184 @@ side on the GPU. A uniform grid split into blocks over many ranks has the
 of the whole grid, by a [multigrid split as the grid is](/patchwork/numerics/solvers-block-multigrid/)
 (also on the GPU) or by PETSc. The [legacy cell Poisson](/patchwork/numerics/solvers-poisson/) solve is kept for its users.
 
+## Fields on uniform grids
+
+
+patchwork holds fields on the nodes of a uniform 1D, 2D or 3D grid, split over MPI ranks with halo
+nodes, and moves values between the nodes and the markers of a particle code: a deposit
+(scatter) of marker values onto the nodes and a gather (interpolation) of the field at the
+markers. No field equation is solved; the Poisson or Maxwell solver, the pusher and the time
+integration belong to the codes that use it.
+
+Each equation on these pages is declared on the code that implements it, as a method card, and
+checked by the tests: SymPy rules for the shape functions and the operators, run against the
+compiled kernels, and the order of convergence of the two gathers, the gradient and the
+prescribed field. The pages of the section list the cards module by module; this one shows how
+they fit together.
+
+## Deposit and gather
+
+Node $k$ of axis $d$ is at $x_{d,k} = x^{\mathrm{lo}}_d + k h_d$, and a marker at $\mathbf x$ has
+the relative coordinates $r_d = (x_d - x^{\mathrm{lo}}_d)/h_d$. A weighting gives node
+$\mathbf k$ the weight $W_{\mathbf k}(\mathbf x) = \prod_d w(r_d - k_d)$, a tensor product of
+one-dimensional B-splines:
+
+1. **[Linear weights](/patchwork/numerics/kernels-linear-cell/)** (`LINEAR`, cloud-in-cell),
+   $w_1$, two nodes per axis: the default.
+2. **[Quadratic weights](/patchwork/numerics/kernels-quadratic-cell/)** (`QUADRATIC`,
+   triangular-shaped cloud), $w_2$, three nodes per axis around the nearest one: a continuous
+   first derivative and less aliasing noise, for $3^n$ nodes per marker instead of $2^n$.
+3. **[Spline weights](/patchwork/numerics/kernels-spline-cell/)** of degree 0 to 3, the degree an
+   argument of the `*_spline_*` kernels: degree 1 and 2 give the weights of `LINEAR` and
+   `QUADRATIC`, degree 3 is `CUBIC` (four nodes per axis, a continuous second derivative).
+
+All of them from degree 1 on sum to one over the nodes and reproduce the position as their first moment, so a deposit
+keeps the total value and a gather is exact for constant and linear fields; they gather a
+smooth field to second order in $h$. At a bounded edge the weights beyond it fold onto the edge
+nodes, which keeps the total; a periodic axis wraps.
+
+The **[deposit and the gather](/patchwork/numerics/fields-weighting/)** are a pair: the gather reads
+the nodes and weights the scatter writes, so it is the transpose of the scatter, also at the
+edges and the seams. With a symmetric field solver this keeps the momentum: a particle feels no
+force of its own.
+
+<MethodCard name="patchwork.fields.weighting.Weighting" headingLevel={3} />
+
+The deposit is a sum of weights, not a density: divide it by $\prod_d h_d$ for one.
+
+### Splines by degree
+
+**[`splines(p)`](/patchwork/numerics/fields-splines/)** returns the shape of B-spline degree $p$
+(`Splines`): the node weighting and the edge weighting that matches it, so that the current
+deposited along a path conserves the node charge. A code takes a degree and never pairs the
+weightings itself. Degree 1 is (`LINEAR`, `WHITNEY`), degree 2 (`QUADRATIC`, `QUADRATIC_EDGES`)
+and degree 3 (`CUBIC`, `CUBIC_EDGES`): the function of an edge along axis $a$ is
+$B_{p-1}(r_a - k_a - \tfrac12)\prod_{b\ne a} B_p(r_b - k_b)$, the derivative identity
+$B_p'(x) = B_{p-1}(x + \tfrac12) - B_{p-1}(x - \tfrac12)$ makes the path deposit conserve the
+node charge of degree $p$, and each path piece between knot planes is integrated exactly.
+`faces` (3D) and `cells` complete the sequence: degree $p$ along a face's normal and $p - 1$
+across, $p - 1$ along every axis for a cell. At bounded walls the $B_p$ factors fold and the
+staggered $B_{p-1}$ factors drop what lies past the wall, so the gathered fields commute with
+the discrete curl and divergence.
+
+**Clamped splines** (`splines(p, clamped=True)`, axes a `BlockGrid` marks `clamped`) are the
+spaces of spline finite elements: the knots are the nodes, the end ones repeated $p + 1$
+times, so an array holds $N + p - 1$ coefficients per clamped axis. The staggered functions
+are $D_i = \frac{p}{t_{i+p} - t_i} B_{i,p-1}$, with $B_i' = D_{i-1} - D_i$, so charge
+conservation and the commuting derivatives hold up to the walls, and no charge is lost there.
+[`patchwork.fields.bsplines`](/patchwork/numerics/fields-bsplines/) holds the 1D spaces: evaluation, mass
+matrices and the incidence $G$.
+
+<MethodCard name="patchwork.fields.splines.Splines" headingLevel={4} />
+
+## Edge fields and currents
+
+An **[edge field](/patchwork/numerics/fields-edges/)** holds the line integral $e$ of a vector field
+along every edge of the grid, `num_nodes + (ndim,)`. Inside a cell `WHITNEY` interpolates it with
+the lowest-order edge (Whitney, Nédélec first kind) functions: the component along an axis is
+multilinear across the cell between the cell's edges along that axis, divided by $h_a$. Its
+pair is the deposit of the current of markers moving along straight paths: each path is cut
+where it crosses a grid line or plane, and each piece integrates the edge functions exactly. With
+the discrete gradient $G$ (a potential's difference along every edge), the field of $G\phi$ is
+the gradient of `LINEAR`'s interpolant of $\phi$, and $G^\top j$ is the change of `LINEAR`'s
+charge from the starts to the ends of the paths: the deposit conserves charge exactly, and
+$j^\top e$ is the work of the field on the markers. These are the block kernels of an
+energy- and charge-conserving implicit PIC; patchwork composes them across refinement patches.
+
+<MethodCard name="patchwork.fields.edges.EdgeWeighting" headingLevel={3} />
+
+## Lines graded towards a wall
+
+In 1D the cells may have any width: a **[line](/patchwork/numerics/kernels-line-cell/)** of sorted
+nodes $x_k$ (`LineGrid`) resolves a sheath with small cells at the wall and large ones elsewhere.
+The kernels `scatter_line_1d` and `gather_line_1d` use the linear weights of the cell of width
+$h_k = x_{k+1} - x_k$ that holds the marker, `gather_edges_line_1d` the field $e_k / h_k$, and
+`deposit_paths_line_1d` adds to every cell the charge times the part of the cell that the path
+passes, so $G^\top j$ is again the change of the node charge. A table of equal buckets gives the
+cell of a position at a cost that does not grow with the number of nodes.
+
+<MethodCard name="patchwork.kernels.line_cell.line_cell" headingLevel={3} />
+
+## Magnetic field on faces
+
+A given magnetic field goes on the **[faces](/patchwork/numerics/fields-faces/)** of a uniform or graded grid
+(`FaceField`) from its vector potential: the line integrals of $\mathbf A$ along the edges give the
+flux through every face as the circulation around it. An edge enters the net flux out of a cell
+twice, with opposite signs, so the discrete divergence is zero to round-off, also when the integrals
+are not exact. A field tabulated on the nodes and interpolated has a divergence of second order in
+the cell size instead. The value of a face is the mean of the normal component over it. In 2D nothing
+depends on the third coordinate.
+
+The round-off of the divergence is that of $\max|\mathbf A| / h^2$, so a large constant in
+$\mathbf A$ costs digits. Faces cut obliquely by the side of a magnet, where the derivative of
+$\mathbf A$ jumps, keep an error that smaller cells do not reduce: for a cylinder magnet up to
+about 1 % of its polarization with 4 quadrature points per edge and 0.3 % with 8 (`quadrature_points`),
+depending on where its side crosses the edges.
+
+<MethodCard name="patchwork.fields.faces.FaceField" headingLevel={3} />
+
+## Over MPI ranks
+
+Each rank stores its block of the grid with halo nodes, at least as many as the weighting needs
+(one for `LINEAR`, two for `QUADRATIC` and `CUBIC`). The kernels see the stored block as a grid of its own
+([`Field.block_grid`](/patchwork/numerics/fields-field/)), without the halos beyond a bounded edge of
+the domain. A cycle of a particle code then runs, on every rank:
+
+1. select its own markers (from the block's first node up to the next rank's first node);
+2. deposit them into the stored block, halo nodes included;
+3. `exchange_halos`: add the halos to their owners on the neighbouring ranks;
+4. set the field (a solver outside patchwork);
+5. `fill_halos`: copy the owners' nodes into the halos;
+6. gather the field at its own markers.
+
+The split deposit and gather equal the serial ones.
+
+## Operations on the field
+
+- **[Gradient](/patchwork/numerics/fields-field/)** of a scalar field: central differences, second
+  order, one-sided at the ends of a bounded axis.
+- **[Smoothing](/patchwork/numerics/fields-field/)**: separable binomial, Gaussian or uniform filters,
+  zero outside a bounded axis, wrapped on a periodic one.
+- **[Prescribed fields](/patchwork/numerics/fields-prescribed/)**: $\mathbf E = -\nabla\phi$ of a
+  given potential, e.g. a table along one axis, for test particles.
+- **[Densities](/patchwork/numerics/fields-field/)**: a deposit divided by the volume each node
+  collects, half a cell on a bounded edge (`deposit_density`), e.g. the velocity moments
+  $n$, $n u$, $n\langle v^2\rangle$ of the products $w$, $w v$, $w v^2$.
+- **[Evaluation](/patchwork/numerics/fields-evaluate/)** as xarray: linear interpolation between the
+  nodes, whatever the weighting.
+
+## Conventions
+
+Positions are component-major, `(ndim, N)`, and marker values `(ncomp, N)`; a field is
+`num_gridpoints + (ncomp,)`. On a bounded axis the $N$ nodes span the domain,
+$h = (x^{\mathrm{hi}} - x^{\mathrm{lo}})/(N - 1)$; on a periodic one they cover $N$ cells,
+$h = (x^{\mathrm{hi}} - x^{\mathrm{lo}})/N$, and the last node neighbours the first. The compiled
+kernels (Pyccel with OpenMP, CUDA, a NumPy fallback, Metal in single precision) share the same
+arithmetic.
+
+## Not covered
+
+- No Poisson or Maxwell solver, no particle pusher, no time integration.
+- No normalisation of the deposit by the cell volume or by a species weight.
+- Only the gradient of a scalar field on the nodes, and the incidence $G$ and $G^\top$ of the
+  edges: no curl.
+- Only B-spline weightings up to degree 3 are built in (no Metal kernels for the cubic one or
+  the spline edges, faces and cells; the spline path deposit is serial on the CPU), clamped
+  axes only on plain arrays (no `Field` split over ranks), and no energy-conserving (non-adjoint) schemes; a weighting of your
+  own is a pair of kernels.
+- Markers are not moved between ranks: each rank deposits and gathers its own, and wraps them on
+  a split periodic axis.
+- `electric_field_from_potential` differences one-sided at both ends of every axis, also a
+  periodic one.
+
+## Verification
+
+Besides the checks of the cards, the tests compare the Pyccel, CUDA (emulated) and Metal
+kernels with the NumPy ones, the deposit with the transpose of the gather, the OpenMP deposit
+with the serial one, the divergence of the path deposit with the change of the linear charge
+and its product with an edge field with the work along the paths, and, under `mpiexec`, the split deposit, gather, gradient and smoothing
+with those of one rank.
+
 ## Units and conventions
 
 The operators carry no physical constants: for a charge density pass $\rho / \varepsilon_0$ as

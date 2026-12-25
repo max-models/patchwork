@@ -18,6 +18,7 @@ buffers, as in ``deposit_nodes``.
 
 from math import floor
 
+import numpy as np
 from numpy import zeros
 from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
 
@@ -87,15 +88,20 @@ def _deposit_chunk_3d(
                 skip = True
                 break
             number = cells[axis]
-            index = int(floor(position))
             wrapped = position
             if periodic[axis] == 1:
-                index = index % number
-                wrapped = position - number * floor(position / number)
+                if not (position >= 0.0 and position < number):
+                    wrapped = position - number * np.floor(position / number)
+                index = int(np.floor(wrapped))
+                if index > number - 1:
+                    index = number - 1
+                if index < 0:
+                    index = 0
             else:
                 if position < 0.0 or position > number:
                     skip = True
                     break
+                index = int(floor(position))
                 if index > number - 1:
                     index = number - 1
             cell[axis] = index
