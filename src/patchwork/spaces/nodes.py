@@ -1419,13 +1419,20 @@ class CompositeNodes:
         ]
         cell, local = [], []
         for axis in range(ndim):
-            index = np.floor(position[axis]).astype(np.int64)
             if self._periodic[axis]:
-                index = index % self._cells[axis]
-                wrapped = position[axis] % self._cells[axis]
+                # wrap the local position, then limit the cell from below too
+                # (a negative subnormal stays just below 0, as in the kernels)
+                wrapped = position[axis] - self._cells[axis] * np.floor(
+                    position[axis] / self._cells[axis]
+                )
+                index = np.clip(
+                    np.floor(wrapped).astype(np.int64), 0, self._cells[axis] - 1
+                )
             else:
-                index = np.clip(index, 0, self._cells[axis] - 1)
                 wrapped = position[axis]
+                index = np.clip(
+                    np.floor(wrapped).astype(np.int64), 0, self._cells[axis] - 1
+                )
             cell.append(index)
             local.append(wrapped)
         leaf_map = self._leaf_cells()

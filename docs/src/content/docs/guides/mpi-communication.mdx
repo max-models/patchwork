@@ -202,7 +202,26 @@ block of field `name` in which the lower corner of the marker's cell lies, in th
 patch that holds it. The patch comes from the locator tables, built on every rank from the
 hierarchy alone; the block comes from a table of every rank's `index_bounds` for the field,
 gathered with **one `allgather`** the first time a field is used (kept as a schedule, like
-the others). The same points give the same owners on every rank.
+the others). The same points give the same owners on every rank. `owner` runs a compiled
+`owner_points` kernel from a block map of the field's owner ranks; `owner_mask(x, y, name,
+rank=...)` tests `owner == rank` in one compiled `owner_masks` call without a full owner
+array, which is the cheap per-marker test a migration uses.
+
+```python
+mine = mesh.owner_mask(x, y, name="rho", rank=rank)
+```
+
+**Cell keys.** `cell_key(x, y)` gives one int64 key per marker: the finest patch that holds
+it (`locate`) and its cell on the finest lattice, from one compiled kernel local to every
+rank. Sorting markers by it puts the markers of every patch and cell together, before a
+deposit or migrate: `mpiparticles.ParticleStore.sort_by_key(keys)` or
+`xp.algorithms.sort_by_key(keys, *columns)`. A point outside the domain, in a gap or
+non-finite gets `-1`.
+
+```python
+keys = mesh.cell_key(x, y)
+order = xp.algorithms.sort_by_key(keys, x, y, charge)[1]
+```
 
 **Migration.** `migrate(x, y, *arrays, name=...)` sends each marker, with any per-marker
 arrays, to its owner, with `mpiarray.migrate`: an `alltoall` of the row counts, then **one
@@ -211,7 +230,7 @@ counted with an `allreduce` and raise on every rank (or are dropped with `outsid
 Call it again on the hierarchy a regrid returns, for the markers whose patch changed ranks.
 
 **Deposit.** `deposit(x, y, charge, name)` is local work: each marker spreads its charge over
-the corners of its cell with mpifield's compiled kernels, in this rank's block of the finest
+the corners of its cell with patchwork's compiled kernels, in this rank's block of the finest
 patch that holds it, halo nodes included. Its one collective call is the check that every
 marker is on its owner (an `allreduce` of a count), so that no deposit is silently lost.
 `interpolate` is the transpose and has the same check; it needs the halos filled first.

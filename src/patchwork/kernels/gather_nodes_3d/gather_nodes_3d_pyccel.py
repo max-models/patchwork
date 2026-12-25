@@ -6,6 +6,8 @@ this file is the NumPy version, and the transpose of ``deposit_nodes_3d``.
 
 from math import floor
 
+import numpy as np
+
 EPSILON = 2.220446049250313e-16
 
 
@@ -54,15 +56,20 @@ def gather_nodes_3d(
                 skip = True
                 break
             number = cells[axis]
-            index = int(floor(position))
             wrapped = position
             if periodic[axis] == 1:
-                index = index % number
-                wrapped = position - number * floor(position / number)
+                if not (position >= 0.0 and position < number):
+                    wrapped = position - number * np.floor(position / number)
+                index = int(np.floor(wrapped))
+                if index > number - 1:
+                    index = number - 1
+                if index < 0:
+                    index = 0
             else:
                 if position < 0.0 or position > number:
                     skip = True
                     break
+                index = int(floor(position))
                 if index > number - 1:
                     index = number - 1
             cell[axis] = index
