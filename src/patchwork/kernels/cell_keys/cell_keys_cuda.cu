@@ -3,12 +3,12 @@
 #include <cunumpy/array_view.cuh>
 #include <cunumpy/index.cuh>
 
-__device__ __forceinline__ double cell_keys_wrap(double x, double low, double length) {
-    double shifted = x - low;
-    double whole = floor(shifted / length);
-    // also -0 for a negative subnormal, whose quotient underflows
-    if (whole * length > shifted) whole -= 1.0;
-    return low + (shifted - length * whole);
+__device__ __forceinline__ double cell_keys_wrap(double x, double low, double high, double length) {
+    // as the C version: fmod is exact and nothing is multiplied
+    double rest = fmod(x - low, length);
+    if (rest < 0.0) rest += length;
+    double wrapped = low + rest;
+    return wrapped > high ? high : wrapped;
 }
 
 extern "C" __global__ void cell_keys(
@@ -32,7 +32,7 @@ extern "C" __global__ void cell_keys(
     double value = x(point);
     double low = lower(0), high = upper(0);
     if (periodic(0) == 1 && !(value >= low && value < high))
-        value = cell_keys_wrap(value, low, high - low);
+        value = cell_keys_wrap(value, low, high, high - low);
     bool inside = (value >= low && value <= high);
     if (inside) {
         fine_x = (long long)((value - low) / finest_spacing(0));
@@ -43,7 +43,7 @@ extern "C" __global__ void cell_keys(
         low = lower(1);
         high = upper(1);
         if (periodic(1) == 1 && !(value >= low && value < high))
-            value = cell_keys_wrap(value, low, high - low);
+            value = cell_keys_wrap(value, low, high, high - low);
         inside = (value >= low && value <= high);
         if (inside) {
             fine_y = (long long)((value - low) / finest_spacing(1));
@@ -55,7 +55,7 @@ extern "C" __global__ void cell_keys(
         low = lower(2);
         high = upper(2);
         if (periodic(2) == 1 && !(value >= low && value < high))
-            value = cell_keys_wrap(value, low, high - low);
+            value = cell_keys_wrap(value, low, high, high - low);
         inside = (value >= low && value <= high);
         if (inside) {
             fine_z = (long long)((value - low) / finest_spacing(2));

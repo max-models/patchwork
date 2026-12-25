@@ -29,11 +29,9 @@ def owner_points(
             out = ~((values >= low) & (values < high))
             if out.any():
                 with np.errstate(invalid="ignore", over="ignore"):
-                    shifted = values[out] - low
-                    whole = np.floor(shifted / length)
-                    whole = np.where(whole * length > shifted, whole - 1.0, whole)
+                    rest = np.remainder(values[out] - low, length)
                     values = np.array(values, copy=True)
-                    values[out] = low + (shifted - length * whole)
+                    values[out] = np.minimum(low + rest, high)  # keeps NaN
         good = (values >= low) & (values <= high)
         inside &= good
         if good.any():
