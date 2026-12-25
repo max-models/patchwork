@@ -3170,7 +3170,6 @@ class AMRHierarchy:
                     patch_shift,
                     patch_inv_span,
                     flat_data,
-                    cell_inv_span,
                 ) = tables
                 gather_patches = (
                     gather_patches_1d,
