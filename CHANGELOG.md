@@ -14,6 +14,17 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   key, and drives sorting markers by cell. A hierarchy whose keys would exceed int64
   raises `OverflowError` before building its block map.
 
+### Added
+
+- `AMRHierarchy.owner_mask(x, y, name=..., rank=...)`: the bool mask of markers whose
+  `owner` is `rank` (default this rank), in one compiled `owner_masks` call: a map of every
+  field block's owner on the finest lattice and a vectorized int32 C kernel on uniform
+  non-periodic 2D/3D grids, with Pyccel, NumPy and CUDA versions. `owner` itself now runs a
+  compiled `owner_points` kernel from the same block map; both fall back to the general
+  path on mapped, cylindrical, graded and replicated fields. `benchmarks/amrex` uses the
+  mask for the B7 marker migration owner test, where the compiled map replaces the Python
+  `np.where`/comparison scan.
+
 ### Changed
 
 - `AMRHierarchy.deposit` makes one compiled call (`mpifield.kernels.scatter_patches_1d`,

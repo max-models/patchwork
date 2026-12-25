@@ -2473,6 +2473,84 @@ class AMRHierarchy:
             )
         return arguments[: self.ndim], arguments[self.ndim :], name
 
+    def _owner_tables(self, name: str) -> tuple[Any, ...] | None:
+        """The fast owner-map inputs for field ``name``, or None for the general path.
+
+        Returns ``(lower, upper, periodic, finest_spacing, finest_cells,
+        block_shift, owner_map)``: the finest lattice's geometry and the owner
+        rank of every block of ``2**block_shift`` finest cells (-1 where no
+        patch or no block holds the cell). The blocks are as large as all patch
+        and rank-block boundaries allow; patches of finer levels overwrite the
+        coarser ones. None on mapped, cylindrical or graded hierarchies and when
+        any patch field is replicated (which `owner` refuses).
+        """
+        key = "owner:" + name
+        cached = self._marker_cache.get(key)
+        if cached is not None:
+            return cached if cached != () else None
+        if (
+            self.mapped
+            or self.cylindrical
+            or any(nodes is not None for nodes in self.axis_nodes)
+        ):
+            self._marker_cache[key] = ()
+            return None
+        blocks = self._schedule("blocks", name, _gather_blocks)
+        if any(replicated for _, replicated in blocks.values()):
+            self._marker_cache[key] = ()
+            return None
+        lower, upper, periodic, spacing, cells = self._locator()[:5]
+        finest = self.max_level
+        ratio = self.refinement_ratio
+        spans = [ratio ** (finest - patch.level) for patch in self.patches]
+        edges = [int(cells[axis]) for axis in range(self.ndim)]
+        for number, patch in enumerate(self.patches):
+            span = spans[number]
+            for lo, hi in patch.box:
+                edges.extend((int(lo * span), int(hi * span)))
+            for _, bounds in blocks[number][0]:
+                for axis, (a0, a1) in enumerate(bounds):
+                    lo = patch.box[axis][0]
+                    size = patch.shape[axis]
+                    a0 = max(0, min(size, a0))
+                    a1 = max(0, min(size, a1))
+                    edges.extend((int((lo + a0) * span), int((lo + a1) * span)))
+        common = 0
+        for value in edges:
+            common = math.gcd(common, value)
+        shift = (common & -common).bit_length() - 1 if common > 0 else 0
+        shape = tuple(
+            max(int(cells[axis]) >> shift, 1) if axis < self.ndim else 1
+            for axis in range(3)
+        )
+        owner_map = np.full(shape, -1, dtype=np.int32)
+        order = sorted(range(len(self.patches)), key=lambda n: self.patches[n].level)
+        for number in order:
+            patch = self.patches[number]
+            span = spans[number]
+            for holder, bounds in blocks[number][0]:
+                box = tuple(
+                    slice(
+                        int((lo + max(0, min(size, a0))) * span) >> shift,
+                        int((lo + max(0, min(size, a1))) * span) >> shift,
+                    )
+                    for (lo, _), (a0, a1), size in zip(
+                        patch.box, bounds, patch.shape, strict=True
+                    )
+                )
+                owner_map[box] = holder
+        result = (
+            lower,
+            upper,
+            periodic,
+            spacing,
+            cells,
+            int(shift),
+            np.ascontiguousarray(owner_map).reshape(-1),
+        )
+        self._marker_cache[key] = result
+        return result
+
     def owner(self, *points: Any, name: str | None = None) -> Any:
         """The rank that should hold each marker: -1 outside the domain.
 
@@ -2488,8 +2566,94 @@ class AMRHierarchy:
         """
         coordinates, _, name = self._split(points, name, 0, "owner")
         flat, shape = self._points(coordinates)
+        tables = self._owner_tables(name)
+        if tables is not None:
+            from patchwork.kernels.owner_points import kernel as owner_points
+
+            module = xp.get_array_module(*flat)
+            size = flat[0].size
+            owners = module.empty(size, dtype=np.int32)
+            if size:
+                if any(map(xp.is_gpu, flat)):
+                    tables = self._device_copies.get(("owner", name), tables)
+                for start in range(0, size, LOCATE_CHUNK):
+                    stop = min(start + LOCATE_CHUNK, size)
+                    part = slice(start, stop)
+                    logical = self.logical_points(tuple(a[part] for a in flat))
+                    x = logical[0]
+                    y = logical[1] if self.ndim > 1 else x
+                    z = logical[2] if self.ndim > 2 else x
+                    owner_points(x, y, z, self.ndim, *tables, owners[part])
+            return owners.reshape(shape)
         found, cell, _ = self._cells(flat)
         return self._owners(found, cell, name).reshape(shape)
+
+    def owner_mask(
+        self, *points: Any, name: str | None = None, rank: int | None = None
+    ) -> Any:
+        """Which points have ``rank`` as their owner (see `owner`).
+
+        ``owner_mask(x, y, name=...)`` returns a bool array of the shape of the
+        points: True where ``owner(x, y, name=...) == rank``, False outside the
+        domain or in a gap. ``rank`` defaults to this rank. The first call for a
+        field is collective, as the rank blocks are gathered for `owner`; after
+        that one compiled ``owner_masks`` kernel over all points gives the mask.
+        Mapped, cylindrical and graded hierarchies fall back to `owner`.
+
+        Parameters
+        ----------
+        *points : array
+            One array per axis of the hierarchy, all the same shape, in physical
+            coordinates.
+        name : str, optional
+            Field whose blocks define the owner ranks; by default the last
+            positional argument as in `owner`.
+        rank : int, optional
+            Rank to test for; default this rank.
+
+        Returns:
+        -------
+        array of bool
+            True where the owner of the point is ``rank``.
+
+        Raises:
+        ------
+        TypeError
+            If the number of coordinate arrays is not the dimension of the
+            hierarchy.
+        ValueError
+            If the coordinate arrays do not have the same shape.
+        """
+        coordinates, _, name = self._split(points, name, 0, "owner_mask")
+        wanted = int(self.comm.Get_rank()) if rank is None else int(rank)
+        flat, shape = self._points(coordinates)
+        tables = self._owner_tables(name)
+        if tables is None:
+            found = self.owner(*coordinates, name=name)
+            return (found >= 0) & (found == wanted)
+        from patchwork.kernels.owner_masks import kernel as owner_masks
+
+        module = xp.get_array_module(*flat)
+        size = flat[0].size
+        owned = module.empty(size, dtype=bool)
+        if size:
+            if any(map(xp.is_gpu, flat)):
+                tables = self._device_copies.get(("owner_mask", name), tables)
+            if self.mapped or any(nodes is not None for nodes in self.axis_nodes):
+                for start in range(0, size, LOCATE_CHUNK):
+                    stop = min(start + LOCATE_CHUNK, size)
+                    part = slice(start, stop)
+                    logical = self.logical_points(tuple(a[part] for a in flat))
+                    x = logical[0]
+                    y = logical[1] if self.ndim > 1 else x
+                    z = logical[2] if self.ndim > 2 else x
+                    owner_masks(x, y, z, self.ndim, *tables, wanted, owned[part])
+            else:
+                x = flat[0]
+                y = flat[1] if self.ndim > 1 else x
+                z = flat[2] if self.ndim > 2 else x
+                owner_masks(x, y, z, self.ndim, *tables, wanted, owned)
+        return owned.reshape(shape)
 
     @sp.profile(
         "patchwork.migrate", tags=PROFILE_TAGS, work=markers, work_unit="marker"

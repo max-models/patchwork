@@ -691,3 +691,172 @@ def test_cell_key_is_the_old_benchmark_locate_and_key(ndim: int) -> None:
     for axis in range(ndim):
         key = key * cells[axis] + index[axis]
     assert np.array_equal(mesh.cell_key(*points), key)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["nested", "periodic", "ell", "line", "bounded line", "box", "periodic box"],
+)
+def test_the_compiled_owners_match_the_general_path(name: str) -> None:
+    from patchwork.kernels.owner_points import kernel as owner_points
+
+    mesh = _meshes()[name]
+    mesh.allocate_field("u", centering="node")
+    points = _points(mesh)
+    found, cell, _ = mesh._cells(tuple(points))
+    expected = mesh._owners(found, cell, "u")
+    assert np.array_equal(mesh.owner(*points, name="u"), expected)
+    rank = int(mesh.comm.Get_rank())
+    mine = (expected >= 0) & (expected == rank)
+    assert np.array_equal(mesh.owner_mask(*points, name="u"), mine)
+    assert np.array_equal(mesh.owner_mask(*points, name="u", rank=rank), mine)
+    assert not mesh.owner_mask(*points, name="u", rank=rank + 17).any()
+    for implementation in ("numpy", "c", "pyccel"):
+        if implementation == "pyccel" and not _pyccel_available():
+            continue
+        if not owner_points.host_kernel.kernel.available(implementation):
+            continue
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            assert np.array_equal(mesh.owner(*points, name="u"), expected)
+            assert np.array_equal(mesh.owner_mask(*points, name="u"), mine)
+
+
+def test_owners_refuse_and_fall_back_like_before() -> None:
+    mesh = AMRHierarchy((8, 8))
+    mesh.add_patch(level=1, box=((2, 6), (2, 6)))
+    mesh.allocate_field("u", centering="node")
+    x = np.array([0.0, 0.5, 1.0, np.nan, -0.1, 1.1])
+    y = np.array([0.5, 0.5, 0.5, 0.5, 0.5, 0.5])
+    assert mesh.owner(x, y, "u").tolist() == [0, 0, 0, -1, -1, -1]
+    assert mesh.owner_mask(x, y, "u").tolist() == [
+        True,
+        True,
+        True,
+        False,
+        False,
+        False,
+    ]
+    graded = AMRHierarchy(
+        (8, 8), axis_nodes=(np.linspace(0.0, 1.0, 9) ** 2, np.linspace(0.0, 1.0, 9))
+    )
+    graded.allocate_field("u", centering="node")
+    assert graded.owner(np.array([0.5]), np.array([0.5]), "u").tolist() == [0]
+    assert graded.owner_mask(np.array([0.5]), np.array([0.5]), "u").tolist() == [True]
+
+
+@pytest.mark.parametrize("name", ["nested", "periodic", "ell", "line", "box"])
+def test_the_cuda_owners_give_what_the_host_one_gives(name: str) -> None:
+    from cunumpy import kernel_testing
+
+    from patchwork.kernels.owner_points import kernel as owner_points
+
+    if kernel_testing.emulation_compiler() is None:
+        pytest.skip("no C++ compiler")
+    mesh = _meshes()[name]
+    mesh.allocate_field("u", centering="node")
+    coordinates = _points(mesh)
+    expected = mesh.owner(*coordinates, name="u")
+    logical = mesh.logical_points(tuple(np.asarray(c) for c in coordinates))
+    rows = [
+        np.ascontiguousarray(np.asarray(c, dtype=float).reshape(-1)) for c in logical
+    ]
+    x = rows[0]
+    y = rows[1] if mesh.ndim > 1 else x
+    z = rows[2] if mesh.ndim > 2 else x
+    owners = np.empty(x.size, dtype=np.int32)
+    kernel_testing.emulate_cuda_kernel(
+        owner_points.cuda_kernel,
+        x,
+        y,
+        z,
+        mesh.ndim,
+        *mesh._owner_tables("u"),
+        owners,
+        n_threads=x.size,
+    )
+    assert np.array_equal(owners, expected)
+
+
+@pytest.mark.parametrize("name", ["nested", "periodic", "ell", "line", "box"])
+def test_the_cuda_owner_masks_give_what_the_host_one_gives(name: str) -> None:
+    from cunumpy import kernel_testing
+
+    from patchwork.kernels.owner_masks import kernel as owner_masks
+
+    if kernel_testing.emulation_compiler() is None:
+        pytest.skip("no C++ compiler")
+    mesh = _meshes()[name]
+    mesh.allocate_field("u", centering="node")
+    coordinates = _points(mesh)
+    expected = mesh.owner_mask(*coordinates, name="u")
+    logical = mesh.logical_points(tuple(np.asarray(c) for c in coordinates))
+    rows = [
+        np.ascontiguousarray(np.asarray(c, dtype=float).reshape(-1)) for c in logical
+    ]
+    x = rows[0]
+    y = rows[1] if mesh.ndim > 1 else x
+    z = rows[2] if mesh.ndim > 2 else x
+    owned = np.empty(x.size, dtype=bool)
+    kernel_testing.emulate_cuda_kernel(
+        owner_masks.cuda_kernel,
+        x,
+        y,
+        z,
+        mesh.ndim,
+        *mesh._owner_tables("u"),
+        int(mesh.comm.Get_rank()),
+        owned,
+        n_threads=x.size,
+    )
+    assert np.array_equal(owned, expected)
+
+
+def test_owner_kernels_use_the_compiled_version_when_pyccel_is_installed() -> None:
+    from patchwork.kernels.owner_masks import kernel as owner_masks
+    from patchwork.kernels.owner_points import kernel as owner_points
+
+    if not _pyccel_available():
+        pytest.skip("needs Pyccel")
+    mesh = _meshes()["nested"]
+    mesh.allocate_field("u", centering="node")
+    points = _points(mesh)
+    mesh.owner(*points, name="u")
+    mesh.owner_mask(*points, name="u")
+    assert owner_points.selected() in ("c", "pyccel")
+    assert owner_masks.selected() in ("c", "pyccel")
+
+
+@pytest.mark.parametrize("name", ["nested", "periodic", "box"])
+def test_owners_accept_non_contiguous_coordinates(name: str) -> None:
+    from patchwork.kernels.owner_masks import kernel as owner_masks
+    from patchwork.kernels.owner_points import kernel as owner_points
+
+    mesh = _meshes()[name]
+    mesh.allocate_field("u", centering="node")
+    points = _points(mesh)
+    stacked = np.asfortranarray(np.stack(points, axis=0))
+    noncontiguous = tuple(stacked[axis] for axis in range(mesh.ndim))
+    assert not noncontiguous[0].flags.c_contiguous
+    expected = mesh.owner(*points, name="u")
+    expected_mask = (expected >= 0) & (expected == mesh.comm.Get_rank())
+    assert np.array_equal(mesh.owner(*noncontiguous, name="u"), expected)
+    assert np.array_equal(mesh.owner_mask(*noncontiguous, name="u"), expected_mask)
+    for implementation in ("numpy", "c", "pyccel"):
+        if implementation == "pyccel" and not _pyccel_available():
+            continue
+        if not owner_points.host_kernel.kernel.available(implementation):
+            continue
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            assert np.array_equal(mesh.owner(*noncontiguous, name="u"), expected)
+            assert np.array_equal(
+                mesh.owner_mask(*noncontiguous, name="u"), expected_mask
+            )
+    assert not mesh.owner_mask(*points, name="u", rank=-1).any()
+    # the negative rank stays false in every implementation
+    for implementation in ("numpy", "c", "pyccel"):
+        if implementation == "pyccel" and not _pyccel_available():
+            continue
+        if not owner_masks.host_kernel.kernel.available(implementation):
+            continue
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            assert not mesh.owner_mask(*points, name="u", rank=-1).any()
