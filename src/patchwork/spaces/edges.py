@@ -1131,8 +1131,8 @@ class CompositeEdges:
     def _line_grid(self) -> LineGrid | None:
         """The leaf cells as the `LineGrid` of the line kernels, built at the first use.
 
-        ``None`` in 2D and 3D, and on a 1D mesh with a gap between its base boxes: then
-        the deposit and the gather go patch by patch. Else edge ``i`` is the cell from
+        ``None`` in 2D and 3D, and on a 1D mesh with a gap, between its base boxes or
+        between them and a wall: then the deposit and the gather go patch by patch. Else edge ``i`` is the cell from
         node ``i`` to the next, the numbering of the line kernels.
         """
         if "_line" not in self.__dict__:
@@ -1148,9 +1148,15 @@ class CompositeEdges:
                 and np.array_equal(self.ends[:, 1], (index + 1) % nodes.num_nodes)
             ):
                 lower, upper = nodes.hierarchy.bounds[0]
-                line = LineGrid.from_nodes(
-                    nodes.coordinates[:, 0], upper - lower if periodic else None
-                )
+                points = nodes.coordinates[:, 0].copy()
+                if periodic:
+                    line = LineGrid.from_nodes(points, upper - lower)
+                elif (
+                    nodes.lattice[0, 0] == 0 and nodes.lattice[-1, 0] == nodes._cells[0]
+                ):
+                    # the walls to the last bit: a node position can miss them by rounding
+                    points[[0, -1]] = lower, upper
+                    line = LineGrid.from_nodes(points)
             self._line = line
         return self._line
 

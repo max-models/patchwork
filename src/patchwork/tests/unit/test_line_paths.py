@@ -159,6 +159,25 @@ def test_wrong_shapes_are_refused(space) -> None:
         space.gather(np.zeros((1, 3)), np.zeros(space.num_edges + 1))
 
 
+def test_the_walls_are_inside_to_the_last_bit() -> None:
+    bounds = (26.625301372155366, 26.625301372155366 + 0.95090362)
+    for cells in range(1, 40):
+        mesh = AMRHierarchy((cells,), bounds=(bounds,))
+        space = CompositeEdges(CompositeNodes(mesh))
+        values = np.ones(space.num_edges)
+        assert np.all(space.gather(np.array([bounds]), values) != 0.0), cells
+
+
+@pytest.mark.parametrize("box", [((3, 16),), ((0, 13),)])
+def test_a_gap_at_a_wall_goes_patch_by_patch(box) -> None:
+    space = CompositeEdges(CompositeNodes(AMRHierarchy((16,), base_boxes=[box])))
+    assert space._line_grid() is None
+    # within rounding of the gap's wall: still in the cell at that wall
+    wall = 3 / 16 if box[0][0] else 13 / 16
+    points = np.array([[np.nextafter(wall, 0.0), np.nextafter(wall, 1.0)]])
+    assert np.all(space.gather(points, np.ones(space.num_edges)) == 16.0)
+
+
 @pytest.mark.parametrize("gap", [False, True])
 @pytest.mark.parametrize("periodic", [False, True])
 def test_a_gap_goes_patch_by_patch(gap, periodic, monkeypatch) -> None:
