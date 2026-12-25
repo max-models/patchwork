@@ -759,6 +759,8 @@ def _deposit_gaussian(mesh, t):
 
 
 def test_fast_gradient_tags_match_python_and_edited_views(monkeypatch) -> None:
+    from patchwork.mesh import regrid as regrid_module
+
     mesh = AMRHierarchy(base_shape=(24, 24), comm=WORLD, placement="balanced")
     mesh.add_patch(level=1, box=((4, 28), (8, 32)))
     mesh.allocate_field("c", halo=1)
@@ -776,6 +778,8 @@ def test_fast_gradient_tags_match_python_and_edited_views(monkeypatch) -> None:
 
     for threshold in (0.05, 1.5, -1.0, float("nan")):
         fast = gradient_tags(mesh, "c", threshold)
+        assert isinstance(fast, regrid_module._PackedTags)
+        assert fast.words is not None
         slow = _slow_gradient_tags(monkeypatch, mesh, "c", threshold)
         _assert_same_tag_arrays(fast, slow)
 
@@ -835,6 +839,7 @@ def test_fast_gradient_tags_match_python_and_edited_views(monkeypatch) -> None:
     ],
 )
 def test_fast_new_boxes_match_python_for_masks_and_options(options) -> None:
+    from patchwork.mesh import regrid as regrid_module
     from patchwork.mesh.regrid import new_boxes
 
     mesh = AMRHierarchy(base_shape=(16, 16), comm=WORLD, placement="balanced")
@@ -865,6 +870,19 @@ def test_fast_new_boxes_match_python_for_masks_and_options(options) -> None:
         blobs,
     ):
         packed, plain = _packed_masks(mesh, factory)
+        assert (
+            regrid_module._new_boxes_2d(
+                mesh,
+                packed,
+                efficiency=options["efficiency"],
+                buffer=options["buffer"],
+                nesting=options["nesting"],
+                max_patch_size=options["max_patch_size"],
+                min_patch_size=1,
+                forbid=None,
+            )
+            is not None
+        )
         fast = new_boxes(mesh, packed, **options)
         slow = new_boxes(mesh, plain, **options)
         assert fast == slow
@@ -876,6 +894,8 @@ def test_fast_new_boxes_match_python_for_masks_and_options(options) -> None:
 
 
 def test_fast_regrid_matches_the_old_path_on_the_moving_charge(monkeypatch) -> None:
+    from patchwork.mesh import regrid as regrid_module
+
     mesh = _gaussian_mesh()
     _deposit_gaussian(mesh, 0.0)
     while True:
@@ -888,7 +908,9 @@ def test_fast_regrid_matches_the_old_path_on_the_moving_charge(monkeypatch) -> N
     for t in (0.2, 0.4):
         _deposit_gaussian(mesh, t)
         tags = gradient_tags(mesh, "rho", 10.0)
+        assert isinstance(tags, regrid_module._PackedTags)
         fast = mesh.regrid(tags, max_patch_size=32)
+        assert getattr(fast, "_deferred_patches", None) is not None
         slow_tags = _slow_gradient_tags(monkeypatch, mesh, "rho", 10.0)
         _assert_same_tag_arrays(tags, slow_tags)
         slow = _slow_regrid(mesh, slow_tags, max_patch_size=32)
@@ -937,6 +959,8 @@ def test_regrid_fields_by_centering_match_the_reference(
     fast_mesh = build()
     slow_mesh = build()
     fast = fast_mesh.regrid(tags, max_patch_size=12)
+    if centering == "cell" and not conservative:
+        assert getattr(fast, "_deferred_patches", None) is not None
     slow = _slow_regrid(slow_mesh, tags, max_patch_size=12)
     _assert_same_patches_and_fields(fast, slow, ("f",))
     if conservative:
@@ -1109,6 +1133,7 @@ def test_fallback_without_compiled_kernels_matches(monkeypatch) -> None:
     normal = normal_mesh.regrid(
         gradient_tags(normal_mesh, "rho", 2.0), max_patch_size=16
     )
+    assert getattr(normal, "_deferred_patches", None) is not None
 
     def unavailable(*args, **kwargs):
         raise RuntimeError("no compiled kernel")
@@ -1164,6 +1189,110 @@ def test_integer_and_view_edits_are_transferred_exactly() -> None:
         patch.field("rho").local[...] = 7.0
     for patch in new.local_patches:
         assert np.all(patch.field("rho").local == 7.0)
+
+
+def test_split_patch_after_tag_cache_falls_back_under_mpi(monkeypatch) -> None:
+    """Adding a split patch clears the single-rank tag cache (MPI 2+)."""
+    from patchwork.mesh import regrid as regrid_module
+    from patchwork.mesh.regrid import combine_tags
+
+    mesh = AMRHierarchy(base_shape=(16, 16), comm=WORLD, placement="balanced")
+    mesh.allocate_field("rho")
+    # Prime the single-rank cache before adding a patch shared by all ranks.
+    gradient_tags(mesh, "rho", 0.5)
+    mesh.add_patch(level=1, box=((8, 24), (0, 32)), ranks=tuple(range(SIZE)))
+    for patch in mesh.local_patches:
+        x, y = patch.local_cell_centers(mesh, "rho")
+        patch.field("rho").local[...] = (
+            (x > 0.5).astype(float) if patch.level == 1 else 0.0
+        )
+    fast = gradient_tags(mesh, "rho", 0.5)
+    slow = _slow_gradient_tags(monkeypatch, mesh, "rho", 0.5)
+    if SIZE > 1:
+        assert not mesh._fast_single_patches
+        assert not isinstance(fast, regrid_module._PackedTags)
+    _assert_same_tag_arrays(combine_tags(mesh, fast), combine_tags(mesh, slow))
+
+
+def test_regrid_stores_and_reuses_the_requested_placement() -> None:
+    from patchwork.mesh.regrid import _PackedTags
+
+    mesh = AMRHierarchy(base_shape=(16, 16), comm=WORLD, placement="morton")
+    mesh.allocate_field("rho")
+    for patch in mesh.local_patches:
+        x, y = patch.local_cell_centers(mesh, "rho")
+        patch.field("rho").local[...] = 1.0 + 2.0 * x - 3.0 * y
+    # Identical (empty) boxes must still rebuild when the placement changes.
+    empty = mesh.regrid(gradient_tags(mesh, "rho", 1e6), placement="balanced")
+    assert empty is not mesh
+    assert mesh.placement == "morton"
+    assert empty.placement == "balanced"
+    assert getattr(empty, "_deferred_patches", None) is not None
+
+    tags = gradient_tags(mesh, "rho", 0.01)
+    assert isinstance(tags, _PackedTags)
+    fast = mesh.regrid(tags, placement="balanced")
+    assert fast.placement == "balanced"
+    assert getattr(fast, "_deferred_patches", None) is not None
+    slow = _slow_regrid(mesh, tags, placement="balanced")
+    _assert_same_patches_and_fields(fast, slow, ("rho",))
+
+    # The next default regrid follows the stored balanced placement.
+
+    def function(x, y):
+        return (x - 0.5) ** 2 + (y - 0.5) ** 2 < 0.04
+
+    next_tags = function_tags(fast, function, levels=2)
+    next_fast = fast.regrid(next_tags, max_patch_size=8)
+    next_slow = _slow_regrid(slow, next_tags, max_patch_size=8)
+    _assert_same_patches_and_fields(next_fast, next_slow, ("rho",))
+
+
+def test_compiled_regrid_timed_path_has_no_python_patch_loop(monkeypatch) -> None:
+    """Count the compiled calls and forbid Python per-patch field access."""
+    import patchwork.mesh.hierarchy as hierarchy_module
+    import patchwork.mesh.regrid as regrid_module
+
+    mesh = _gaussian_mesh((24, 24))
+    _deposit_gaussian(mesh, 0.0)
+    mesh = mesh.regrid(gradient_tags(mesh, "rho", 10.0), max_patch_size=16)
+    _deposit_gaussian(mesh, 0.2)
+    prepared_patches = mesh.patches  # materialize and prepare the fast metadata
+    assert prepared_patches
+    gradient_tags(mesh, "rho", 10.0)  # load the tag kernel
+    _deposit_gaussian(mesh, 0.25)
+
+    counts: dict[str, int] = {}
+
+    def counted(name, original):
+        def wrapper(*args, **kwargs):
+            counts[name] = counts.get(name, 0) + 1
+            return original(*args, **kwargs)
+
+        return wrapper
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Python per-patch access in the timed regrid path")
+
+    with monkeypatch.context() as context:
+        for module, attribute, name in (
+            (regrid_module, "_GRADIENT_KERNEL", "gradient"),
+            (regrid_module, "_BOXES_KERNEL", "boxes"),
+            (hierarchy_module, "_REBUILD_META", "meta"),
+            (hierarchy_module, "_FAST_TRANSFER_KERNEL", "transfer"),
+        ):
+            original = getattr(module, attribute)
+            assert original is not None
+            context.setattr(module, attribute, counted(name, original))
+        context.setattr(hierarchy_module.Patch, "field", forbidden)
+        tags = gradient_tags(mesh, "rho", 10.0)
+        new = mesh.regrid(tags, max_patch_size=16)
+
+    assert isinstance(tags, regrid_module._PackedTags)
+    assert getattr(new, "_deferred_patches", None) is not None
+    assert new._deferred_patches[0] == "arrays"
+    assert set(counts) == {"gradient", "boxes", "meta", "transfer"}
+    assert all(count >= 1 for count in counts.values())
 
 
 def test_repeated_regrids_do_not_retain_old_hierarchies() -> None:

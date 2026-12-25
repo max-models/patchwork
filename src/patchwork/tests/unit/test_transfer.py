@@ -282,6 +282,8 @@ def test_regrid_moves_every_field_to_the_composite_reference(
         buffer=0,
         nesting=1,
     )
+    if ndim == 2 and centering == "cell" and not conservative:
+        assert getattr(moved, "_deferred_patches", None) is not None
     if conservative:
         values = {
             (patch.level, patch.box): old.gather(patch, "u") for patch in old.patches

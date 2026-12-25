@@ -1636,6 +1636,7 @@ class AMRHierarchy:
         self._fast_base_meta = None
         self._fast_base_patches = None
         self._fast_base_single_ok = None
+        self._fast_single_patches = False
         self._fast_tag_cache = None
         if patch.is_local:
             for name, spec in self._field_specs.items():
@@ -2269,8 +2270,12 @@ class AMRHierarchy:
             new._fast_transfer_owners = owners_patch
             if not checked_unchanged:
                 checked_unchanged = True
-                if fields is None and self._unchanged_raw_boxes(
-                    boxes_patch, levels_patch, owners_patch, npatches
+                if (
+                    fields is None
+                    and new.placement == self.placement
+                    and self._unchanged_raw_boxes(
+                        boxes_patch, levels_patch, owners_patch, npatches
+                    )
                 ):
                     return self
             chunks = chunk_array
@@ -2383,7 +2388,7 @@ class AMRHierarchy:
         new.geometry = self.geometry
         new.map = self.map
         new.comm = self.comm
-        new.placement = self.placement
+        new.placement = resolved
         new.max_cells_per_rank = self.max_cells_per_rank
         new._communicators = self._communicators
         new._schedules = {}
