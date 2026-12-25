@@ -1053,6 +1053,31 @@ def test_a_move_without_compiled_kernels_gives_the_same_operator(kind: str) -> N
     _assert_same_matrix(first.matrix, second.matrix, kind)
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_node_that_hangs_from_hanging_ones_takes_a_linear_function(
+    ndim: int, moved: bool
+) -> None:
+    # the level 2 patch reaches the edge of the level 1 patch: a chain of constraints
+    def mesh(first: int) -> AMRHierarchy:
+        hierarchy = AMRHierarchy(base_shape=(16,) * ndim)
+        hierarchy.add_patch(1, ((4, 12),) * ndim)
+        hierarchy.add_patch(2, ((8, 14),) + ((10, 16),) * (ndim - 1))
+        hierarchy.add_patch(1, ((first, first + 4),) + ((24, 28),) * (ndim - 1))
+        return hierarchy
+
+    solver = NodalPoisson(mesh(4 if moved else 20), backend="multigrid")
+    if moved:
+        solver = solver.rebuild(mesh(20))
+        assert solver.assembled_rows < solver.free.size
+    nodes = solver.nodes
+    slave, master, _ = nodes._constraints
+    assert nodes.hanging[master].any(axis=1).any()  # there is a chain
+    assert not nodes.reduction[:, np.flatnonzero(nodes.hanging)].nnz
+    values = 1.0 + nodes.lattice @ np.arange(2.0, 2.0 + ndim)
+    np.testing.assert_allclose(nodes.reduction @ values, values, rtol=1e-13)
+
+
 #: Rebuilds both solvers after a move, for a process that finds no compiler.
 NO_COMPILER_CHECK = """
 import numpy as np

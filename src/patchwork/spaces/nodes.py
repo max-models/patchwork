@@ -451,11 +451,11 @@ class CompositeNodes:
             hangs = self.hanging[rows.indices]
             if not hangs.any():
                 break
+            # `free` shares the index arrays of `rows`: nothing may change them in place
             free = sparse.csr_matrix(
                 (np.where(hangs, 0.0, rows.data), rows.indices, rows.indptr),
                 shape=rows.shape,
             )
-            free.eliminate_zeros()
             counts = np.concatenate(([0], np.cumsum(hangs)))[rows.indptr]
             chain = sparse.csr_matrix(
                 (rows.data[hangs], place[rows.indices[hangs]], counts),
