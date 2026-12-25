@@ -331,7 +331,11 @@ class NodalPoisson:
     def _classify_bodies(self) -> None:
         """Which nodes are inside a body, and which one (the last listed)."""
         nodes = self.nodes
-        self._owner = np.full(nodes.num_nodes, -1, dtype=np.int64)
+        if not self._embedded:
+            self._owner = None
+            self._neumann_body = np.array([False])
+            return
+        self._owner = np.full(nodes.num_nodes, -1, dtype=np.int32)
         points = nodes.coordinates.T
         for number, body in enumerate(self._embedded):
             self._owner[np.asarray(body.inside(points), dtype=bool)] = number
@@ -345,6 +349,9 @@ class NodalPoisson:
         nodes = self.nodes
         hierarchy = nodes.hierarchy
         result = np.ones(outside.size)
+        if not self._embedded:
+            return result
+        assert self._owner is not None
         for number, body in enumerate(self._embedded):
             mine = self._owner[inside] == number
             if not mine.any():
@@ -376,6 +383,9 @@ class NodalPoisson:
         nodes = self.nodes
         hierarchy = nodes.hierarchy
         result = np.full(outside.size, np.nan)
+        if not self._embedded:
+            return result
+        assert self._owner is not None
         for number, body in enumerate(self._embedded):
             if not isinstance(body, EmbeddedNeumann):
                 continue
@@ -428,6 +438,7 @@ class NodalPoisson:
         corners = 2**ndim
         if not outside.size:
             return None
+        assert self._owner is not None
         flat = nodes.cell_corners.reshape(-1)
         count = np.bincount(flat, minlength=n)
         smallest = np.full(n, np.iinfo(np.int64).max)
@@ -672,7 +683,7 @@ class NodalPoisson:
         n = nodes.num_nodes
         if self._tensor is not None or self._edge_scale is not None:
             return self._weighted_operator(cells)
-        solid = self._owner >= 0
+        solid = None if self._owner is None else self._owner >= 0
 
         # Every leaf cell's edges (four in 2D, twelve in 3D, itself in 1D), each
         # with its share of the stencil's conductance: the diagonal of the edge
@@ -683,12 +694,14 @@ class NodalPoisson:
         # exist at once.
         ndim = nodes.ndim
         corners = nodes.cell_corners if cells is None else nodes.cell_corners[cells]
-        size = nodes.cell_size if cells is None else nodes.cell_size[cells]
         lumped = self.mass == "lumped"
+        # the physical cell sizes only where the assembly needs them: a uniform
+        # lumped operator sums the per-axis lengths without a (cells, ndim) array
+        pick = slice(None) if cells is None else cells
+        size = None if lumped else nodes.cell_size[pick]
         index = index_type(n)
         centre_radius = None
         if self.metric == "cylindrical":
-            pick = slice(None) if cells is None else cells
             centre_radius = nodes.cell_centers[pick, 0]
         couplings = sparse.csr_matrix((n, n))
         # the edges that enter a body, from outside (a) and from inside (b): the
@@ -699,7 +712,22 @@ class NodalPoisson:
         for axis in range(ndim):
             # the diagonal of every cell's edge mass block (`edge_mass_blocks`)
             factor = edge_mass_blocks(np.ones((1, ndim)), axis, lumped)[0]
-            scale = np.prod(np.delete(size, axis, axis=1), axis=1) / size[:, axis]
+            length = nodes._cell_lengths(pick, axis)
+            if lumped:
+                scale = np.ones(length.size)
+                for other in range(ndim):
+                    if other != axis:
+                        scale *= nodes._cell_lengths(pick, other)
+                scale /= length
+            else:
+                assert size is not None
+                scale = (
+                    np.prod(
+                        [size[:, other] for other in range(ndim) if other != axis],
+                        axis=0,
+                    )
+                    / length
+                )
             rows, columns, entries = [], [], []
             for k, (start, end) in enumerate(edge_corners(ndim, axis)):
                 first, second = corners[:, start], corners[:, end]
@@ -712,25 +740,36 @@ class NodalPoisson:
                     conductance = conductance * np.pi * (edge_radius + centre_radius)
                 # A periodic axis one cell wide joins a node to itself: no coupling.
                 keep = first != second
-                solid_first, solid_second = solid[first], solid[second]
-                into = keep & ~solid_first & solid_second
-                out_of = keep & solid_first & ~solid_second
-                length = size[:, axis]
-                cut_a.append(
-                    (first[into], second[into], conductance[into], length[into])
-                )
-                cut_b.append(
-                    (second[out_of], first[out_of], conductance[out_of], length[out_of])
-                )
-                plain = keep & ~(into | out_of)
+                if solid is None:
+                    plain = keep
+                else:
+                    solid_first, solid_second = solid[first], solid[second]
+                    into = keep & ~solid_first & solid_second
+                    out_of = keep & solid_first & ~solid_second
+                    cut_a.append(
+                        (first[into], second[into], conductance[into], length[into])
+                    )
+                    cut_b.append(
+                        (
+                            second[out_of],
+                            first[out_of],
+                            conductance[out_of],
+                            length[out_of],
+                        )
+                    )
+                    plain = keep & ~(into | out_of)
                 rows.append(first[plain].astype(index))
                 columns.append(second[plain].astype(index))
                 entries.append(conductance[plain])
             couplings = couplings + _summed(rows, columns, entries, n, index)
             del rows, columns, entries
-        outside, inside, cut_conductance, cut_length = (
-            np.concatenate([part[i] for part in (*cut_a, *cut_b)]) for i in range(4)
-        )
+        if solid is None:
+            outside = inside = np.zeros(0, dtype=np.int64)
+            cut_conductance = cut_length = np.zeros(0)
+        else:
+            outside, inside, cut_conductance, cut_length = (
+                np.concatenate([part[i] for part in (*cut_a, *cut_b)]) for i in range(4)
+            )
         fraction = self._fractions(outside, inside)
         cosine = self._neumann_cosines(outside, inside, fraction)
         ghost = ~np.isnan(cosine)
@@ -755,7 +794,12 @@ class NodalPoisson:
         )
         del couplings
         # the surface values' share of the right-hand side, per body
-        wall_rows, wall_columns = outside, self._owner[inside]
+        wall_rows = outside
+        wall_columns = (
+            self._owner[inside]
+            if self._owner is not None
+            else np.zeros(0, dtype=np.int64)
+        )
         wall_entries = np.where(
             ghost,
             cut_conductance * cut_length * np.nan_to_num(cosine),
@@ -784,6 +828,7 @@ class NodalPoisson:
             (wall_entries, (wall_rows, wall_columns)), shape=(n, max(num_bodies, 1))
         )
         if not lumped:
+            assert size is not None
             operator = operator + self._consistent_couplings(corners, size, n)
         return operator, wall
 
@@ -846,7 +891,6 @@ class NodalPoisson:
         nodes = self.nodes
         fixed = self._fixed_nodes
         reduction = nodes.reduction
-        lumped = self.mass == "lumped"
         operator, wall = self._operator_and_wall
         del self._operator_and_wall
 
@@ -858,14 +902,10 @@ class NodalPoisson:
         self._stiffness_lift = reduced[:, fixed].tocsr()
         del reduced
         self._wall = sparse.csr_matrix(pick @ wall)
-        mass = (
-            sparse.csr_matrix(sparse.diags(self.volumes))
-            if lumped
-            else nodes.mass(lumped=False)
-        )
-        self._load = sparse.csr_matrix(pick @ mass)
         # a source already integrated over the control volumes (a deposited charge)
         self._integral_load = pick
+        # the matrix from a source on the nodes, made when asked for
+        self._load = None
         self._reduction_rows = reduction[np.nonzero(nodes.hanging)[0]].tocsr()
         self._react()
 
@@ -883,20 +923,25 @@ class NodalPoisson:
         nodes = self.nodes
         n = nodes.num_nodes
         self._classify_bodies()
-        solid = self._owner >= 0
 
         self.fixed = np.zeros(n, dtype=bool)
         for face, condition in self._faces.items():
             if isinstance(condition, Dirichlet):
                 self.fixed[nodes.face_nodes(face)] = True
         self.fixed[self._pinned] = True
-        # a Neumann body's nodes are no unknowns, but they fix no potential
-        self._anchored = bool(
-            (self.fixed | (solid & ~self._neumann_body[self._owner]))[
-                ~nodes.hanging
-            ].any()
-        )
-        self.fixed |= solid
+        if self._owner is None:
+            # no body: a Neumann condition's nodes are unknowns like the rest;
+            # a fixed node anywhere anchors the operator
+            self._anchored = bool(self.fixed[~nodes.hanging].any())
+        else:
+            solid = self._owner >= 0
+            # a Neumann body's nodes are no unknowns, but they fix no potential
+            self._anchored = bool(
+                (self.fixed | (solid & ~self._neumann_body[self._owner]))[
+                    ~nodes.hanging
+                ].any()
+            )
+            self.fixed |= solid
         self.fixed &= ~nodes.hanging
         self.free = np.nonzero(~self.fixed & ~nodes.hanging)[0]
         fixed = np.nonzero(self.fixed)[0]
@@ -969,13 +1014,6 @@ class NodalPoisson:
                 np.add.at(flux, corners.reshape(-1), shares.reshape(-1))
         # a body's potential, and what its surface couplings multiply: the
         # potential, or a Neumann body's normal derivative
-        potentials = np.array(
-            [
-                0.0 if isinstance(body, EmbeddedNeumann) else body.value
-                for body in self._embedded
-            ]
-            or [0.0]
-        )
         terms = np.array(
             [
                 body.gradient if isinstance(body, EmbeddedNeumann) else body.value
@@ -983,8 +1021,16 @@ class NodalPoisson:
             ]
             or [0.0]
         )
-        solid = self._owner >= 0
-        values[solid] = potentials[self._owner[solid]]
+        if self._owner is not None:
+            potentials = np.array(
+                [
+                    0.0 if isinstance(body, EmbeddedNeumann) else body.value
+                    for body in self._embedded
+                ]
+                or [0.0]
+            )
+            solid = self._owner >= 0
+            values[solid] = potentials[self._owner[solid]]
         self._values = values
         constant = self._wall @ terms
         constant += self._integral_load @ flux
@@ -1005,7 +1051,7 @@ class NodalPoisson:
                 "Shortley-Weller rows are those of the Laplacian"
             )
         nodes = self.nodes
-        count, ndim = nodes.cell_size.shape
+        count, ndim = nodes.cell_lower.shape[0], nodes.ndim
         tensor = None
         if coefficient is not None:
             value = np.asarray(coefficient, dtype=float)
@@ -1453,6 +1499,15 @@ class NodalPoisson:
     @property
     def load(self) -> sparse.csr_matrix:
         """Map from a source on all nodes to the right-hand side of this rank's `rows`."""
+        if self._load is None:
+            if self.mass == "lumped":
+                self._load = sparse.csr_matrix(
+                    self._integral_load @ sparse.diags(self.volumes)
+                )
+            else:
+                self._load = sparse.csr_matrix(
+                    self._integral_load @ self.nodes.mass(lumped=False)
+                )
         return self._load
 
     @property
@@ -1639,11 +1694,11 @@ class NodalPoisson:
         if (source is None) == (charge is None):
             raise ValueError("give either a source or a charge")
         if charge is not None:
-            name, load, values = "integral_load", self._integral_load, charge
+            values = charge
         else:
             if isinstance(source, str):
                 source = nodes.from_patches(source)
-            name, load, values = "load", self._load, source
+            values = source
         module = xp.get_array_module(values)
         values = module.asarray(values, dtype=float)
         if values.shape != (nodes.num_nodes,):
@@ -1651,6 +1706,18 @@ class NodalPoisson:
             raise ValueError(
                 f"expected a {what} on the {nodes.num_nodes} nodes, got {values.shape}"
             )
+        if charge is None and self.mass == "lumped":
+            # load == integral_load @ diag(volumes): multiply the source instead
+            # of keeping a second sparse matrix of the same pattern
+            if xp.is_gpu(values):
+                values = values * self._device.array("volumes", self.volumes)
+            else:
+                values = values * self.volumes
+            name, load = "integral_load", self._integral_load
+        elif charge is None:
+            name, load = "load", self.load
+        else:
+            name, load = "integral_load", self._integral_load
         if xp.is_gpu(values):
             right_hand_side = self._device.product(name, load, values)
             right_hand_side += self._device.array("constant", self._constant)
