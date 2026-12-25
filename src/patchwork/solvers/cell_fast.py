@@ -27,6 +27,10 @@ from patchwork.kernels.cell_transfer import kernel as transfer_kernel
 from patchwork.kernels.cell_vector import kernel as vector_kernel
 from patchwork.spaces.boundaries import Dirichlet, Neumann
 
+_ddot: Any = getattr(blas, "ddot")  # noqa: B009
+_daxpy: Any = getattr(blas, "daxpy")  # noqa: B009
+_dnrm2: Any = getattr(blas, "dnrm2")  # noqa: B009
+
 SIDE_BITS = (("x_lower", 1), ("x_upper", 2), ("y_lower", 4), ("y_upper", 8))
 
 
@@ -125,55 +129,6 @@ class CompiledCellSolver:
     is even and larger than eight cells. The coarsest level is inverted densely.
     """
 
-    def __init__(
-        self,
-        hierarchy: Any,
-        cells: Any,
-        diffusion: np.ndarray,
-        reaction: float,
-        faces: Mapping[str, Any],
-        coarse_fine: str,
-        mean: str,
-        *,
-        rtol: float = 1.0e-10,
-        max_iterations: int = 200,
-        smoothing_steps: int = 1,
-        restart: int = 4,
-        omega: float = 0.82,
-    ) -> None:
-        """Assemble the levels and multigrid buffers."""
-        parsed = parse_conditions(faces)
-        if parsed is None:
-            raise ValueError(
-                "the compiled cell solver needs constant boundary conditions"
-            )
-        self.hierarchy = hierarchy
-        self.cells = cells
-        self.n = int(hierarchy.base_shape[0])
-        self.max_level = int(hierarchy.max_level)
-        self.npatches = self.max_level + 1
-        self.reaction = float(reaction)
-        self.arithmetic = 1 if mean == "arithmetic" else 0
-        self.symmetric = 1 if coarse_fine == "symmetric" else 0
-        self.rtol = float(rtol)
-        self.max_iterations = int(max_iterations)
-        self.smoothing_steps = int(smoothing_steps)
-        self.extra_smoothing = 0
-        self.restart = max(1, int(restart))
-        self.omega = float(omega)
-        bounds = hierarchy.bounds
-        self.dx = (float(bounds[0][1]) - float(bounds[0][0])) / self.n
-        self.vol0 = self.dx * self.dx
-        self.boundary_mask, self.condition_specs = parsed
-        self.iterations = 0
-        self.residuals: list[float] = []
-        self.last_residual = 0.0
-        self.updates = 0
-        self._workspace_ready = False
-        self._build(diffusion)
-        # Small mutable handle kept for reuse-copy semantics.
-        self.vcycle = self
-
     # Assembly ------------------------------------------------------------------#
     def _make_ring(self) -> np.ndarray:
         n = self.n
@@ -181,16 +136,6 @@ class CompiledCellSolver:
         lo, hi = n // 4, 3 * n // 4
         ring[lo:hi, lo:hi] = False
         return ring
-
-    def _active_mask(self) -> np.ndarray:
-        """A temporary dense boolean mask of the active cells."""
-        n, p = self.n, self.npatches
-        nc = n * n
-        mask = np.empty(p * nc, dtype=bool)
-        for layer in range(p):
-            view = mask[layer * nc : (layer + 1) * nc].reshape((n, n))
-            view[:] = self._ring if layer < p - 1 else True
-        return mask
 
     def _setup_into(
         self,
@@ -216,7 +161,7 @@ class CompiledCellSolver:
             vol0,
             self.reaction,
             self.arithmetic,
-            self.symmetric,
+            int(self.symmetric),
             boundary_mask,
             int(compute_inv),
         )
@@ -269,6 +214,64 @@ class CompiledCellSolver:
         sides[2] = view[:, 0]
         sides[3] = view[:, n - 1]
         return sides
+
+    def _build_coarse_inverse(self) -> None:
+        last = self.levels[-1]
+        n = last["n"]
+        m = last["dense"]
+        diag = last["diag"]
+        sx = last["sx"]
+        sy = last["sy"]
+        matrix = np.zeros((m, m), dtype=np.float64)
+        rows = np.arange(m)
+        matrix[rows, rows] = diag.astype(np.float64)
+        for i in range(n):
+            for j in range(n):
+                fid = i * n + j
+                if i + 1 < n:
+                    nid = fid + n
+                    s = float(sx[fid])
+                    matrix[fid, nid] -= s
+                    matrix[nid, fid] -= s
+                if j + 1 < n:
+                    nid = fid + 1
+                    s = float(sy[fid])
+                    matrix[fid, nid] -= s
+                    matrix[nid, fid] -= s
+        if m:
+            last["coarse_inv"][:] = np.linalg.inv(matrix).astype(np.float32).ravel()
+        else:  # pragma: no cover - the hierarchy always has cells
+            last["coarse_inv"][:] = 0.0
+
+    def _update_boundary_rhs(self) -> None:
+        n = self.n
+        ids_parts: list[np.ndarray] = []
+        coeff_parts: list[np.ndarray] = []
+        # ndarray C order: dense id = i*n + j (i=x, j=y)
+        for bit, kind, value in self.condition_specs:
+            if bit == 1:  # x_lower: i = 0
+                idx = np.arange(n, dtype=np.int64)
+                side = 0
+            elif bit == 2:  # x_upper: i = n - 1
+                idx = (n - 1) * n + np.arange(n, dtype=np.int64)
+                side = 1
+            elif bit == 4:  # y_lower: j = 0
+                idx = np.arange(n, dtype=np.int64) * n
+                side = 2
+            else:  # y_upper: j = n - 1
+                idx = np.arange(n, dtype=np.int64) * n + (n - 1)
+                side = 3
+            factor = 2.0 * value if kind == "D" else self.dx * value
+            if factor == 0.0:
+                continue
+            ids_parts.append(idx)
+            coeff_parts.append(self._side_values[side] * factor)
+        if ids_parts:
+            self.boundary_idx = np.concatenate(ids_parts)
+            self.boundary_val = np.concatenate(coeff_parts)
+        else:
+            self.boundary_idx = np.zeros(0, dtype=np.int64)
+            self.boundary_val = np.zeros(0, dtype=np.float64)
 
     def _build(self, diffusion: np.ndarray) -> None:
         n, p = self.n, self.npatches
@@ -500,63 +503,64 @@ class CompiledCellSolver:
         self._update_boundary_rhs()
         self._build_coarse_inverse()
 
-    def _build_coarse_inverse(self) -> None:
-        last = self.levels[-1]
-        n = last["n"]
-        m = last["dense"]
-        diag = last["diag"]
-        sx = last["sx"]
-        sy = last["sy"]
-        matrix = np.zeros((m, m), dtype=np.float64)
-        rows = np.arange(m)
-        matrix[rows, rows] = diag.astype(np.float64)
-        for i in range(n):
-            for j in range(n):
-                fid = i * n + j
-                if i + 1 < n:
-                    nid = fid + n
-                    s = float(sx[fid])
-                    matrix[fid, nid] -= s
-                    matrix[nid, fid] -= s
-                if j + 1 < n:
-                    nid = fid + 1
-                    s = float(sy[fid])
-                    matrix[fid, nid] -= s
-                    matrix[nid, fid] -= s
-        if m:
-            last["coarse_inv"][:] = np.linalg.inv(matrix).astype(np.float32).ravel()
-        else:  # pragma: no cover - the hierarchy always has cells
-            last["coarse_inv"][:] = 0.0
+    def __init__(
+        self,
+        hierarchy: Any,
+        cells: Any,
+        diffusion: np.ndarray,
+        reaction: float,
+        faces: Mapping[str, Any],
+        coarse_fine: str,
+        mean: str,
+        *,
+        rtol: float = 1.0e-10,
+        max_iterations: int = 200,
+        smoothing_steps: int = 1,
+        restart: int = 4,
+        omega: float = 0.82,
+    ) -> None:
+        """Assemble the levels and multigrid buffers."""
+        parsed = parse_conditions(faces)
+        if parsed is None:
+            raise ValueError(
+                "the compiled cell solver needs constant boundary conditions"
+            )
+        self.hierarchy = hierarchy
+        self.cells = cells
+        self.n = int(hierarchy.base_shape[0])
+        self.max_level = int(hierarchy.max_level)
+        self.npatches = self.max_level + 1
+        self.reaction = float(reaction)
+        self.arithmetic = 1 if mean == "arithmetic" else 0
+        self.symmetric = bool(coarse_fine == "symmetric" or self.npatches <= 1)
+        self.rtol = float(rtol)
+        self.max_iterations = int(max_iterations)
+        self.smoothing_steps = int(smoothing_steps)
+        self.extra_smoothing = 0
+        self.restart = max(1, int(restart))
+        self.omega = float(omega)
+        bounds = hierarchy.bounds
+        self.dx = (float(bounds[0][1]) - float(bounds[0][0])) / self.n
+        self.vol0 = self.dx * self.dx
+        self.boundary_mask, self.condition_specs = parsed
+        self.iterations = 0
+        self.residuals: list[float] = []
+        self.last_residual = 0.0
+        self.updates = 0
+        self._workspace_ready = False
+        self._build(diffusion)
+        # Small mutable handle kept for reuse-copy semantics.
+        self.vcycle = self
 
-    def _update_boundary_rhs(self) -> None:
-        n = self.n
-        ids_parts: list[np.ndarray] = []
-        coeff_parts: list[np.ndarray] = []
-        # ndarray C order: dense id = i*n + j (i=x, j=y)
-        for bit, kind, value in self.condition_specs:
-            if bit == 1:  # x_lower: i = 0
-                idx = np.arange(n, dtype=np.int64)
-                side = 0
-            elif bit == 2:  # x_upper: i = n - 1
-                idx = (n - 1) * n + np.arange(n, dtype=np.int64)
-                side = 1
-            elif bit == 4:  # y_lower: j = 0
-                idx = np.arange(n, dtype=np.int64) * n
-                side = 2
-            else:  # y_upper: j = n - 1
-                idx = np.arange(n, dtype=np.int64) * n + (n - 1)
-                side = 3
-            factor = 2.0 * value if kind == "D" else self.dx * value
-            if factor == 0.0:
-                continue
-            ids_parts.append(idx)
-            coeff_parts.append(self._side_values[side] * factor)
-        if ids_parts:
-            self.boundary_idx = np.concatenate(ids_parts)
-            self.boundary_val = np.concatenate(coeff_parts)
-        else:
-            self.boundary_idx = np.zeros(0, dtype=np.int64)
-            self.boundary_val = np.zeros(0, dtype=np.float64)
+    def _active_mask(self) -> np.ndarray:
+        """A temporary dense boolean mask of the active cells."""
+        n, p = self.n, self.npatches
+        nc = n * n
+        mask = np.empty(p * nc, dtype=bool)
+        for layer in range(p):
+            view = mask[layer * nc : (layer + 1) * nc].reshape((n, n))
+            view[:] = self._ring if layer < p - 1 else True
+        return mask
 
     def update(
         self,
@@ -612,7 +616,7 @@ class CompiledCellSolver:
             level["n"],
             level["P"],
             self.arithmetic,
-            self.symmetric,
+            int(self.symmetric),
             mode,
             omega,
         )
@@ -710,7 +714,7 @@ class CompiledCellSolver:
             self.n,
             self.npatches,
             self.arithmetic,
-            self.symmetric,
+            int(self.symmetric),
             0,
             0.0,
         )
@@ -844,6 +848,88 @@ class CompiledCellSolver:
             np.add.at(rhs, self.boundary_idx, self.boundary_val)
         return rhs
 
+    def _gmres_right(self, b: np.ndarray, budget: int) -> np.ndarray:
+        """Right-preconditioned restarted GMRES, the breakdown fallback."""
+        m = self.m
+        restart = 4
+        V = [np.zeros(m, dtype=np.float64) for _ in range(restart + 1)]
+        x = self._x
+        r = self._r
+        z = self._z
+        bnorm = float(_dnrm2(b))
+        self._apply_outer(x, r)
+        np.subtract(b, r, out=r)
+        done = 0
+        while done < budget:
+            beta = float(_dnrm2(r))
+            relative = beta / bnorm if bnorm else 0.0
+            self.last_residual = relative
+            if relative <= self.rtol:
+                return x
+            V[0][:] = r
+            V[0] *= 1.0 / beta
+            g = [0.0] * (restart + 1)
+            g[0] = beta
+            H = [[0.0] * restart for _ in range(restart + 1)]
+            cs = [0.0] * restart
+            sn = [0.0] * restart
+            k = 0
+            while k < restart and done < budget:
+                self._precondition(V[k], z)
+                self._apply_outer(z, V[k + 1])
+                for i in range(k + 1):
+                    h = float(_ddot(V[i], V[k + 1]))
+                    H[i][k] = h
+                    if h != 0.0:
+                        _daxpy(V[i], V[k + 1], a=-h)
+                hnext = float(_dnrm2(V[k + 1]))
+                H[k + 1][k] = hnext
+                if hnext > 1.0e-300:
+                    V[k + 1] *= 1.0 / hnext
+                for i in range(k):
+                    temp = cs[i] * H[i][k] + sn[i] * H[i + 1][k]
+                    H[i + 1][k] = -sn[i] * H[i][k] + cs[i] * H[i + 1][k]
+                    H[i][k] = temp
+                denom = math.hypot(H[k][k], H[k + 1][k])
+                if denom < 1.0e-300:
+                    denom = 1.0e-300
+                cs[k] = H[k][k] / denom
+                sn[k] = H[k + 1][k] / denom
+                H[k][k] = denom
+                H[k + 1][k] = 0.0
+                g_next = -sn[k] * g[k]
+                g[k] = cs[k] * g[k]
+                g[k + 1] = g_next
+                done += 1
+                self.iterations += 1
+                k += 1
+                if abs(g[k]) <= self.rtol * bnorm:
+                    break
+            y = [0.0] * k
+            for i in range(k - 1, -1, -1):
+                value = g[i]
+                for q in range(i + 1, k):
+                    value -= H[i][q] * y[q]
+                diag = H[i][i]
+                y[i] = value / diag if diag != 0.0 else 0.0
+            corr = self._p
+            corr.fill(0.0)
+            for i in range(k):
+                if y[i] != 0.0:
+                    _daxpy(V[i], corr, a=y[i])
+            self._precondition(corr, z)
+            _daxpy(z, x, a=1.0)
+            self._apply_outer(x, r)
+            np.subtract(b, r, out=r)
+            self.last_residual = float(_dnrm2(r)) / bnorm if bnorm else 0.0
+            self.residuals.append(self.last_residual)
+            if self.last_residual <= self.rtol:
+                return x
+        raise RuntimeError(
+            f"the multigrid solve did not converge in {self.max_iterations} "
+            f"iterations (relative residual {self.last_residual:.2e})"
+        )
+
     def solve_prepared(self) -> np.ndarray:
         """Solve the right-hand side in `prepare_rhs`; return the leaf solution."""
         self._ensure_workspace()
@@ -867,7 +953,7 @@ class CompiledCellSolver:
             self.npatches,
             len(self.levels),
             self.arithmetic,
-            self.symmetric,
+            int(self.symmetric),
             self.max_iterations,
             self.rtol,
             self.omega,
@@ -925,7 +1011,7 @@ class CompiledCellSolver:
         failed = False
         while self.iterations < self.max_iterations:
             self.iterations += 1
-            rho_new = float(blas.ddot(b, r))
+            rho_new = float(_ddot(b, r))
             if not np.isfinite(rho_new) or rho_new == 0.0:
                 failed = True
                 break
@@ -942,29 +1028,29 @@ class CompiledCellSolver:
                 vector_kernel(r, p, v, p, beta, -beta * omega, 0.0, m, 0)
             self._precondition(p, z)
             self._apply_outer(z, v)
-            denom = float(blas.ddot(b, v))
+            denom = float(_ddot(b, v))
             if denom == 0.0 or not np.isfinite(denom):
                 failed = True
                 break
             alpha = rho_new / denom
             # x += alpha z; r becomes the intermediate residual s.
             if alpha != 0.0:
-                blas.daxpy(z, x, a=alpha)
+                _daxpy(z, x, a=alpha)
             vector_kernel(r, v, t, r, -alpha, 0.0, 0.0, m, 1)
             # q = M^{-1} s in z, t = A q.
             self._precondition(r, z)
             self._apply_outer(z, t)
-            tt = float(blas.ddot(t, t))
+            tt = float(_ddot(t, t))
             if tt == 0.0 or not np.isfinite(tt):
                 failed = True
                 break
-            ts = float(blas.ddot(t, r))
+            ts = float(_ddot(t, r))
             omega = ts / tt
             if not np.isfinite(omega):
                 failed = True
                 break
             if omega != 0.0:
-                blas.daxpy(z, x, a=omega)
+                _daxpy(z, x, a=omega)
             vector_kernel(r, t, t, r, -omega, 0.0, 0.0, m, 1)
             rho = rho_new
             if omega == 0.0:
@@ -993,88 +1079,6 @@ class CompiledCellSolver:
                 f"iterations (relative residual {self.last_residual:.2e})"
             )
         return x
-
-    def _gmres_right(self, b: np.ndarray, budget: int) -> np.ndarray:
-        """Right-preconditioned restarted GMRES, the breakdown fallback."""
-        m = self.m
-        restart = 4
-        V = [np.zeros(m, dtype=np.float64) for _ in range(restart + 1)]
-        x = self._x
-        r = self._r
-        z = self._z
-        bnorm = float(blas.dnrm2(b))
-        self._apply_outer(x, r)
-        np.subtract(b, r, out=r)
-        done = 0
-        while done < budget:
-            beta = float(blas.dnrm2(r))
-            relative = beta / bnorm if bnorm else 0.0
-            self.last_residual = relative
-            if relative <= self.rtol:
-                return x
-            V[0][:] = r
-            V[0] *= 1.0 / beta
-            g = [0.0] * (restart + 1)
-            g[0] = beta
-            H = [[0.0] * restart for _ in range(restart + 1)]
-            cs = [0.0] * restart
-            sn = [0.0] * restart
-            k = 0
-            while k < restart and done < budget:
-                self._precondition(V[k], z)
-                self._apply_outer(z, V[k + 1])
-                for i in range(k + 1):
-                    h = float(blas.ddot(V[i], V[k + 1]))
-                    H[i][k] = h
-                    if h != 0.0:
-                        blas.daxpy(V[i], V[k + 1], a=-h)
-                hnext = float(blas.dnrm2(V[k + 1]))
-                H[k + 1][k] = hnext
-                if hnext > 1.0e-300:
-                    V[k + 1] *= 1.0 / hnext
-                for i in range(k):
-                    temp = cs[i] * H[i][k] + sn[i] * H[i + 1][k]
-                    H[i + 1][k] = -sn[i] * H[i][k] + cs[i] * H[i + 1][k]
-                    H[i][k] = temp
-                denom = math.hypot(H[k][k], H[k + 1][k])
-                if denom < 1.0e-300:
-                    denom = 1.0e-300
-                cs[k] = H[k][k] / denom
-                sn[k] = H[k + 1][k] / denom
-                H[k][k] = denom
-                H[k + 1][k] = 0.0
-                g_next = -sn[k] * g[k]
-                g[k] = cs[k] * g[k]
-                g[k + 1] = g_next
-                done += 1
-                self.iterations += 1
-                k += 1
-                if abs(g[k]) <= self.rtol * bnorm:
-                    break
-            y = [0.0] * k
-            for i in range(k - 1, -1, -1):
-                value = g[i]
-                for q in range(i + 1, k):
-                    value -= H[i][q] * y[q]
-                diag = H[i][i]
-                y[i] = value / diag if diag != 0.0 else 0.0
-            corr = self._p
-            corr.fill(0.0)
-            for i in range(k):
-                if y[i] != 0.0:
-                    blas.daxpy(V[i], corr, a=y[i])
-            self._precondition(corr, z)
-            blas.daxpy(z, x, a=1.0)
-            self._apply_outer(x, r)
-            np.subtract(b, r, out=r)
-            self.last_residual = float(blas.dnrm2(r)) / bnorm if bnorm else 0.0
-            self.residuals.append(self.last_residual)
-            if self.last_residual <= self.rtol:
-                return x
-        raise RuntimeError(
-            f"the multigrid solve did not converge in {self.max_iterations} "
-            f"iterations (relative residual {self.last_residual:.2e})"
-        )
 
     def apply_leaf(self, u: np.ndarray) -> np.ndarray:
         """The assembled operator applied to a leaf-cell vector."""

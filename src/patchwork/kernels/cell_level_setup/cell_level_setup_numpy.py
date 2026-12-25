@@ -127,6 +127,7 @@ def cell_level_setup(
             apply_side(t, n1, ci, hi0, (ci - 1, hi0), (ci + 1, hi0), layer)
     if not compute_inv:
         return
+    assert invv is not None
     nonzero = diagv != 0
     invv[:] = np.where(
         nonzero,

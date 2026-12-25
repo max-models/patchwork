@@ -92,4 +92,3 @@ inline void for_each_cf_face_compact(
         }
     }
 }
-
