@@ -25,7 +25,10 @@ gathering a vector of all of them on any rank:
 All are mpiarray `IndexPlan` objects (`HostExchange`) built once per mesh. The
 requests of the ranks are exchanged once when a plan is built; afterwards every
 call is one ``Alltoallv`` of the entries that cross ranks. The hierarchy's boxes
-and the spaces stay on every rank (the numbering is replicated).
+stay on every rank; `CompositeNodes` itself still numbers all nodes on every
+rank for the transport plans, while the distributed PETSc solver builds the
+local node space (`patchwork.spaces.distributed_nodes.DistributedNodes`) from
+its own patches and their halos.
 """
 
 from __future__ import annotations

@@ -28,7 +28,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import cunumpy as xp
 import numpy as np
@@ -62,6 +62,7 @@ from patchwork.spaces.boundaries import (
     _surface_normals,
     faces_of,
 )
+from patchwork.spaces.distributed_nodes import DistributedNodes
 from patchwork.spaces.mapped import stiffness_blocks as mapped_stiffness_blocks
 from patchwork.spaces.mass import (
     BlockScatter,
@@ -111,6 +112,30 @@ def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
     if nodes.hanging[pinned].any():
         raise ValueError(
             f"pinned node {int(pinned[nodes.hanging[pinned]][0])} hangs: it is "
+            "interpolated, not an unknown"
+        )
+    return np.unique(pinned)
+
+
+def _pinned_nodes_distributed(nodes: Any, pinned: Any) -> np.ndarray:
+    """``pinned`` as int64 global node numbers of non-hanging nodes."""
+    pinned = np.asarray(pinned)
+    if pinned.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    if not np.issubdtype(pinned.dtype, np.integer):
+        raise TypeError(f"pinned must be integer node numbers, got {pinned.dtype}")
+    pinned = pinned.astype(np.int64).reshape(-1)
+    bad = (pinned < 0) | (pinned >= nodes.total_nodes)
+    if bad.any():
+        raise IndexError(
+            f"pinned node {int(pinned[bad][0])} is not one of the "
+            f"{nodes.total_nodes} nodes"
+        )
+    owned_hanging = nodes.local_hanging[nodes._owned_local].astype(bool)
+    hanging = nodes.query_owned_field(pinned, owned_hanging)
+    if hanging.any():
+        raise ValueError(
+            f"pinned node {int(pinned[hanging][0])} hangs: it is "
             "interpolated, not an unknown"
         )
     return np.unique(pinned)
@@ -298,11 +323,14 @@ class NodalPoisson:
     assembles the whole operator on every rank and factorizes it there
     (SuperLU; LAPACK's tridiagonal LU on a line). ``"petsc"`` (needs
     petsc4py; ``PetscBackend(rtol=..., options=...)`` for its tolerance and
-    PETSc options) assembles on every rank only the rows of the unknowns it
-    owns (`CompositeNodes.node_ranks`, from where the patches are), from
-    the leaf cells around them, and solves them together with a PETSc Krylov
-    method and an algebraic multigrid preconditioner (see
-    `PetscSystem`). ``"fft"`` solves a uniform mesh without bodies
+    PETSc options) on several ranks numbers and assembles only the local nodes
+    and leaf cells of each rank's patches and their halos
+    (`patchwork.spaces.distributed_nodes.DistributedNodes`): each rank owns
+    contiguous node blocks with global numbers from a prefix sum over the
+    ranks, and builds only the rows of the unknowns it owns
+    (`CompositeNodes.node_ranks`, from where the patches are) from the cells
+    around them. It solves them together with a PETSc Krylov method and an
+    algebraic multigrid preconditioner (see `PetscSystem`). ``"fft"`` solves a uniform mesh without bodies
     with fast transforms, also when nothing fixes the potential (every axis
     periodic or Neumann: the solution of zero mean); ``"distributed-multigrid"``
     is the geometric multigrid with its rows split over the ranks (Chebyshev
@@ -504,6 +532,7 @@ class NodalPoisson:
             raise RuntimeError("a cut edge of a regular node is not one of its arms")
         which = match.argmax(axis=0)
         arm[which // 2, which % 2, position] = distance[mine]
+        assert self._owner is not None
         body[which // 2, which % 2, position] = self._owner[in_node]
         arm_cosine[which // 2, which % 2, position] = np.nan_to_num(cosine[mine])
         neumann_arm = (body >= 0) & self._neumann_body[body]
@@ -658,7 +687,7 @@ class NodalPoisson:
         enters every cell's block. Bodies and the per-edge coefficient are not
         supported on a map yet.
         """
-        nodes = self.nodes
+        nodes = cast(CompositeNodes, self.nodes)
         if self._embedded or self._edge_scale is not None:
             raise NotImplementedError(
                 "a mapped hierarchy takes no embedded bodies or per-edge coefficient"
@@ -694,7 +723,7 @@ class NodalPoisson:
         The rows of nodes all of whose cells are among ``cells`` (all cells if
         ``None``) are complete; the others are not, and are left out by the caller.
         """
-        nodes = self.nodes
+        nodes = cast(CompositeNodes, self.nodes)
         if nodes.mapped:
             return self._mapped_operator(cells)
         n = nodes.num_nodes
@@ -874,7 +903,7 @@ class NodalPoisson:
             matrix=self.matrix,
             unknowns=self._unknowns,
             rows=self.rows,
-            nodes=self.nodes,
+            nodes=cast(CompositeNodes, self.nodes),
             faces=dict(self._faces),
             bodies=len(self._embedded),
             singular=not self._anchored
@@ -937,7 +966,7 @@ class NodalPoisson:
 
     def _assemble(self) -> None:
         """Build this rank's rows of the operator, the solver and the right-hand-side maps."""
-        nodes = self.nodes
+        nodes = cast(CompositeNodes, self.nodes)
         n = nodes.num_nodes
         self._classify_bodies()
 
@@ -996,7 +1025,7 @@ class NodalPoisson:
             else None
         )
         self._unknown_box = (
-            None if self._unknown_slice is not None else _node_box(self.nodes, unknowns)
+            None if self._unknown_slice is not None else _node_box(nodes, unknowns)
         )
         self.solver = None
         self._assemble_matrix()
@@ -1067,7 +1096,7 @@ class NodalPoisson:
                 "a coefficient takes no embedded bodies: their cut edges and "
                 "Shortley-Weller rows are those of the Laplacian"
             )
-        nodes = self.nodes
+        nodes = cast(CompositeNodes, self.nodes)
         count, ndim = nodes.cell_lower.shape[0], nodes.ndim
         tensor = None
         if coefficient is not None:
@@ -1119,7 +1148,12 @@ class NodalPoisson:
 
     def _control_volumes(self) -> np.ndarray:
         """The control volume of every node: Cartesian, or the rings' with the cylindrical metric."""
-        nodes = self.nodes
+        if self._distributed_local:
+            local_nodes = cast(DistributedNodes, self.nodes)
+            return local_nodes.gather_owned_field(
+                local_nodes.local_volumes[local_nodes._owned_local]
+            )
+        nodes = cast(CompositeNodes, self.nodes)
         if self.metric != "cylindrical":
             return nodes.volumes
         corners = 2**nodes.ndim
@@ -1146,6 +1180,489 @@ class NodalPoisson:
                 f"expected a reaction on the {self.nodes.num_nodes} nodes, got {value.shape}"
             )
         return value.copy()
+
+    # Distributed local-node assembly -------------------------------------------#
+    def _classify_bodies_local(self) -> None:
+        """Which local nodes are inside a body, and which one (the last listed)."""
+        nodes = cast(DistributedNodes, self.nodes)
+        self._owner = np.full(nodes.local_count, -1, dtype=np.int64)
+        points = nodes.local_coordinates.T
+        for number, body in enumerate(self._embedded):
+            self._owner[np.asarray(body.inside(points), dtype=bool)] = number
+        self._neumann_body = np.array(
+            [isinstance(body, EmbeddedNeumann) for body in self._embedded] + [False]
+        )
+
+    def _fractions_local(self, outside: np.ndarray, inside: np.ndarray) -> np.ndarray:
+        """Fraction of each local edge from an outside node at which a surface crosses."""
+        nodes = cast(DistributedNodes, self.nodes)
+        hierarchy = nodes.hierarchy
+        result = np.ones(outside.size)
+        assert self._owner is not None
+        for number, body in enumerate(self._embedded):
+            mine = self._owner[inside] == number
+            if not mine.any():
+                continue
+            start = nodes.local_coordinates[outside[mine]].T
+            step = nodes.local_coordinates[inside[mine]].T - start
+            for axis, (lower, upper) in enumerate(hierarchy.bounds):
+                if hierarchy.periodic[axis]:
+                    period = upper - lower
+                    step[axis] -= period * np.round(step[axis] / period)
+            if body.fraction is not None:
+                fraction = np.asarray(body.fraction(start, start + step), dtype=float)
+            else:
+                fraction = _surface_crossing(
+                    body.inside, start, step, hierarchy.wrapped
+                )
+            result[mine] = np.maximum(fraction, self._min_fraction)
+        return result
+
+    def _neumann_cosines_local(
+        self, outside: np.ndarray, inside: np.ndarray, fraction: np.ndarray
+    ) -> np.ndarray:
+        """Cosine between each local cut edge and a Neumann body's normal."""
+        nodes = cast(DistributedNodes, self.nodes)
+        hierarchy = nodes.hierarchy
+        result = np.full(outside.size, np.nan)
+        assert self._owner is not None
+        for number, body in enumerate(self._embedded):
+            if not isinstance(body, EmbeddedNeumann):
+                continue
+            mine = self._owner[inside] == number
+            if not mine.any():
+                continue
+            start = nodes.local_coordinates[outside[mine]].T
+            step = nodes.local_coordinates[inside[mine]].T - start
+            for axis, (lower, upper) in enumerate(hierarchy.bounds):
+                if hierarchy.periodic[axis]:
+                    period = upper - lower
+                    step[axis] -= period * np.round(step[axis] / period)
+            length = np.linalg.norm(step, axis=0)
+            surface = hierarchy.wrapped(start + fraction[mine] * step)
+            if body.normal is not None:
+                normal = np.asarray(body.normal(surface), dtype=float).reshape(
+                    surface.shape
+                )
+                normal = normal / np.linalg.norm(normal, axis=0)
+            else:
+                normal = _surface_normals(
+                    body.inside, surface, 0.25 * length, hierarchy.wrapped
+                )
+            result[mine] = np.sum(normal * step, axis=0) / length
+        return result
+
+    def _shortley_weller_local(
+        self,
+        outside: np.ndarray,
+        inside: np.ndarray,
+        distance: np.ndarray,
+        cosine: np.ndarray,
+    ) -> tuple[np.ndarray, tuple, tuple] | None:
+        """The Shortley-Weller rows of the regular local nodes next to a body."""
+        nodes = cast(DistributedNodes, self.nodes)
+        n = nodes.local_count
+        ndim = nodes.ndim
+        corners = 2**ndim
+        if not outside.size:
+            return None
+        flat = nodes.cell_corners.reshape(-1)
+        count = np.bincount(flat, minlength=n)
+        smallest = np.full(n, np.iinfo(np.int64).max)
+        largest = np.zeros(n, dtype=np.int64)
+        spans = np.repeat(nodes.cell_span, corners)
+        np.minimum.at(smallest, flat, spans)
+        np.maximum.at(largest, flat, spans)
+        regular = (count == corners) & (smallest == largest) & ~nodes.local_hanging
+        cut_nodes = np.unique(outside[regular[outside]])
+        if not cut_nodes.size:
+            return None
+        span = smallest[cut_nodes]
+        arm = np.stack(
+            [
+                np.stack(
+                    [
+                        nodes.arm_lengths(cut_nodes, axis, -span),
+                        nodes.arm_lengths(cut_nodes, axis, span),
+                    ]
+                )
+                for axis in range(ndim)
+            ]
+        )
+        volume = np.prod(0.5 * (arm[:, 0] + arm[:, 1]), axis=0)
+        body = np.full((ndim, 2, cut_nodes.size), -1, dtype=np.int64)
+        arm_cosine = np.zeros((ndim, 2, cut_nodes.size))
+        neighbour = np.empty((ndim, 2, cut_nodes.size), dtype=np.int64)
+        for axis in range(ndim):
+            for side, sign in enumerate((-1, 1)):
+                step = np.zeros((cut_nodes.size, ndim), dtype=np.int64)
+                step[:, axis] = sign * span
+                there = nodes.local_lattice[cut_nodes] + step
+                neighbour[axis, side] = nodes._lookup(*there.T)
+        position = np.minimum(np.searchsorted(cut_nodes, outside), cut_nodes.size - 1)
+        mine = cut_nodes[position] == outside
+        position, in_node = position[mine], inside[mine]
+        match = (neighbour[:, :, position] == in_node).reshape(2 * ndim, -1)
+        if not match.any(axis=0).all():  # pragma: no cover
+            raise RuntimeError("a cut edge of a regular node is not one of its arms")
+        which = match.argmax(axis=0)
+        arm[which // 2, which % 2, position] = distance[mine]
+        assert self._owner is not None
+        body[which // 2, which % 2, position] = self._owner[in_node]
+        arm_cosine[which // 2, which % 2, position] = np.nan_to_num(cosine[mine])
+        neumann_arm = (body >= 0) & self._neumann_body[body]
+
+        rows, columns, entries = [], [], []
+        wall_rows, wall_columns, wall_entries = [], [], []
+        diagonal = np.zeros(cut_nodes.size)
+        for axis in range(ndim):
+            lower, upper = arm[axis]
+            total = lower + upper
+            w = [
+                volume * 2.0 / (lower * total),
+                volume * 2.0 / (upper * total),
+            ]
+            f = [np.zeros(cut_nodes.size), np.zeros(cut_nodes.size)]
+            on_lower, on_upper = neumann_arm[axis]
+            only = on_upper & ~on_lower
+            if only.any():
+                d, other, v = upper[only], lower[only], volume[only]
+                w[0][only] = v * 2.0 / (other * (other + 2.0 * d))
+                w[1][only] = 0.0
+                f[1][only] = v * 2.0 / (other + 2.0 * d)
+            only = on_lower & ~on_upper
+            if only.any():
+                d, other, v = lower[only], upper[only], volume[only]
+                w[1][only] = v * 2.0 / (other * (other + 2.0 * d))
+                w[0][only] = 0.0
+                f[0][only] = v * 2.0 / (other + 2.0 * d)
+            both = on_lower & on_upper
+            if both.any():
+                d, v = lower[both], volume[both]
+                w[0][both] = w[1][both] = 0.0
+                f[1][both] = v / total[both]
+                f[0][both] = v / total[both]
+            diagonal += w[0] + w[1]
+            for side in range(2):
+                to_node = body[axis, side] < 0
+                rows.append(cut_nodes[to_node])
+                columns.append(neighbour[axis, side][to_node])
+                entries.append(-w[side][to_node])
+                wall_rows.append(cut_nodes[~to_node])
+                wall_columns.append(body[axis, side][~to_node])
+                wall_entries.append(
+                    np.where(
+                        neumann_arm[axis, side],
+                        f[side] * arm_cosine[axis, side],
+                        w[side],
+                    )[~to_node]
+                )
+        rows.append(cut_nodes)
+        columns.append(cut_nodes)
+        entries.append(diagonal)
+        return (
+            cut_nodes,
+            tuple(np.concatenate(part) for part in (rows, columns, entries)),
+            tuple(
+                np.concatenate(part) for part in (wall_rows, wall_columns, wall_entries)
+            ),
+        )
+
+    def _operator_local(
+        self,
+    ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+        """The local cells' operator and surface couplings, in local node numbers."""
+        nodes = cast(DistributedNodes, self.nodes)
+        n = nodes.local_count
+        ndim = nodes.ndim
+        assert self._owner is not None
+        solid = self._owner >= 0
+        corners = nodes.cell_corners
+        size = nodes.cell_size
+        index = index_type(n)
+        couplings = sparse.csr_matrix((n, n))
+        cut_a: list[tuple[np.ndarray, ...]] = []
+        cut_b: list[tuple[np.ndarray, ...]] = []
+        for axis in range(ndim):
+            factor = edge_mass_blocks(np.ones((1, ndim)), axis, True)[0]
+            scale = np.prod(np.delete(size, axis, axis=1), axis=1) / size[:, axis]
+            rows, columns, entries = [], [], []
+            for k, (start, end) in enumerate(edge_corners(ndim, axis)):
+                first, second = corners[:, start], corners[:, end]
+                conductance = scale * factor[k, k]
+                keep = first != second
+                solid_first, solid_second = solid[first], solid[second]
+                into = keep & ~solid_first & solid_second
+                out_of = keep & solid_first & ~solid_second
+                length = size[:, axis]
+                cut_a.append(
+                    (first[into], second[into], conductance[into], length[into])
+                )
+                cut_b.append(
+                    (second[out_of], first[out_of], conductance[out_of], length[out_of])
+                )
+                plain = keep & ~(into | out_of)
+                rows.append(first[plain].astype(index))
+                columns.append(second[plain].astype(index))
+                entries.append(conductance[plain])
+            couplings = couplings + _summed(rows, columns, entries, n, index)
+            del rows, columns, entries
+        outside, inside, cut_conductance, cut_length = (
+            np.concatenate([part[i] for part in (*cut_a, *cut_b)]) for i in range(4)
+        )
+        fraction = self._fractions_local(outside, inside)
+        cosine = self._neumann_cosines_local(outside, inside, fraction)
+        ghost = ~np.isnan(cosine)
+        diagonal = (
+            np.asarray(couplings.sum(axis=1)).ravel()
+            + np.asarray(couplings.sum(axis=0)).ravel()
+            + np.bincount(
+                outside,
+                weights=np.where(ghost, 0.0, cut_conductance / fraction),
+                minlength=n,
+            )
+        )
+        on = np.flatnonzero(diagonal).astype(index)
+        operator = sparse.csr_matrix(
+            sparse.csr_matrix((diagonal[on], (on, on)), shape=(n, n))
+            - couplings
+            - couplings.T
+        )
+        del couplings
+        assert self._owner is not None
+        wall_rows, wall_columns = outside, self._owner[inside]
+        wall_entries = np.where(
+            ghost,
+            cut_conductance * cut_length * np.nan_to_num(cosine),
+            cut_conductance / fraction,
+        )
+        stencils = self._shortley_weller_local(
+            outside, inside, fraction * cut_length, cosine
+        )
+        if stencils is not None:
+            cut_nodes, replace, replace_wall = stencils
+            assembled = np.ones(n, dtype=bool)
+            assembled[cut_nodes] = False
+            keep_wall = assembled[wall_rows]
+            rows, columns, entries = replace
+            operator = _rows_of(operator, assembled) + _summed(
+                rows, columns, entries, n, index
+            )
+            wall_rows, wall_columns, wall_entries = (
+                np.concatenate((part[keep_wall], new))
+                for part, new in zip(
+                    (wall_rows, wall_columns, wall_entries), replace_wall, strict=True
+                )
+            )
+        num_bodies = len(self._embedded)
+        wall = sparse.csr_matrix(
+            (wall_entries, (wall_rows, wall_columns)), shape=(n, max(num_bodies, 1))
+        )
+        return operator, wall
+
+    def _react_local(self) -> None:
+        """Set up the backend on this rank's rows (with the reaction, if any)."""
+        nodes = cast(DistributedNodes, self.nodes)
+        if self._reaction is None:
+            self.matrix = self.stiffness
+            self._lift_local_effective = self._base_lift_local
+        else:
+            weights = nodes.local_volumes * self._reaction[nodes.global_ids]
+            reaction_reduced = sparse.csr_matrix(
+                self._P_local @ sparse.diags(weights) @ nodes.local_reduction
+            )
+            coo = reaction_reduced.tocoo()
+            column = self._unknown_index_local[coo.col]
+            keep = column >= 0
+            reaction_matrix = sparse.csr_matrix(
+                (coo.data[keep], (coo.row[keep], column[keep])),
+                shape=(self.rows.size, self._unknowns.size),
+            )
+            reaction_matrix.sum_duplicates()
+            self.matrix = sparse.csr_matrix(self.stiffness + reaction_matrix)
+            fixed_reaction = sparse.csr_matrix(
+                reaction_reduced[:, self._fixed_local_idx]
+            )
+            self._lift_local_effective = sparse.csr_matrix(
+                self._base_lift_local + fixed_reaction
+            )
+        self.system = LinearSystem(
+            matrix=self.matrix,
+            unknowns=self._unknowns,
+            rows=self.rows,
+            nodes=cast(CompositeNodes, nodes),
+            faces=dict(self._faces),
+            bodies=len(self._embedded),
+            singular=not self._anchored
+            and (self._reaction is None or not (self._reaction > 0.0).any()),
+            symmetric=not self._embedded,
+            comm=self.nodes.hierarchy.comm,
+            mass=self.mass,
+            reaction=self._reaction is not None,
+        )
+        reason = self.backend.unsupported(self.system)
+        if reason is not None:
+            raise ValueError(reason)
+        if not self._unknowns.size:
+            self.solver = None
+        elif callable(update := getattr(self.solver, "update", None)):
+            update(self.system)
+        else:
+            self.solver = self.backend.setup(self.system)
+
+    def _assemble_distributed(self) -> None:
+        """Assemble this rank's rows on the local nodes and set up the backend."""
+        nodes = cast(DistributedNodes, self.nodes)
+        comm = nodes.hierarchy.comm
+        L = nodes.local_count
+        self._classify_bodies_local()
+        assert self._owner is not None
+        solid = self._owner >= 0
+        fixed_local = np.zeros(L, dtype=bool)
+        for face, condition in self._faces.items():
+            if isinstance(condition, Dirichlet):
+                fixed_local[nodes.face_nodes(face)] = True
+        if self._pinned.size:
+            fixed_local[np.isin(nodes.global_ids, self._pinned)] = True
+        owned_local = nodes._owned_local
+        owned_hanging = nodes.local_hanging[owned_local]
+        anchored_here = bool(
+            (
+                fixed_local[owned_local]
+                | (solid[owned_local] & ~self._neumann_body[self._owner[owned_local]])
+            )[~owned_hanging].any()
+        )
+        self._anchored = bool(max(comm.allgather(int(anchored_here))) > 0)
+        fixed_local |= solid
+        fixed_local &= ~nodes.local_hanging
+        owned_fixed = fixed_local[owned_local]
+        fixed_local = nodes.exchange_owned_field(owned_fixed) & ~nodes.local_hanging
+        self.fixed = nodes.gather_owned_field(owned_fixed)
+        self._fixed_nodes = np.flatnonzero(self.fixed)
+
+        row_local = owned_local[(~owned_hanging) & (~owned_fixed)]
+        self.rows = nodes.global_ids[row_local].astype(np.int64)
+        counts = [int(part.size) for part in comm.allgather(self.rows)]
+        self._unknown_offsets = np.concatenate(([0], np.cumsum(counts))).astype(
+            np.int64
+        )
+        total_unknowns = int(self._unknown_offsets[-1])
+        if total_unknowns:
+            parts = comm.allgather(self.rows)
+            self._unknowns = np.concatenate(parts).astype(np.int64)
+        else:
+            self._unknowns = np.zeros(0, dtype=np.int64)
+        self.free = self._unknowns
+        self._has_hanging = bool(
+            max(comm.allgather(int(nodes.local_hanging.any()))) > 0
+        )
+        self._unknown_slice = None
+        self._unknown_box = None
+        self._row_local = row_local
+
+        owned_free_column = np.full(owned_local.size, -1, dtype=np.int64)
+        row_positions = nodes._owned_position[row_local]
+        owned_free_column[row_positions] = self._unknown_offsets[
+            nodes.rank
+        ] + np.arange(row_local.size, dtype=np.int64)
+        self._unknown_index_local = nodes.exchange_owned_field(owned_free_column)
+        self._fixed_local = np.flatnonzero(fixed_local)
+
+        operator, wall_local = self._operator_local()
+        T_local = nodes.local_reduction
+        P_local = sparse.csr_matrix(T_local[:, row_local].T)
+        reduced = sparse.csr_matrix(P_local @ operator @ T_local)
+        del operator
+        coo = reduced.tocoo()
+        column = self._unknown_index_local[coo.col]
+        keep = column >= 0
+        self.stiffness = sparse.csr_matrix(
+            (coo.data[keep], (coo.row[keep], column[keep])),
+            shape=(row_local.size, total_unknowns),
+        )
+        self.stiffness.sum_duplicates()
+        self.stiffness.sort_indices()
+        self._P_local = P_local
+        self._wall = sparse.csr_matrix(P_local @ wall_local)
+        # maps to the right-hand side over global node numbers
+        p_coo = P_local.tocoo()
+        global_columns = nodes.global_ids[p_coo.col]
+        self._integral_load = sparse.csr_matrix(
+            (p_coo.data, (p_coo.row, global_columns)),
+            shape=(row_local.size, nodes.total_nodes),
+        )
+        loaded = p_coo.data * nodes.local_volumes[p_coo.col]
+        self._load = sparse.csr_matrix(
+            (loaded, (p_coo.row, global_columns)),
+            shape=(row_local.size, nodes.total_nodes),
+        )
+        fixed_idx = np.flatnonzero(fixed_local)
+        self._fixed_local_idx = fixed_idx
+        self._lift_local = sparse.csr_matrix(reduced[:, fixed_idx])
+        self._base_stiffness = self.stiffness
+        self._base_lift_local = self._lift_local
+        del reduced
+        self._reduction_rows = None
+        # charge positions of the rows, for solve_owned
+        owned_nonhanging = nodes.owned_nonhanging_local
+        self._owned_nonhanging_local = owned_nonhanging
+        charge_pos = np.full(L, -1, dtype=np.int64)
+        charge_pos[owned_nonhanging] = np.arange(owned_nonhanging.size, dtype=np.int64)
+        self._row_charge_pos = charge_pos[row_local]
+        self.solver = None
+        self._react_local()
+
+    def _update_values_distributed(self) -> None:
+        """Prescribed values and constants of this rank's rows, on local nodes."""
+        nodes = cast(DistributedNodes, self.nodes)
+        L = nodes.local_count
+        values_local = np.zeros(L)
+        coordinates = nodes.local_coordinates.T
+        flux_local = np.zeros(L)
+        decided = np.zeros(L, dtype=bool)
+        for face, condition in self._faces.items():
+            if isinstance(condition, Dirichlet):
+                on_face = nodes.face_nodes(face)
+                on_face = on_face[~decided[on_face]]
+                values_local[on_face] = _evaluate(
+                    condition.value, *coordinates[:, on_face]
+                )
+                decided[on_face] = True
+            else:
+                corners, measure, midpoint = nodes.face_pieces(face)
+                share = corners.shape[1]
+                through = measure * _evaluate(condition.gradient, *midpoint.T) / share
+                shares = np.repeat(through[:, None], share, axis=1)
+                np.add.at(flux_local, corners.reshape(-1), shares.reshape(-1))
+        potentials = np.array(
+            [
+                0.0 if isinstance(body, EmbeddedNeumann) else body.value
+                for body in self._embedded
+            ]
+            or [0.0]
+        )
+        terms = np.array(
+            [
+                body.gradient if isinstance(body, EmbeddedNeumann) else body.value
+                for body in self._embedded
+            ]
+            or [0.0]
+        )
+        assert self._owner is not None
+        solid = self._owner >= 0
+        values_local[solid] = potentials[self._owner[solid]]
+        owned_values = values_local[nodes._owned_local]
+        values_local = nodes.exchange_owned_field(owned_values)
+        self._local_values = values_local
+        self._values = nodes.gather_owned_field(owned_values)
+        constant = self._wall @ terms
+        constant = constant + self._P_local @ flux_local
+        if self._fixed_local_idx.size:
+            constant = (
+                constant
+                - self._lift_local_effective @ values_local[self._fixed_local_idx]
+            )
+        self._constant = constant
 
     @sp.profile("patchwork.nodal_poisson_setup", tags=PROFILE_TAGS)
     def __init__(
@@ -1291,8 +1808,25 @@ class NodalPoisson:
             )
         self.mass = mass
         self.backend = backend_of(backend)
+        self._distributed_local = bool(
+            nodes is None
+            and hierarchy.comm.Get_size() > 1
+            and self.backend.name == "petsc"
+            and not hierarchy.mapped
+            and not hierarchy.graded
+            and mass == "lumped"
+            and metric == "cartesian"
+            and coefficient is None
+            and edge_coefficient is None
+            and reaction is None
+        )
         self._device = DeviceOperators()  # the maps on the GPU, for CuPy sources
-        self.nodes = CompositeNodes(hierarchy) if nodes is None else nodes
+        if self._distributed_local:
+            self.nodes = DistributedNodes(hierarchy)
+            self._pinned = _pinned_nodes_distributed(self.nodes, pinned)
+        else:
+            self.nodes = CompositeNodes(hierarchy) if nodes is None else nodes
+            self._pinned = _pinned_nodes(self.nodes, pinned)
         self._layout = hierarchy_layout(hierarchy)
         self.solver_setups = 0
         self.solver_updates = 0
@@ -1303,7 +1837,6 @@ class NodalPoisson:
         self._edge_coefficient_arg = edge_coefficient
         self._reaction_arg = reaction
         self._pinned_arg = pinned
-        self._pinned = _pinned_nodes(self.nodes, pinned)
         self._embedded = tuple(embedded)
         self._min_fraction = float(min_fraction)
         self._edges = edges
@@ -1337,8 +1870,69 @@ class NodalPoisson:
             self._faces[face] = (faces or {}).get(face, Dirichlet(0.0))
         # after the faces of the rectangle, which decide the nodes they share
         self._faces[INNER] = (faces or {}).get(INNER, Dirichlet(0.0))
-        self._assemble()
-        self._update_values()
+        if self._distributed_local:
+            self._assemble_distributed()
+            self._update_values_distributed()
+        else:
+            self._assemble()
+            self._update_values()
+
+    def _potential_full_local(self, solution: np.ndarray) -> np.ndarray:
+        """The potential on all nodes on every rank, from the solution on the rows."""
+        nodes = cast(DistributedNodes, self.nodes)
+        base = self._local_values.copy()
+        mask = self._unknown_index_local >= 0
+        base[mask] = solution[self._unknown_index_local[mask]]
+        potential = nodes.local_reduction @ base
+        owned = potential[nodes._owned_local]
+        return nodes.gather_owned_field(owned)
+
+    def _solve_reduced_local(self, right_hand_side: np.ndarray) -> np.ndarray:
+        nodes = cast(DistributedNodes, self.nodes)
+        error = None
+        shape = getattr(right_hand_side, "shape", None)
+        if shape != (self.rows.size,):
+            error = (
+                f"expected a right-hand side of this rank's {self.rows.size} rows, "
+                f"got {shape}"
+            )
+        _collective_error(nodes.hierarchy.comm, error)
+        if xp.is_gpu(right_hand_side):
+            right_hand_side = xp.to_numpy(right_hand_side)
+        if self.solver is None:
+            return self._potential_full_local(np.zeros(0))
+        solution = self.solver.solve(right_hand_side)
+        return self._potential_full_local(solution)
+
+    def _solve_owned_local(self, charge: Any) -> np.ndarray:
+        nodes = cast(DistributedNodes, self.nodes)
+        comm = nodes.hierarchy.comm
+        owned = nodes.owned
+        error = None
+        values = np.zeros(0, dtype=float)
+        try:
+            values = np.asarray(xp.to_numpy(charge), dtype=float).reshape(-1)
+        except (TypeError, ValueError) as problem:
+            error = (
+                f"a charge on the {owned.size} owned nodes could not be read: {problem}"
+            )
+        else:
+            if values.size != owned.size:
+                error = (
+                    f"expected a charge on the {owned.size} owned nodes, "
+                    f"got {values.size}"
+                )
+        _collective_error(comm, error)
+        potential = self._local_values.copy()
+        if self.solver is not None:
+            right_hand_side = values[self._row_charge_pos] + self._constant
+            solve_local = getattr(self.solver, "solve_local", None)
+            if callable(solve_local):
+                solution = solve_local(right_hand_side)
+            else:
+                solution = self.solver.solve(right_hand_side)
+            potential[self._row_local] = solution
+        return potential[self._owned_nonhanging_local]
 
     @sp.profile("patchwork.nodal_poisson_set_reaction", tags=PROFILE_TAGS)
     def set_reaction(self, reaction: np.ndarray | float | None) -> None:
@@ -1355,8 +1949,12 @@ class NodalPoisson:
         self._check_layout()
         self._reaction_arg = reaction
         self._reaction = self._reaction_of(reaction)
-        self._react()
-        self._update_values()
+        if self._distributed_local:
+            self._react_local()
+            self._update_values_distributed()
+        else:
+            self._react()
+            self._update_values()
 
     @property
     def values(self) -> np.ndarray:
@@ -1393,6 +1991,12 @@ class NodalPoisson:
         mesh, the conditions and what the backend built from the mesh (the
         multigrid's interpolations) are kept.
         """
+        if self._distributed_local and (
+            coefficient is not None or edge_coefficient is not None
+        ):
+            raise NotImplementedError(
+                "set_coefficient on several ranks is not supported by the local-node solver"
+            )
         self._check_layout()
         shape = coefficient_shape_key(coefficient, edge_coefficient)
         self._tensor, self._edge_scale = self._coefficients(
@@ -1506,8 +2110,12 @@ class NodalPoisson:
         if kind_changed or embedded_changed:
             self.cache_invalidations += 1
             self._device = DeviceOperators()
-            self._assemble()
-            self._update_values()
+            if self._distributed_local:
+                self._assemble_distributed()
+            else:
+                self._assemble()
+        if self._distributed_local:
+            self._update_values_distributed()
         else:
             self._update_values()
         self.condition_updates += 1
@@ -1561,6 +2169,7 @@ class NodalPoisson:
                 solution = xp.to_cupy(self.solver.solve(xp.to_numpy(right_hand_side)))
             potential[device.array("unknowns", self._unknowns)] = solution
         if self._has_hanging:
+            assert self._reduction_rows is not None
             hanging = device.array("hanging", np.nonzero(self.nodes.hanging)[0])
             potential[hanging] = device.product(
                 "reduction", self._reduction_rows, potential
@@ -1582,6 +2191,8 @@ class NodalPoisson:
         """
         self._check_layout()
         nodes = self.nodes
+        if self._distributed_local:
+            return self._solve_reduced_local(right_hand_side)
         if self.solver is None and self.free.size:
             self._react()
         error = None
@@ -1672,6 +2283,8 @@ class NodalPoisson:
         """
         self._check_layout()
         nodes = self.nodes
+        if self._distributed_local:
+            return self._solve_owned_local(charge)
         comm = nodes.hierarchy.comm
         if comm.Get_size() > 1 and not self.backend.distributed:
             raise ValueError(
