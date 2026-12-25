@@ -989,7 +989,8 @@ class CompositeEdges:
                 faces = faces % nodes._cells[axis]
                 position = position % nodes._cells[axis]
             close[axis] &= np.isin(position, faces)
-        return close.any(axis=0)
+        finite = np.isfinite(a).all(axis=0) & np.isfinite(b).all(axis=0)
+        return close.any(axis=0) & finite
 
     def _block_current(
         self,
@@ -1022,7 +1023,17 @@ class CompositeEdges:
         cell by rounding; the block ends there, and clamps it.
         """
         nodes = self.nodes
-        path, a, b = self._pieces(start, end)
+        hierarchy = nodes.hierarchy
+        # without what is far outside a bounded axis: a long path has many pieces
+        bounds = np.array(hierarchy.bounds, dtype=float)
+        margin = np.where(nodes._periodic, np.inf, bounds[:, 1] - bounds[:, 0])
+        step = end - start
+        enter, leave = _clip(start, step, bounds[:, 0] - margin, bounds[:, 1] + margin)
+        kept = leave > enter
+        a = np.where(enter > 0.0, start + enter * step, start)[:, kept]
+        b = np.where(leave < 1.0, start + leave * step, end)[:, kept]
+        charges = charges[kept]
+        path, a, b = self._pieces(a, b)
         leaf, _, inside = nodes.point_cells(0.5 * (a + b))
         path, leaf = path[inside], leaf[inside]
         a = self._lattice_unwrapped(a[:, inside])

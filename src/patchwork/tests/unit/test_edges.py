@@ -504,3 +504,22 @@ def test_a_path_on_a_wall_at_a_periodic_seam() -> None:
     assert edges._on_patch_faces(start, end).all()
     current = edges.deposit_paths(start, end, np.ones(1))
     assert current.sum() * 0.125 == pytest.approx(0.8, abs=1e-12)
+
+
+@pytest.mark.parametrize("end", [np.nan, np.inf, -np.inf])
+def test_a_path_on_a_face_with_a_non_finite_end_deposits_nothing(end: float) -> None:
+    edges = _faces_mesh(2)
+    start = np.array([[0.0], [0.2]])
+    current = edges.deposit_paths(start, np.array([[0.0], [end]]), np.ones(1))
+    np.testing.assert_array_equal(current, 0.0)
+
+
+@pytest.mark.parametrize("far", [1e12, -1e12])
+def test_a_path_along_a_face_to_far_outside_is_cut_at_the_domain(far: float) -> None:
+    edges = _faces_mesh(2)
+    start, end = np.array([[0.0], [0.25]]), np.array([[0.0], [far]])
+    for a, b in ((start, end), (end, start)):
+        current = edges.deposit_paths(a, b, np.ones(1))
+        # up to the wall at y = 1, or down to y = 0
+        length = 0.75 if far > 0 else 0.25
+        assert np.abs(current).sum() * 0.125 == pytest.approx(length, abs=1e-3)
