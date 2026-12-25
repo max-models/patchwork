@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 import cunumpy as xp
 import mpiarray as mpa
 import numpy as np
+from maybempi import MPI
 from methodcard import method
 
 if TYPE_CHECKING:
@@ -217,6 +218,7 @@ class Accumulation:
         self._serial: tuple[list, list, list] | None = None
         self._flat_plan: tuple[Any, Any, Any] | None = None
         self._distributed_plan: tuple[Any, ...] | None = None
+        self._distributed_gpu: bool | None = None
         self._copies = xp.memory.DeviceCopies()
 
     def _serial_plan(self) -> tuple[list, list, list]:
@@ -546,10 +548,15 @@ class Accumulation:
         for handle in pending:
             if handle is not None:
                 handle.wait()
-        if xp.get_backend() == "cupy" or any(
-            xp.is_gpu(patch.field(self._name).local_with_halos)
-            for patch in self._hierarchy.local_patches
-        ):
+        if self._distributed_gpu is None:
+            local_gpu = xp.get_backend() == "cupy" or any(
+                xp.is_gpu(patch.field(self._name).local_with_halos)
+                for patch in self._hierarchy.local_patches
+            )
+            self._distributed_gpu = bool(
+                self._hierarchy.comm.allreduce(int(local_gpu), op=MPI.MAX)
+            )
+        if self._distributed_gpu:
             self._execute_distributed_generic()
             return
         self._execute_distributed_host()

@@ -89,10 +89,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   all-rank all-to-all per step). Charge stays exact on 1-4 ranks with uneven markers, equal or
   unequal patch placement, periodic seams and notched domains; mpiarray creates its peer graph
   communicator when its cached neighbour set changes. On free cores, B7 markers2d deposit
-  medians (1/2/4 ranks, strong 4M / weak 16M markers, 3 runs) are 19.67/10.61/5.06 ms strong
-  and 19.67/21.59/22.92 ms weak versus AMReX 34.72/19.47/10.42 and 34.72/41.82/49.58 ms
-  (0.57/0.55/0.49x and 0.57/0.52/0.46x); strong speedup 1->4 is 3.89x and weak growth 1.17x,
-  and gather is 0.37-0.40x AMReX at 1-4 ranks. The marker benchmark takes the active-marker
+  medians (1/2/4 ranks, strong 4M / weak 16M markers, 3 runs) are 19.50/10.61/5.06 ms strong
+  and 19.84/21.59/22.92 ms weak versus AMReX 34.50/19.47/10.42 and 34.76/41.82/49.58 ms
+  (0.57/0.55/0.49x and 0.57/0.52/0.46x); strong speedup 1->4 is 3.85x and weak growth 1.16x,
+  and gather is 0.39-0.66x AMReX at 1-4 ranks. The marker benchmark takes the active-marker
   copies outside the deposit timer, `_point_matrix` reads a pooled column base without
   copying, the CPU `accumulate_halos` dispatches without a per-step `Allreduce`, and `uv.lock`
   uses the mpiarray graph cache. On 4 ranks the strong/weak transport is at most

@@ -2710,20 +2710,27 @@ class AMRHierarchy:
         """The coordinates as one contiguous ``(ndim, k)`` array, without a copy when possible."""
         if flat and isinstance(flat[0].base, np.ndarray):
             base = flat[0].base
+            width = flat[0].size
+            start = base.ctypes.data
+            itemsize = base.dtype.itemsize
             if (
                 base.flags.c_contiguous
-                and base.size == len(flat) * flat[0].size
+                and base.size == len(flat) * width
+                and (
+                    (base.ndim == 1)
+                    or (base.ndim == 2 and base.shape == (len(flat), width))
+                )
                 and all(
                     array.base is base
                     and array.ndim == 1
-                    and array.size == flat[0].size
-                    for array in flat
+                    and array.size == width
+                    and array.dtype == base.dtype
+                    and array.flags.c_contiguous
+                    and array.ctypes.data == start + index * width * itemsize
+                    for index, array in enumerate(flat)
                 )
             ):
-                if base.ndim == 2 and base.shape == (len(flat), flat[0].size):
-                    return base
-                if base.ndim == 1:
-                    return base.reshape(len(flat), flat[0].size)
+                return base if base.ndim == 2 else base.reshape(len(flat), width)
         return np.ascontiguousarray(
             np.stack([np.asarray(array, dtype=float) for array in flat])
         )
