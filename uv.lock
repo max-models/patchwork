@@ -3337,6 +3337,7 @@ docs = [
     { name = "nbclient" },
     { name = "nbformat" },
     { name = "scope-profiler", extra = ["pproc", "site"] },
+    { name = "simgeometry" },
     { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -3407,6 +3408,7 @@ requires-dist = [
     { name = "scipy" },
     { name = "scope-profiler", git = "https://github.com/max-models/scope-profiler?branch=devel" },
     { name = "scope-profiler", extras = ["pproc", "site"], marker = "extra == 'docs'", git = "https://github.com/max-models/scope-profiler?branch=devel" },
+    { name = "simgeometry", marker = "extra == 'docs'", git = "https://github.com/max-models/simgeometry?branch=devel" },
     { name = "simgeometry", marker = "extra == 'test'", git = "https://github.com/max-models/simgeometry?branch=devel" },
     { name = "threadpoolctl", specifier = ">=3.1" },
     { name = "xarray", marker = "extra == 'xarray'" },
