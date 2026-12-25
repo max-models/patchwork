@@ -697,6 +697,74 @@ def test_uneven_markers_and_patches_give_the_composite_deposit_and_gather(
     assert work == pytest.approx(float(expected @ values), rel=1e-12, abs=1e-10)
 
 
+@pytest.mark.parametrize("periodic", [False, True], ids=["nonperiodic", "periodic"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["f32", "f64"])
+def test_distributed_3d_deposit_and_gather_keep_the_charge(periodic, dtype) -> None:
+    """Ranks with no patches join 3D deposit, accumulation and gather; charge is kept."""
+    boxes = [
+        ((0, 4), (0, 4), (0, 4)),
+        ((4, 8), (0, 4), (0, 4)),
+        ((0, 4), (4, 8), (0, 4)),
+        ((4, 8), (4, 8), (0, 4)),
+        ((0, 4), (0, 4), (4, 8)),
+        ((4, 8), (0, 4), (4, 8)),
+        ((0, 4), (4, 8), (4, 8)),
+        ((4, 8), (4, 8), (4, 8)),
+    ]
+    ranks = [0, 0, 0, SIZE - 1, 0, 0, 0, SIZE - 1]
+    mesh = AMRHierarchy(
+        base_shape=(8, 8, 8),
+        periodic=(False, periodic, False),
+        base_boxes=boxes,
+        base_ranks=ranks,
+        comm=WORLD,
+    )
+    box = ((2, 6), (12, 16), (2, 6)) if periodic else ((2, 6), (2, 6), (2, 6))
+    mesh.add_patch(level=1, box=box, ranks=0)
+    field = "q32" if dtype == np.float32 else "q64"
+    mesh.allocate_field(field, centering="node", halo=1, dtype=dtype)
+    rng = np.random.default_rng(41)
+    x = rng.uniform(0.01, 0.99, 800)
+    y = rng.uniform(0.01, 0.99, 800)
+    z = rng.uniform(0.01, 0.99, 800)
+    x[:500] = rng.normal(0.25, 0.05, 500).clip(0.01, 0.49)
+    y[:500] = rng.normal(0.25, 0.05, 500).clip(0.01, 0.49)
+    z[:500] = rng.normal(0.25, 0.05, 500).clip(0.01, 0.49)
+    if periodic:
+        y[-5:] = [1.0, 1.0 - 1e-12, 1e-12, 0.0, 0.5 + 1.0]
+    charges = rng.normal(0.5, 1.0, x.size).astype(dtype)
+    charges[::17] = 0.0
+    owners = mesh.owner(x, y, z, field)
+    mine = owners == WORLD.Get_rank()
+    lx, ly, lz, lq = x[mine], y[mine], z[mine], charges[mine]
+    counts = WORLD.allgather(int(lx.size))
+    assert max(counts) > charges.size // 2
+    nodes = CompositeNodes(mesh)
+    charges64 = charges.astype(np.float64)
+    expected = nodes.deposit(np.array([x, y, z]), charges64)
+    mesh.deposit(lx, ly, lz, lq, field)
+    mesh.accumulate_halos(field)
+    deposited = nodes.from_patches(field)
+    tol = 1e-5 if dtype == np.float32 else 1e-12
+    np.testing.assert_allclose(deposited, expected, rtol=tol, atol=tol * 1e-3)
+    assert float(deposited.sum()) == pytest.approx(
+        float(charges64.sum()), rel=tol, abs=tol
+    )
+    values = np.random.default_rng(43).normal(size=nodes.num_nodes).astype(dtype)
+    values64 = values.astype(np.float64)
+    nodes.to_patches(values, field)
+    mesh.exchange_halos(field)
+    found = mesh.interpolate(lx, ly, lz, field)
+    if lx.size:
+        expected_gather = nodes.evaluation(np.array([lx, ly, lz])) @ values64
+        np.testing.assert_allclose(found, expected_gather, rtol=tol, atol=tol * 1e-3)
+    else:
+        assert found.shape == (0,)
+    work = WORLD.allreduce(float(lq.astype(np.float64) @ found), op=MPI.SUM)
+    expected_work = float(expected @ values64)
+    assert work == pytest.approx(expected_work, rel=tol, abs=tol)
+
+
 @pytest.mark.parametrize("placement", ["balanced", "morton"])
 def test_rebalance_moves_markers_and_fields_before_deposit(placement) -> None:
     """The marker-weighted rebalance moves fields and markers; deposit sees each once."""
@@ -726,6 +794,12 @@ def test_rebalance_moves_markers_and_fields_before_deposit(placement) -> None:
     cost = marker_counts(mesh, x[mine], y[mine], levels=mesh.max_level + 1)
     moved = mesh.rebalance(cost, placement=placement)
     assert moved.placement == placement
+    if SIZE > 1:
+        zero = {level: np.zeros_like(values) for level, values in cost.items()}
+        by_cells = mesh.rebalance(zero, placement=placement)
+        weighted = [(p.level, p.box, tuple(p.ranks)) for p in moved.patches]
+        unweighted = [(p.level, p.box, tuple(p.ranks)) for p in by_cells.patches]
+        assert weighted != unweighted
     for patch in moved.local_patches:
         np.testing.assert_allclose(
             patch.field("u").local,

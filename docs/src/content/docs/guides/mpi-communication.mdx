@@ -254,11 +254,20 @@ brings it all to one copy, in two steps:
    owner is on another rank are packed as `(owner patch, node indices..., charge)` rows and
    travel in **one `mpiarray.migrate(..., neighbours=...)`**: an `Allreduce` of its flags, a
    `Neighbor_alltoall` of counts and one `Neighbor_alltoallv`, over the symmetric graph of
-   ranks that share moving nodes (built once from a tiny allgather of possible destinations).
-   No field or marker array is allgathered and no per-step all-rank all-to-all is made.
+   ranks that share moving nodes (the peer set comes from a tiny one-time allgather of possible
+   destinations). No field or marker array is allgathered and no per-step all-rank all-to-all
+   is made.
 
 The other copies end up zero, the total is kept, and `CompositeNodes.from_patches` then reads
 the owner copies. On one rank the same paths are followed without MPI.
+
+On the B7 markers2d study (medians on a shared host, 1/2/4 ranks, strong 4M / weak 16M
+markers) the deposit takes 21.69/15.52/8.92 ms strong and 21.59/23.43/31.88 ms weak versus
+AMReX 36.56/19.41/13.45 and 40.11/44.72/50.66 ms (0.59/0.80/0.66x and 0.54/0.52/0.63x);
+gather is 0.37-0.40x AMReX at 1-4 ranks. On 4 ranks the strong/weak transport is at most
+12,384/329,088 remote bytes per rank (field 107,736/430,944 bytes per rank). There is no fixed
+marker cap: a rank packs `(remote copies, ndim + 2)` float64 rows, so an oversized allocation
+raises `MemoryError` rather than truncating the charge.
 
 ## Regridding
 
@@ -379,7 +388,7 @@ the potential, which stays a 64-bit array.
 | `owner`                            | `allgather` (the blocks of the field)                | none                                                                |
 | `migrate`                          | as `owner`                                           | `allreduce` (markers outside), `alltoall`, one `Alltoallv` per array |
 | `deposit`, `interpolate`           | as `owner`                                           | one fused kernel per rank; `allreduce` (the check of the owners)    |
-| `accumulate_halos`                 | as `owner`; one small allgather of destination ranks | `Isend`/`Irecv` for split patches; `Allreduce` + `Neighbor_alltoall(v)` for packed remote copies (local copies in the flat field) |
+| `accumulate_halos`                 | as `owner`; one small allgather of destination ranks | `Isend`/`Irecv` for split patches; `Allreduce` + `Neighbor_alltoall(v)` for packed remote copies (local copies in the flat field); the peer graph communicator is created when mpiarray's cached neighbour set changes |
 | `regrid`                           |                                                      | `Allreduce` per tagged level; per level and kind of field a plan (`alltoall`, `allgather`), per field one `Alltoallv` |
 | `save`                             |                                                      | an MPI build of h5py: collective creation of the datasets, each rank writes its blocks; else a `gather` to rank 0 per field and patch |
 | `load`                             | as `AMRHierarchy`, `add_patch`                       | none for the values (each rank reads its blocks), `allgather` of the errors |

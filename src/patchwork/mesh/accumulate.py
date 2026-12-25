@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 import cunumpy as xp
 import mpiarray as mpa
 import numpy as np
+from maybempi import MPI
 from methodcard import method
 
 if TYPE_CHECKING:
@@ -340,7 +341,9 @@ class Accumulation:
         copies whose owner is on another rank are packed into rows of ``(owner
         patch, node indices..., charge)``. The neighbour graph is symmetric and
         built once from the destinations the ranks report, so a step exchanges
-        nothing with ranks that share no moving node.
+        nothing with ranks that share no moving node. There is no fixed marker cap:
+        the temporary remote buffer is ``(remote, ndim + 2)`` float64 per rank, and
+        an allocation failure raises `MemoryError` rather than dropping rows.
         """
         if self._distributed_plan is None:
             from patchwork.mesh.schedules import flat_field
@@ -487,7 +490,7 @@ class Accumulation:
             joined(charge, np.float64),
             comm=self._hierarchy.comm,
         )
-        number, *index, values = (np.asarray(part) for part in received)
+        number, *index, values = (xp.to_numpy(part) for part in received)
         for held in np.unique(number):
             array, offset = self._local[int(held)]
             chosen = number == held
@@ -525,9 +528,14 @@ class Accumulation:
         for handle in pending:
             if handle is not None:
                 handle.wait()
-        if any(
-            xp.is_gpu(patch.field(self._name).local_with_halos)
-            for patch in self._hierarchy.local_patches
+        if self._hierarchy.comm.allreduce(
+            int(
+                any(
+                    xp.is_gpu(patch.field(self._name).local_with_halos)
+                    for patch in self._hierarchy.local_patches
+                )
+            ),
+            op=MPI.MAX,
         ):
             self._execute_distributed_generic()
             return
