@@ -1008,6 +1008,173 @@ def test_other_conditions_and_bodies_at_a_move_give_a_fresh_answer(kind: str) ->
         assert _relative(rebuilt.solve(source), fresh.solve(source)) < 1.0e-9
 
 
+def _with_patches(*boxes, base: int = 32, ratio: int = 2) -> AMRHierarchy:
+    """A square of ``base`` cells per axis with patches over the base cells ``boxes``."""
+    mesh = AMRHierarchy(base_shape=(base, base), refinement_ratio=ratio)
+    for box in boxes:
+        mesh.add_patch(1, tuple((ratio * a, ratio * b) for a, b in box))
+    return mesh
+
+
+def _assert_like_fresh(rebuilt, fresh, what: str) -> None:
+    """The operator, the multigrid levels if there are some, and a solution."""
+    _assert_same_matrix(rebuilt.matrix, fresh.matrix, what)
+    if hasattr(getattr(fresh.solver, "vcycle", fresh.solver), "interpolations"):
+        _assert_same_levels(rebuilt.solver, fresh.solver, what)
+    source = np.ones(np.size(fresh._values))
+    assert _relative(rebuilt.solve(source), fresh.solve(source)) < 1.0e-9, what
+
+
+def _corner(p):
+    """The centre of the coarse cell at 4.5 / 32 is inside, that of the fine one next to it not."""
+    return (p[0] < 4.6 / 32) & (p[1] < 4.6 / 32)
+
+
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+def test_a_regrid_that_only_removes_unknowns(kind: str) -> None:
+    gone, stays = ((4, 5), (4, 5)), ((12, 16), (12, 16))
+    options: dict = {"reaction": 1.0}
+    if kind == "cells":  # a cell of the coarse level comes back, unless it is in a body
+        options["embedded"] = [EmbeddedDirichlet(_corner, 1.0)]
+    solver, _ = _solver_of(kind, _with_patches(gone, stays), options, "multigrid")
+    mesh = _with_patches(stays)
+    fresh, _ = _solver_of(kind, mesh, options, "multigrid")
+    assert fresh.free.size < solver.free.size
+    rebuilt = solver.rebuild(mesh)
+    assert rebuilt.assembled_rows < rebuilt.free.size
+    _assert_like_fresh(rebuilt, fresh, kind)
+
+
+@pytest.mark.parametrize("before", [Neumann(0.0), Dirichlet(0.0)])
+@pytest.mark.parametrize(
+    ("ratio", "mass", "backend"),
+    [
+        (2, "lumped", "multigrid"),
+        (2, "consistent", "lu"),
+        (4, "lumped", "lu"),
+        (4, "lumped", "multigrid"),
+    ],
+)
+def test_a_wall_changes_its_condition_next_to_a_patch_that_stays(
+    ratio: int, mass: str, backend: str, before
+) -> None:
+    # nodes hang from the nodes of the wall
+    after = Dirichlet(0.0) if isinstance(before, Neumann) else Neumann(0.0)
+    options = {"reaction": 1.0, "mass": mass, "backend": backend}
+    wall = ((4, 6), (0, 2))
+    old = _with_patches(wall, ((10, 12), (4, 6)), base=16, ratio=ratio)
+    new = _with_patches(wall, ((12, 14), (12, 14)), base=16, ratio=ratio)
+    solver = NodalPoisson(old, faces={"y_lower": before}, **options)
+    rebuilt = solver.rebuild(new, faces={"y_lower": after})
+    fresh = NodalPoisson(new, faces={"y_lower": after}, **options)
+    assert rebuilt.assembled_rows < fresh.assembled_rows
+    _assert_like_fresh(rebuilt, fresh, f"{ratio} {mass} {backend}")
+
+
+def test_a_pinned_node_changes_next_to_a_patch_that_stays() -> None:
+    stays = ((4, 6), (4, 6))
+    old = _with_patches(stays, ((10, 12), (4, 6)), base=16, ratio=4)
+    new = _with_patches(stays, ((12, 14), (12, 14)), base=16, ratio=4)
+    corner = np.array([16, 16])  # of the patch: nodes hang from it
+    numbers = [
+        int(np.flatnonzero((CompositeNodes(mesh).lattice == corner).all(axis=1))[0])
+        for mesh in (old, new)
+    ]
+    solver = NodalPoisson(old, pinned=[numbers[0]], reaction=1.0)
+    for pinned in ([], [numbers[1]]):
+        rebuilt = solver.rebuild(new, pinned=pinned)
+        fresh = NodalPoisson(new, pinned=pinned, reaction=1.0)
+        assert rebuilt.assembled_rows < fresh.assembled_rows
+        _assert_like_fresh(rebuilt, fresh, str(pinned))
+
+
+class _MovingDisc:
+    """A body of the user's that is changed in place."""
+
+    def __init__(self, centre: float) -> None:
+        self.centre = centre
+
+    def __call__(self, p):
+        return (p[0] - self.centre) ** 2 + (p[1] - 0.5) ** 2 < 0.02
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "lu"])
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ((0.4,), (0.6,)),
+        ((0.4,), (0.401,)),  # the surface moves within the cells
+        ((0.25, 0.75), (0.75, 0.25)),  # the same cells, other bodies
+        ((0.4,), (0.4,)),
+    ],
+)
+def test_a_body_changed_in_place_moves_with_its_patches(
+    kind: str, backend: str, before: tuple, after: tuple
+) -> None:
+    discs = [_MovingDisc(centre) for centre in before]
+    options = {
+        "reaction": 1.0,
+        "embedded": [
+            EmbeddedDirichlet(disc, value)
+            for disc, value in zip(discs, (1.0, -1.0), strict=False)
+        ],
+    }
+    old = _with_patches(((2, 4), (4, 6)), ((26, 28), (4, 6)))
+    new = _with_patches(((2, 4), (4, 6)), ((26, 28), (8, 10)))
+    solver, _ = _solver_of(kind, old, options, backend)
+    for disc, centre in zip(discs, after, strict=True):
+        disc.centre = centre
+    rebuilt = solver.rebuild(new)
+    fresh, _ = _solver_of(kind, new, options, backend)
+    assert rebuilt.assembled_rows < fresh.assembled_rows
+    _assert_like_fresh(rebuilt, fresh, f"{kind} {before} {after}")
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "lu"])
+@pytest.mark.parametrize("kind", ["nodal", "cells"])
+@pytest.mark.parametrize("fixed", [True, False])
+@pytest.mark.parametrize("after", [0.6, 0.4, 0.4045])
+def test_a_body_changed_in_place_between_two_levels_of_patches(
+    kind: str, backend: str, fixed: bool, after: float
+) -> None:
+    """The coarse space without the finest patches has patches that move as well.
+
+    With the last shift only cells in a patch that stays go into or out of the body.
+    """
+    disc = _MovingDisc(0.4)
+    if fixed:
+        body = EmbeddedDirichlet(disc, 1.0)
+    else:
+        other = EmbeddedNeumann if kind == "nodal" else EmbeddedFloating
+        body = other(disc, 1.0)
+    options = {"reaction": 1.0, "embedded": [body]}
+    meshes = []
+    for place in (4, 20):
+        mesh = _with_patches(((16, 20), (14, 18)), ((24, 28), (place, place + 4)))
+        mesh.add_patch(2, ((66, 78), (58, 70)))  # over the body's surface
+        mesh.add_patch(2, ((100, 108), (4 * place + 4, 4 * place + 12)))
+        meshes.append(mesh)
+    solver, _ = _solver_of(kind, meshes[0], options, backend)
+    disc.centre = after
+    rebuilt = solver.rebuild(meshes[1])
+    fresh, _ = _solver_of(kind, meshes[1], options, backend)
+    _assert_like_fresh(rebuilt, fresh, f"{kind} {fixed} {after}")
+
+
+@pytest.mark.parametrize("implementation", ["numpy", None])
+def test_a_kept_row_with_a_column_that_is_gone_is_an_error(
+    implementation: str | None,
+) -> None:
+    old = sparse.csr_matrix(np.array([[1.0, 2.0], [0.0, 3.0]]))
+    none = sparse.csr_matrix((0, 1))
+    with xp.kernels.use_host_kernel_implementation(implementation):
+        with pytest.raises(RuntimeError, match="a column that is gone"):
+            spliced(old, none, np.array([0, 1]), np.array([-1, 0]))
+        kept = spliced(old, none, np.array([1]), np.array([-1, 0]))
+    assert kept.toarray().tolist() == [[3.0]]
+
+
 def test_an_array_of_the_old_layout_must_be_given_again() -> None:
     """Also when the new layout has as many cells: the values would sit in the wrong places."""
     meshes = []

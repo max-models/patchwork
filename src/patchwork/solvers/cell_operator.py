@@ -129,7 +129,9 @@ from patchwork.spaces.moves import (
     CellChange,
     PatchMove,
     inverse,
+    is_identity,
     renumbering,
+    same_among_kept,
     spliced,
 )
 
@@ -397,7 +399,7 @@ class CellMultigrid:
 
     def _move_spaces(
         self, system: CellSystem, old: CellMultigrid, change: CellSystemChange
-    ) -> tuple[list[sparse.csr_matrix], list[LevelChange], list[np.ndarray]]:
+    ) -> tuple[list[sparse.csr_matrix], list[LevelChange], list[np.ndarray]] | None:
         """The coarse spaces after some patches moved, from those of ``old``.
 
         A coarse space without a patch that came or went is the old one. The
@@ -406,7 +408,8 @@ class CellMultigrid:
         or went in the base cells next to its own. Returns the interpolations, the
         change of every level's unknowns (the finest first; the rows of the coarse
         ones are filled in by `_take_moved`) and the new or changed rows of every
-        interpolation.
+        interpolation. ``None`` if a coarse cell that stays is in a body now and was not
+        before, or the other way round (a body whose shape changed).
         """
         move, floating = change.move, int(system.floating)
         fine_cells, fine_free = system.cells, np.asarray(system.free)
@@ -422,6 +425,8 @@ class CellMultigrid:
                     without_finest(system.cells.hierarchy, top), change=below
                 )
                 coarse_free = _coarse_free_cells(coarse_cells, system.embedded)
+                if not same_among_kept(old_free, coarse_free, below.to_new):
+                    return None
                 numbers = renumbering(old_free, coarse_free, below.to_new)
                 near = move.near(below.move.region)
                 fresh[: fine_free.size] |= above.cells_in(
@@ -430,6 +435,10 @@ class CellMultigrid:
                 above = below.move
             else:
                 coarse_cells, coarse_free = old_cells, old_free
+                if system.embedded and not np.array_equal(
+                    _coarse_free_cells(old_cells, system.embedded), old_free
+                ):
+                    return None
                 numbers = np.arange(old_free.size)
             if not coarse_free.size and not floating:
                 break
@@ -438,7 +447,11 @@ class CellMultigrid:
             )
             columns = coarse_free.size + floating
             before = old.vcycle.interpolations[depth]
-            if fresh.any():
+            if (
+                fresh.any()
+                or not is_identity(changes[-1].source, int(np.shape(before)[0]))
+                or not is_identity(numbers, columns)
+            ):
                 rows = _cell_prolongation(
                     coarse_cells,
                     fine_cells,
@@ -523,10 +536,13 @@ class CellMultigrid:
         self.coarse_rows: list[int] = []
         changes: list[LevelChange] = []
         points: list[np.ndarray] = []
-        if _moved is None:
+        spaces = None if _moved is None else self._move_spaces(system, *_moved)
+        if spaces is None:
+            _moved = None
+            self._spaces = []
             interpolations = self._build_spaces(system, coarsest_unknowns)
         else:
-            interpolations, changes, points = self._move_spaces(system, *_moved)
+            interpolations, changes, points = spaces
         coordinates: list[Any] = (
             [None] * (len(interpolations) + 1) if smoother == "gauss-seidel" else []
         )
@@ -1927,15 +1943,21 @@ class CellOperator:
         two cells: only the rows of the cells in and next to the region of the move
         change, with ``coarse_fine="symmetric"``, where a coarse cell's neighbours have
         a share of its faces, also those next to them. A kept cell whose diffusion
-        changed counts as moved. ``False`` (nothing is done) if that is most of the
-        domain.
+        changed counts as moved, and so do those at the surface of a body: its shape is
+        the user's function, which may have changed since. ``False`` (nothing is done) if
+        that is most of the domain.
         """
         cells, move = self.cells, change.move
         stays = np.flatnonzero(change.source >= 0)
         other = self.diffusion[stays] != old.diffusion[change.source[stays]]
+        other |= self._owner[stays] != old._owner[change.source[stays]]
         region = move.region
         if other.any():
             region = region | move.base_cells(cells.lattice[stays[other]])
+        if self._embedded:
+            solid = move.base_cells(cells.lattice[self.solid])
+            open_cells = move.base_cells(cells.lattice[~self.solid])
+            region = region | (solid & move.near(open_cells))
         around = near = move.near(region)
         if self.coarse_fine == "symmetric":
             near = move.near(near)
@@ -2766,6 +2788,7 @@ class CellOperator:
         compiled solver) are kept away from them and only the rest is built
         (`assembled_rows`); the result is that of a fresh operator. A diffusion or
         reaction array belongs to the old layout: it must be given again.
+        A body changed in place takes effect with a changed layout only.
         """
         self._check_layout()
         layout = hierarchy_layout(hierarchy)

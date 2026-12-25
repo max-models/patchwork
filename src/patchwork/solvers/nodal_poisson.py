@@ -81,6 +81,7 @@ from patchwork.spaces.moves import (
     columns_of,
     inverse,
     renumbering,
+    rows_with,
     spliced,
     transposed_rows,
 )
@@ -996,9 +997,10 @@ class NodalPoisson:
 
         ``pick`` is ``T^T`` for the unknowns. A row of ``T^T A T`` is a sum over the leaf
         cells whose corners take a value from its unknown: it changes only if one of them
-        came, went, has another coefficient, or has a corner whose row of ``T`` or whose
-        condition changed. Sets `stiffness`, the lift and the wall couplings; ``None``
-        (nothing set) if the old rows cannot serve.
+        came, went, has another coefficient, lies at the surface of a body, or has a corner
+        whose row of ``T`` changed or that takes a value from a node whose condition did.
+        Sets `stiffness`, the lift and the wall couplings; ``None`` (nothing set) if the
+        old rows cannot serve.
         """
         assert self._moved is not None
         old, nodes_change = self._moved
@@ -1019,6 +1021,14 @@ class NodalPoisson:
         kept = np.flatnonzero(to_new >= 0)
         moved = nodes_change.moved_rows.copy()
         moved[to_new[kept]] |= self.fixed[to_new[kept]] != old.fixed[kept]
+        if self._owner is not None:
+            # the cells at the surface of a body: its shape is the user's function,
+            # which may have changed since
+            solid = self._owner >= 0
+            corners = nodes.cell_corners
+            cells |= any_corner(solid, corners) & any_corner(~solid, corners)
+        # also the nodes that hang from one of these
+        moved |= rows_with(nodes.reduction, moved)
         new_cells, old_cells = nodes_change.affected(nodes, moved, cells)
         reached = nodes_change.reached(nodes, new_cells, old_cells)
 
@@ -2176,6 +2186,7 @@ class NodalPoisson:
         rest is built (`assembled_rows`); the result is that of a fresh solver.
         ``pinned`` node numbers and coefficient or reaction arrays belong to the
         old layout: they must be given again in ``options``.
+        A body changed in place takes effect with a changed layout only.
         """
         self._check_layout()
         layout = hierarchy_layout(hierarchy)

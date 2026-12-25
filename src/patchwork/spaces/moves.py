@@ -364,6 +364,25 @@ def renumbering(old: np.ndarray, new: np.ndarray, to_new: np.ndarray) -> np.ndar
     return place[to_new[old]]
 
 
+def is_identity(numbers: np.ndarray, size: int) -> bool:
+    """Whether ``numbers`` maps ``size`` numbers to themselves: nothing came or went."""
+    return numbers.size == size and bool((numbers == np.arange(size)).all())
+
+
+def same_among_kept(old: np.ndarray, new: np.ndarray, to_new: np.ndarray) -> bool:
+    """Whether the numbers that stay are in the subset ``new`` exactly if they were in ``old``.
+
+    ``to_new`` is the new number of every old one, -1 if it is gone.
+    """
+    before = np.zeros(to_new.size, dtype=bool)
+    before[old] = True
+    size = int(max(new.max(initial=-1), to_new.max(initial=-1))) + 1
+    after = np.zeros(size, dtype=bool)
+    after[new] = True
+    stays = to_new >= 0
+    return bool((before[stays] == after[to_new[stays]]).all())
+
+
 def inverse(to_new: np.ndarray, size: int) -> np.ndarray:
     """For each of ``size`` new numbers its old one, -1 if it is new."""
     result = np.full(size, -1, dtype=np.int64)
@@ -407,6 +426,11 @@ def spliced(
         data,
     )
     size = int(indptr[-1])
+    if size and indices[:size].min() < 0:
+        # SciPy's compiled loops would write outside their arrays
+        raise RuntimeError(
+            "a row kept after a move has an entry in a column that is gone"
+        )
     return sparse.csr_matrix(
         (data[:size], indices[:size], indptr),
         shape=(source.size, int(np.shape(fresh)[1])),

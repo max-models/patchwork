@@ -76,6 +76,7 @@ from patchwork.spaces.moves import (
     NodeChange,
     columns_of,
     inverse,
+    is_identity,
     renumbering,
     rows_with,
     spliced,
@@ -1115,7 +1116,11 @@ class CompositeMultigrid(VCycle):
             source = inverse(numbers, coarse_unknowns.size)
             self.hierarchies[depth] = coarse.hierarchy
             before = old.interpolations[depth]
-            if fresh.any():
+            if (
+                fresh.any()
+                or not is_identity(changes[-1].source, int(np.shape(before)[0]))
+                or not is_identity(numbers, coarse_unknowns.size)
+            ):
                 rows = prolongation(coarse, coarse_unknowns, fine, fine_unknowns[fresh])
                 kept = np.where(fresh, -1, changes[-1].source)
                 interpolations.append(spliced(before, rows, kept, numbers))
