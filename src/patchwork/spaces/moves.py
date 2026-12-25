@@ -309,7 +309,7 @@ class CellChange:
         self.to_new = np.zeros(0, dtype=np.int64)
         self.source = np.zeros(0, dtype=np.int64)
 
-    def take(self, old: np.ndarray, came: np.ndarray) -> np.ndarray:
+    def take(self, old: np.ndarray, came: np.ndarray | bool) -> np.ndarray:
         """An array over the new cells: ``old`` for those that stay, ``came`` for the others."""
         new = np.empty((self.source.size, *old.shape[1:]), dtype=old.dtype)
         stays = self.source >= 0

@@ -23,8 +23,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- The setup of a `CellOperator` on many patches is about twice as fast (93 to 46 ms on 1169
-  patches): the leaf cells are found level by level instead of patch against patch.
+- The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
+  on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
+  against patch.
 - `CompositeCells.faces(axis)` lists the faces by plane and position along the face; in 2D they
   were ordered by the numbers of their cells within a plane.
 

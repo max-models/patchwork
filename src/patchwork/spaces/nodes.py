@@ -754,10 +754,9 @@ class CompositeNodes:
         After a move only for the corners of the cells that came or went.
         """
         parts = 2**self.ndim
-        if change is None:
-            around: slice | np.ndarray = slice(None)
-        else:
-            corners = np.zeros(self.num_nodes, dtype=bool)
+        around: slice | np.ndarray = slice(None)
+        corners = np.zeros(self.num_nodes, dtype=bool)
+        if change is not None:
             corners[self.cell_corners[change.came]] = True
             gone = change.to_new[change.old.cell_corners[change.cells_gone()]]
             corners[gone[gone >= 0]] = True
