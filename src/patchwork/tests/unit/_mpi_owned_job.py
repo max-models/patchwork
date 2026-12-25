@@ -61,10 +61,10 @@ class Recorder:
 
     #: The calls that move nothing.
     QUIET = ("Get_rank", "Get_size", "Free")
-    #: One execution of an `mpiarray.IndexPlan`: its two flags (in place), the graph of
-    #: the peers if it is not the current one, the move.
+    #: One execution of an `mpiarray.IndexPlan`: its flags and graph state (in
+    #: place), the neighbour graph if it is not cached yet, and the move.
     EXCHANGE = re.compile(
-        r"Allreduce:3 (Create_dist_graph_adjacent:\d+ )?(Neighbor_a|A)lltoallv:\d+"
+        r"Allreduce:\d+ (Create_dist_graph_adjacent:\d+ )?(Neighbor_a|A)lltoallv:\d+"
     )
 
     def __init__(self, comm: Any) -> None:
