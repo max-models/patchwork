@@ -23,7 +23,10 @@ as needed. Their geometry comes from the compiled ``mesh_schedules`` kernel (C++
 as rows of points, and they run on the field's flat array on each rank
 (`patchwork.mesh.schedules`): a few gathers and scatters over all patches at once.
 All transport is one ``Alltoallv`` per execution (`mpiarray.IndexPlan`) over the
-hierarchy's communicator.
+hierarchy's communicator. On one rank, whole-domain non-periodic hierarchies run
+the compiled flat-buffer path (`fast_schedules`/`fast_halo_apply`/`fast_restrict`)
+with one kernel call for the halo fill and one for the restriction; the row-based
+Python/NumPy path remains the fallback when the compiled kernels are unavailable.
 """
 
 from __future__ import annotations
@@ -77,8 +80,13 @@ try:
         np.array([0.5], dtype=np.float64),
         np.array([1], dtype=np.int64),
         np.zeros(1, dtype=np.int64),
+        np.ones(1, dtype=np.float64),
+        1,
+        np.zeros(1, dtype=np.int64),
         np.zeros(1, dtype=np.int64),
         0,
+        1,
+        np.zeros(1, dtype=np.float64),
         _tiny_result,
     )
 except Exception:  # noqa: BLE001 -- no compiled kernel: fall back
@@ -133,6 +141,28 @@ def _uniform_weights(shape: tuple[int, ...], value: float) -> np.ndarray:
 
 
 _NO_INDEX = np.zeros(1, dtype=np.int64)
+_NO_FLOAT = np.zeros(1, dtype=np.float64)
+_NO_SCRATCH = np.zeros(1, dtype=np.float64)
+_HALO_SCRATCH_POOL: np.ndarray | None = None
+try:
+    _HALO_SCRATCH_POOL = np.empty(300_000, dtype=np.float64)
+    _HALO_SCRATCH_POOL.fill(1.0)
+    _HALO_SCRATCH_POOL.fill(0.0)
+except Exception:  # noqa: BLE001
+    _HALO_SCRATCH_POOL = None
+_HALO_SCRATCH_POS = 0
+
+
+def _halo_scratch(count: int) -> np.ndarray:
+    global _HALO_SCRATCH_POS
+    if (
+        _HALO_SCRATCH_POOL is not None
+        and _HALO_SCRATCH_POS + count <= _HALO_SCRATCH_POOL.size
+    ):
+        result = _HALO_SCRATCH_POOL[_HALO_SCRATCH_POS : _HALO_SCRATCH_POS + count]
+        _HALO_SCRATCH_POS += count
+        return result
+    return np.empty(count, dtype=np.float64)
 
 
 Box = tuple[tuple[int, int], ...]
@@ -608,6 +638,19 @@ class HaloExchange:
         self._copy_count = 0
         self._interpolated: tuple | None = None
         self._compact: tuple | None = None
+        self._fill_mode: str | None = None
+        self._host_execution = False
+        self._copy_scratch: np.ndarray | None = None
+        self._apply_kernel: Any = None
+        self._fill_target: Any = None
+        self._fill_base: Any = None
+        self._fill_fractions: Any = None
+        self._fill_strides: Any = None
+        self._fill_slots: Any = None
+        self._fill_weights: Any = None
+        self._fill_columns = 0
+        self._fill_ndim = 0
+        self._restrict_apply: Any = None
         self._scratch: Any = None
         self._local_same: tuple[np.ndarray, np.ndarray] | None = None
         self._local_slots: tuple[np.ndarray, np.ndarray] | None = None
@@ -628,15 +671,14 @@ class HaloExchange:
             weights = rows["interp_weights"]
             if rows["single"]:
                 host = xp.get_backend() == "numpy"
-                if not rows.get("compact_same"):
-                    same_source = rows["same_source"]
-                    same_target = rows["same_target"]
-                    self._serial_copy = (
-                        (same_source, same_target)
-                        if host
-                        else (xp.asarray(same_source), xp.asarray(same_target))
-                    )
-                    self._copy_count = int(same_target.size)
+                same_source = rows["same_source"]
+                same_target = rows["same_target"]
+                self._serial_copy = (
+                    (same_source, same_target)
+                    if host
+                    else (xp.asarray(same_source), xp.asarray(same_target))
+                )
+                self._copy_count = int(same_target.size)
                 target = rows["interp_target"]
                 if rows.get("compact"):
                     self._compact = (
@@ -654,6 +696,7 @@ class HaloExchange:
                             rows["interp_strides"],
                         )
                     )
+                    self._fill_mode = "compact"
                 else:
                     self._interpolated = (
                         (target, stencil, weights)
@@ -664,6 +707,8 @@ class HaloExchange:
                             xp.asarray(weights),
                         )
                     )
+                    self._fill_mode = "rows"
+                self._host_execution = host
                 return
             assert same is not None
             target = rows["interp_target"]
@@ -773,10 +818,13 @@ class HaloExchange:
         _, slot_rank, slot_flat = sources.locate(slots[:, 1], slots[:, 2], write=False)
         if comm.Get_size() == 1:
             values = slot_flat[stencil[mine]]
+            host = xp.get_backend() == "numpy"
             self._serial_copy = (
                 xp.asarray(source_flat.astype(np.intp)),
                 xp.asarray(target_flat.astype(np.intp)),
             )
+            self._copy_count = int(source_flat.size)
+            self._host_execution = host
         else:
             count = max(slots.shape[0], 1)
             needed = np.unique(
@@ -810,55 +858,120 @@ class HaloExchange:
                 xp.asarray(values.astype(np.intp)),
                 xp.asarray(weights[mine]),
             )
+            if self._serial_copy is not None:
+                self._fill_mode = "rows"
         self._shared = [
             patch
             for patch in hierarchy.local_patches
             if len(patch.ranks) > 1 and (level is None or patch.level == level)
         ]
 
+    def _prepare_fill(self) -> None:
+        """Resolve the compile halo kernel and flatten its schedule arrays once."""
+        self._apply_kernel = _fast_halo_apply_kernel.resolve()
+        if self._copy_count:
+            self._copy_scratch = _halo_scratch(self._copy_count)
+        if self._fill_mode == "compact":
+            assert self._compact is not None
+            target, base, fractions, strides = self._compact
+            self._fill_target = target
+            self._fill_base = base
+            self._fill_fractions = fractions.reshape(-1)
+            self._fill_strides = strides
+            self._fill_ndim = int(fractions.shape[1])
+        else:
+            assert self._interpolated is not None
+            target, stencil, weights = self._interpolated
+            self._fill_target = target
+            self._fill_slots = stencil.reshape(-1)
+            self._fill_weights = weights.reshape(-1)
+            self._fill_columns = int(stencil.shape[1])
+
     def execute(self, name: str | None = None, below: str | None = None) -> None:
         """Fill the halos. Collective over the hierarchy's communicator."""
         field_name = self._name if name is None else name
         source_name = self._below if below is None else below
-        data = flat_field(self._hierarchy, field_name).data
-        source = flat_field(self._hierarchy, source_name).data
-        applied_compact = False
-        copied = False
+        flats = self._hierarchy._flats
+        flat = flats.get(field_name)
+        data = (
+            flat.data
+            if flat is not None
+            else flat_field(self._hierarchy, field_name).data
+        )
+        if source_name == field_name:
+            source = data
+        else:
+            flat = flats.get(source_name)
+            source = (
+                flat.data
+                if flat is not None
+                else flat_field(self._hierarchy, source_name).data
+            )
+        applied_fill = False
         if (
-            self._compact is not None
-            and self._compact[0].size > 0
-            and self._plan is None
+            self._fill_mode is not None
+            and self._host_execution
             and data.dtype == np.float64
             and source.dtype == np.float64
-            and not xp.is_gpu(data)
-            and not xp.is_gpu(source)
-            and not xp.is_gpu(self._compact[0])
         ):
+            if self._apply_kernel is None:
+                self._prepare_fill()
+            assert self._apply_kernel is not None
+            copy_to = copy_from = _NO_INDEX
+            copy_count = 0
             if self._serial_copy is not None:
                 from_index, to_index = self._serial_copy
-                if from_index.size:
-                    data[to_index] = data[from_index]
-                copied = True
-            target, base, fractions, strides = self._compact
+                copy_from, copy_to = from_index, to_index
+                copy_count = self._copy_count
+            scratch = (
+                self._copy_scratch if self._copy_scratch is not None else _NO_SCRATCH
+            )
             try:
-                _fast_halo_apply_kernel(
-                    fractions.shape[1],
-                    source,
-                    target,
-                    base,
-                    fractions.reshape(-1),
-                    strides,
-                    _NO_INDEX,
-                    _NO_INDEX,
-                    0,
-                    data,
-                )
-                applied_compact = True
-            except Exception:  # noqa: BLE001 -- no compiled kernel: expand
-                applied_compact = False
-        if applied_compact:
-            pass
-        elif self._serial_copy is not None and not copied:
+                if self._fill_mode == "compact":
+                    self._apply_kernel(
+                        self._fill_ndim,
+                        source,
+                        self._fill_target,
+                        self._fill_base,
+                        self._fill_fractions,
+                        self._fill_strides,
+                        _NO_INDEX,
+                        _NO_FLOAT,
+                        0,
+                        copy_to,
+                        copy_from,
+                        copy_count,
+                        1,
+                        scratch,
+                        data,
+                    )
+                else:
+                    self._apply_kernel(
+                        0,
+                        source,
+                        self._fill_target,
+                        _NO_INDEX,
+                        _NO_FLOAT,
+                        _NO_INDEX,
+                        self._fill_slots,
+                        self._fill_weights,
+                        self._fill_columns,
+                        copy_to,
+                        copy_from,
+                        copy_count,
+                        0,
+                        scratch,
+                        data,
+                    )
+                applied_fill = True
+            except Exception:  # noqa: BLE001 -- no compiled kernel: fallback
+                applied_fill = False
+        if applied_fill:
+            if self._shared:
+                for patch in self._shared:
+                    patch.field(field_name).update_halos()
+            return
+        if self._serial_copy is not None:
             from_index, to_index = self._serial_copy
             if from_index.size:
                 data[to_index] = data[from_index]
@@ -874,12 +987,12 @@ class HaloExchange:
             else:
                 self._plan.execute([data, source], [data, self._scratch])
                 source = self._scratch
-        else:
+        elif self._compact is None and self._interpolated is None:
             return
-        if self._interpolated is not None and not applied_compact:
+        if not applied_fill and self._interpolated is not None:
             target, stencil, weights = self._interpolated
             data[target] = _weighted_rows(source, stencil, weights)
-        if self._compact is not None and not applied_compact:
+        if not applied_fill and self._compact is not None:
             target, base, fractions, strides = self._compact
             if target.size:
                 ndim = int(fractions.shape[1])
@@ -967,6 +1080,7 @@ class Restriction:
         self._name = name
         self._steps: list[tuple] = []
         self._direct: tuple | None = None
+        self._restrict_apply: Any = None
         if hierarchy.max_level == 0:
             return  # no finer patch to restrict from
         comm = hierarchy.comm
@@ -1193,7 +1307,12 @@ class Restriction:
         """
         if self._direct is not None:
             field_name = self._name if name is None else name
-            data = flat_field(self._hierarchy, field_name).data
+            flat = self._hierarchy._flats.get(field_name)
+            data = (
+                flat.data
+                if flat is not None
+                else flat_field(self._hierarchy, field_name).data
+            )
             if not self._direct:
                 spec = self._hierarchy._field_specs[self._name]
                 _, meta_boxes, meta_levels, _, _, _ = _patch_meta(self._hierarchy)
@@ -1218,7 +1337,9 @@ class Restriction:
             ndim, levels, boxes_flat, ratio, base_shape, nodal, width, offsets = (
                 self._direct
             )
-            _fast_restrict_kernel.resolve()(
+            if self._restrict_apply is None:
+                self._restrict_apply = _fast_restrict_kernel.resolve()
+            self._restrict_apply(
                 ndim,
                 levels,
                 boxes_flat,

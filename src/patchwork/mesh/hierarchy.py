@@ -812,6 +812,8 @@ class AMRHierarchy:
         # halo exchanges and restrictions, by kind and field; rebuilt after add_patch
         self._schedules: dict[tuple[str, str], Any] = {}
         self._schedule_signatures: dict[tuple[str, str], tuple] = {}
+        self._default_halo: dict[str, tuple[tuple, Any]] = {}
+        self._default_restrict: dict[str, tuple[tuple, Any]] = {}
         # each field's storage on this rank in one flat array (schedules.flat_field)
         self._flats: dict[str, Any] = {}
         # the schedule geometry rows and point placements, by geometry; rebuilt after add_patch
@@ -1305,6 +1307,8 @@ class AMRHierarchy:
         patch = self._new_patch(level, normalized, ranks)
         self._schedules.clear()
         self._schedule_signatures.clear()
+        self._default_halo.clear()
+        self._default_restrict.clear()
         self._flats.clear()
         self._geometries.clear()
         self._fast_geometries.clear()
@@ -1454,16 +1458,24 @@ class AMRHierarchy:
                 None,
                 "bilinear",
             )
-            self._shared_schedule(
+            halo_schedule = self._shared_schedule(
                 "halo",
                 halo_key,
                 lambda: HaloExchange(self, name),
             )
-            self._shared_schedule(
+            restrict_schedule = self._shared_schedule(
                 "restrict",
                 (field_key(self, name),),
                 lambda: Restriction(self, name),
             )
+            signature = (
+                self.periodic,
+                self.base_shape,
+                self.refinement_ratio,
+                len(self._patches),
+            )
+            self._default_halo[name] = (signature, halo_schedule)
+            self._default_restrict[name] = (signature, restrict_schedule)
 
     def _halo_schedule(
         self,
@@ -1538,9 +1550,19 @@ class AMRHierarchy:
         values. Each interpolation has its own schedule.
         """
         if level is None and below is None and interpolation == "bilinear":
-            self._halo_schedule(name, None, None, "bilinear").execute(
-                name=name, below=name
+            signature = (
+                self.periodic,
+                self.base_shape,
+                self.refinement_ratio,
+                len(self._patches),
             )
+            cached = self._default_halo.get(name)
+            if cached is not None and cached[0] == signature:
+                schedule = cached[1]
+            else:
+                schedule = self._halo_schedule(name, None, None, "bilinear")
+                self._default_halo[name] = (signature, schedule)
+            schedule.execute(name=name, below=name)
             return
         if below is not None and self.centering(below) != self.centering(name):
             raise ValueError(
@@ -1564,7 +1586,19 @@ class AMRHierarchy:
         call `exchange_halos` after it for the halos. See
         `Restriction`.
         """
-        self._restrict_schedule(name).execute(level=level, name=name)
+        signature = (
+            self.periodic,
+            self.base_shape,
+            self.refinement_ratio,
+            len(self._patches),
+        )
+        cached = self._default_restrict.get(name)
+        if cached is not None and cached[0] == signature:
+            schedule = cached[1]
+        else:
+            schedule = self._restrict_schedule(name)
+            self._default_restrict[name] = (signature, schedule)
+        schedule.execute(level=level, name=name)
 
     def _add_patches(
         self,
@@ -1737,6 +1771,8 @@ class AMRHierarchy:
         new._communicators = self._communicators
         new._schedules = {}
         new._schedule_signatures = {}
+        new._default_halo = {}
+        new._default_restrict = {}
         new._flats = {}
         new._geometries = {}
         new._fast_geometries = {}

@@ -30,6 +30,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   grow from `wall` at one or both walls, geometrically or along a tanh, with no two neighbours
   further apart than `max_ratio`; `Line.from_tags(line, tags)` splits the tagged cells of a
   line and grades around them within the same bound.
+- `exchange_halos` and `restrict` use one compiled flat-buffer kernel per call on a rank
+  (`fast_halo_apply`, `fast_restrict`, with `fast_schedules`/`fast_schedule_sizes` for the
+  geometry rows and capacities) for whole-domain schedules, including a direct restriction
+  fast path; the Python/NumPy rows and fallback kernels give the same values to round-off.
 - Solver setup reuse on the same mesh: `CellOperator.set_diffusion`/`set_reaction` and
   `NodalPoisson.set_coefficient`/`set_reaction` keep the numbering, sparsity pattern and the
   geometric multigrid spaces (the multigrid operators are recomputed on those spaces so a
