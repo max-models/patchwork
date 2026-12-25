@@ -250,7 +250,7 @@ Positions are component-major, `(ndim, N)`, and marker values `(ncomp, N)`; a fi
 `num_gridpoints + (ncomp,)`. On a bounded axis the $N$ nodes span the domain,
 $h = (x^{\mathrm{hi}} - x^{\mathrm{lo}})/(N - 1)$; on a periodic one they cover $N$ cells,
 $h = (x^{\mathrm{hi}} - x^{\mathrm{lo}})/N$, and the last node neighbours the first. The compiled
-kernels (Pyccel with OpenMP, CUDA, a NumPy fallback, Metal in single precision) share the same
+kernels (C++ and Pyccel with OpenMP, CUDA, a NumPy fallback, Metal in single precision) share the same
 arithmetic.
 
 ## Not covered
@@ -270,7 +270,7 @@ arithmetic.
 
 ## Verification
 
-Besides the checks of the cards, the tests compare the Pyccel, CUDA (emulated) and Metal
+Besides the checks of the cards, the tests compare the C++, Pyccel, CUDA (emulated) and Metal
 kernels with the NumPy ones, the deposit with the transpose of the gather, the OpenMP deposit
 with the serial one, the divergence of the path deposit with the change of the linear charge
 and its product with an edge field with the work along the paths, and, under `mpiexec`, the split deposit, gather, gradient and smoothing

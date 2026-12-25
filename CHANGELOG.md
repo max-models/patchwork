@@ -5,6 +5,14 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
+  scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
+  nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
+  where a C++ compiler is available. The spline path deposits and the 1D deposit on composite
+  nodes now use threads, and a non-finite or far away position no longer indexes outside the field.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

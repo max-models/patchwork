@@ -1,8 +1,8 @@
-"""The gather_blocks kernel: Pyccel, NumPy and CUDA versions with the same arguments.
+"""The gather_blocks kernel: C++, Pyccel, NumPy and CUDA versions with the same arguments.
 
 ``kernel(...)`` runs the CUDA version on CuPy arrays (one thread per marker), else the
-Pyccel version, or the NumPy version if Pyccel is unavailable (see
-``cunumpy.kernels.set_host_kernel_implementation`` to choose).
+C++ version, the Pyccel version, or the NumPy version if the compiler is unavailable
+(see ``cunumpy.kernels.set_host_kernel_implementation`` to choose).
 """
 
 import cunumpy as xp
