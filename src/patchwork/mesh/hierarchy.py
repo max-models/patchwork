@@ -2711,18 +2711,19 @@ class AMRHierarchy:
         if flat and isinstance(flat[0].base, np.ndarray):
             base = flat[0].base
             if (
-                base.ndim == 2
-                and base.shape[0] == len(flat)
-                and base.shape[1] == flat[0].size
-                and base.flags.c_contiguous
+                base.flags.c_contiguous
+                and base.size == len(flat) * flat[0].size
                 and all(
                     array.base is base
                     and array.ndim == 1
-                    and array.size == base.shape[1]
+                    and array.size == flat[0].size
                     for array in flat
                 )
             ):
-                return base
+                if base.ndim == 2 and base.shape == (len(flat), flat[0].size):
+                    return base
+                if base.ndim == 1:
+                    return base.reshape(len(flat), flat[0].size)
         return np.ascontiguousarray(
             np.stack([np.asarray(array, dtype=float) for array in flat])
         )

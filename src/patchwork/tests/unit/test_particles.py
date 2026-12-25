@@ -609,6 +609,17 @@ def test_split_patches_give_the_composite_nodes() -> None:
     assert total == pytest.approx(float(q.sum()), rel=1e-12, abs=1e-10)
 
 
+def test_point_matrix_reads_a_pooled_column_view_without_a_copy() -> None:
+    """A column array backed by a contiguous buffer still takes the no-copy path."""
+    buffer = np.frombuffer(memoryview(bytearray(2 * 64 * 8)), dtype=np.float64)
+    positions = buffer.reshape(2, 64)
+    positions[0] = np.linspace(0.0, 1.0, 64)
+    positions[1] = np.linspace(1.0, 2.0, 64)
+    points = AMRHierarchy(base_shape=(8, 8))._point_matrix((positions[0], positions[1]))
+    assert np.shares_memory(points, positions)
+    np.testing.assert_array_equal(points, positions)
+
+
 def _uneven_hierarchy(periodic: bool, notch: bool, uneven: bool) -> AMRHierarchy:
     """A small hierarchy with every patch on some ranks, and one rank holding most."""
     boxes = [

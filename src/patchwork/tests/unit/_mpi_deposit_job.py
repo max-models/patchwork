@@ -183,6 +183,10 @@ def main() -> None:
                 collective not in DENSE,
                 f"{name} used a dense collective {entry}: {calls}",
             )
+            check(
+                collective != "Create_dist_graph_adjacent",
+                f"{name} created a neighbour graph after warm-up: {calls}",
+            )
     if SIZE > 1:
         check(
             any(

@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING, Any
 import cunumpy as xp
 import mpiarray as mpa
 import numpy as np
-from maybempi import MPI
 from methodcard import method
 
 if TYPE_CHECKING:
@@ -547,14 +546,9 @@ class Accumulation:
         for handle in pending:
             if handle is not None:
                 handle.wait()
-        if self._hierarchy.comm.allreduce(
-            int(
-                any(
-                    xp.is_gpu(patch.field(self._name).local_with_halos)
-                    for patch in self._hierarchy.local_patches
-                )
-            ),
-            op=MPI.MAX,
+        if xp.get_backend() == "cupy" or any(
+            xp.is_gpu(patch.field(self._name).local_with_halos)
+            for patch in self._hierarchy.local_patches
         ):
             self._execute_distributed_generic()
             return
