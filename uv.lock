@@ -14,6 +14,13 @@ resolution-markers = [
     "python_full_version < '3.11'",
 ]
 
+[[manifest.dependency-metadata]]
+name = "petsc"
+
+[[manifest.dependency-metadata]]
+name = "petsc4py"
+requires-dist = ["numpy", "petsc"]
+
 [[package]]
 name = "anyio"
 version = "4.15.1"
