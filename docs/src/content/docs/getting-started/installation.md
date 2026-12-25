@@ -28,16 +28,35 @@ patchwork
 | ------ | ------------------------------------------------------- |
 | `mpi`  | mpi4py, for runs under `mpiexec`                         |
 | `petsc` | petsc4py, for `NodalPoisson(backend="petsc")`: the solve distributed over the ranks |
+| `plot` | matplotlib and plasma-plots, for `Field.plot` and `plot_patches` |
+| `gpu`  | CuPy, for the CUDA kernels of fields and markers on the GPU |
+| `metal` | MLX, for the Metal kernels on Apple-silicon Macs        |
 | `hdf5` | h5py, for `AMRHierarchy.save` and `load`: output and restart |
-| `xarray` | xarray, for `AMRHierarchy.to_xarray` |
-| `pyccel` | Pyccel, which compiles the kernels (`locate`) on their first call; without it their NumPy versions run |
-| `test` | `pytest`, `coverage` and the `pyccel` extra            |
+| `test` | `pytest`, `pytest-mpi`, `coverage` and the test dependencies |
 | `docs` | the notebook runner and griffe for the API reference    |
 | `dev`  | formatters and linters, plus the `test` and `docs` extras |
 
 ```bash
 uv sync --extra dev
 ```
+
+Pyccel and xarray are core requirements: without a compiler, the NumPy versions of the kernels
+run.
+
+## The compiled kernels
+
+The CPU kernels are Python files compiled with [Pyccel](https://github.com/pyccel/pyccel) the
+first time they run, with OpenMP, and cached on disk:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `PATCHWORK_KERNEL_CACHE` | `~/.cache/patchwork/kernels` | where the compiled kernels are kept |
+| `PATCHWORK_OPENMP` | `1` | `0` builds them without OpenMP |
+| `OMP_NUM_THREADS` | all cores | threads per process; under MPI, the cores per rank |
+
+Compiling needs a C compiler. Without one, run the NumPy versions:
+`cunumpy.kernels.set_host_kernel_implementation("numpy")`. The fields and their kernels are
+documented under [Fields](/patchwork/fields/).
 
 ## On a GPU
 

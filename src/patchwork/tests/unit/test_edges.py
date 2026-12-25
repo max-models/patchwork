@@ -302,7 +302,7 @@ def _random_paths(edges: CompositeEdges, count: int, seed: int, scale: float):
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("periodic", [(False, False), (False, True), (True, True)])
 def test_the_compiled_path_deposit_is_the_piecewise_one(layout, periodic) -> None:
-    """deposit_paths (mpifield's block kernels per patch) against the NumPy pieces."""
+    """deposit_paths (patchwork's block kernels per patch) against the NumPy pieces."""
     edges = _edges(layout, periodic=periodic)
     start, end, charges = _random_paths(edges, 600, seed=21, scale=0.4)
     # paths that stay put, run along lattice lines and wrap more than once

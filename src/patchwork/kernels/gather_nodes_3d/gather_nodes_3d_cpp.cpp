@@ -65,6 +65,7 @@ extern "C" void gather_nodes_3d(
             cx = (i64)posx;
         }
         if (cx > nx - 1) cx = nx - 1;
+        if (cx < 0) cx = 0;
         if (py) {
             if (!(posy >= 0.0 && posy < fy_n)) ly = posy - fy_n * std::floor(posy / fy_n);
             cy = (i64)std::floor(ly);
@@ -73,6 +74,7 @@ extern "C" void gather_nodes_3d(
             cy = (i64)posy;
         }
         if (cy > ny - 1) cy = ny - 1;
+        if (cy < 0) cy = 0;
         if (pz) {
             if (!(posz >= 0.0 && posz < fz_n)) lz = posz - fz_n * std::floor(posz / fz_n);
             cz = (i64)std::floor(lz);
@@ -81,6 +83,7 @@ extern "C" void gather_nodes_3d(
             cz = (i64)posz;
         }
         if (cz > nz - 1) cz = nz - 1;
+        if (cz < 0) cz = 0;
         i64 leaf = leaf_map[(cx * ny + cy) * nz + cz];
         if (leaf < 0) {
             const i64 cells3[3] = {cx, cy, cz};
