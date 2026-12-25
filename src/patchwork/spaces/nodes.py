@@ -760,7 +760,8 @@ class CompositeNodes:
             else:
                 data = hierarchy.gather(patch, name)
             if on_gpu:
-                nodes, index = (module.asarray(part) for part in (nodes, index))
+                nodes = module.asarray(nodes)
+                index = tuple(module.asarray(part) for part in index)
             values[nodes] = module.asarray(data)[index]
         return values
 

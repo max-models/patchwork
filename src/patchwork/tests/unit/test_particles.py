@@ -20,7 +20,7 @@ import pytest
 from maybempi import MPI
 
 import patchwork
-from patchwork import AMRHierarchy
+from patchwork import AMRHierarchy, function_tags, marker_counts
 from patchwork.spaces.nodes import CompositeNodes
 
 WORLD = MPI.COMM_WORLD
@@ -607,6 +607,233 @@ def test_split_patches_give_the_composite_nodes() -> None:
     own = sum(float(p.field("q").local.sum()) for p in mesh.local_patches)
     total = WORLD.allreduce(own, op=MPI.SUM)
     assert total == pytest.approx(float(q.sum()), rel=1e-12, abs=1e-10)
+
+
+def _uneven_hierarchy(periodic: bool, notch: bool, uneven: bool) -> AMRHierarchy:
+    """A small hierarchy with every patch on some ranks, and one rank holding most."""
+    boxes = [
+        ((0, 8), (0, 8)),
+        ((8, 16), (0, 8)),
+        ((0, 8), (8, 16)),
+        ((8, 16), (8, 16)),
+    ]
+    if notch:
+        boxes = boxes[:3]
+    if uneven:
+        ranks = [0 if i < len(boxes) - 1 else SIZE - 1 for i in range(len(boxes))]
+        fine_rank = 0
+    else:
+        ranks = [i % SIZE for i in range(len(boxes))]
+        fine_rank = SIZE - 1
+    mesh = AMRHierarchy(
+        base_shape=(16, 16),
+        periodic=(False, periodic),
+        base_boxes=boxes,
+        base_ranks=ranks,
+        comm=WORLD,
+    )
+    box = ((2, 6), (2, 6)) if notch else ((4, 12), (24, 32))
+    mesh.add_patch(level=1, box=box, ranks=fine_rank)
+    mesh.allocate_field("q", centering="node", halo=1)
+    return mesh
+
+
+@pytest.mark.parametrize(("periodic", "notch"), [(True, False), (False, True)])
+@pytest.mark.parametrize("uneven", [True, False], ids=["uneven", "equal"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["f32", "f64"])
+def test_uneven_markers_and_patches_give_the_composite_deposit_and_gather(
+    periodic: bool, notch: bool, uneven: bool, dtype
+) -> None:
+    """One rank holds most markers; every rank still joins the deposit and gather."""
+    mesh = _uneven_hierarchy(periodic, notch, uneven)
+    rng = np.random.default_rng(29)
+    x = rng.uniform(0.02, 0.48, 650)
+    y = rng.uniform(0.02, 0.48, 650)
+    # a dense cluster and a few markers in the other base boxes, with nodes,
+    # edges and (for the periodic plane) points one period outside the seam
+    x[:500] = rng.normal(0.25, 0.05, 500).clip(0.01, 0.49)
+    y[:500] = rng.normal(0.25, 0.05, 500).clip(0.01, 0.49)
+    if notch:
+        x[500:] = rng.uniform(0.02, 0.48, 150)
+        y[500:] = rng.uniform(0.52, 0.98, 150)
+    else:
+        x[500:] = 0.25
+        y[500:] = np.linspace(0.52, 0.98, 150)
+        x[-6:] = 0.25
+        y[-6:] = [1.0, 1.0 - 1e-12, 1e-12, 0.0, y[-7], 0.5]
+        y[-4] = y[-5] + 1.0  # periodic: wraps back into the domain
+    charges = rng.normal(0.5, 1.0, x.size).astype(dtype)
+    charges[::17] = 0.0
+    charges64 = charges.astype(np.float64)
+    owners = mesh.owner(x, y, "q")
+    mine = owners == WORLD.Get_rank()
+    lx, ly, lq = x[mine], y[mine], charges[mine]
+    if lx.size:
+        assert np.array_equal(
+            mesh.owner(lx, ly, "q"), np.full(lx.size, WORLD.Get_rank())
+        )
+    counts = WORLD.allgather(int(lx.size))
+    assert max(counts) > charges.size // 2
+    nodes = CompositeNodes(mesh)
+    expected = nodes.deposit(np.array([x, y]), charges64)
+    mesh.deposit(lx, ly, lq, "q")
+    mesh.accumulate_halos("q")
+    deposited = nodes.from_patches("q")
+    np.testing.assert_allclose(deposited, expected, rtol=1e-13, atol=1e-13)
+    assert float(deposited.sum()) == pytest.approx(
+        float(charges64.sum()), rel=1e-12, abs=1e-10
+    )
+
+    values = np.random.default_rng(31).normal(size=nodes.num_nodes)
+    nodes.to_patches(values, "q")
+    mesh.exchange_halos("q")
+    found = mesh.interpolate(lx, ly, "q")
+    if lx.size:
+        expected_gather = nodes.evaluation(np.array([lx, ly])) @ values
+        np.testing.assert_allclose(found, expected_gather, rtol=1e-13, atol=1e-13)
+    else:
+        assert found.shape == (0,)
+    work = WORLD.allreduce(float(lq.astype(np.float64) @ found), op=MPI.SUM)
+    assert work == pytest.approx(float(expected @ values), rel=1e-12, abs=1e-10)
+
+
+@pytest.mark.parametrize("periodic", [False, True], ids=["nonperiodic", "periodic"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["f32", "f64"])
+def test_distributed_3d_deposit_and_gather_keep_the_charge(periodic, dtype) -> None:
+    """Ranks with no patches join 3D deposit, accumulation and gather; charge is kept."""
+    boxes = [
+        ((0, 4), (0, 4), (0, 4)),
+        ((4, 8), (0, 4), (0, 4)),
+        ((0, 4), (4, 8), (0, 4)),
+        ((4, 8), (4, 8), (0, 4)),
+        ((0, 4), (0, 4), (4, 8)),
+        ((4, 8), (0, 4), (4, 8)),
+        ((0, 4), (4, 8), (4, 8)),
+        ((4, 8), (4, 8), (4, 8)),
+    ]
+    ranks = [0, 0, 0, SIZE - 1, 0, 0, 0, SIZE - 1]
+    mesh = AMRHierarchy(
+        base_shape=(8, 8, 8),
+        periodic=(False, periodic, False),
+        base_boxes=boxes,
+        base_ranks=ranks,
+        comm=WORLD,
+    )
+    box = ((2, 6), (12, 16), (2, 6)) if periodic else ((2, 6), (2, 6), (2, 6))
+    mesh.add_patch(level=1, box=box, ranks=0)
+    field = "q32" if dtype == np.float32 else "q64"
+    mesh.allocate_field(field, centering="node", halo=1, dtype=dtype)
+    rng = np.random.default_rng(41)
+    x = rng.uniform(0.01, 0.99, 800)
+    y = rng.uniform(0.01, 0.99, 800)
+    z = rng.uniform(0.01, 0.99, 800)
+    x[:500] = rng.normal(0.25, 0.05, 500).clip(0.01, 0.49)
+    y[:500] = rng.normal(0.25, 0.05, 500).clip(0.01, 0.49)
+    z[:500] = rng.normal(0.25, 0.05, 500).clip(0.01, 0.49)
+    if periodic:
+        y[-5:] = [1.0, 1.0 - 1e-12, 1e-12, 0.0, 0.5 + 1.0]
+    charges = rng.normal(0.5, 1.0, x.size).astype(dtype)
+    charges[::17] = 0.0
+    owners = mesh.owner(x, y, z, field)
+    mine = owners == WORLD.Get_rank()
+    lx, ly, lz, lq = x[mine], y[mine], z[mine], charges[mine]
+    counts = WORLD.allgather(int(lx.size))
+    assert max(counts) > charges.size // 2
+    nodes = CompositeNodes(mesh)
+    charges64 = charges.astype(np.float64)
+    expected = nodes.deposit(np.array([x, y, z]), charges64)
+    mesh.deposit(lx, ly, lz, lq, field)
+    mesh.accumulate_halos(field)
+    deposited = nodes.from_patches(field)
+    tol = 1e-5 if dtype == np.float32 else 1e-12
+    np.testing.assert_allclose(deposited, expected, rtol=tol, atol=tol * 1e-3)
+    assert float(deposited.sum()) == pytest.approx(
+        float(charges64.sum()), rel=tol, abs=tol
+    )
+    values = np.random.default_rng(43).normal(size=nodes.num_nodes).astype(dtype)
+    values64 = values.astype(np.float64)
+    nodes.to_patches(values, field)
+    mesh.exchange_halos(field)
+    found = mesh.interpolate(lx, ly, lz, field)
+    if lx.size:
+        expected_gather = nodes.evaluation(np.array([lx, ly, lz])) @ values64
+        np.testing.assert_allclose(found, expected_gather, rtol=tol, atol=tol * 1e-3)
+    else:
+        assert found.shape == (0,)
+    work = WORLD.allreduce(float(lq.astype(np.float64) @ found), op=MPI.SUM)
+    expected_work = float(expected @ values64)
+    assert work == pytest.approx(expected_work, rel=tol, abs=tol)
+
+
+def test_remote_rows_keep_every_value_and_report_memory_errors(monkeypatch) -> None:
+    """Remote rows keep (owner, indices, charge) and oversized allocations raise."""
+    from patchwork.mesh import accumulate
+
+    rows = accumulate._remote_rows(7, 3)
+    assert rows.shape == (7, 5)
+    assert rows.dtype == np.float64
+    assert rows.nbytes == 7 * 5 * 8
+
+    def fail(shape, dtype=None):
+        raise MemoryError
+
+    monkeypatch.setattr(accumulate.np, "empty", fail)
+    with pytest.raises(MemoryError, match="remote rows of 5 float64"):
+        accumulate._remote_rows(123, 3)
+
+
+@pytest.mark.parametrize("placement", ["balanced", "morton"])
+def test_rebalance_moves_markers_and_fields_before_deposit(placement) -> None:
+    """The marker-weighted rebalance moves fields and markers; deposit sees each once."""
+    mesh = AMRHierarchy(base_shape=(16, 16), placement="balanced")
+    mesh.allocate_field("u", centering="node")
+    mesh.allocate_field("rho", centering="node", halo=1)
+
+    def ring(x, y):
+        return np.abs(np.hypot(x - 0.5, y - 0.5) - 0.32) < 0.04
+
+    mesh = mesh.regrid(
+        function_tags(mesh, ring, levels=2), method="quadtree", block_size=4
+    )
+
+    def plane(x, y):
+        return 1.0 + 2.0 * x - 3.0 * y
+
+    for patch in mesh.local_patches:
+        patch.field("u").local[...] = plane(*patch.local_node_coordinates(mesh, "u"))
+    rng = np.random.default_rng(37)
+    x = np.concatenate([rng.normal(0.22, 0.04, 900), rng.uniform(0.0, 1.0, 100)])
+    y = np.concatenate([rng.normal(0.22, 0.04, 900), rng.uniform(0.0, 1.0, 100)])
+    x = x.clip(1e-9, 1 - 1e-9)
+    y = y.clip(1e-9, 1 - 1e-9)
+    q = rng.normal(1.0, 0.5, x.size)
+    mine = np.arange(x.size) % SIZE == WORLD.Get_rank()
+    cost = marker_counts(mesh, x[mine], y[mine], levels=mesh.max_level + 1)
+    moved = mesh.rebalance(cost, placement=placement)
+    assert moved.placement == placement
+    if SIZE > 1:
+        zero = {level: np.zeros_like(values) for level, values in cost.items()}
+        by_cells = mesh.rebalance(zero, placement=placement)
+        weighted = [(p.level, p.box, tuple(p.ranks)) for p in moved.patches]
+        unweighted = [(p.level, p.box, tuple(p.ranks)) for p in by_cells.patches]
+        assert weighted != unweighted
+    for patch in moved.local_patches:
+        np.testing.assert_allclose(
+            patch.field("u").local,
+            plane(*patch.local_node_coordinates(moved, "u")),
+            atol=1e-12,
+        )
+    nx, ny, nq = moved.migrate(x[mine], y[mine], q[mine], name="rho")
+    assert np.array_equal(
+        moved.owner(nx, ny, "rho"), np.full(nx.size, WORLD.Get_rank())
+    )
+    nodes = CompositeNodes(moved)
+    expected = nodes.deposit(np.array([x, y]), q)
+    moved.deposit(nx, ny, nq, "rho")
+    moved.accumulate_halos("rho")
+    deposited = nodes.from_patches("rho")
+    np.testing.assert_allclose(deposited, expected, rtol=1e-13, atol=1e-13)
+    assert float(deposited.sum()) == pytest.approx(float(q.sum()), rel=1e-12, abs=1e-10)
 
 
 @pytest.mark.skipif(SIZE == 1, reason="a replicated field needs several ranks")
