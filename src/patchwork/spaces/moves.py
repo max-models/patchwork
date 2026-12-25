@@ -22,6 +22,7 @@ from patchwork.kernels.cells_touching import cells_touching_numpy
 from patchwork.kernels.splice_rows import splice_rows_numpy
 
 if TYPE_CHECKING:
+    from patchwork.spaces.cells import CompositeCells
     from patchwork.spaces.nodes import CompositeNodes
 
 #: The share of the base cells in the region of a move above which nothing is
@@ -258,6 +259,32 @@ class NodeChange:
         gone = np.ones(self.old.cell_span.size, dtype=bool)
         gone[self.cells_old] = False
         return gone
+
+
+class CellChange:
+    """How the leaf cells of a moved hierarchy (`CompositeCells`) follow from the old ones.
+
+    Attributes:
+        move: The patches that came and went.
+        old: The old cells; dropped with this object once the new solver is built.
+        to_new: For every old cell its new number, -1 if it is gone.
+        source: For every new cell its old number, -1 if it came with the move.
+    """
+
+    def __init__(self, move: PatchMove, old: CompositeCells) -> None:
+        """Start from the old cells; `CompositeCells` fills in the rest."""
+        self.move = move
+        self.old = old
+        self.to_new = np.zeros(0, dtype=np.int64)
+        self.source = np.zeros(0, dtype=np.int64)
+
+    def take(self, old: np.ndarray, came: np.ndarray) -> np.ndarray:
+        """An array over the new cells: ``old`` for those that stay, ``came`` for the others."""
+        new = np.empty((self.source.size, *old.shape[1:]), dtype=old.dtype)
+        stays = self.source >= 0
+        new[stays] = old[self.source[stays]]
+        new[~stays] = came
+        return new
 
 
 def any_corner(nodes: np.ndarray, corners: np.ndarray) -> np.ndarray:

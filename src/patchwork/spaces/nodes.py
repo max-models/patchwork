@@ -29,6 +29,7 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.kernels import splice_cells
 from patchwork.kernels.splice_cells import splice_cells_numpy
 from patchwork.spaces.boundaries import INNER, faces_of
+from patchwork.spaces.leaves import leaf_cells
 from patchwork.spaces.mapped import (
     cell_volumes as mapped_cell_volumes,
 )
@@ -45,7 +46,7 @@ from patchwork.spaces.moves import any_corner
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
-    from patchwork.spaces.moves import Closure, NodeChange, PatchMove
+    from patchwork.spaces.moves import Closure, NodeChange
     from patchwork.spaces.owned import Fetch, OwnedDeposit, RankSum
 
 #: `CompositeNodes` numbers its nodes with a table over the finest
@@ -60,14 +61,6 @@ def _corner_offsets(ndim: int) -> np.ndarray:
     return np.array(
         [[(k >> axis) & 1 for axis in range(ndim)] for k in range(2**ndim)],
         dtype=np.int64,
-    )
-
-
-def _boxes_cells(lower: np.ndarray, shape: tuple[int, ...]) -> tuple[np.ndarray, ...]:
-    """The cells of boxes of one ``shape`` with the ``lower`` corners, box by box, in C order."""
-    steps = np.indices(shape).reshape(len(shape), -1)
-    return tuple(
-        (lower[:, axis, None] + steps[axis]).reshape(-1) for axis in range(len(shape))
     )
 
 
@@ -490,89 +483,10 @@ class CompositeNodes:
                 moved[slave[more]] = True
         change.moved_rows = moved
 
-    def _leaves(
-        self, move: PatchMove | None
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """The lower corners, spans and patches of the leaf cells, patch by patch.
-
-        With ``move`` only those in its region. The patches of one level and shape
-        are taken together.
-        """
-        hierarchy = self.hierarchy
-        ratio, finest = hierarchy.refinement_ratio, self._finest
-        patches = hierarchy.patches
-        numbers = range(len(patches)) if move is None else move.patches_over_region()
-        groups: dict[tuple, list[int]] = {}
-        for number in numbers:
-            patch = patches[number]
-            groups.setdefault((patch.level, patch.shape), []).append(number)
-        corners = {
-            key: np.array([[lo for lo, _ in patches[k].box] for k in members])
-            for key, members in groups.items()
-        }
-        # the cells of every level under a finer patch (one may lie over several patches)
-        under = [
-            np.zeros(hierarchy.level_shape(level), dtype=bool)
-            for level in range(finest)
-        ]
-        for (level, shape), low in corners.items():
-            if level:
-                cells = _boxes_cells(low // ratio, tuple(n // ratio for n in shape))
-                under[level - 1][cells] = True
-        # an empty start: a move that only changes the ranks has no region
-        lowers = [np.zeros((0, self.ndim), dtype=np.int32)]
-        spans = [np.zeros(0, dtype=np.int32)]
-        patch_of = [np.zeros(0, dtype=np.int32)]
-        for (level, shape), members in groups.items():
-            low = corners[level, shape]
-            if len(members) == 1:
-                # one patch, often most of the domain: only its open cells are listed
-                box = tuple(slice(i, i + n) for i, n in zip(low[0], shape, strict=True))
-                open_cells = np.ones(shape, dtype=bool)
-                if level < finest:
-                    open_cells = ~under[level][box]
-                if move is not None:
-                    scale = ratio**level
-                    steps = (np.arange(i.start, i.stop) // scale for i in box)
-                    open_cells &= move.region[np.ix_(*steps)]
-                cells = tuple(
-                    values + i
-                    for values, i in zip(np.nonzero(open_cells), low[0], strict=True)
-                )
-                number = np.full(cells[0].size, members[0], dtype=np.int32)
-            else:
-                cells = _boxes_cells(low, shape)
-                keep = np.ones(cells[0].size, dtype=bool)
-                if level < finest:
-                    keep = ~under[level][cells]
-                if move is not None:
-                    keep &= move.region[tuple(c // ratio**level for c in cells)]
-                number = np.repeat(
-                    np.array(members, dtype=np.int32), int(np.prod(shape))
-                )
-                if not keep.all():
-                    cells = tuple(values[keep] for values in cells)
-                    number = number[keep]
-            span = ratio ** (finest - level)
-            # the finest-lattice numbers fit 32 bits (one cell corner is one node)
-            lower = np.empty((number.size, self.ndim), dtype=np.int32)
-            for axis, values in enumerate(cells):
-                lower[:, axis] = values * span
-            lowers.append(lower)
-            spans.append(np.full(number.size, span, dtype=np.int32))
-            patch_of.append(number)
-        lower, span, patch = (
-            np.concatenate(part) for part in (lowers, spans, patch_of)
-        )
-        if (patch[1:] < patch[:-1]).any():  # patches of several shapes on a level
-            order = np.argsort(patch, kind="stable")
-            lower, span, patch = lower[order], span[order], patch[order]
-        return lower, span, patch
-
     def _splice_cells(self, change: NodeChange) -> None:
         """The leaf cells and nodes after a move: the old ones outside its region, new in it."""
         move, old = change.move, change.old
-        lower, span, patch = self._leaves(move)
+        lower, span, patch = leaf_cells(self.hierarchy, move)
         # the new cells' corners: the distinct ones in the order of the numbering
         self.cell_lower, self.cell_span = lower, span
         keys, inverse = np.unique(self._corner_keys(slice(None)), return_inverse=True)
@@ -863,7 +777,9 @@ class CompositeNodes:
         self._maps: tuple[Any, ...] | None = None
 
         if change is None:
-            self.cell_lower, self.cell_span, self.cell_patch = self._leaves(None)
+            self.cell_lower, self.cell_span, self.cell_patch = leaf_cells(
+                self.hierarchy
+            )
         else:
             self._splice_cells(change)
         self._cell_ranks: np.ndarray | None = None

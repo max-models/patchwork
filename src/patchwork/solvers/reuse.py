@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 if TYPE_CHECKING:
-    from patchwork.spaces.moves import NodeChange
+    from patchwork.spaces.moves import NodeChange, PatchMove
 
 
 @dataclass
@@ -38,6 +38,17 @@ class SystemChange(LevelChange):
     """
 
     nodes: NodeChange
+
+
+@dataclass
+class CellSystemChange(LevelChange):
+    """The change of a `CellSystem` after some patches moved, as `SystemChange`.
+
+    Attributes:
+        move: The patches that came and went.
+    """
+
+    move: PatchMove
 
 
 def _array_signature(value: Any) -> tuple | None:
