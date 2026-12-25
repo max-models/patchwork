@@ -36,7 +36,14 @@ PATCHWORK = {
         ("petsc", "lumped"),
         ("multigrid", "lumped"),
     ],
-    "B3": [("lu", "symmetric"), ("lu", "conservative")],
+    "B3": [
+        ("lu", "symmetric"),
+        ("lu", "conservative"),
+        ("auto", "symmetric"),
+        ("auto", "conservative"),
+        ("multigrid", "symmetric"),
+        ("multigrid", "conservative"),
+    ],
 }
 LU_LIMIT = {"B2": 32}
 

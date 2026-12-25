@@ -78,22 +78,101 @@ def coefficient(x: np.ndarray) -> np.ndarray:
     return 1.0 + 0.5 * np.sin(2 * np.pi * x[0]) * np.sin(2 * np.pi * x[1])
 
 
+def cell_source_into(
+    x: np.ndarray, c: float, out: np.ndarray, w1: np.ndarray, w2: np.ndarray
+) -> np.ndarray:
+    """``-div(a grad u) + u`` for the Gaussian into ``out``, using two work arrays."""
+    s2 = S**2
+    dx0 = np.subtract(x[0], c, out=w1)
+    np.multiply(dx0, dx0, out=w1)
+    np.subtract(x[1], c, out=w2)
+    np.multiply(w2, w2, out=w2)
+    w1 += w2
+    np.multiply(w1, 4.0 / S**4, out=out)
+    out -= 4.0 / s2
+    # sin(2 pi x) sin(2 pi y) and the coefficient a = 1 + 0.5 sin sin
+    np.multiply(x[0], 2.0 * np.pi, out=w1)
+    np.sin(w1, out=w1)
+    np.multiply(x[1], 2.0 * np.pi, out=w2)
+    np.sin(w2, out=w2)
+    np.multiply(w1, w2, out=w2)
+    np.multiply(out, w2, out=out)
+    out *= -0.5
+    # Q = 4 r2 / s^4 - 4 / s^2, recomputed for the -Q term
+    np.subtract(x[0], c, out=w1)
+    np.multiply(w1, w1, out=w1)
+    np.subtract(x[1], c, out=w2)
+    np.multiply(w2, w2, out=w2)
+    w1 += w2
+    np.multiply(w1, 4.0 / S**4, out=w1)
+    w1 -= 4.0 / s2
+    out -= w1
+    out += 1.0
+    factor = 2.0 * np.pi / s2
+    # dx cos(2 pi x) sin(2 pi y)
+    np.multiply(x[1], 2.0 * np.pi, out=w1)
+    np.sin(w1, out=w1)
+    np.multiply(x[0], 2.0 * np.pi, out=w2)
+    np.cos(w2, out=w2)
+    w1 *= w2
+    np.subtract(x[0], c, out=w2)
+    w1 *= w2
+    w1 *= factor
+    out += w1
+    # dy sin(2 pi x) cos(2 pi y)
+    np.multiply(x[0], 2.0 * np.pi, out=w1)
+    np.sin(w1, out=w1)
+    np.multiply(x[1], 2.0 * np.pi, out=w2)
+    np.cos(w2, out=w2)
+    w1 *= w2
+    np.subtract(x[1], c, out=w2)
+    w1 *= w2
+    w1 *= factor
+    out += w1
+    # multiply the bracket by u = exp(-r2 / s^2)
+    np.subtract(x[0], c, out=w1)
+    np.multiply(w1, w1, out=w1)
+    np.subtract(x[1], c, out=w2)
+    np.multiply(w2, w2, out=w2)
+    w1 += w2
+    w1 *= -1.0 / s2
+    np.exp(w1, out=w2)
+    out *= w2
+    return out
+
+
 def cell_source(x: np.ndarray, c: float = 0.5) -> np.ndarray:
     """``-div(a grad u) + u`` for the Gaussian and `coefficient`."""
-    u = gaussian(x, c)
-    grad_u = -2 * (x - c) / S**2 * u
-    grad_a = (
-        0.5
-        * 2
-        * np.pi
-        * np.array(
-            [
-                np.cos(2 * np.pi * x[0]) * np.sin(2 * np.pi * x[1]),
-                np.sin(2 * np.pi * x[0]) * np.cos(2 * np.pi * x[1]),
-            ]
-        )
-    )
-    return -((grad_a * grad_u).sum(axis=0) + coefficient(x) * laplacian(x, c)) + u
+    out = np.empty(x.shape[1])
+    return cell_source_into(x, c, out, np.empty_like(out), np.empty_like(out))
+
+
+def gaussian_error(
+    points: np.ndarray, result: np.ndarray, scratch: np.ndarray
+) -> float:
+    """Maximum error against the Gaussian without allocating a full field."""
+    count = int(points.shape[1])
+    chunk = 1 << 15
+    best = 0.0
+    real = np.real(result)
+    for start in range(0, count, chunk):
+        stop = min(start + chunk, count)
+        size = stop - start
+        d = scratch[:size]
+        tmp = scratch[chunk : chunk + size]
+        np.subtract(points[0, start:stop], 0.5, out=d)
+        np.multiply(d, d, out=d)
+        np.subtract(points[1, start:stop], 0.5, out=tmp)
+        np.multiply(tmp, tmp, out=tmp)
+        d += tmp
+        d *= -1.0 / S**2
+        np.exp(d, out=d)
+        np.subtract(real[start:stop], d, out=tmp)
+        np.abs(tmp, out=tmp)
+        value = float(tmp.max())
+        if value > best:
+            best = value
+    return best
 
 
 def peak_mb() -> float:
@@ -135,20 +214,67 @@ def run(args: argparse.Namespace, comm) -> dict:
 
     work = profiled.cells(mesh)
     comm.Barrier()
-    start = time.perf_counter()
-    with profiled.region("b2.setup", work, "cell"):
-        solver, points, sources = setup(args, mesh)
-        comm.Barrier()
-    build = time.perf_counter() - start
-
     times = []
-    for repeat, source in enumerate(sources):
+    result = None
+    error = 0.0
+    if args.mode == "cell":
+        # Data generation is measured apart from the solver's assembly, as in the
+        # AMReX driver (which fills its fields before building the operator).
         start = time.perf_counter()
-        with profiled.region("b2.solve" if repeat else "b2.first_solve", work, "cell"):
-            result = solver.solve(source)
+        cells = CompositeCells(mesh)
+        points = cells.centers.T
+        diffusion = coefficient(points)
+        data += time.perf_counter() - start
+        start = time.perf_counter()
+        with profiled.region("b2.setup", work, "cell"):
+            solver = CellOperator(
+                mesh,
+                diffusion=diffusion,
+                reaction=1.0,
+                cells=cells,
+                coarse_fine=args.coarse_fine,
+                backend=args.backend,
+            )
             comm.Barrier()
-        times.append(time.perf_counter() - start)
-    error = float(np.abs(np.real(result) - gaussian(points)).max())
+        build = time.perf_counter() - start
+        del diffusion
+        source_time = 0.0
+        result = None
+        source = np.empty(int(points.shape[1]), dtype=np.float64)
+        for repeat in range(args.repeats + 1):
+            result = None
+            source_start = time.perf_counter()
+            w1 = np.empty_like(source)
+            w2 = np.empty_like(source)
+            cell_source_into(points, centre(repeat, args.repeats), source, w1, w2)
+            del w1, w2
+            source_time += time.perf_counter() - source_start
+            start = time.perf_counter()
+            with profiled.region(
+                "b2.solve" if repeat else "b2.first_solve", work, "cell"
+            ):
+                result = solver.solve(source)
+                comm.Barrier()
+            times.append(time.perf_counter() - start)
+        data += source_time
+        error = gaussian_error(points, result, source)
+    else:
+        start = time.perf_counter()
+        with profiled.region("b2.setup", work, "cell"):
+            solver, points, sources = setup(args, mesh)
+            comm.Barrier()
+        build = time.perf_counter() - start
+        for repeat, source in enumerate(sources):
+            start = time.perf_counter()
+            with profiled.region(
+                "b2.solve" if repeat else "b2.first_solve", work, "cell"
+            ):
+                result = solver.solve(source)
+                comm.Barrier()
+            times.append(time.perf_counter() - start)
+    assert result is not None
+    if args.mode != "cell":
+        error = float(np.abs(np.real(result) - gaussian(points)).max())
 
     peak = comm.allreduce(peak_mb())
     return {
