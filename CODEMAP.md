@@ -25,15 +25,19 @@ src/patchwork/
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
     accumulate.py        Accumulation: summing a deposit's halo and duplicate nodes
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
+    embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes, box_surface_measures/quadrature
     grading.py           graded_nodes: base nodes of a non-uniform axis
     mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap and CoreDiscMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
+  time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
+                         fill_patch, FluxRegister refluxing and a regrid hook
   spaces/                lowest-order de Rham complex on the leaf cells
     nodes.py             CompositeNodes (H1, Q1), hanging nodes, deposit, evaluation
     edges.py             CompositeEdges (H(curl), Whitney edges), gradient, mass
     faces.py             CompositeFaces (H(div), Raviart-Thomas), curl, divergence
-    cells.py             CompositeCells (L2, Q0), cell_body
+    cells.py             CompositeCells (L2, Q0), cell_body, deposit/gather (Q0, cut_cells=)
     projections.py       interpolate (de Rham interpolants), project (L2 projection)
+    cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, interface measures/quadrature, markers
     transfer.py          StaggeredTransfer: edge and face values to and from patch fields
     owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
@@ -41,7 +45,9 @@ src/patchwork/
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
     cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells;
-                         CellMultigrid, CellMultigridBackend, CellAutoBackend (backend="auto")
+                         CellMultigrid, CellMultigridBackend, CellAutoBackend (backend="auto");
+                         cut_cells=/cut_boundary= delegate to CutCellOperator
+    cut_cell_operator.py CutCellOperator: conservative cut-cell diffusion, floating conductors, LU/GMRES/PETSc/AMG/distributed, small-cell redistribution
     curl_curl.py         CurlCurl on the edges (LU or hypre AMS via PETSc)
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
     reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
@@ -53,9 +59,10 @@ src/patchwork/
     scatter_blocks/  gather_blocks/  multigrid_vcycle/
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
 examples/                short scripts, each saves a PNG next to itself
-tutorials/               01..14 Jupyter notebooks, published as the docs' examples
+tutorials/               01..23 Jupyter notebooks, published as the docs' examples
 docs/                    Astro/Starlight site; hand pages in docs/src/content/docs/
-benchmarks/              amrex/ (vs AMReX), quadtree/, scaling/ (fluidplasma MHD step)
+benchmarks/              amrex/ (vs AMReX), time/ (time driver vs AMReX and the explicit loop),
+                         quadtree/, scaling/ (fluidplasma MHD step)
 profiling/               scope-profiler jobs cases of the Profiling section (docs)
 verification/            Dafny proofs of the box helpers (`make verify`)
 README.qmd               source of README.md (`make readme`)
@@ -88,6 +95,20 @@ Mesh (`src/patchwork/mesh/`):
 - `Accumulation` (`mesh/accumulate.py`): behind `AMRHierarchy.accumulate_halos`.
 - `FluxRegister` (`mesh/reflux.py`): `update`, `reflux`, `reset`.
 - `graded_nodes` (`mesh/grading.py`), `plot_patches` (`mesh/plotting.py`).
+- `EmbeddedBody`, `from_simgeometry`, `implicit_body`, `membership_body`, `embedded_body`,
+  `measure_boxes` (`mesh/embedded.py`): embedded bodies (simgeometry shapes, signed level-set
+  callbacks, membership callbacks) and Gauss/root-integrated box measures.
+
+Time stepping (`src/patchwork/time.py`):
+
+- `TimeStepper`: `advance(dt)`, `run(steps)`, `fill_patch(level, name, time=)`, `regrid(tags)`,
+  `time`, `max_level`, `levels`, `level(n)`, `reflux_fields`; a callback `advance(level, dt)` per
+  level (or a mapping/sequence of callbacks). `subcycle`, `ratio`, `reflux`, `interpolation`,
+  `regrid` hook and `regrid_options` in the constructor. It adds hidden time-snapshot fields
+  `__time_old__<field>` and `__time_between__<field>` to the hierarchy while it exists, removes
+  them around a regrid, and leaves the hierarchy and `FluxRegister` untouched when unused.
+- `AmrLevel`: view of one level in a callback: `patches`, `fields`, `time`, `dt`, `new_time`,
+  `step_count`, `hierarchy`, `register`, `update(name, fluxes, dt, scale=)` and `fill_patch`.
 
 Spaces (`src/patchwork/spaces/`), all built from a hierarchy, numbering unknowns on
 the leaf cells (cells not covered by a finer patch):
@@ -109,28 +130,47 @@ the leaf cells (cells not covered by a finer patch):
   (`spaces/projections.py`): given fields onto any of the four spaces.
 - `CompositeCells` (`spaces/cells.py`): leaf cells, volumes, `faces(axis)`,
   `boundary(axis)`, `face_metric`, `locate`, `evaluate`, `from_patches`,
-  `to_patches`; `cell_body` makes a body out of leaf cells.
+  `to_patches`, `deposit` / `gather` (Q0 markers, with `cut_cells=` and MPI `comm`);
+  `cell_body` makes a body out of leaf cells.
 - `Dirichlet`, `Neumann`, `EmbeddedDirichlet`, `EmbeddedFloating`
   (`spaces/boundaries.py`).
+- `CutCellGeometry` (`spaces/cut_cells.py`): per-leaf-cell fluid volume fractions and volumes,
+  fluid centroids, face apertures/open areas/centroids, cut-face lists, body normals,
+  body-interface area/centroid/vector area/quadrature samples, marker fluid/body
+  membership, and `deposit` / `gather` (fluid-only Q0 marker field, optional MPI sum);
+  Cartesian hierarchies only (mapped and cylindrical refused).
 
 Solvers (`src/patchwork/solvers/`):
 
 - `NodalPoisson` (`solvers/nodal_poisson.py`): `-div(K grad phi) (+ reaction) = f`
-  on `CompositeNodes`. Options `faces`, `embedded`, `backend`, `mass`
-  (`lumped`/`consistent`), `coefficient` (scalar or tensor per leaf cell),
-  `metric` (`cartesian`/`cylindrical`). Methods `solve(source | charge=...)`,
-  `set_coefficient`, `set_reaction`, `set_conditions`, `solve_reduced`.
-  `solve_nodal_poisson` is the one-call wrapper.
+  on `CompositeNodes`. Options `faces`, `embedded`, `cut_cells`/`cut_boundary`,
+  `backend`, `mass` (`lumped`/`consistent`), `coefficient` (scalar or tensor per
+  leaf cell), `metric` (`cartesian`/`cylindrical`). Methods
+  `solve(source | charge=...)`, `set_coefficient`, `set_reaction`, `set_conditions`,
+  `solve_reduced`. `solve_nodal_poisson` is the one-call wrapper.
 - `CellOperator` (`solvers/cell_operator.py`): `-div(a grad u) + c u = f` per leaf
   cell, real or complex `c`, `component="azimuthal"` for the r-z curl-curl,
   `coarse_fine` `conservative` (default) or `symmetric` (the only one, and the
-  default, on a mapped hierarchy), `backend` `auto` (default; LU up to
-  `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid` (`CellMultigrid`),
-  `amg` or `petsc`. Methods `solve`, `apply`, `set_diffusion`, `set_reaction`,
-  `set_conditions`, `floating_values`, `face_gradients`, `gradient`, `curl`,
-  `close`, `rebuild`; reuse counters `solver_setups`, `solver_updates`,
-  `condition_updates`. The layout signature and invalidation helpers are in
-  `solvers/reuse.py`.
+  default, on a mapped hierarchy). Options `cut_cells=`/`cut_boundary=` (and the
+  cut-cell backend options) delegate to `CutCellOperator`; `backend` is `auto`
+  (default; LU up to `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid`
+  (`CellMultigrid`), `amg` or `petsc`. Methods `solve`, `apply`, `set_diffusion`,
+  `set_reaction`, `set_conditions`, `floating_values`, `face_gradients`,
+  `gradient`, `curl`, `close`, `rebuild`; reuse counters `solver_setups`,
+  `solver_updates`, `condition_updates`. The layout signature and invalidation
+  helpers are in `solvers/reuse.py`.
+- `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
+  fluid leaf cells of a Cartesian hierarchy with `CutCellGeometry`, Dirichlet/Neumann
+  domain and embedded conditions (`EmbeddedFloating` adds one conductor unknown whose
+  row is the net flux set to its `source`), second-order gradient-corrected cut/coarse-fine
+  fluxes, conservative small-cell merging (`redistribution="merge"`, sliver conditioning),
+  variable real/complex coefficients, 1D/2D/3D, `coarse_fine` conservative/symmetric;
+  backends `lu`, `gmres`/`iterative`, `petsc`, `amg`/`multigrid` (PETSc GAMG),
+  `auto`, `distributed` (row-split GMRES) with GMRES fallback; methods `solve`
+  (`source`/`integrated`/`charge`), `apply`, `residual`, `boundary_flux`,
+  `energy_balance`, `set_reaction`, `set_diffusion`, `set_conditions`, `group_values`,
+  `group_to_cells`, `gradient`, `floating_values`; mapped/cylindrical hierarchies and
+  disconnected fluid pieces in a cell are refused.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
   `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
   (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.
@@ -240,7 +280,8 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
 - Multigrid tuning (smoother, coarsest size) -> constants at the top of
   `solvers/multigrid.py`.
 - PETSc options and fallback -> `solvers/distributed.py` (`FALLBACK`, prefix `patchwork_`).
-- Conservation with subcycling -> `mesh/reflux.py`.
+- Conservation with subcycling -> `mesh/reflux.py`; the level loop, subcycling and
+  time-interpolated halos -> `time.py` (`TimeStepper`, `AmrLevel`).
 - Refining or coarsening a box, and what is proven about it -> `_refine_box`,
   `_coarsen_box` in `mesh/hierarchy.py`; `verification/index_box.dfy` and
   `tests/unit/test_index_box_properties.py`.
@@ -263,14 +304,17 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
   from conda-forge), `static_analysis.yml`, `docs.yml`, `pyodide.yml` (wheel and live
   demo in the browser with the NumPy kernels), `release.yml`.
 - `examples/*.py`: standalone scripts, each writes the PNG of the same name.
-- `tutorials/01_...14_*.ipynb`: executed and converted by starlight-notebooks into the
-  docs' examples section (`make docs-notebooks`).
+- `tutorials/01_...23_*.ipynb`: executed and converted by starlight-notebooks into the
+  docs' examples section (`make docs-notebooks`). `test_time.py` runs the time driver
+  under MPI too (`test_mpi.py`).
 - `docs/src/content/docs/`: quickstart, installation, live demo
   (`docs/src/components/charges_demo.py`, runs in Pyodide), MPI communication guide
   (`HaloExplorer.astro`, figures from `docs/mpi_figures.py`), numerics; the API
   reference is generated from docstrings.
-- `benchmarks/`: comparisons with AMReX (C++ drivers in `benchmarks/amrex/cpp/`),
-  quadtree vs clustered patches, and fluidplasma's MHD step; the last numbers are in
+- `benchmarks/`: comparisons with AMReX (C++ drivers in `benchmarks/amrex/cpp/`), the time
+  driver (`benchmarks/time/compare_amrex.py` and `bench_overhead.py`, with the AMReX
+  `AmrLevel` driver `benchmarks/time/bench_time.cpp`), quadtree vs clustered patches, and
+  fluidplasma's MHD step; the last numbers are in
   `benchmarks/amrex/RESULTS.md` and `benchmarks/quadtree/RESULTS.md`. `--profile-out`
   profiles a driver (`benchmarks/amrex/profiled.py`).
 - `profiling/`: the `scope-profiler jobs` case files of the Profiling section of the docs
@@ -287,7 +331,8 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
 - Composite spaces address nodes on the finest lattice of the whole domain; a periodic
   axis wraps, so its last node is its first.
 - `AMRHierarchy.regrid` returns a new hierarchy; the old one stays valid. Markers must
-  be migrated again onto the new one.
+  be migrated again onto the new one. A `TimeStepper` keeps the new one in
+  `stepper.hierarchy`; use that attribute in hook closures after a regrid.
 - Collective calls (`add_patch`, `exchange_halos`, `regrid`, solver construction) must
   be made by every rank in the same order. Halo schedules are cached per field until a
   patch is added.

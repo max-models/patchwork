@@ -41,6 +41,65 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   than one rank refuses the iterative backends. `set_diffusion`, `set_reaction` and
   `set_conditions` work with the iterative path, and `bench_solve.py` passes `--backend` to
   `CellOperator`.
+- `patchwork.time.TimeStepper` and `patchwork.time.AmrLevel`: an AMR time-stepping driver without
+  physics, matching AMReX's `Amr`/`AmrLevel` loop. A user callback `advance(level, dt)` takes the
+  fields and step on each level; the driver fills each level's halos at its time from the level
+  below interpolated bilinearly in space and linearly in time between old and new coarse states
+  (`fill_patch`), subcycles finer levels with an integer `ratio` (`subcycle=False` advances all
+  levels with the same `dt`), calls `FluxRegister.reflux` after the finer levels catch up, and
+  supports a regrid hook at level-0 steps (and `regrid` between synchronized steps). It works on
+  1D/2D/3D, periodic and notched domains, cylindrical and mapped hierarchies, multiple fields,
+  node- and cell-centered fields, and raises on every rank when a callback fails. Tutorial 23;
+  `benchmarks/time/` compares the driver's final field and step table with an AMReX `AmrLevel`
+  subcycling run and measures its overhead against the hand-written loop (`tests/unit/test_time.py`,
+  also under `mpirun`).
+- `CutCellGeometry` (`spaces/cut_cells.py`) and `EmbeddedBody` (`mesh/embedded.py`):
+  embedded bodies on the leaf cells of a Cartesian hierarchy from simgeometry shapes
+  (`from_simgeometry`), signed level-set callbacks (`implicit_body`) or Boolean membership
+  callbacks (`membership_body`), selected by `embedded_body`. Per leaf cell: fluid volume
+  fraction and volume, fluid centroid, outward body normal on cut cells and fluid/body
+  marker membership; per internal and boundary face: fluid aperture, open area and open-area
+  centroid; `cut_faces` lists the partly covered faces. `measure_boxes` integrates the body
+  over arbitrary axis-aligned boxes by Gauss-Legendre quadrature plus exact line roots, exact
+  for grid-aligned shapes and second-order or better for curved boundaries; works across
+  coarse-fine faces, periodic axes and `base_boxes` domains. `box_surface_measures` and
+  `box_surface_quadrature` give the body-interface area, first moment and surface samples;
+  `CutCellGeometry` exposes them per leaf cell as `interface_area`, `interface_centroid`,
+  `interface_vector` and the `interface_sample_*` arrays. Mapped and cylindrical
+  hierarchies are refused with a message. Tests in `src/patchwork/tests/unit/test_embedded.py`;
+  Tutorial 23.
+- `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
+  fluid leaf cells of a Cartesian hierarchy, built on `CutCellGeometry`. Conservative
+  face fluxes with least-squares gradient corrections give second order on curved cut
+  cells (2D disc L2 order 1.9–2.1, max 1.6–1.8; 3D sphere L2 order 1.81–1.87, max 1.7–2.1)
+  and on coarse-fine cut edges; Dirichlet and Neumann conditions on the embedded boundary
+  and domain faces, including bodies touching the domain boundary and corner, multiple
+  bodies (last listed condition wins on overlap), disconnected fluid regions and periodic
+  seams. Sliver cut cells (volume fraction <= `min_fraction`, including 1e-6..1e-12) are
+  merged conservatively into their best-connected neighbour (`redistribution="merge"`),
+  with bounded condition numbers and round-off conservation; `redistribution="none"` keeps
+  the raw operator. Variable real diffusion (with abrupt-jump resistance/harmonic face
+  means), complex reaction and complex values fall back to complex LU;
+  `coarse_fine="symmetric"` assembles a symmetric matrix for energy checks. 1D/2D/3D
+  supported; mapped/cylindrical hierarchies and disconnected fluid pieces within one cell
+  are refused. Tests in `src/patchwork/tests/unit/test_cut_cell_operator.py`; Tutorial 24.
+- Cut-cell solvers and markers (stream C step 6.3): `CutCellOperator` takes `backend=`
+  (`"lu"`, `"gmres"`/`"iterative"`, `"petsc"`, `"amg"`/`"multigrid"` via PETSc GAMG,
+  `"auto"`, `"distributed"` row-split GMRES), `rtol`, `maxiter`, `solver_info` and
+  `backend_used`; PETSc/pyamg absence and complex matrices fall back to GMRES, and a
+  distributed solve works on 1-4 ranks including a rank with zero rows. `EmbeddedFloating`
+  conductors add one unknown each with the body flux row equal to their `source` (zero for
+  an isolated body); `EmbeddedDirichlet`/`EmbeddedNeumann` are accepted on the cut boundary.
+  `CellOperator(cut_cells=, cut_boundary=, ...)` delegates `solve`/`apply`/`gradient`/
+  `curl`/`set_conditions`/`set_diffusion`/`set_reaction`/`floating_values` to the cut-cell
+  operator; `NodalPoisson(cut_cells=, cut_boundary=)` handles Dirichlet/Neumann embedded
+  bodies on the geometry's body (floating, callable body values and mapped/cylindrical
+  hierarchies are refused). `CutCellGeometry.deposit`/`gather` and
+  `CompositeCells.deposit`/`gather(cut_cells=)` place marker charge only in fluid leaf
+  cells with full Q0 weight, exact charge conservation and collective MPI summation.
+  Mapped/cylindrical hierarchies and non-scalar components are refused. Tests in
+  `src/patchwork/tests/unit/test_cut_cell_solvers.py` and `_mpi_cut_cell_job.py` (1-4
+  ranks); Tutorial 25; AMReX EB comparison in `benchmarks/amrex/eb_cut_cells/RESULTS.md`.
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
