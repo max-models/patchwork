@@ -17,6 +17,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `CellOperator(backend=...)`: `"auto"` (the default) takes the direct LU when the operator
+  has at most `AUTO_LU_UNKNOWNS` unknowns and `CellMultigrid` (bilinear cell-centred
+  coarsening over the hierarchy, Galerkin coarse operators, Chebyshev--Jacobi smoothing, CG
+  or GMRES, no LU factorization) above it; `"lu"` keeps the old path bit for bit,
+  `"multigrid"`, `"amg"` (`AMGBackend`) and `"petsc"` (`PetscBackend`) are the iterative
+  choices. Complex reactions fall back to the LU; mapped hierarchies take the LU and more
+  than one rank refuses the iterative backends. `set_diffusion`, `set_reaction` and
+  `set_conditions` work with the iterative path, and `bench_solve.py` passes `--backend` to
+  `CellOperator`.
 - Fields and their compiled kernels moved into patchwork from the former mpifield package:
   `patchwork.fields` holds `Field`, `Weighting` (`LINEAR`, `QUADRATIC`, `CUBIC`), `EdgeWeighting`
   (`WHITNEY`, `QUADRATIC_EDGES`, `CUBIC_EDGES`), `Splines`/`splines(p)`, `bsplines`, `BlockGrid`,

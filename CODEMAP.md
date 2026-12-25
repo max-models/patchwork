@@ -44,7 +44,9 @@ src/patchwork/
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
-    cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells
+    cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells;
+                         CellMultigrid, CellMultigridBackend, CellAutoBackend (backend="auto");
+                         cut_cells=/cut_boundary= delegate to CutCellOperator
     cut_cell_operator.py CutCellOperator: conservative cut-cell diffusion, floating conductors, LU/GMRES/PETSc/AMG/distributed, small-cell redistribution
     curl_curl.py         CurlCurl on the edges (LU or hypre AMS via PETSc)
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
@@ -158,9 +160,11 @@ Solvers (`src/patchwork/solvers/`):
   cell, real or complex `c`, `component="azimuthal"` for the r-z curl-curl,
   `coarse_fine` `conservative` (default) or `symmetric` (the only one, and the
   default, on a mapped hierarchy). Options `cut_cells=`/`cut_boundary=` (and the
-  cut-cell backend options) delegate to `CutCellOperator`. Methods `solve`, `apply`,
-  `set_diffusion`, `set_reaction`, `set_conditions`, `floating_values`,
-  `face_gradients`, `gradient`, `curl`.
+  cut-cell backend options) delegate to `CutCellOperator`; `backend` is `auto`
+  (default; LU up to `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid`
+  (`CellMultigrid`), `amg` or `petsc`. Methods `solve`, `apply`, `set_diffusion`,
+  `set_reaction`, `set_conditions`, `floating_values`, `face_gradients`,
+  `gradient`, `curl`.
 - `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
   fluid leaf cells of a Cartesian hierarchy with `CutCellGeometry`, Dirichlet/Neumann
   domain and embedded conditions (`EmbeddedFloating` adds one conductor unknown whose
