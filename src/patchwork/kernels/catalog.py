@@ -1,11 +1,12 @@
-"""patchwork's compiled kernels: one folder per kernel, with Pyccel, NumPy, CUDA and Metal versions.
+"""patchwork's compiled kernels: one folder per kernel, with a version per device.
 
 Every kernel ``<name>`` lives in its own folder::
 
     patchwork/kernels/<name>/__init__.py        kernel = KERNEL_PACKAGE.from_folder(__name__)
+    patchwork/kernels/<name>/<name>_cpp.cpp     void <name>(...)              CPU, compiled as C++17
     patchwork/kernels/<name>/<name>_pyccel.py   def <name>(...)               CPU, compiled with Pyccel
     patchwork/kernels/<name>/<name>_cuda.cu     __global__ void <name>(...)   GPU, compiled with NVRTC
-    patchwork/kernels/<name>/<name>_numpy.py    def <name>(...)               CPU, when Pyccel is unavailable
+    patchwork/kernels/<name>/<name>_numpy.py    def <name>(...)               CPU, without a compiler
     patchwork/kernels/<name>/<name>_metal.py    def <name>(...)               Apple-silicon GPU, float32
 
 All versions take the same arguments, so a call site is the same on every device::
@@ -14,13 +15,13 @@ All versions take the same arguments, so a call site is the same on every device
 
     gather_linear_2d(positions, field, result, lower_x, lower_y, dx, dy, nx, ny, px, py)
 
-runs the CUDA version when the arrays live on the GPU (CuPy) and the compiled Pyccel
+runs the CUDA version when the arrays live on the GPU (CuPy) and the compiled C++
 version otherwise (``dispatch="arrays"``). The kernel object is a
 `cunumpy.kernels.Kernel`, built in the folder's ``__init__.py`` by
 ``KERNEL_PACKAGE.from_folder`` (see `patchwork.kernels`). Both versions are
-compiled on first use: importing this module needs neither Pyccel nor CuPy. CUDA
-sources include patchwork's header relative to the source root:
-``#include "patchwork/kernels/linear_cell.cuh"``.
+compiled on first use: importing this module needs neither a compiler nor CuPy. The C++ and
+CUDA sources include patchwork's headers relative to the source root:
+``#include "patchwork/kernels/grid_markers.hpp"``.
 
 The ``scatter_patches_1d/2d/3d`` kernels are the linear deposit into the flat node arrays
 of a set of patches at once, described by a finest-lattice patch map and per-patch block
@@ -44,7 +45,7 @@ a `patchwork.LineGrid`.
 
 Marker arrays are component-major: positions ``(ndim, N)``, gather results and
 scatter values ``(ncomp, N)``. The kernels take float32 or float64 marker arrays (one
-element type for a call; the field is float64): their Pyccel and C versions compute in
+element type for a call; the field is float64): their C++, Pyccel and C versions compute in
 double, their CUDA versions are templates whose float instance computes in float. Grid
 fields are ``num_gridpoints + (ncomp,)``; the linear 3D kernels take them flattened to
 ``(nx * ny * nz, ncomp)`` rows.

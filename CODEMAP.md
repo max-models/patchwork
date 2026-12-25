@@ -251,9 +251,9 @@ persistent messages in `_Halo`, `scipy.sparse` single-precision Chebyshev by def
 
 Kernels (`src/patchwork/kernels/`): each folder has `__init__.py` defining
 `kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=...)`, plus
-`<name>_pyccel.py`, `<name>_numpy.py` and `<name>_cuda.cu` (`deposit_nodes` and
+`<name>_cpp.cpp`, `<name>_pyccel.py`, `<name>_numpy.py` and `<name>_cuda.cu` (`deposit_nodes` and
 `locate_points` also have a C file, `<name>_c.c`, used for C-contiguous arrays). cunumpy picks CUDA for CuPy
-arrays, else the Pyccel build (compiled on first call, cached under
+arrays, else the C++ build, or the Pyccel one (compiled on first call, cached under
 `PATCHWORK_KERNEL_CACHE`, default `~/.cache/patchwork/kernels`), else NumPy. Callers
 import the kernel lazily inside the method: `AMRHierarchy.locate`, `.deposit`,
 `.interpolate`, `CompositeNodes.deposit` (`_deposit_kernel` in `spaces/nodes.py`),
@@ -331,15 +331,20 @@ src/patchwork/fields/
   kernels/
     __init__.py          KERNEL_PACKAGE = cunumpy.kernels.KernelPackage("patchwork")
     catalog.py           KERNEL_NAMES, KERNELS (KernelCatalog), METAL_KERNEL_NAMES, metal_kernel()
-    <name>/              one folder per kernel: __init__.py, <name>_pyccel.py, <name>_numpy.py,
-                         <name>_cuda.cu, and for some <name>_metal.py or <name>_c.c
+    <name>/              one folder per kernel: __init__.py, <name>_cpp.cpp, <name>_pyccel.py,
+                         <name>_numpy.py, <name>_cuda.cu, and for some <name>_metal.py or <name>_c.c
     linear_cell*.{py,cuh}, quadratic_cell.{py,cuh}, spline_cell*.{py,cuh},
     spline_edges*.{py,cuh}, whitney_cell*.{py,cuh}, line_cell*.{py,cuh}, spline_forms.py
                          shared per-axis cell/weight arithmetic: *_pyccel.py inlined into the
                          Pyccel kernels, *.cuh included by the CUDA ones, *.py used by the NumPy ones
+    grid_cells.hpp       C++: cells and weights of an axis (Linear, Spline<DEGREE>, LineAxis)
+    grid_markers.hpp     C++: threaded gather and scatter of nodes, forms and edges in 1D to 3D
+    grid_paths.hpp       C++: the path deposits (Whitney and spline edges)
+    deposit_nodes.hpp, block_rows.hpp, csr_rows.hpp
+                         C++: the deposit on composite nodes, stencils on blocks, sparse rows
     _metal_grid.py       Metal (MLX) helpers: float32 cell header, scatter with float atomics
   tests/unit/            Field, weightings, edges, splines, clamped, density, evaluate, method cards
-  tests/kernels/         catalog/Pyccel builds, CUDA emulated on the CPU, Metal, threaded and C scatters
+  tests/kernels/         catalog/Pyccel builds, C++ against NumPy, CUDA emulated on the CPU, Metal, threaded and C scatters
   tests/parallel/        test_field_mpi.py: results independent of the number of ranks
 examples/                01-18 example scripts (rendered as docs pages), mpi/deposit_on_ranks.py
 tutorials/               notebooks: getting_started, gather_and_scatter, mpi_and_halos, kernels
@@ -400,8 +405,8 @@ edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometr
    which calls `kernel(positions, field, result, *grid.geometry)`.
 5. **Kernel dispatch.** Each kernel folder's `__init__.py` is
    `kernel = KERNEL_PACKAGE.from_folder(__name__)` (a `cunumpy.kernels.Kernel`). It runs the
-   CUDA source for CuPy arrays and the Pyccel version for NumPy ones (compiled on first call,
-   cached), or the NumPy version when Pyccel is missing or selected. A `<name>_c.c` (cunumpy's
+   CUDA source for CuPy arrays and the C++ version for NumPy ones (compiled on first call,
+   cached), else the Pyccel version, or the NumPy version without a compiler or when selected. A `<name>_c.c` (cunumpy's
    C host kernels) is taken for C-contiguous arrays where built. `weighting.py` wraps some
    kernels: `_scatter_linear_1d` loops over components (GPU: shared-memory grid, NumPy fallback
    when it does not fit), `_scatter_linear_2d`/`_scatter_linear_3d` route one-component host
@@ -409,10 +414,10 @@ edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometr
    3D linear kernels take the field as rows `(nx*ny*nz, ncomp)` (`_rows`). The linear kernels
    take float32 markers as they are (`_marker_dtype`); the others get float64 copies. Metal versions are
    not dispatched automatically: get them with `catalog.metal_kernel(name)`.
-6. **Threading.** The Pyccel scatters split markers into contiguous chunks per OpenMP thread,
+6. **Threading.** The C++ and Pyccel scatters split markers into contiguous chunks per OpenMP thread,
    each depositing into its own buffer (a band of x-rows/planes when markers are sorted by
    cell), summed in thread order: no atomics, reproducible per thread count. Below
-   `MIN_PARALLEL_MARKERS` (20000) they run serially. CUDA uses atomic adds; Metal float32 atomics.
+   `MIN_PARALLEL_SCATTER` (`MIN_PARALLEL_MARKERS` in Pyccel; 20000) they run serially. CUDA uses atomic adds; Metal float32 atomics.
 7. **Edges and splines.** Edge fields are plain arrays, not `Field`s: a code (patchwork,
    picnic's implicit movers) gets a `Splines` with `splines(p)`, and calls
    `shape.nodes.scatter_block`, `shape.edges.deposit_paths_block`, `shape.edges.gather_block`
@@ -430,9 +435,10 @@ edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometr
 ### Where to look for fields ...
 
 - Change the linear/quadratic deposit or gather arithmetic: the per-axis cell in
-  `kernels/linear_cell_pyccel.py`, `linear_cell.cuh`, `linear_cell.py` (and `quadratic_cell.*`);
-  all three must agree, `tests/kernels/test_cuda_emulated.py` compares them.
-- Optimise one kernel on the CPU: `kernels/<name>/<name>_pyccel.py` (and `<name>_c.c` for
+  `kernels/grid_cells.hpp`, `linear_cell_pyccel.py`, `linear_cell.cuh`, `linear_cell.py` (and
+  `quadratic_cell.*`); all must agree, `tests/kernels/test_cpp_kernels.py` and
+  `test_cuda_emulated.py` compare them.
+- Optimise one kernel on the CPU: `kernels/<name>/<name>_cpp.cpp` and its header (and `<name>_c.c` for
   `scatter_linear_1d`, `scatter_rows_2d`, `scatter_rows_3d`).
 - Add a kernel: a new folder `kernels/<name>/` with `__init__.py` and the versions, add the
   name to `KERNEL_NAMES` in `kernels/catalog.py` (and the Metal exclusion list if needed).
@@ -502,10 +508,11 @@ edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometr
   boundary nodes).
 - Collective calls: `fill_halos`, `exchange_halos`, `deposit_density` on a split field,
   `gradient`, `get_value`, gathered reductions, `export`.
-- Kernel builds: Pyccel compiles on the first host call into `PATCHWORK_KERNEL_CACHE`
+- Kernel builds: cunumpy compiles the C++ or Pyccel version on the first host call into `PATCHWORK_KERNEL_CACHE`
   (default `~/.cache/patchwork/kernels`); `PATCHWORK_OPENMP=0` builds serial. CUDA headers are
-  included as `"patchwork/kernels/<x>.cuh"`, relative to the source root. The wheel ships the
-  `*.cuh`, `*.cu` and `*_c.c` sources (`package-data` in `pyproject.toml`).
+  included as `"patchwork/kernels/<x>.cuh"`, relative to the source root, C++ ones as
+  `"patchwork/kernels/<x>.hpp"`. The wheel ships the `*.hpp`, `*.cuh`, `*.cu`, `*_cpp.cpp` and
+  `*_c.c` sources (`package-data` in `pyproject.toml`).
 - Metal computes in float32 (relative error about 1e-5) and is only for the linear and
   quadratic node kernels.
 - The `*_pyccel.py` inline helpers (`linear_cell_pyccel.py`) have no local variables on
@@ -568,7 +575,7 @@ edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometr
 - Face names are `"x_lower"`, `"x_upper"`, `"y_lower"`, ...; an unlisted face of
   `NodalPoisson` is grounded Dirichlet; `"inner"` is the domain edge inside the
   bounding box of an L/T domain.
-- Kernels compile with Pyccel (a core dependency) on first call and cache; the
+- Kernels compile as C++, or with Pyccel (a core dependency), on first call and cache; the
   `*_pyccel.py` files use Pyccel's array annotations and are excluded from pyright. Without
   a compiler the NumPy kernels run instead. The wheel ships the `.h`, `.hpp`, `.cuh`, `.cu`,
   `_c.c` and `_cpp.cpp` kernel sources.

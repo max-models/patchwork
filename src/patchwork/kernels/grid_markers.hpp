@@ -1,0 +1,431 @@
+// Scatter and gather between markers and the nodes, edges or forms of one uniform grid.
+//
+// One template over the dimension and the stencil rule for the scatter_*, gather_*,
+// gather_edges_* and *_forms_* kernels. The fields are nodes x components in C order
+// ((x, c), (x, y, c), (x, y, z, c)), positions and values (axis or component, marker).
+
+#ifndef PATCHWORK_KERNELS_GRID_MARKERS_HPP
+#define PATCHWORK_KERNELS_GRID_MARKERS_HPP
+
+#include <algorithm>
+#include <memory>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include "patchwork/kernels/grid_cells.hpp"
+
+namespace patchwork_grid {
+
+// Below these the threads cost more than they save.
+constexpr i64 MIN_PARALLEL_SCATTER = 20000;
+constexpr i64 MIN_PARALLEL_GATHER = 4096;
+// The most values in the threads' private grids of a scatter with a wide stencil (128 MB).
+constexpr i64 MAX_BUFFER_VALUES = 16777216;
+
+inline int max_threads() {
+#ifdef _OPENMP
+    return omp_get_max_threads();
+#else
+    return 1;
+#endif
+}
+
+inline int this_thread() {
+#ifdef _OPENMP
+    return omp_get_thread_num();
+#else
+    return 0;
+#endif
+}
+
+// The uniform grid of the kernels' arguments.
+template <int NDIM>
+struct Grid {
+    double lower[NDIM];
+    double inverse[NDIM];  // cells per length
+    i64 num[NDIM];
+    i64 periodic[NDIM];
+
+    Grid(const double (&lower_)[NDIM], const double (&cell_size)[NDIM],
+         const i64 (&num_)[NDIM], const i64 (&periodic_)[NDIM]) {
+        for (int d = 0; d < NDIM; ++d) {
+            lower[d] = lower_[d];
+            inverse[d] = 1.0 / cell_size[d];
+            num[d] = num_[d];
+            periodic[d] = periodic_[d];
+        }
+    }
+
+    // The position of a marker along an axis, in cells from the first node.
+    template <typename S>
+    double cells(const S* positions, i64 markers, int axis, i64 marker) const {
+        return ((double)positions[axis * markers + marker] - lower[axis]) * inverse[axis];
+    }
+
+    // The same, clamped to a bounded or clamped axis.
+    template <typename S>
+    double on_axis(const S* positions, i64 markers, int axis, i64 marker) const {
+        const double rel = cells(positions, markers, axis, marker);
+        return periodic[axis] == 1 ? rel : clamped(rel, num[axis]);
+    }
+};
+
+// The nodes per axis and the components of a field, and its strides.
+template <int NDIM>
+struct Layout {
+    i64 extent[NDIM];
+    i64 stride[NDIM];
+    i64 components;
+
+    Layout(const i64* extent_, i64 components_) : components(components_) {
+        i64 step = components_;
+        for (int d = NDIM - 1; d >= 0; --d) {
+            extent[d] = extent_[d];
+            stride[d] = step;
+            step *= extent_[d];
+        }
+    }
+
+    i64 size() const { return extent[0] * stride[0]; }
+};
+
+// Runs scatter(first, last, buffer) over [0, count) on the threads, each into its own
+// zeroed copy of `field`, and adds the copies; on one thread straight into `field`.
+template <typename Scatter>
+void scatter_private(i64 count, i64 min_count, double* field, i64 size, Scatter&& scatter) {
+    const int threads = max_threads();
+    if (threads == 1 || count < MIN_PARALLEL_SCATTER || count < min_count) {
+        scatter((i64)0, count, field);
+        return;
+    }
+    std::unique_ptr<double[]> buffer(new double[threads * size]);
+    const i64 chunk = (count + threads - 1) / threads;
+#pragma omp parallel num_threads(threads)
+    {
+        // every copy is zeroed by the loop, also when the team is smaller than asked for
+#pragma omp for schedule(static)
+        for (int part = 0; part < threads; ++part) {
+            double* own = buffer.get() + part * size;
+            std::fill(own, own + size, 0.0);
+            const i64 first = std::min(part * chunk, count);
+            scatter(first, std::min(first + chunk, count), own);
+        }
+#pragma omp for schedule(static)
+        for (i64 at = 0; at < size; ++at) {
+            double total = 0.0;
+            for (int part = 0; part < threads; ++part) total += buffer[part * size + at];
+            field[at] += total;
+        }
+    }
+}
+
+// Adds the markers [first, last) to `buffer`, whose x plane i starts at start[i].
+// COMPONENTS is 1 or 0 (any number).
+template <int NDIM, typename Rule, int COMPONENTS, typename S>
+void scatter_chunk(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* positions,
+                   const S* values, i64 markers, i64 first, i64 last, double* buffer,
+                   const i64* start) {
+    const i64 components = COMPONENTS ? COMPONENTS : layout.components;
+    for (i64 marker = first; marker < last; ++marker) {
+        bool deposit = false;
+        for (i64 c = 0; c < components; ++c)
+            deposit |= values[c * markers + marker] != S(0);
+        if (!deposit) continue;
+        i64 node[NDIM][Rule::size];
+        double weight[NDIM][Rule::size];
+        for (int d = 0; d < NDIM; ++d)
+            Rule::fill(grid.cells(positions, markers, d, marker), grid.num[d],
+                       grid.periodic[d], node[d], weight[d]);
+        const auto add = [&](i64 at, double w) {
+            for (i64 c = 0; c < components; ++c)
+                buffer[at + c] += w * (double)values[c * markers + marker];
+        };
+        for (int a = 0; a < Rule::size; ++a) {
+            const i64 plane = start[node[0][a]];
+            if constexpr (NDIM == 1) {
+                add(plane, weight[0][a]);
+            } else {
+                for (int b = 0; b < Rule::size; ++b) {
+                    const i64 row = plane + node[1][b] * layout.stride[1];
+                    const double w = weight[0][a] * weight[1][b];
+                    if constexpr (NDIM == 2) {
+                        add(row, w);
+                    } else {
+                        for (int e = 0; e < Rule::size; ++e)
+                            add(row + node[2][e] * layout.stride[2], w * weight[2][e]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Adds the markers' values to the field. The threads scatter into private x planes, only
+// the planes their markers touch: sorted markers need little more than one grid in total.
+template <int NDIM, typename Rule, typename S>
+void scatter(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* positions,
+             const S* values, i64 markers, double* field, i64 min_count,
+             i64 max_buffer_values) {
+    const auto chunk_of = [&](i64 first, i64 last, double* buffer, const i64* start) {
+        if (layout.components == 1)
+            scatter_chunk<NDIM, Rule, 1>(grid, layout, positions, values, markers, first,
+                                         last, buffer, start);
+        else
+            scatter_chunk<NDIM, Rule, 0>(grid, layout, positions, values, markers, first,
+                                         last, buffer, start);
+    };
+    if (NDIM == 1 && max_threads() * layout.size() <= MAX_BUFFER_VALUES) {
+        // the private lines are small: no need to look for the nodes in use
+        const i64 stride = layout.stride[0];
+        std::vector<i64> start(layout.extent[0]);
+        for (i64 i = 0; i < layout.extent[0]; ++i) start[i] = i * stride;
+        scatter_private(markers, min_count, field, layout.size(),
+                        [&](i64 first, i64 last, double* buffer) {
+                            chunk_of(first, last, buffer, start.data());
+                        });
+        return;
+    }
+    const i64 planes = layout.extent[0], plane = layout.stride[0];
+    const int threads = max_threads();
+    if (threads > 1 && markers >= MIN_PARALLEL_SCATTER && markers >= min_count) {
+        const i64 chunk = (markers + threads - 1) / threads;
+        // start[part][i]: the place of x plane i in the buffer, -1 if the part has none
+        std::vector<i64> start(threads * planes, -1);
+#pragma omp parallel for num_threads(threads) schedule(static)
+        for (int part = 0; part < threads; ++part) {
+            i64* own = start.data() + part * planes;
+            const i64 first = std::min(part * chunk, markers);
+            const i64 last = std::min(first + chunk, markers);
+            for (i64 marker = first; marker < last; ++marker) {
+                i64 node[Rule::size];
+                double weight[Rule::size];
+                Rule::fill(grid.cells(positions, markers, 0, marker), grid.num[0],
+                           grid.periodic[0], node, weight);
+                for (int a = 0; a < Rule::size; ++a) own[node[a]] = 0;
+            }
+        }
+        i64 used = 0;
+        for (i64& place : start)
+            if (place == 0) place = plane * used++;
+        if (max_buffer_values == 0 || used * plane <= max_buffer_values) {
+            std::unique_ptr<double[]> buffer(new double[used * plane]);
+#pragma omp parallel num_threads(threads)
+            {
+#pragma omp for schedule(static)
+                for (int part = 0; part < threads; ++part) {
+                    const i64* own = start.data() + part * planes;
+                    for (i64 i = 0; i < planes; ++i)
+                        if (own[i] >= 0) std::fill_n(buffer.get() + own[i], plane, 0.0);
+                    const i64 first = std::min(part * chunk, markers);
+                    chunk_of(first, std::min(first + chunk, markers), buffer.get(), own);
+                }
+#pragma omp for schedule(dynamic, 1)
+                for (i64 i = 0; i < planes; ++i) {
+                    for (int part = 0; part < threads; ++part) {
+                        const i64 place = start[part * planes + i];
+                        if (place < 0) continue;
+                        double* to = field + i * plane;
+                        const double* from = buffer.get() + place;
+#pragma omp simd
+                        for (i64 at = 0; at < plane; ++at) to[at] += from[at];
+                    }
+                }
+            }
+            return;
+        }
+    }
+    std::vector<i64> start(planes);
+    for (i64 i = 0; i < planes; ++i) start[i] = i * plane;
+    chunk_of(0, markers, field, start.data());
+}
+
+// Writes the field at the markers to `result`.
+template <int NDIM, typename Rule, typename S>
+void gather(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* positions,
+            i64 markers, const double* field, S* result) {
+#pragma omp parallel for schedule(dynamic, 4096) if (markers >= MIN_PARALLEL_GATHER)
+    for (i64 marker = 0; marker < markers; ++marker) {
+        i64 node[NDIM][Rule::size];
+        double weight[NDIM][Rule::size];
+        // the strides are applied where a node is used: a loop over the nodes just stored
+        // would be vectorised and wait for the stores
+        for (int d = 0; d < NDIM; ++d)
+            Rule::fill(grid.cells(positions, markers, d, marker), grid.num[d],
+                       grid.periodic[d], node[d], weight[d]);
+        for (i64 c = 0; c < layout.components; ++c) {
+            const double* values = field + c;
+            double total = 0.0;
+            for (int a = 0; a < Rule::size; ++a) {
+                if constexpr (NDIM == 1) {
+                    total += weight[0][a] * values[node[0][a] * layout.stride[0]];
+                } else {
+                    for (int b = 0; b < Rule::size; ++b) {
+                        const i64 row =
+                            node[0][a] * layout.stride[0] + node[1][b] * layout.stride[1];
+                        const double w = weight[0][a] * weight[1][b];
+                        if constexpr (NDIM == 2) {
+                            total += w * values[row];
+                        } else {
+                            for (int e = 0; e < Rule::size; ++e)
+                                total += w * weight[2][e]
+                                       * values[row + node[2][e] * layout.stride[2]];
+                        }
+                    }
+                }
+            }
+            result[c * markers + marker] = (S)total;
+        }
+    }
+}
+
+// The stencil of one component of a form along the axes: per axis the nodes or, where the
+// component is staggered, the edges.
+template <int NDIM>
+struct FormStencil {
+    int size[NDIM];
+    i64 node[NDIM][4];
+    double weight[NDIM][4];
+
+    template <int DEGREE>
+    void fill(const Grid<NDIM>& grid, const double* rel, const bool* staggered) {
+        for (int d = 0; d < NDIM; ++d) {
+            if (staggered[d]) {
+                size[d] = along_cell<DEGREE>(rel[d], grid.num[d], grid.periodic[d], node[d],
+                                             weight[d]);
+            } else {
+                size[d] = DEGREE + 1;
+                Spline<DEGREE>::fill(rel[d], grid.num[d], grid.periodic[d], node[d],
+                                     weight[d]);
+            }
+        }
+    }
+
+    // Calls body(place, weight) for every node of the stencil.
+    template <typename Body>
+    void each(const Layout<NDIM>& layout, Body&& body) const {
+        for (int a = 0; a < size[0]; ++a) {
+            if constexpr (NDIM == 1) {
+                body(node[0][a] * layout.stride[0], weight[0][a]);
+            } else {
+                for (int b = 0; b < size[1]; ++b) {
+                    const i64 row =
+                            node[0][a] * layout.stride[0] + node[1][b] * layout.stride[1];
+                    const double w = weight[0][a] * weight[1][b];
+                    if constexpr (NDIM == 2) {
+                        body(row, w);
+                    } else {
+                        for (int e = 0; e < size[2]; ++e)
+                            body(row + node[2][e] * layout.stride[2], w * weight[2][e]);
+                    }
+                }
+            }
+        }
+    }
+};
+
+// Whether a component of a form is staggered along an axis: edges (1-forms) along their
+// direction, faces (2-forms in 3D) across their normal, the top form along every axis.
+template <int NDIM>
+inline bool is_staggered(i64 form, i64 component, int axis) {
+    if (form == NDIM) return true;
+    if (form == 1) return axis == component;
+    if (form == 2 && NDIM == 3) return axis != component;
+    return false;
+}
+
+// Writes a spline form (or, with `per_length`, the edge field) at the markers to `result`.
+template <int NDIM, typename S>
+void gather_forms(const Grid<NDIM>& grid, const Layout<NDIM>& layout, i64 degree, i64 form,
+                  bool per_length, const S* positions, i64 markers, const double* field,
+                  S* result) {
+    with_degree(degree, [&](auto p) {
+#pragma omp parallel for schedule(dynamic, 4096) if (markers >= MIN_PARALLEL_GATHER)
+        for (i64 marker = 0; marker < markers; ++marker) {
+            double rel[NDIM];
+            for (int d = 0; d < NDIM; ++d) rel[d] = grid.on_axis(positions, markers, d, marker);
+            for (i64 c = 0; c < layout.components; ++c) {
+                bool staggered[NDIM];
+                for (int d = 0; d < NDIM; ++d) staggered[d] = is_staggered<NDIM>(form, c, d);
+                FormStencil<NDIM> stencil;
+                stencil.template fill<decltype(p)::value>(grid, rel, staggered);
+                double total = 0.0;
+                stencil.each(layout, [&](i64 at, double w) { total += w * field[at + c]; });
+                result[c * markers + marker] = (S)(per_length ? total * grid.inverse[c] : total);
+            }
+        }
+    });
+}
+
+// Adds the markers' values to a spline form.
+template <int NDIM, typename S>
+void scatter_forms(const Grid<NDIM>& grid, const Layout<NDIM>& layout, i64 degree, i64 form,
+                   const S* positions, const S* values, i64 markers, double* field) {
+    const auto chunk = [&](i64 first, i64 last, double* buffer) {
+        with_degree(degree, [&](auto p) {
+            for (i64 marker = first; marker < last; ++marker) {
+                double rel[NDIM];
+                for (int d = 0; d < NDIM; ++d)
+                    rel[d] = grid.on_axis(positions, markers, d, marker);
+                for (i64 c = 0; c < layout.components; ++c) {
+                    const double value = values[c * markers + marker];
+                    if (value == 0.0) continue;
+                    bool staggered[NDIM];
+                    for (int d = 0; d < NDIM; ++d)
+                        staggered[d] = is_staggered<NDIM>(form, c, d);
+                    FormStencil<NDIM> stencil;
+                    stencil.template fill<decltype(p)::value>(grid, rel, staggered);
+                    stencil.each(layout, [&](i64 at, double w) { buffer[at + c] += w * value; });
+                }
+            }
+        });
+    };
+    if (max_threads() * layout.size() > MAX_BUFFER_VALUES) chunk(0, markers, field);
+    else scatter_private(markers, layout.size(), field, layout.size(), chunk);
+}
+
+// Writes the field of the lowest-order (Whitney) edges at the markers to `result`:
+// component a is the sum over the cell's edges along a, linear across them, per length.
+template <int NDIM, typename S>
+void gather_edges(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* positions,
+                  i64 markers, const double* edges, S* result) {
+#pragma omp parallel for schedule(dynamic, 4096) if (markers >= MIN_PARALLEL_GATHER)
+    for (i64 marker = 0; marker < markers; ++marker) {
+        if constexpr (NDIM == 1) {
+            double rel = grid.cells(positions, markers, 0, marker);
+            const i64 cell = Linear::left(rel, grid.num[0], grid.periodic[0]);
+            result[marker] = (S)(edges[cell * layout.stride[0]] * grid.inverse[0]);
+            continue;
+        }
+        i64 at[NDIM][2];
+        double weight[NDIM][2];
+        for (int d = 0; d < NDIM; ++d) {
+            Linear::fill(grid.cells(positions, markers, d, marker), grid.num[d],
+                         grid.periodic[d], at[d], weight[d]);
+            at[d][0] *= layout.stride[d];
+            at[d][1] *= layout.stride[d];
+        }
+        for (int c = 0; c < NDIM; ++c) {
+            double total;
+            if constexpr (NDIM < 3) {
+                const int u = NDIM - 1 - c;
+                const double* row = edges + at[c][0] + c;
+                total = weight[u][0] * row[at[u][0]] + weight[u][1] * row[at[u][1]];
+            } else {
+                const int u = c == 0 ? 1 : 0, v = c == 2 ? 1 : 2;
+                const double* row = edges + at[c][0] + c;
+                total = weight[u][0] * weight[v][0] * row[at[u][0] + at[v][0]]
+                      + weight[u][1] * weight[v][0] * row[at[u][1] + at[v][0]]
+                      + weight[u][0] * weight[v][1] * row[at[u][0] + at[v][1]]
+                      + weight[u][1] * weight[v][1] * row[at[u][1] + at[v][1]];
+            }
+            result[c * markers + marker] = (S)(total * grid.inverse[c]);
+        }
+    }
+}
+
+}  // namespace patchwork_grid
+
+#endif  // PATCHWORK_KERNELS_GRID_MARKERS_HPP
