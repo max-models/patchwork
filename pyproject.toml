@@ -141,3 +141,13 @@ methodcard = { git = "https://github.com/max-models/methodcard", branch = "devel
 mpiarray = { git = "https://github.com/max-models/mpiarray", branch = "devel" }
 scope-profiler = { git = "https://github.com/max-models/scope-profiler", branch = "devel" }
 simgeometry = { git = "https://github.com/max-models/simgeometry", branch = "devel" }
+
+# PETSc has no wheels, and uv would compile it only to read these requirements: always when it
+# resolves without the sources above, as for a PR to main and the release
+[[tool.uv.dependency-metadata]]
+name = "petsc4py"
+requires-dist = [ "numpy", "petsc" ]
+
+[[tool.uv.dependency-metadata]]
+name = "petsc"
+requires-dist = []
