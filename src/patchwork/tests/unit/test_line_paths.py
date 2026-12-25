@@ -143,6 +143,23 @@ def test_no_paths_no_points_and_other_arrays(space) -> None:
     )
 
 
+def test_columns_picked_by_a_mask(space) -> None:
+    """``start[:, mask]`` of ``(1, k)`` has strides (8, 8), flagged C-contiguous all the
+    same: a compiled kernel given it corrupts memory."""
+    start, end, charges = _paths(space, 400)
+    mask = np.arange(400) % 3 == 0
+    picked = start[:, mask], end[:, mask], charges[mask]
+    assert picked[0].strides == (8, 8)
+    copies = [np.array(a, order="C") for a in picked]
+    np.testing.assert_array_equal(
+        space.deposit_paths(*picked), space.deposit_paths(*copies)
+    )
+    values = np.arange(1.0, space.num_edges + 1.0)
+    np.testing.assert_array_equal(
+        space.gather(picked[0], values), space.gather(copies[0], values)
+    )
+
+
 def test_a_path_that_is_not_finite_deposits_nothing(space) -> None:
     lower, upper = space.nodes.hierarchy.bounds[0]
     middle = 0.5 * (lower + upper)
