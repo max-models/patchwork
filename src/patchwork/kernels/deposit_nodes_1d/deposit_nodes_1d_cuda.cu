@@ -56,14 +56,18 @@ __global__ void deposit_nodes_1d(
     if (!(position_x > -1.0e300 && position_x < 1.0e300)) {
         return;
     }
-    long long cell_x = (long long)floor(position_x);
+    long long cell_x;
     double local_x = position_x;
     if (periodic(0) == 1) {
-        // Python's modulo: not negative
-        cell_x = ((cell_x % num_x) + num_x) % num_x;
-        local_x = position_x - num_x * floor(position_x / num_x);
+        if (!(position_x >= 0.0 && position_x < num_x)) {
+            local_x = position_x - num_x * floor(position_x / num_x);
+        }
+        cell_x = (long long)floor(local_x);
+        if (cell_x > num_x - 1) cell_x = num_x - 1;
+        if (cell_x < 0) cell_x = 0;
     } else {
         if (position_x < 0.0 || position_x > num_x) return;
+        cell_x = (long long)floor(position_x);
         if (cell_x > num_x - 1) cell_x = num_x - 1;
     }
     long long leaf = leaf_map(cell_x);

@@ -202,7 +202,26 @@ block of field `name` in which the lower corner of the marker's cell lies, in th
 patch that holds it. The patch comes from the locator tables, built on every rank from the
 hierarchy alone; the block comes from a table of every rank's `index_bounds` for the field,
 gathered with **one `allgather`** the first time a field is used (kept as a schedule, like
-the others). The same points give the same owners on every rank.
+the others). The same points give the same owners on every rank. `owner` runs a compiled
+`owner_points` kernel from a block map of the field's owner ranks; `owner_mask(x, y, name,
+rank=...)` tests `owner == rank` in one compiled `owner_masks` call without a full owner
+array, which is the cheap per-marker test a migration uses.
+
+```python
+mine = mesh.owner_mask(x, y, name="rho", rank=rank)
+```
+
+**Cell keys.** `cell_key(x, y)` gives one int64 key per marker: the finest patch that holds
+it (`locate`) and its cell on the finest lattice, from one compiled kernel local to every
+rank. Sorting markers by it puts the markers of every patch and cell together, before a
+deposit or migrate: `mpiparticles.ParticleStore.sort_by_key(keys)` or
+`xp.algorithms.sort_by_key(keys, *columns)`. A point outside the domain, in a gap or
+non-finite gets `-1`.
+
+```python
+keys = mesh.cell_key(x, y)
+order = xp.algorithms.sort_by_key(keys, x, y, charge)[1]
+```
 
 **Migration.** `migrate(x, y, *arrays, name=...)` sends each marker, with any per-marker
 arrays, to its owner, with `mpiarray.migrate`: an `alltoall` of the row counts, then **one
@@ -210,29 +229,45 @@ arrays, to its owner, with `mpiarray.migrate`: an `alltoall` of the row counts, 
 counted with an `allreduce` and raise on every rank (or are dropped with `outside="drop"`).
 Call it again on the hierarchy a regrid returns, for the markers whose patch changed ranks.
 
-**Deposit.** `deposit(x, y, charge, name)` is local work: each marker spreads its charge over
-the corners of its cell with mpifield's compiled kernels, in this rank's block of the finest
-patch that holds it, halo nodes included. Its one collective call is the check that every
-marker is on its owner (an `allreduce` of a count), so that no deposit is silently lost.
-`interpolate` is the transpose and has the same check; it needs the halos filled first.
+**Deposit.** `deposit(x, y, charge, name)` is mostly local work: one fused patchwork compiled
+call (`scatter_patches_*`) spreads the charge of every marker in this rank's blocks of the
+finest patches that hold them, halo nodes included; its tables map the finest cells to the
+local blocks only, with nothing allgathered per step. The one collective call is the check
+that every marker is on its owner (an `allreduce` of a count), so that no deposit is silently
+lost. `interpolate` is the transpose, one fused `gather_patches_*` call with the same check;
+it needs the halos filled first.
 
 **Accumulation.** After the deposit, a node's charge is spread over several copies: the halo
 nodes of the blocks, and the copies of a node that several patches hold (the corners that
 touch or nest, and the two copies of a node on a periodic seam). `accumulate_halos(name)`
 brings it all to one copy, in two steps:
 
-1. on every local patch, mpiarray's `accumulate_halos` adds the halo nodes of each block
-   into the neighbouring blocks and zeroes them (`Isend`/`Irecv` on the patch's communicator;
-   at the walls of the patch the halo is dropped);
+1. on every local patch, mpiarray's `accumulate_halos(wait=False)` starts all halo
+   exchanges together (one neighbourhood exchange per split patch, persistent
+   `Isend`/`Irecv`, diagonal neighbours included) and waits for them; at the walls of the
+   patch the halo is dropped;
 2. the charge of every copy of a node goes to the **owner copy**: the one in the finest patch
    that holds the node (the last of that level in the order of the patches; on a periodic
    seam, the upper copy). The owners come from one table of the finest lattice of the whole
    domain, painted patch by patch from the coarsest, built on every rank without a message.
-   The moving charges, with their patch numbers and node indices, travel in **one
-   `mpiarray.migrate`** to the rank that holds the owner's block, and are added there.
+   Copies owned by this rank are added directly in the host flat field; only the copies whose
+   owner is on another rank are packed as `(owner patch, node indices..., charge)` rows and
+   travel in **one `mpiarray.migrate(..., neighbours=...)`**: an `Allreduce` of its flags, a
+   `Neighbor_alltoall` of counts and one `Neighbor_alltoallv`, over the symmetric graph of
+   ranks that share moving nodes (the peer set comes from a tiny one-time allgather of possible
+   destinations). No field or marker array is allgathered and no per-step all-rank all-to-all
+   is made.
 
 The other copies end up zero, the total is kept, and `CompositeNodes.from_patches` then reads
 the owner copies. On one rank the same paths are followed without MPI.
+
+On the B7 markers2d study (medians on a shared host, 1/2/4 ranks, strong 4M / weak 16M
+markers) the deposit takes 21.69/15.52/8.92 ms strong and 21.59/23.43/31.88 ms weak versus
+AMReX 36.56/19.41/13.45 and 40.11/44.72/50.66 ms (0.59/0.80/0.66x and 0.54/0.52/0.63x);
+gather is 0.37-0.40x AMReX at 1-4 ranks. On 4 ranks the strong/weak transport is at most
+12,384/329,088 remote bytes per rank (field 107,736/430,944 bytes per rank). There is no fixed
+marker cap: a rank packs `(remote copies, ndim + 2)` float64 rows, so an oversized allocation
+raises `MemoryError` rather than truncating the charge.
 
 ## Regridding
 
@@ -352,8 +387,8 @@ the potential, which stays a 64-bit array.
 | `restrict`                         | `allgather` per fine level                           | one `Alltoallv` per fine level                                      |
 | `owner`                            | `allgather` (the blocks of the field)                | none                                                                |
 | `migrate`                          | as `owner`                                           | `allreduce` (markers outside), `alltoall`, one `Alltoallv` per array |
-| `deposit`, `interpolate`           | as `owner`                                           | `allreduce` (the check of the owners)                               |
-| `accumulate_halos`                 | as `owner`                                           | `Isend`/`Irecv` inside each split patch; `alltoall` + `Alltoallv`s  |
+| `deposit`, `interpolate`           | as `owner`                                           | one fused kernel per rank; `allreduce` (the check of the owners)    |
+| `accumulate_halos`                 | as `owner`; one small allgather of destination ranks | `Isend`/`Irecv` for split patches; `Allreduce` + `Neighbor_alltoall(v)` for packed remote copies (local copies in the flat field); the peer graph communicator is created when mpiarray's cached neighbour set changes |
 | `regrid`                           |                                                      | `Allreduce` per tagged level; per level and kind of field a plan (`alltoall`, `allgather`), per field one `Alltoallv` |
 | `save`                             |                                                      | an MPI build of h5py: collective creation of the datasets, each rank writes its blocks; else a `gather` to rank 0 per field and patch |
 | `load`                             | as `AMRHierarchy`, `add_patch`                       | none for the values (each rank reads its blocks), `allgather` of the errors |

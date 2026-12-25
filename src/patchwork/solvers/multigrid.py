@@ -538,16 +538,21 @@ class _Level:
         seed: int,
         estimate: bool = True,
         groups: list[np.ndarray] | None = None,
+        bounds: tuple[float, float] | None = None,
     ) -> None:
         """Estimate the largest eigenvalue of the Jacobi-preconditioned operator."""
         size = int(np.shape(matrix)[0])
         self.matrix = matrix
-        self.inverse_diagonal = 1.0 / matrix.diagonal()
+        diagonal = matrix.diagonal()
+        self.inverse_diagonal = 1.0 / diagonal
         self.steps = int(steps)
         self.chebyshev = bool(estimate)
         self.groups = groups
         if not estimate:
             self.lower = self.upper = 0.0
+            return
+        if bounds is not None:
+            self.lower, self.upper = bounds
             return
         vector = np.random.default_rng(seed).standard_normal(size)
         largest = 1.0
@@ -748,6 +753,7 @@ class VCycle:
             self._transfer = None
         else:
             structures = None
+        previous_levels = getattr(self, "levels", None)
         self.levels = [
             _Level(
                 matrix,
@@ -755,6 +761,13 @@ class VCycle:
                 depth,
                 estimate=not gauss_seidel,
                 groups=self._groups[depth] if gauss_seidel else None,
+                bounds=(
+                    (previous_levels[depth].lower, previous_levels[depth].upper)
+                    if same
+                    and previous_levels is not None
+                    and depth < len(previous_levels)
+                    else None
+                ),
             )
             for depth, matrix in enumerate(operators[:-1])
         ]
@@ -935,14 +948,16 @@ class CompositeMultigrid(VCycle):
         self._reference: sparse.csr_matrix | None = None
         self._diagonal_map: sparse.csr_matrix | None = None
         self._diagonal_positions: np.ndarray | None = None
+        self._off_diagonal: np.ndarray | None = None
+        self._diagonal_ready = False
         self._stiffness: sparse.csr_matrix | None = None
         self._reaction_maps: (
             list[tuple[sparse.csr_matrix, sparse.csr_matrix]] | None
         ) = None
-        # all nodes from the unknowns (hanging nodes interpolated), for `update_reaction`
-        self._node_transfer = sparse.csr_matrix(
-            system.nodes.reduction[:, np.asarray(system.unknowns)]
-        )
+        # all nodes from the unknowns (hanging nodes interpolated), for
+        # `update_reaction`: built when a reaction map is first asked for
+        self._node_transfer: sparse.csr_matrix | None = None
+        self._reaction_nodes = (system.nodes, np.asarray(system.unknowns))
         fine = system.nodes
         fine_unknowns = np.asarray(system.unknowns)
         self.hierarchies = coarser_hierarchies(fine.hierarchy, coarsest_unknowns)
@@ -952,7 +967,7 @@ class CompositeMultigrid(VCycle):
         colours = smoother == "gauss-seidel"
         coordinates = [np.asarray(fine.lattice)[fine_unknowns]] if colours else []
         for hierarchy in self.hierarchies:
-            coarse = CompositeNodes(hierarchy)
+            coarse = CompositeNodes(hierarchy, coarse=True)
             coarse_unknowns = _unknowns(coarse, system)
             if not coarse_unknowns.size:
                 break
@@ -1004,18 +1019,16 @@ class CompositeMultigrid(VCycle):
             # the operator without a reaction, which `update_reaction` adds to
             self._stiffness = self.matrix
             self._reaction_maps = None
+        self._reaction_nodes = (system.nodes, np.asarray(system.unknowns))
 
     def _take(self, operator: sparse.csr_matrix, change: np.ndarray | None) -> None:
         """The levels of ``operator``: the reference's plus a diagonal ``change``, or new."""
         self.matrix = operator
         if change is None:
             self._reference = operator
-            rows = np.repeat(np.arange(np.shape(operator)[0]), np.diff(operator.indptr))
-            on = operator.indices == rows
-            self._off_diagonal = ~on
-            positions = np.flatnonzero(on)
-            complete = positions.size == np.shape(operator)[0]
-            self._diagonal_positions = positions if complete else None
+            self._off_diagonal = None
+            self._diagonal_positions = None
+            self._diagonal_ready = False
         operators = [operator]
         if self.interpolations:
             if change is None:
@@ -1059,6 +1072,9 @@ class CompositeMultigrid(VCycle):
         if stiffness is None:
             raise ValueError("update_reaction needs an update without a reaction first")
         if self._reaction_maps is None:
+            if self._node_transfer is None:
+                nodes, unknowns = self._reaction_nodes
+                self._node_transfer = sparse.csr_matrix(nodes.reduction[:, unknowns])
             transfer = self._node_transfer
             maps = [_galerkin_of_diagonal(transfer, stiffness)]
             if self.interpolations:
@@ -1081,6 +1097,21 @@ class CompositeMultigrid(VCycle):
         self.matrix = operators[0]
         self.take_levels(operators)
 
+    def _find_diagonal_positions(self) -> None:
+        """Find the diagonal entries of `_reference` and the off-diagonal mask, once."""
+        if self._diagonal_ready:
+            return
+        reference = self._reference
+        if reference is None:
+            return
+        rows = np.repeat(np.arange(np.shape(reference)[0]), np.diff(reference.indptr))
+        on = reference.indices == rows
+        self._off_diagonal = ~on
+        positions = np.flatnonzero(on)
+        complete = positions.size == np.shape(reference)[0]
+        self._diagonal_positions = positions if complete else None
+        self._diagonal_ready = True
+
     def update_diagonal(self, diagonal: np.ndarray) -> None:
         """Take the operator of the last full update with ``diagonal`` on its diagonal.
 
@@ -1089,7 +1120,12 @@ class CompositeMultigrid(VCycle):
         (`update_operator` takes a whole matrix instead).
         """
         reference = self._reference
-        if reference is None or self._diagonal_positions is None:
+        if reference is None:
+            raise ValueError(
+                "update_diagonal needs a full update with every diagonal entry first"
+            )
+        self._find_diagonal_positions()
+        if self._diagonal_positions is None:
             raise ValueError(
                 "update_diagonal needs a full update with every diagonal entry first"
             )
@@ -1111,6 +1147,8 @@ class CompositeMultigrid(VCycle):
             or not np.array_equal(reference.indices, operator.indices)
         ):
             return None
+        self._find_diagonal_positions()
+        assert self._off_diagonal is not None
         off = self._off_diagonal
         if not np.array_equal(operator.data[off], reference.data[off]):
             return None

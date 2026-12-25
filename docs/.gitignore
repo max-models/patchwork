@@ -13,3 +13,5 @@ public/pyodide/
 src/content/docs/profiling/
 public/profiling/
 src/components/scope-profiler/
+public/example-scripts/
+src/content/docs/example-scripts/

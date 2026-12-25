@@ -377,6 +377,26 @@ def _cell_gradient(ndim: int, axis: int) -> np.ndarray:
     return result
 
 
+#: The corner patterns ``D_a^T D_a`` per edge of a cell, by dimension.
+_EDGE_PATTERNS: dict[int, list[np.ndarray]] = {}
+
+
+def _edge_patterns(ndim: int) -> list[np.ndarray]:
+    """The ``(corners**2, edges)`` patterns of each axis's edge matrices."""
+    if ndim not in _EDGE_PATTERNS:
+        patterns = []
+        corners = 2**ndim
+        for axis in range(ndim):
+            gradients = _cell_gradient(ndim, axis)
+            patterns.append(
+                (gradients[:, :, None] * gradients[:, None, :]).reshape(
+                    gradients.shape[0], corners * corners
+                )
+            )
+        _EDGE_PATTERNS[ndim] = patterns
+    return _EDGE_PATTERNS[ndim]
+
+
 @method(
     equations={
         "stiffness": r"S_K = \sum_{a, b} D_a^\top \big(K_{ab}\, M_{1,K}^{(a,b)}\big) D_b, \qquad M_{1,K}^{(a,a)} = M_{1,K}^{(a)}",
@@ -413,13 +433,32 @@ def stiffness_blocks(
     size = np.asarray(size, dtype=float)
     count, ndim = size.shape
     per_axis = 2 ** (ndim - 1)
+    corners = 2**ndim
+    if lumped and (
+        tensor is None or np.all(tensor[:, ~np.eye(ndim, dtype=bool)] == 0.0)
+    ):
+        # the lumped edge block is diagonal with 1/2^(d-1) on every edge; sum
+        # the edge matrices without building or multiplying dense blocks
+        patterns = _edge_patterns(ndim)
+        result = np.zeros((count, corners, corners))
+        weight = 0.5 ** (ndim - 1)
+        for axis in range(ndim):
+            scale = np.prod(np.delete(size, axis, axis=1), axis=1) / size[:, axis]
+            edges = np.broadcast_to((scale * weight)[:, None], (count, per_axis))
+            if tensor is not None:
+                edges = edges * tensor[:, axis, axis, None]
+            if edge_scale is not None:
+                scale_edges = edge_scale[:, axis * per_axis : (axis + 1) * per_axis]
+                edges = edges * scale_edges * scale_edges
+            result += (edges @ patterns[axis]).reshape(count, corners, corners)
+        return result
     gradients = [_cell_gradient(ndim, axis) for axis in range(ndim)]
     result = np.zeros((count, 2**ndim, 2**ndim))
     for a in range(ndim):
         for b in range(ndim):
             if a == b:
                 block = edge_mass_blocks(size, a, lumped)
-            elif tensor is None:
+            elif tensor is None or not np.any(tensor[:, a, b]):
                 continue
             else:
                 block = edge_cross_blocks(size, a, b, lumped)
