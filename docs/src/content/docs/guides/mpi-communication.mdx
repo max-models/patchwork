@@ -13,11 +13,18 @@ messages. Under MPI, three ideas organise all of the communication:
    patches with the same calls in the same order, so each rank knows every patch, its level,
    its box and its ranks. A patch's *field* lives only on the patch's ranks, as an mpiarray
    array split over them.
-2. **Schedules, built once and executed as one `Alltoallv`.** Every exchange between patches
-   (halos, restriction, the transfer of a regrid) is a list of values, each with the place it is
-   read from and the place it is written to. mpiarray's index plan turns the list into one
-   `Alltoallv` over the hierarchy's communicator. patchwork keeps the plans of the halos and the
-   restriction per field until the patches change.
+2. **Schedules, built once and executed sparsely.** Every exchange between patches (halos,
+   restriction, the transfer of a regrid) is a list of values, each with the place it is read
+   from and the place it is written to. The whole-domain halo and restriction fast path groups
+   the schedule rows that share a coarse stencil, caches a rank-local sparse plan of only the
+   rows this rank reads or writes (built from the shared schedule rows without a consistency
+   collective), copies same-level halos with a cached local plan, and sends only the rows between
+   a rank and the neighbours it actually shares points with: one blocking `Alltoallv`, or one
+   `Gatherv` when a restriction has a single coarse owner. Large partner counts are split into
+   chunked `Alltoallv` calls. The general path,
+   periodic/notched/other centering and split patches use mpiarray's index plan (one `alltoall`
+   and an `allgather` when the plan is built, then one `Alltoallv`). patchwork keeps the plans
+   of the halos and the restriction per field until the patches change.
 3. **Two kinds of halo.** The halo at the *walls* of a patch is filled from the rest of the
    hierarchy by patchwork; the halo *between the blocks* of one patch is mpiarray's business,
    with point-to-point messages inside the patch's own communicator.
@@ -99,25 +106,35 @@ ranks, one `allgather` tells the bounds of its blocks.
 `mpiarray.IndexPlan` is built collectively from the rows. A rank passes the rows it takes part in,
 or more, and the plan keeps those it sends or receives. One `alltoall` of the counts checks that
 the ranks agree, and one `allgather` raises an error on every rank if they do not, so no rank is
-left waiting.
+left waiting. The halo/restriction fast path instead builds a rank-local `_FastIndexPlan` from
+the same schedule rows without that consistency collective; the rows are identical on every rank,
+and each rank keeps only its own send and receive segments, so a rank with no patches or no
+points for a neighbour still takes part in the same collective with an empty segment.
 
 `plan.execute()` then does the same thing every time: it **gathers** what it sends into one
-buffer, ordered by destination rank, makes one **`Alltoallv`**, and **scatters** what it received.
-All sources are read before any target is written, so a plan may write into the array it reads
-from. On one rank no MPI call is made. The arrays can be on the GPU: the buffers are the
-backend's, and the exchange goes through staging buffers where MPI is not CUDA-aware.
+buffer, ordered by destination rank, makes one blocking **`Alltoallv`**, and **scatters** what it
+received. Consecutive index runs are copied as vectorised runs. When all restriction means go to
+one coarse owner the plan uses one **`Gatherv`** instead, and when a partner's message exceeds
+`_MESSAGE_CHUNK_ELEMENTS` both the normal and gather path split the transfer into several
+chunked **`Alltoallv`** calls of at most that many elements per partner. Every execution records
+its sent and received bytes, messages and collective count in `plan._traffic` and as the
+`patchwork.mpi_transport` profile region (work in bytes). All sources are read before any target
+is written, so a plan may write into the array it reads from. On one rank no MPI call is made.
+The arrays can be on the GPU: the buffers are the backend's, and the exchange goes through
+staging buffers where MPI is not CUDA-aware.
 
 patchwork builds these plans:
 
-| schedule                                 | built by                       | plans                                  |
-| ---------------------------------------- | ------------------------------ | -------------------------------------- |
-| `HaloExchange` (`exchange_halos`)        | first call for a field         | one                                    |
-| `Restriction` (`restrict`, `reflux`)     | first call for a field         | one per fine level                     |
-| `transfer` (`regrid`)                    | every regrid, per kind of field | one per level                         |
+| schedule                                 | built by                              | plans                                  |
+| ---------------------------------------- | ------------------------------------- | -------------------------------------- |
+| `HaloExchange` (`exchange_halos`)        | `allocate_field` (default field) or first call | one, fast rank-local when whole domain |
+| `Restriction` (`restrict`, `reflux`)     | `allocate_field` (default field) or first call | one per fine level                     |
+| `transfer` (`regrid`)                    | every regrid, per kind of field        | one per level                          |
 
 The schedules of a field are kept in the hierarchy under their kind and name, and dropped when
 a patch is added: the next call builds them again. The build has its own profiling region,
-`patchwork.build_schedule`.
+`patchwork.build_schedule`. The fast halo path also caches its local copy rectangles and its
+grouped interpolation rows per field and reuses them until the schedule is rebuilt.
 
 ## Filling the halos
 
@@ -137,20 +154,22 @@ for every halo cell (or node) of every patch, where the value comes from:
    mpiarray fills them afterwards.
 
 The interpolation needs coarse values on the ranks of the fine patch, and those ranks may hold
-none of the coarse patch. For each fine patch, the schedule allocates a **buffer**: a
-replicated array (`split=None`) on the fine patch's communicator, of the bounding box of the
-coarse stencils of the uncovered halo cells. The copies that fill it, from every coarse patch
-that overlaps the box (across periodic faces too), go into the same plan as the copies of the
-first kind. Each rank of the fine patch receives the whole buffer and computes the weighted
-sums for the halo cells it stores, with no further message:
+none of the coarse patch. The general path allocates a **buffer** on the fine patch's
+communicator of the coarse stencils of the uncovered halo cells and includes the copies that
+fill it in the same plan as the copies of the first kind; each rank of the fine patch then
+computes the weighted sums for the halo cells it stores with no further message. The
+whole-domain fast path sends only the distinct coarse entries its ranks need (sparse slots),
+groups the interpolation rows sharing a coarse stencil so each stencil is loaded once, and
+computes the weighted sums from the received sparse values:
 
 ![The coarse buffer of the interpolation: the halo cells of a fine patch, the two-by-two coarse stencils of two of them, one next to a wall and clipped, and the dashed buffer box that the plan fills](/patchwork/figures/mpi/interpolation.svg)
 
-So `execute` is three steps, in this order: the plan's one `Alltoallv`, the local
-interpolation from the buffers, then `update_halos` on every local patch's array. The
-`level=` and `below=` arguments of `exchange_halos` (the halos of one level only, or the
-level below taken from another field, for subcycling) are separate schedules, kept under their
-own keys.
+So `execute` is three steps, in this order: the cached local same-level copy, the plan's one
+sparse `Alltoallv` (or chunked calls when a partner is large), then the local interpolation from
+the received values or buffers (grouped by coarse stencil on the fast path) and `update_halos` on
+every local patch's array. The `level=` and
+`below=` arguments of `exchange_halos` (the halos of one level only, or the level below taken
+from another field, for subcycling) are separate schedules, kept under their own keys.
 
 ### Try it
 
@@ -182,12 +201,15 @@ The explorer is a model of the schedule's geometry, checked against patchwork's 
 `restrict(name)` gives the coarse points under finer patches the fine values: the mean of the
 fine cells of each coarse cell (weighted by their volumes in $(r, z)$), or the coinciding fine
 node. It runs **finest level first**, with one plan per fine level, so that a level hands on
-what it received from the level above. For every fine patch and every coarse patch under it,
-the schedule allocates a replicated buffer on the *coarse* patch's communicator for the fine
-region, and one copy fills it. After the plan's `Alltoallv`, every rank of the coarse patch
-holds the fine values and averages them, but writes only the cells of its own block; the
-halos are left for `exchange_halos`. `restrict(name, level=L)` runs the plan of level
-$L + 1$ only.
+what it received from the level above. On the general path, for every fine patch and every
+coarse patch under it, the schedule allocates a replicated buffer on the *coarse* patch's
+communicator for the fine region, and one copy fills it. After the plan's `Alltoallv`, every
+rank of the coarse patch holds the fine values and averages them, but writes only the cells
+of its own block. On the whole-domain fast path, a rank holding all fine samples averages them
+locally with the structured kernel (or sends the samples to their owner), and the resulting
+coarse means travel to the coarse owner in one sparse `Gatherv` or `Alltoallv` (chunked when
+large); only the owner rank writes its coarse cell. The halos are left for `exchange_halos`.
+`restrict(name, level=L)` runs the plan of level $L + 1$ only.
 
 ## Deposit, migration and accumulation
 
@@ -410,8 +432,8 @@ the potential, which stays a 64-bit array.
 | `AMRHierarchy`, `add_patch`        | `comm.Split` per new group of some ranks             | none (the same calls on every rank)                                 |
 | `allocate_field`                   | none                                                 | none                                                                |
 | `gather`                           | none                                                 | `bcast` from the first rank of the patch, or `send`/`recv` to root  |
-| `exchange_halos`                   | `allgather` (the plan)                               | one `Alltoallv`; `Isend`/`Irecv` inside each split patch            |
-| `restrict`                         | `allgather` per fine level                           | one `Alltoallv` per fine level                                      |
+| `exchange_halos`                   | none on the whole-domain fast path; `alltoall` + `allgather` for a general/split plan | one sparse blocking `Alltoallv` (chunked when large), plus the cached local copy; `Isend`/`Irecv` inside each split patch |
+| `restrict`                         | none on the whole-domain fast path; `alltoall` + `allgather` per fine level for a general plan | structured local means + one sparse `Gatherv` or `Alltoallv` per fine level (chunked when large) |
 | `owner`                            | `allgather` (the blocks of the field)                | none                                                                |
 | `migrate`                          | as `owner`                                           | `allreduce` (markers outside), `alltoall`, one `Alltoallv` per array |
 | `deposit`, `interpolate`           | as `owner`                                           | one fused kernel per rank; `allreduce` (the check of the owners)    |

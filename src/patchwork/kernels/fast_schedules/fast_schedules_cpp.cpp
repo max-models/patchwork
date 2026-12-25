@@ -250,6 +250,90 @@ void fill_restriction(Mesh& mesh, const i64* offsets, const i64* ranks, i64 sing
     }
 }
 
+struct SlotKey {
+    i64 patch;
+    i64 index;
+    i64 target;
+    bool operator==(const SlotKey& other) const {
+        return patch == other.patch && index == other.index &&
+               target == other.target;
+    }
+};
+
+struct SlotMap {
+    struct Entry {
+        int32_t patch;
+        int32_t index;
+        int32_t target;
+        int32_t value;
+    };
+
+    std::vector<Entry> table;
+    int64_t used = 0;
+
+    explicit SlotMap(int64_t hint) {
+        if (hint <= 0) return;
+        size_t capacity = 1024;
+        const size_t wanted = static_cast<size_t>(hint);
+        while (capacity < wanted) capacity <<= 1;
+        table.resize(capacity);
+        for (auto& entry : table) entry.patch = -1;
+    }
+
+    static uint32_t hash(const SlotKey& key) {
+        uint64_t h = static_cast<uint64_t>(key.patch) * 0x9E3779B97F4A7C15ULL;
+        h ^= static_cast<uint64_t>(key.index) + 0x9E3779B97F4A7C15ULL +
+             (h << 6) + (h >> 2);
+        h ^= static_cast<uint64_t>(key.target) + 0x9E3779B97F4A7C15ULL +
+             (h << 6) + (h >> 2);
+        return static_cast<uint32_t>((h ^ (h >> 32)) * 0x9E3779B1U);
+    }
+
+    bool find(const SlotKey& key, i64* found) const {
+        const uint32_t mask = static_cast<uint32_t>(table.size() - 1);
+        uint32_t at = hash(key) & mask;
+        while (true) {
+            const Entry& entry = table[at];
+            if (entry.patch < 0) return false;
+            if (entry.patch == key.patch && entry.index == key.index &&
+                entry.target == key.target) {
+                *found = entry.value;
+                return true;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    void grow() {
+        std::vector<Entry> old = std::move(table);
+        table.resize(old.size() * 2);
+        for (auto& entry : table) entry.patch = -1;
+        used = 0;
+        for (const Entry& entry : old) {
+            if (entry.patch < 0) continue;
+            const uint32_t mask = static_cast<uint32_t>(table.size() - 1);
+            const SlotKey key{entry.patch, entry.index, entry.target};
+            uint32_t at = hash(key) & mask;
+            while (table[at].patch >= 0) at = (at + 1) & mask;
+            table[at] = entry;
+            ++used;
+        }
+    }
+
+    i64 insert(const SlotKey& key, i64 value) {
+        if ((used + 1) * 10 >= static_cast<int64_t>(table.size()) * 7) grow();
+        const uint32_t mask = static_cast<uint32_t>(table.size() - 1);
+        uint32_t at = hash(key) & mask;
+        while (table[at].patch >= 0) at = (at + 1) & mask;
+        table[at] = Entry{static_cast<int32_t>(key.patch),
+                          static_cast<int32_t>(key.index),
+                          static_cast<int32_t>(key.target),
+                          static_cast<int32_t>(value)};
+        ++used;
+        return value;
+    }
+};
+
 template <int D>
 void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                 const i64* ranks, i64 single_rank, i64* counts, i64 same_capacity,
@@ -260,12 +344,16 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
     const i64 r = mesh.ratio;
     constexpr i64 corners = i64(1) << D;
     std::vector<i64> candidates, coarse_patch, coarse_index, slot_of;
+    // The map is only used to share slots across ranks; single-rank schedules write
+    // the flat indices directly, so do not allocate its table there.
+    SlotMap global_slots(single_rank ? 0 : slot_capacity);
     std::vector<uint8_t> covered;
     std::vector<i64> axis_lower[D3];
     std::vector<double> axis_fraction[D3];
     const bool level0_one = mesh.level[0].count == 1;
     const bool compact_interp =
         single_rank && mesh.level.size() == 2 && level0_one;
+    const bool has_nodal = mesh.nodal[0] || mesh.nodal[1] || mesh.nodal[2];
     Box base_store{};
     i64 base_ty = 1, base_tz = 1;
     if (level0_one) {
@@ -308,7 +396,8 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                             tz +
                         (part.lo[2] - their_store.lo[2]);
             const i64 run = part.hi[2] - part.lo[2];
-            if (single_rank && run == 4 && off_p >= 0 && off_q >= 0) {
+            if (!has_nodal && single_rank && run == 4 && off_p >= 0 &&
+                off_q >= 0) {
                 for (i64 x0 = part.lo[0]; x0 < part.hi[0]; ++x0) {
                     i64 t_row = t_col, u_row = u_col;
                     for (i64 x1 = part.lo[1]; x1 < part.hi[1]; ++x1) {
@@ -346,7 +435,8 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                 }
                 continue;
             }
-            if (single_rank && run == 1 && off_p >= 0 && off_q >= 0) {
+            if (!has_nodal && single_rank && run == 1 && off_p >= 0 &&
+                off_q >= 0) {
                 for (i64 x0 = part.lo[0]; x0 < part.hi[0]; ++x0) {
                     i64 t_row = t_col, u_row = u_col;
                     for (i64 x1 = part.lo[1]; x1 < part.hi[1]; ++x1) {
@@ -370,6 +460,14 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                 for (i64 x1 = part.lo[1]; x1 < part.hi[1]; ++x1) {
                     i64 t = t_row, u = u_row;
                     for (i64 x2 = part.lo[2]; x2 < part.hi[2]; ++x2, ++t, ++u) {
+                        if (has_nodal) {
+                            const i64 x[D3] = {x0, x1, x2};
+                            bool inside = true;
+                            for (int k = 0; k < D; ++k)
+                                inside = inside && x[k] >= own.lo[k] &&
+                                         x[k] < own.hi[k];
+                            if (inside) continue;
+                        }
                         covered[t] = 1;
                         i64 n = counts[0]++;
                         if (n < same_capacity) {
@@ -462,23 +560,27 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                 }
             }
         };
-        auto slot = [&](i64 b) {
-            if (slot_of[b] < 0) {
-                i64 n = counts[2]++;
-                slot_of[b] = n;
+        auto slot = [&](i64 b) -> i64 {
+            if (slot_of[b] >= 0) return slot_of[b];
+            const i64 c = coarse_patch[b];
+            const i64 index = coarse_index[b];
+            const SlotKey key{c, index, target_rank};
+            i64 n = 0;
+            if (!global_slots.find(key, &n)) {
+                n = global_slots.insert(key, counts[2]++);
                 if (n < slot_capacity) {
-                    i64 c = coarse_patch[b];
-                    i64 off_c = source_offsets[c];
+                    const i64 off_c = source_offsets[c];
                     if (single_rank) {
-                        slots[n] = off_c >= 0 ? off_c + coarse_index[b] : 0;
+                        slots[n] = off_c >= 0 ? off_c + index : 0;
                     } else {
                         slots[3 * n] = ranks[c];
-                        slots[3 * n + 1] = off_c >= 0 ? off_c + coarse_index[b] : 0;
+                        slots[3 * n + 1] = off_c >= 0 ? off_c + index : 0;
                         slots[3 * n + 2] = target_rank;
                     }
                 }
             }
-            return slot_of[b];
+            slot_of[b] = n;
+            return n;
         };
         if (l == 0 || (counts[0] - same_before == halo_volume && own_targets == 0)) continue;
         // the halo shell: the store box minus the patch's own box, partitioned in slabs

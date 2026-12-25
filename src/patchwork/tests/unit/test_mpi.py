@@ -89,6 +89,7 @@ def test_distributed_device_deposit_with_empty_ranks(ranks: int) -> None:
     "tests",
     [
         "test_halos.py",
+        "test_mpi_halos.py",
         "test_short_periodic.py",
         "test_staggered.py",
         "test_regrid.py",

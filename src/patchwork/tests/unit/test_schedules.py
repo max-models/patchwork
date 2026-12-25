@@ -592,3 +592,31 @@ def test_the_fresh_process_first_call_is_at_the_target_on_four_ranks(ndim, n, ti
     assert all(one["ranks"] == 4 for one in found)
     assert float(np.median([one["schedule_build_s"] for one in found])) <= 5e-3
     assert float(np.median([one["first_call_s"] for one in found])) <= 5e-3
+
+
+def test_a_regridded_hierarchy_uses_fresh_halo_schedules_and_plans():
+    mesh = AMRHierarchy(
+        base_shape=(16, 16, 16),
+        bounds=((0.0, 1.0),) * 3,
+    )
+    mesh.add_patch(level=1, box=((4, 12),) * 3)
+    mesh.allocate_field("u", halo=1)
+    mesh.exchange_halos("u")
+    mesh.restrict("u")
+    halo = mesh._default_halo["u"][1]
+    restrict = mesh._default_restrict["u"][1]
+    fine = mesh.regrid({0: np.zeros((16, 16, 16), dtype=bool)})
+    assert fine is not mesh
+    new_halo = fine._default_halo["u"][1]
+    new_restrict = fine._default_restrict["u"][1]
+    assert new_halo is not halo and new_restrict is not restrict
+    if halo._plan is not None:
+        assert new_halo._plan is not halo._plan
+    if halo._grouped_fill is not None:
+        assert new_halo._grouped_fill is not halo._grouped_fill
+    assert new_halo._local_plans is not halo._local_plans
+    assert new_restrict._steps is not restrict._steps
+    fine.exchange_halos("u")
+    fine.restrict("u")
+    assert fine._default_halo["u"][1] is new_halo
+    assert fine._default_restrict["u"][1] is new_restrict
