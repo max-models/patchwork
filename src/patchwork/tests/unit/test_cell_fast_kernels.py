@@ -47,8 +47,11 @@ def _compact_cf(coeff: np.ndarray, n: int, p: int) -> np.ndarray:
     return np.ascontiguousarray(out).ravel()
 
 
+@pytest.mark.parametrize("arithmetic", [0, 1])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_the_compiled_cell_kernels_match_the_numpy_versions(dtype) -> None:
+def test_the_compiled_cell_kernels_match_the_numpy_versions(
+    dtype: type, arithmetic: int
+) -> None:
     rng = np.random.default_rng(3)
     n, p = 12, 3
     nc = n * n
@@ -84,11 +87,35 @@ def test_the_compiled_cell_kernels_match_the_numpy_versions(dtype) -> None:
         sx2, sy2, diag2, inv2 = sx.copy(), sy.copy(), diag.copy(), inv.copy()
         with xp.kernels.use_host_kernel_implementation("cpp"):
             setup_kernel(
-                coeff, sx, sy, diag, inv, n, p, 1.0 / nc, 1.0, 0, symmetric, 15, 1
+                coeff,
+                sx,
+                sy,
+                diag,
+                inv,
+                n,
+                p,
+                1.0 / nc,
+                1.0,
+                arithmetic,
+                symmetric,
+                15,
+                1,
             )
         with xp.kernels.use_host_kernel_implementation("numpy"):
             _numpy("cell_level_setup").cell_level_setup(
-                coeff, sx2, sy2, diag2, inv2, n, p, 1.0 / nc, 1.0, 0, symmetric, 15, 1
+                coeff,
+                sx2,
+                sy2,
+                diag2,
+                inv2,
+                n,
+                p,
+                1.0 / nc,
+                1.0,
+                arithmetic,
+                symmetric,
+                15,
+                1,
             )
         for got, expected in ((sx, sx2), (sy, sy2), (diag, diag2), (inv, inv2)):
             np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-6)
@@ -100,7 +127,20 @@ def test_the_compiled_cell_kernels_match_the_numpy_versions(dtype) -> None:
             expected = np.zeros(dense, dtype=dtype)
             with xp.kernels.use_host_kernel_implementation("cpp"):
                 apply_kernel(
-                    cf, sx, sy, diag, inv, x, b, out, n, p, 0, symmetric, mode, 0.8
+                    cf,
+                    sx,
+                    sy,
+                    diag,
+                    inv,
+                    x,
+                    b,
+                    out,
+                    n,
+                    p,
+                    arithmetic,
+                    symmetric,
+                    mode,
+                    0.8,
                 )
             with xp.kernels.use_host_kernel_implementation("numpy"):
                 _numpy("cell_level_apply").cell_level_apply(
@@ -114,7 +154,7 @@ def test_the_compiled_cell_kernels_match_the_numpy_versions(dtype) -> None:
                     expected,
                     n,
                     p,
-                    0,
+                    arithmetic,
                     symmetric,
                     mode,
                     0.8,
@@ -153,12 +193,12 @@ def test_the_compiled_cell_kernels_match_the_numpy_versions(dtype) -> None:
 
 @pytest.mark.parametrize("coarse_fine", ["symmetric", "conservative"])
 def test_the_compiled_cell_solver_matches_its_numpy_fallback(coarse_fine: str) -> None:
-    mesh = _mesh(16)
+    mesh = _mesh(64)  # smaller ones take the general multigrid
     cells = CompositeCells(mesh)
     x, y = cells.centers.T
     diffusion = 1.0 + 0.5 * np.sin(2.0 * np.pi * x) * np.sin(2.0 * np.pi * y)
     source = np.exp(-((x - 0.45) ** 2 + (y - 0.55) ** 2) / 0.02)
-    found = {}
+    found, iterations = {}, {}
     for implementation in ("cpp", "numpy"):
         with xp.kernels.use_host_kernel_implementation(implementation):
             operator = CellOperator(
@@ -170,6 +210,63 @@ def test_the_compiled_cell_solver_matches_its_numpy_fallback(coarse_fine: str) -
                 backend="multigrid",
             )
             found[implementation] = operator.solve(source)
-            assert operator.last_solve == "iterative"
+            assert operator._fast_mode
+            iterations[implementation] = operator.iterations
+    # a wrong smoother or transfer shows in the iterations, not in the solution
+    assert abs(iterations["cpp"] - iterations["numpy"]) <= 1
+    assert iterations["cpp"] <= 10
     scale = max(float(np.abs(found["cpp"]).max()), 1.0)
     assert np.abs(found["cpp"] - found["numpy"]).max() < 1.0e-8 * scale
+
+
+def _hard_cases() -> dict[str, tuple[float, float, float]]:
+    """The coefficient on the two halves of the box and the scale of the source."""
+    return {
+        "jump up": (1.0, 1.0e4, 1.0),
+        "jump down": (1.0, 1.0e-6, 1.0),
+        "partly zero": (1.0, 0.0, 1.0),
+        "tiny source": (1.0, 2.0, 1.0e-60),
+        "huge source": (1.0, 2.0, 1.0e40),
+        "tiny coefficient": (1.0e-40, 2.0e-40, 1.0),
+        "huge coefficient": (1.0e30, 2.0e30, 1.0),
+    }
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "auto"])
+@pytest.mark.parametrize("case", _hard_cases())
+def test_what_the_compiled_solver_cannot_solve_goes_to_the_general_one(
+    case: str, backend: str
+) -> None:
+    left, right, scale = _hard_cases()[case]
+    mesh = _mesh(64)
+    cells = CompositeCells(mesh)
+    x, y = cells.centers.T
+    options = {
+        "diffusion": np.where(x < 0.5, left, right),
+        "reaction": min(left, 1.0) if scale == 1.0 else 1.0,
+    }
+    source = scale * np.exp(-((x - 0.45) ** 2 + (y - 0.55) ** 2) / 0.02)
+    operator = CellOperator(mesh, backend=backend, **options)
+    assert operator._fast_mode  # the compiled one starts
+    found = operator.solve(source)
+    assert not operator._fast_mode
+    assert operator.last_solve == "iterative"
+    assert 0 < operator.iterations < 40
+    expected = CellOperator(mesh, backend="lu", **options).solve(source)
+    np.testing.assert_allclose(found / scale, expected / scale, rtol=1.0e-9)
+    # it stays with the general one, also for another coefficient and a new source
+    operator.set_diffusion(options["diffusion"] * 2.0)
+    again = operator.solve(integrated=source * cells.volumes)
+    options["diffusion"] = options["diffusion"] * 2.0
+    expected = CellOperator(mesh, backend="lu", **options).solve(source)
+    np.testing.assert_allclose(again / scale, expected / scale, rtol=1.0e-9)
+
+
+def test_a_mild_jump_stays_with_the_compiled_solver() -> None:
+    mesh = _mesh(64)
+    x = CompositeCells(mesh).centers[:, 0]
+    operator = CellOperator(
+        mesh, diffusion=np.where(x < 0.5, 1.0, 10.0), reaction=1.0, backend="multigrid"
+    )
+    operator.solve(np.cos(3.0 * x))
+    assert operator._fast_mode

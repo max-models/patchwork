@@ -5,6 +5,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The compiled cell solver's assembly and V-cycle loops vectorise: the build of a 2D
+  `CellOperator` with 655 360 cells takes about 27 % less time.
+
+### Fixed
+
+- `CellOperator` with the multigrid or `"auto"` backend solves large jumps of the diffusion
+  (about 1000 and more), a partly zero diffusion and very small or large sources and
+  coefficients again on nested 2D meshes: where the compiled solver does not converge in 60
+  iterations, the general multigrid takes over.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

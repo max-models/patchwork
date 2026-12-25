@@ -93,6 +93,7 @@ from patchwork.solvers.backends import (
 )
 from patchwork.solvers.cell_fast import (
     CompiledCellSolver,
+    NotConvergedError,
     central_nested_eligible,
     parse_conditions,
 )
@@ -1786,6 +1787,17 @@ class CellOperator:
         self.reaction = np.asarray(reaction_scalar, dtype=float)
         return True
 
+    def _assemble_general(self) -> None:
+        """Assemble the matrices and set up the backend, without the compiled solver."""
+        self._fast_mode = False
+        self._fast = None
+        self._fast_options = None
+        self.solver = None
+        self._chosen_backend = None
+        self._classify_bodies()
+        self._assemble()
+        self.set_reaction(self._reaction_arg)
+
     @sp.profile("patchwork.cell_operator_setup", tags=PROFILE_TAGS)
     def __init__(
         self,
@@ -1965,9 +1977,7 @@ class CellOperator:
             raise ValueError("the diffusion coefficient must not be negative")
         if self._try_fast_setup(reaction):
             return
-        self._classify_bodies()
-        self._assemble()
-        self.set_reaction(reaction)
+        self._assemble_general()
 
     def _ensure_fast_solver(self) -> CompiledCellSolver:
         """The compiled solver, rebuilt after close if it was released."""
@@ -2037,9 +2047,13 @@ class CellOperator:
                 del values
         try:
             result = solver.solve_prepared()
-        finally:
-            self.iterations = int(solver.iterations)
-            self.last_solve = "iterative"
+        except NotConvergedError:
+            # large jumps of the coefficient, or values outside the range of its
+            # float32 levels: the general multigrid takes them, from here on
+            self._assemble_general()
+            return self.solve(source, potential, integrated=integrated)
+        self.iterations = int(solver.iterations)
+        self.last_solve = "iterative"
         if potential is not None:
             hierarchy = cells.hierarchy
             if potential not in hierarchy.field_names:
