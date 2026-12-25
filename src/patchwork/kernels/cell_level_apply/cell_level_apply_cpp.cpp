@@ -1,15 +1,17 @@
 #include <cstdint>
 #include "../cell_stencil.hpp"
 
+// The stencil on the rows [first, last) of one patch, without the coarse-fine faces.
 template <typename T, int MODE>
 inline void apply_base_patch(
     const T* __restrict__ dgl, const T* __restrict__ sxl,
     const T* __restrict__ syl, const T* __restrict__ xl,
     const T* __restrict__ bl, T* __restrict__ ol, int n, T om, bool ring,
-    int lo, int hi) {
+    int lo, int hi, int first, int last) {
     if (n >= 2) {
         const int nn = n;
-        for (int i = 1; i + 1 < nn; ++i) {
+        const int inner_first = std::max(first, 1), inner_last = std::min(last, nn - 1);
+        for (int i = inner_first; i < inner_last; ++i) {
             const int64_t row = int64_t(i) * n;
             if (ring && i >= lo && i < hi) {
                 for (int j = 1; j < lo; ++j) {
@@ -44,6 +46,7 @@ inline void apply_base_patch(
         }
         for (int k = 0; k < 2; ++k) {
             const int i = (k == 0) ? 0 : (nn - 1);
+            if (i < first || i >= last) continue;
             const int64_t row = int64_t(i) * n;
             for (int j = 0; j < nn; ++j) {
                 const int64_t id = row + j;
@@ -59,7 +62,7 @@ inline void apply_base_patch(
         }
         for (int k = 0; k < 2; ++k) {
             const int j = (k == 0) ? 0 : (nn - 1);
-            for (int i = 1; i + 1 < nn; ++i) {
+            for (int i = inner_first; i < inner_last; ++i) {
                 const int64_t id = int64_t(i) * n + j;
                 T v = dgl[id] * xl[id];
                 if (i > 0) v -= sxl[id - n] * xl[id - n];
@@ -124,52 +127,34 @@ inline void apply_level_mode(
     const int lo = n / 4;
     const int hi = 3 * n / 4;
     if constexpr (MODE == 3) {
-        if (n >= 2) {
-            for (int64_t l = 0; l < npatches; ++l) {
-                const int64_t off = l * nc;
-                const T* __restrict__ il = diag + off;
-                const T* __restrict__ bl = b + off;
-                T* __restrict__ ol = out + off;
-                const bool ring = (l + 1 < npatches);
-                if (!ring) {
-                    for (int64_t k = 0; k < nc; ++k)
-                        ol[k] = om * bl[k] / il[k];
-                    continue;
-                }
-                const int nn = n;
-                for (int i = 0; i < lo; ++i) {
-                    const int64_t row = int64_t(i) * nn;
-                    for (int j = 0; j < nn; ++j)
-                        ol[row + j] = om * bl[row + j] / il[row + j];
-                }
-                for (int i = lo; i < hi; ++i) {
-                    const int64_t row = int64_t(i) * nn;
-                    for (int j = 0; j < lo; ++j)
-                        ol[row + j] = om * bl[row + j] / il[row + j];
-                    for (int j = hi; j < nn; ++j)
-                        ol[row + j] = om * bl[row + j] / il[row + j];
-                }
-                for (int i = hi; i < nn; ++i) {
-                    const int64_t row = int64_t(i) * nn;
-                    for (int j = 0; j < nn; ++j)
-                        ol[row + j] = om * bl[row + j] / il[row + j];
-                }
+        for_each_patch_rows(n, npatches, [&](int64_t l, int64_t first, int64_t last) {
+            const int64_t off = l * nc;
+            const T* __restrict__ il = diag + off;
+            const T* __restrict__ bl = b + off;
+            T* __restrict__ ol = out + off;
+            if (n < 2 || l + 1 == npatches) {
+                for (int64_t k = first * n; k < last * n; ++k) ol[k] = om * bl[k] / il[k];
+                return;
             }
-        } else {
-            for (int64_t l = 0; l < npatches; ++l) {
-                const int64_t off = l * nc;
-                for (int64_t k = 0; k < nc; ++k)
-                    out[off + k] = om * b[off + k] / diag[off + k];
+            for (int64_t i = first; i < last; ++i) {
+                const int64_t row = i * n;
+                const bool whole = i < lo || i >= hi;
+                const int64_t stop = whole ? n : lo;
+                for (int64_t j = 0; j < stop; ++j)
+                    ol[row + j] = om * bl[row + j] / il[row + j];
+                for (int64_t j = whole ? n : hi; j < n; ++j)
+                    ol[row + j] = om * bl[row + j] / il[row + j];
             }
-        }
+        });
         return;
     }
-    for (int64_t l = 0; l < npatches; ++l) {
+    for_each_patch_rows(n, npatches, [&](int64_t l, int64_t first, int64_t last) {
         const int64_t off = l * nc;
         const bool ring = (l + 1 < npatches);
         apply_base_patch<T, MODE>(diag + off, sx + off, sy + off,
-            x + off, b + off, out + off, n, om, ring, lo, hi);
-    }
+            x + off, b + off, out + off, n, om, ring, lo, hi, int(first), int(last));
+    });
+    // on one thread: neighbouring faces add to the same coarse cells
     for_each_cf_face_compact<T>(n, npatches, cf, arithmetic,
         [&](int64_t f, int64_t iid, int64_t c, int64_t b, int64_t a,
             T S, int64_t lower) {
