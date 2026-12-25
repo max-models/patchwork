@@ -171,9 +171,30 @@ struct Pair {
     i64 patch;
 };
 
+// The sum of the fine values at b: over 2 per axis with Halves, else nx, ny and nz.
+template <int D, bool Halves>
+inline double sample(const double* __restrict__ fine, i64 b, i64 fsx, i64 fsy, i64 nx,
+                     i64 ny, i64 nz) {
+    if constexpr (Halves && D == 1) {
+        return fine[b] + fine[b + 1];
+    } else if constexpr (Halves && D == 2) {
+        return fine[b] + fine[b + fsy] + fine[b + fsx] + fine[b + fsx + fsy];
+    } else if constexpr (Halves) {
+        return fine[b] + fine[b + 1] + fine[b + fsy] + fine[b + fsy + 1] +
+               fine[b + fsx] + fine[b + fsx + 1] + fine[b + fsx + fsy] +
+               fine[b + fsx + fsy + 1];
+    } else {
+        double total = 0.0;
+        for (i64 i = 0; i < nx; ++i)
+            for (i64 j = 0; j < ny; ++j)
+                for (i64 k = 0; k < nz; ++k) total += fine[b + i * fsx + j * fsy + k];
+        return total;
+    }
+}
+
 // The coarse points of a pair whose first index lies in [low, high). `seen` marks the
 // points that have a value already (null when fine patches share none).
-template <int D>
+template <int D, bool Halves>
 void restrict_pair(const Pair& pair, i64 low, i64 high, i64 r, i64 nx, i64 ny, i64 nz,
                    uint8_t* seen) {
     Box part = pair.part;
@@ -182,72 +203,39 @@ void restrict_pair(const Pair& pair, i64 low, i64 high, i64 r, i64 nx, i64 ny, i
     if (part.lo[0] >= part.hi[0]) return;
     const Box& fine_store = pair.fine_store;
     const Box& their_store = pair.their_store;
-    const double* fine = pair.fine;
-    double* coarse = pair.coarse;
-    const i64 sample_count = nx * ny * nz;
+    const double* __restrict__ fine = pair.fine;
+    const double samples = Halves ? double(1 << D) : double(nx * ny * nz);
     const i64 fsy = fine_store.hi[2] - fine_store.lo[2];
     const i64 fsx = (fine_store.hi[1] - fine_store.lo[1]) * fsy;
-    const i64 ty = their_store.hi[1] - their_store.lo[1];
-    const i64 tz = their_store.hi[2] - their_store.lo[2];
-    i64 u_col = ((part.lo[0] - their_store.lo[0]) * ty +
-                 (part.lo[1] - their_store.lo[1])) *
-                    tz +
-                (part.lo[2] - their_store.lo[2]);
-    for (i64 y0 = part.lo[0]; y0 < part.hi[0]; ++y0) {
-        i64 u_row = u_col;
-        const i64 b0 = (y0 * r - fine_store.lo[0]) * fsx;
-        for (i64 y1 = part.lo[1]; y1 < part.hi[1]; ++y1) {
-            i64 u = u_row;
-            i64 b1 = b0;
-            if constexpr (D >= 2) b1 += (y1 * r - fine_store.lo[1]) * fsy;
-            for (i64 y2 = part.lo[2]; y2 < part.hi[2]; ++y2, ++u) {
-                if (seen) {
-                    if (seen[u]) continue;
-                    seen[u] = 1;
+    const i64 csy = their_store.hi[2] - their_store.lo[2];
+    const i64 csx = (their_store.hi[1] - their_store.lo[1]) * csy;
+    i64 corner[D3] = {0, 0, 0};
+    for (int k = 0; k < D; ++k) corner[k] = part.lo[k] * r;
+    const i64 fine_first = index_in(fine_store, corner);
+    const i64 coarse_first = index_in(their_store, part.lo);
+    // rows along the last axis of the mesh, where the values lie one after the other
+    const i64 planes = D >= 2 ? part.hi[0] - part.lo[0] : 1;
+    const i64 rows = D >= 3 ? part.hi[1] - part.lo[1] : 1;
+    const i64 points = part.hi[D - 1] - part.lo[D - 1];
+    for (i64 x = 0; x < planes; ++x)
+        for (i64 y = 0; y < rows; ++y) {
+            const i64 b = fine_first + (x * fsx + y * fsy) * r;
+            const i64 u = coarse_first + x * csx + y * csy;
+            double* __restrict__ to = pair.coarse + u;
+            if (seen) {
+                for (i64 i = 0; i < points; ++i) {
+                    if (seen[u + i]) continue;
+                    seen[u + i] = 1;
+                    to[i] = sample<D, Halves>(fine, b + i * r, fsx, fsy, nx, ny, nz) /
+                            samples;
                 }
-                i64 b2 = b1;
-                if constexpr (D >= 3) b2 += y2 * r - fine_store.lo[2];
-                double total = 0.0;
-                if constexpr (D == 1) {
-                    if (nx == 2) {
-                        total = fine[b2] + fine[b2 + 1];
-                    } else {
-                        for (i64 i = 0; i < nx; ++i) total += fine[b2 + i];
-                    }
-                } else if constexpr (D == 2) {
-                    if (nx == 2 && ny == 2) {
-                        total = fine[b2] + fine[b2 + fsy] +
-                                fine[b2 + fsx] + fine[b2 + fsx + fsy];
-                    } else {
-                        for (i64 i = 0; i < nx; ++i) {
-                            i64 xb = b2 + i * fsx;
-                            for (i64 j = 0; j < ny; ++j)
-                                total += fine[xb + j * fsy];
-                        }
-                    }
-                } else {
-                    if (nx == 2 && ny == 2 && nz == 2) {
-                        total = fine[b2] + fine[b2 + 1] + fine[b2 + fsy] +
-                                fine[b2 + fsy + 1] + fine[b2 + fsx] +
-                                fine[b2 + fsx + 1] + fine[b2 + fsx + fsy] +
-                                fine[b2 + fsx + fsy + 1];
-                    } else {
-                        for (i64 i = 0; i < nx; ++i) {
-                            i64 xb = b2 + i * fsx;
-                            for (i64 j = 0; j < ny; ++j) {
-                                i64 yb = xb + j * fsy;
-                                for (i64 k = 0; k < nz; ++k)
-                                    total += fine[yb + k];
-                            }
-                        }
-                    }
-                }
-                coarse[u] = total / static_cast<double>(sample_count);
+            } else {
+                const i64 step = Halves ? 2 : r;
+                for (i64 i = 0; i < points; ++i)
+                    to[i] = sample<D, Halves>(fine, b + i * step, fsx, fsy, nx, ny, nz) /
+                            samples;
             }
-            u_row += tz;
         }
-        u_col += ty * tz;
-    }
 }
 
 template <int D>
@@ -261,6 +249,7 @@ void restrict_apply(Mesh& mesh, const i64* offsets, i64 width, double* data,
     const i64 nz = D >= 3 && !mesh.nodal[2] ? r : 1;
     // cell-centred patches of a level do not overlap; along a nodal axis they share points
     const bool shared = mesh.nodal[0] || mesh.nodal[1] || mesh.nodal[2];
+    const bool halves = nx * ny * nz == (i64(1) << D) && r == 2;
     std::vector<std::vector<uint8_t>> seen(shared ? mesh.npatches : 0);
     // the patches come level by level: the finest level first, each read once complete
     for (i64 stop = mesh.npatches; stop > 0;) {
@@ -305,9 +294,13 @@ void restrict_apply(Mesh& mesh, const i64* offsets, i64 width, double* data,
         }
         if (pairs.empty()) continue;
         const auto slab = [&](i64 first, i64 last) {
-            for (const Pair& pair : pairs)
-                restrict_pair<D>(pair, first, last, r, nx, ny, nz,
-                                 shared ? seen[pair.patch].data() : nullptr);
+            for (const Pair& pair : pairs) {
+                uint8_t* const marks = shared ? seen[pair.patch].data() : nullptr;
+                if (halves)
+                    restrict_pair<D, true>(pair, first, last, r, nx, ny, nz, marks);
+                else
+                    restrict_pair<D, false>(pair, first, last, r, nx, ny, nz, marks);
+            }
         };
         const int threads = patchwork_threads::team(work, MIN_PARALLEL);
         if (threads == 1) {

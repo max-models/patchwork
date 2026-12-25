@@ -17,6 +17,7 @@ from patchwork import AMRHierarchy
 
 # (dimensions, base cells, base tile, level-1 box, fine tile, halo). The first two are far
 # above the smallest work that is threaded, the others below it.
+# The cases of RATIO_3 refine by 3 instead of 2.
 LARGE = ((3, 48, 16, (16, 80), 16, 2), (2, 256, 16, (64, 448), 16, 2))
 SMALL = (
     (3, 8, 4, (4, 12), 4, 1),
@@ -30,20 +31,25 @@ def tiles(lo: int, hi: int, size: int, ndim: int) -> list[tuple]:
     return [tuple(p) for p in itertools.product(pieces, repeat=ndim)]
 
 
+RATIO_3 = ((2, 144, 12, (36, 396), 12, 2, 3), (3, 12, 6, (9, 27), 9, 1, 3))
+
+
 def build(case, centering: str, periodic: bool, comm) -> AMRHierarchy:
-    ndim, n, tile, (lo, hi), fine, halo = case
+    ndim, n, tile, (lo, hi), fine, halo, *other = case
+    ratio = other[0] if other else 2
     mesh = AMRHierarchy(
         base_shape=(n,) * ndim,
         bounds=((0.0, 1.0),) * ndim,
         base_boxes=tiles(0, n, tile, ndim),
         periodic=(periodic,) * ndim,
+        refinement_ratio=ratio,
         placement="balanced",
         comm=comm,
     )
     size = comm.Get_size()
     for index, box in enumerate(tiles(lo, hi, fine, ndim)):
         mesh.add_patch(level=1, box=box, ranks=index % size)
-    middle = lo + hi
+    middle = ratio * (lo + hi) // 2
     for index, box in enumerate(tiles(middle - fine, middle + fine, fine, ndim)):
         mesh.add_patch(level=2, box=box, ranks=index % size)
     mesh.allocate_field("u", halo=halo, centering=centering)
@@ -79,7 +85,7 @@ def main() -> None:
     comm = MPI.COMM_WORLD
     digest = hashlib.sha256()
     for case, centering, periodic in itertools.product(
-        LARGE + SMALL, ("cell", "node"), (False, True)
+        LARGE + SMALL + RATIO_3, ("cell", "node"), (False, True)
     ):
         mesh = build(case, centering, periodic, comm)
         alone = build(case, centering, periodic, MPI.COMM_SELF)
