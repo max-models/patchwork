@@ -59,13 +59,17 @@ _BOXES_KERNEL: Any = None
 class _PackedTags(dict):
     """Tag arrays that are views of one flat boolean buffer, level after level."""
 
-    __slots__ = ("buffer", "offsets", "shapes")
+    __slots__ = ("buffer", "offsets", "shapes", "validated", "origin")
 
-    def __init__(self, mapping, buffer, offsets, shapes) -> None:
+    def __init__(
+        self, mapping, buffer, offsets, shapes, *, validated=False, origin=None
+    ) -> None:
         super().__init__(mapping)
         self.buffer = buffer
         self.offsets = offsets
         self.shapes = shapes
+        self.validated = validated
+        self.origin = origin
 
 
 def _gradient_tags_2d(
@@ -85,7 +89,8 @@ def _gradient_tags_2d(
         if raw is None:
             from patchwork.kernels.gradient_tags_2d import kernel
 
-            raw = kernel.host_kernel.kernel.get("cpp")
+            host: Any = kernel.host_kernel.kernel
+            raw = host.get("cpp")
             _GRADIENT_KERNEL = raw
         from patchwork.mesh.schedules import flat_field
 
@@ -103,7 +108,9 @@ def _gradient_tags_2d(
             halo = hierarchy.patches[0].field(name).layout.halo
             hx, hy = int(halo[0]), int(halo[1])
         nlevels = hierarchy.max_level + 1
-        cached = _TAG_LAYOUTS.get((hierarchy.base_shape, hierarchy.refinement_ratio, nlevels))
+        cached = _TAG_LAYOUTS.get(
+            (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+        )
         if cached is None:
             shapes = np.array(
                 [hierarchy.level_shape(level) for level in range(nlevels)],
@@ -116,11 +123,17 @@ def _gradient_tags_2d(
                 tag_offsets[level] = total
                 size = int(shapes[level, 0]) * int(shapes[level, 1])
                 spans.append(
-                    (total, total + size, (int(shapes[level, 0]), int(shapes[level, 1])))
+                    (
+                        total,
+                        total + size,
+                        (int(shapes[level, 0]), int(shapes[level, 1])),
+                    )
                 )
                 total += size
             cached = (shapes, tag_offsets, total, spans)
-            _TAG_LAYOUTS[(hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)] = cached
+            _TAG_LAYOUTS[
+                (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
+            ] = cached
         shapes, tag_offsets, total, spans = cached
         buffer = np.zeros(total, dtype=bool)
         raw(
@@ -139,9 +152,38 @@ def _gradient_tags_2d(
             level: buffer[start:end].reshape(shape)
             for level, (start, end, shape) in enumerate(spans)
         }
-        return _PackedTags(mapping, buffer, tag_offsets, shapes)
+        return _PackedTags(
+            mapping,
+            buffer,
+            tag_offsets,
+            shapes,
+            origin=(hierarchy.base_shape, hierarchy.refinement_ratio, nlevels),
+        )
     except Exception:  # noqa: BLE001 -- no compiled kernel or unsupported layout
         return None
+
+
+class _PackedBoxes:
+    """The boxes of the refined levels from the compiled kernel, still packed."""
+
+    __slots__ = ("array", "counts", "nlevels")
+
+    def __init__(self, array, counts, nlevels) -> None:
+        self.array = array
+        self.counts = counts
+        self.nlevels = nlevels
+
+    def as_dict(self) -> dict[int, list[IndexBox]]:
+        """Materialize the mapping of level to list of boxes."""
+        result: dict[int, list[IndexBox]] = {}
+        counts = self.counts.tolist()
+        for level in range(1, self.nlevels + 1):
+            count = counts[level]
+            if count <= 0:
+                continue
+            rows = self.array[level, :count].tolist()
+            result[level] = [((r[0], r[1]), (r[2], r[3])) for r in rows]
+        return result
 
 
 # Tagging -------------------------------------------------------------------------------- #
@@ -600,32 +642,33 @@ def combine_tags(
     serial = hierarchy.comm.Get_size() == 1
     if serial and isinstance(tags, _PackedTags):
         nlevels = len(tags.offsets)
+        key = (hierarchy.base_shape, hierarchy.refinement_ratio, nlevels)
         if len(tags) == nlevels and all(level in tags for level in range(nlevels)):
-            sx, sy = hierarchy.base_shape
-            ratio = hierarchy.refinement_ratio
-            offset = 0
-            valid = True
-            for level in range(nlevels):
-                values = tags[level]
-                if (
-                    int(tags.shapes[level, 0]) != sx
-                    or int(tags.shapes[level, 1]) != sy
-                    or int(tags.offsets[level]) != offset
-                    or values.shape != (sx, sy)
-                    or values.dtype != np.bool_
-                    or not values.flags.c_contiguous
-                    or values.base is not tags.buffer
-                ):
-                    valid = False
-                    break
-                offset += sx * sy
-                sx *= ratio
-                sy *= ratio
+            valid = tags.origin == key
+            if not valid:
+                sx, sy = hierarchy.base_shape
+                ratio = hierarchy.refinement_ratio
+                offset = 0
+                valid = True
+                for level in range(nlevels):
+                    values = tags[level]
+                    if (
+                        int(tags.shapes[level, 0]) != sx
+                        or int(tags.shapes[level, 1]) != sy
+                        or int(tags.offsets[level]) != offset
+                        or values.shape != (sx, sy)
+                        or values.dtype != np.bool_
+                        or not values.flags.c_contiguous
+                        or values.base is not tags.buffer
+                    ):
+                        valid = False
+                        break
+                    offset += sx * sy
+                    sx *= ratio
+                    sy *= ratio
             if valid:
-                mapping = {level: tags[level] for level in range(nlevels)}
-                return _PackedTags(
-                    mapping, tags.buffer, tags.offsets, tags.shapes
-                )
+                tags.validated = True
+                return tags
     combined = {}
     for level, values in sorted(tags.items()):
         if int(level) != level or level < 0:
@@ -644,7 +687,9 @@ def combine_tags(
         hierarchy.comm.Allreduce(mine, everyone, op=MPI.MAX)
         combined[int(level)] = everyone.astype(bool)
     if serial and isinstance(tags, _PackedTags):
-        return _PackedTags(combined, tags.buffer, tags.offsets, tags.shapes)
+        return _PackedTags(
+            combined, tags.buffer, tags.offsets, tags.shapes, validated=True
+        )
     return combined
 
 
@@ -678,7 +723,8 @@ def _new_boxes_2d(
     max_patch_size: int | None,
     min_patch_size: int,
     forbid: Any,
-) -> dict[int, list[IndexBox]] | None:
+    packed: bool = False,
+) -> dict[int, list[IndexBox]] | _PackedBoxes | None:
     """The compiled full-domain 2D non-periodic ``new_boxes`` for packed tags."""
     if (
         hierarchy.ndim != 2
@@ -703,27 +749,29 @@ def _new_boxes_2d(
     nlevels = len(tags.offsets)
     if len(tags) != nlevels:
         return None
-    offset = 0
-    for level in range(nlevels):
-        values = tags.get(level)
-        if (
-            values is None
-            or values.shape
-            != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
-            or int(tags.offsets[level]) != offset
-            or values.dtype != np.bool_
-            or not values.flags.c_contiguous
-            or values.base is not tags.buffer
-        ):
-            return None
-        offset += values.size
+    if not tags.validated:
+        offset = 0
+        for level in range(nlevels):
+            values = tags.get(level)
+            if (
+                values is None
+                or values.shape
+                != (int(tags.shapes[level, 0]), int(tags.shapes[level, 1]))
+                or int(tags.offsets[level]) != offset
+                or values.dtype != np.bool_
+                or not values.flags.c_contiguous
+                or values.base is not tags.buffer
+            ):
+                return None
+            offset += values.size
     try:
         global _BOXES_KERNEL
         raw = _BOXES_KERNEL
         if raw is None:
             from patchwork.kernels.new_boxes_2d import kernel
 
-            raw = kernel.host_kernel.kernel.get("cpp")
+            host: Any = kernel.host_kernel.kernel
+            raw = host.get("cpp")
             _BOXES_KERNEL = raw
         ratio = hierarchy.refinement_ratio
         max_size = -1 if max_patch_size is None else max_patch_size // ratio
@@ -749,18 +797,14 @@ def _new_boxes_2d(
             if needed <= capacity:
                 break
             capacity = max(needed, capacity * 2)
+        if packed:
+            return _PackedBoxes(boxes_out, counts, nlevels)
         result: dict[int, list[IndexBox]] = {}
-        for level in range(1, nlevels + 1):
-            count = int(counts[level])
-            if count <= 0:
+        for level, count in enumerate(counts.tolist()):
+            if level == 0 or count <= 0:
                 continue
-            result[level] = [
-                (
-                    (int(boxes_out[level, k, 0]), int(boxes_out[level, k, 1])),
-                    (int(boxes_out[level, k, 2]), int(boxes_out[level, k, 3])),
-                )
-                for k in range(count)
-            ]
+            rows = boxes_out[level, :count].tolist()
+            result[level] = [((row[0], row[1]), (row[2], row[3])) for row in rows]
         return result
     except Exception:  # noqa: BLE001 -- no compiled kernel
         return None
@@ -776,7 +820,8 @@ def new_boxes(
     max_patch_size: int | None,
     min_patch_size: int = 1,
     forbid: Any = None,
-) -> dict[int, list[IndexBox]]:
+    _packed: bool = False,
+) -> Any:
     """The boxes of every refined level, from the combined tags of each level.
 
     ``min_patch_size`` is in cells of the new level, ``forbid`` as for
@@ -803,6 +848,7 @@ def new_boxes(
         max_patch_size=max_patch_size,
         min_patch_size=min_patch_size,
         forbid=forbid,
+        packed=_packed,
     )
     if fast is not None:
         return fast
