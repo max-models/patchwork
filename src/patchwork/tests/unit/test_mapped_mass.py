@@ -1,0 +1,490 @@
+"""Mapped masses, measures and solvers on the annulus.
+
+The blocks are checked against Gauss quadrature of the metric weights, a
+uniform field's energy against the annulus volume, the Poisson and the
+cell-centred operators against their analytic annulus solutions, and the de
+Rham interpolants against the complex.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import scipy.sparse as sparse
+from scipy import special
+from scipy.optimize import brentq
+
+from patchwork import (
+    AMRHierarchy,
+    CellOperator,
+    CompositeCells,
+    CompositeEdges,
+    CompositeFaces,
+    CompositeNodes,
+    CurlCurl,
+    Dirichlet,
+    Neumann,
+    NodalPoisson,
+)
+from patchwork.spaces.mapped import (
+    cell_volumes as mapped_cell_volumes,
+)
+from patchwork.spaces.mapped import (
+    edge_mass_blocks,
+    face_mass_blocks,
+    node_mass_blocks,
+)
+from patchwork.spaces.mass import corner_bits, edge_corners
+from patchwork.spaces.projections import interpolate, project
+
+
+def annulus(n: int = 4, height: int = 3, **kwargs: object) -> AMRHierarchy:
+    """A ring, r in [1, 2], the full angle, z in [0, 1], with ``n, 2n, height`` cells."""
+    return AMRHierarchy(
+        (n, 2 * n, height),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi), (0.0, 1.0)),
+        periodic=(False, True, False),
+        map="annulus",
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def _cell(mesh: AMRHierarchy) -> tuple[np.ndarray, np.ndarray]:
+    """The logical lower corner and span of the first leaf cell."""
+    spacing = mesh.spacing(0)
+    lower = np.array([[mesh.lower_bound[a] for a in range(mesh.ndim)]])
+    span = np.array([spacing], dtype=float)
+    return lower, span
+
+
+def _quadrature(order: int = 12) -> tuple[np.ndarray, np.ndarray]:
+    x, w = np.polynomial.legendre.leggauss(order)
+    grid = np.meshgrid(*([x] * 3), indexing="ij")
+    weights = np.meshgrid(*([w] * 3), indexing="ij")
+    return (
+        0.5 * (np.stack([g.reshape(-1) for g in grid], axis=1) + 1.0),
+        0.5**3 * np.prod([g.reshape(-1) for g in weights], axis=0),
+    )
+
+
+# The blocks ---------------------------------------------------------------------#
+def test_the_node_mass_is_quadrature_of_the_metric_weight() -> None:
+    mesh = annulus()
+    lower, span = _cell(mesh)
+    points, weights = _quadrature()
+    logical = lower + span * points
+    determinant = mesh.map.det(tuple(logical.T)) * np.prod(span)
+    bits = corner_bits(3)
+    basis = np.prod(
+        np.where(bits[None, :, :] == 1, points[:, None, :], 1.0 - points[:, None, :]),
+        axis=2,
+    )
+    reference = np.einsum("q,qi,qj->ij", determinant * weights, basis, basis)
+    consistent = node_mass_blocks(mesh.map, lower, span, lumped=False, order=12)[0]
+    np.testing.assert_allclose(consistent, reference, rtol=0.0, atol=1e-13)
+    # the lumped block is the vertex rule: a diagonal of |K| sqrt(g)/2**3 per corner
+    corners = corner_bits(3).astype(float)
+    at = lower + span * corners
+    reference = np.diag(mesh.map.det(tuple(at.T)) * np.prod(span) / 8.0)
+    lumped = node_mass_blocks(mesh.map, lower, span, lumped=True, order=12)[0]
+    np.testing.assert_allclose(lumped, reference, rtol=0.0, atol=1e-13)
+
+
+def _edge_basis(points: np.ndarray, axis: int) -> np.ndarray:
+    bits = corner_bits(3)[[start for start, _ in edge_corners(3, axis)]]
+    others = [a for a in range(3) if a != axis]
+    return np.prod(
+        np.where(
+            bits[None, :, others] == 1,
+            points[:, None, others],
+            1.0 - points[:, None, others],
+        ),
+        axis=2,
+    )
+
+
+def _face_basis(points: np.ndarray, axis: int) -> np.ndarray:
+    return np.stack((1.0 - points[:, axis], points[:, axis]), axis=1)
+
+
+def test_the_edge_mass_is_quadrature_of_the_metric_weight() -> None:
+    mesh = annulus()
+    lower, span = _cell(mesh)
+    for lumped, points, weights in (
+        (False, *_quadrature(12)),
+        (True, corner_bits(3).astype(float), np.full(8, 1.0 / 8.0)),
+    ):
+        logical = lower + span * points
+        measure = mesh.map.det(tuple(logical.T)) * np.prod(span)
+        inverse = mesh.map.inverse_metric(tuple(logical.T))
+        basis = [_edge_basis(points, axis) for axis in range(3)]
+        reference = np.zeros((12, 12))
+        for a in range(3):
+            for b in range(3):
+                weight = weights * measure * inverse[a, b] / (span[0, a] * span[0, b])
+                reference[a * 4 : (a + 1) * 4, b * 4 : (b + 1) * 4] = np.einsum(
+                    "q,qi,qj->ij", weight, basis[a], basis[b]
+                )
+        blocks = edge_mass_blocks(mesh.map, lower, span, lumped=lumped, order=12)[0]
+        np.testing.assert_allclose(blocks, reference, rtol=0.0, atol=1e-13)
+
+
+def test_the_face_mass_is_quadrature_of_the_metric_weight() -> None:
+    mesh = annulus()
+    lower, span = _cell(mesh)
+    areas = np.prod(span) / span[0]
+    for lumped, points, weights in (
+        (False, *_quadrature(12)),
+        (True, corner_bits(3).astype(float), np.full(8, 1.0 / 8.0)),
+    ):
+        logical = lower + span * points
+        determinant = mesh.map.det(tuple(logical.T))
+        measure = determinant * np.prod(span)
+        metric = mesh.map.metric(tuple(logical.T))
+        basis = [_face_basis(points, axis) for axis in range(3)]
+        reference = np.zeros((6, 6))
+        for a in range(3):
+            for b in range(3):
+                weight = (
+                    weights
+                    * measure
+                    * metric[a, b]
+                    / (areas[a] * areas[b] * determinant**2)
+                )
+                reference[2 * a : 2 * (a + 1), 2 * b : 2 * (b + 1)] = np.einsum(
+                    "q,qi,qj->ij", weight, basis[a], basis[b]
+                )
+        blocks = face_mass_blocks(mesh.map, lower, span, lumped=lumped, order=12)[0]
+        np.testing.assert_allclose(blocks, reference, rtol=0.0, atol=1e-13)
+
+
+def test_a_uniform_field_has_the_annulus_volume() -> None:
+    mesh = annulus()
+    volume = np.pi * (2.0**2 - 1.0**2) * 1.0
+    nodes = CompositeNodes(mesh)
+    cells = CompositeCells(mesh)
+    assert np.isclose(cells.volumes.sum(), volume, rtol=1e-12)
+    assert np.isclose(nodes.volumes.sum(), volume, rtol=1e-12)
+    one = np.ones(nodes.num_nodes)
+    assert np.isclose(one @ nodes.mass(lumped=False) @ one, volume, rtol=1e-12)
+    # a constant 0-form on the cells: its mass is the volume too
+    assert np.isclose(one @ nodes.mass(lumped=True) @ one, volume, rtol=1e-12)
+
+
+def test_the_node_deposit_of_a_point_charge_is_logical() -> None:
+    mesh = AMRHierarchy(
+        (4, 8),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    nodes = CompositeNodes(mesh)
+    rng = np.random.default_rng(0)
+    points = np.array([[1.0], [0.0]]) + rng.random((2, 40)) * np.array(
+        [[1.0], [2.0 * np.pi]]
+    )
+    points[1] = np.clip(points[1], 0.0, 2.0 * np.pi - 1e-9)
+    charges = rng.random(40)
+    deposited = nodes.deposit(points, charges, logical=True)
+    # the physical points of the same markers give the same charge
+    physical = np.stack(mesh.map.physical(tuple(points)))
+    assert np.allclose(nodes.deposit(physical, charges), deposited, atol=1e-10)
+    # the charge is kept, and its first moment is the logical one: no Jacobian
+    assert np.isclose(deposited.sum(), charges.sum(), rtol=1e-13)
+    # (the periodic angle's seam nodes are separate nodes, so the moment holds there too)
+    radial = deposited @ (mesh.bounds[0][0] + nodes.lattice[:, 0] * mesh.spacing(0)[0])
+    assert np.isclose(radial, charges @ points[0], rtol=1e-12)
+
+
+def test_marker_gather_is_refused_on_a_mapped_hierarchy() -> None:
+    mesh = annulus()
+    nodes = CompositeNodes(mesh)
+    points = np.array([[1.2], [0.4], [0.5]])
+    edges = CompositeEdges(nodes)
+    with pytest.raises(NotImplementedError, match="Jacobian"):
+        edges.gather(points, np.zeros(edges.num_edges))
+
+
+# The solvers --------------------------------------------------------------------#
+def _log_solution(radius: np.ndarray) -> np.ndarray:
+    return np.log(radius) / np.log(2.0)
+
+
+def test_the_vacuum_annulus_converges_at_second_order() -> None:
+    errors = []
+    for n in (4, 8, 16):
+        mesh = annulus(n, max(1, n // 2))
+        nodes = CompositeNodes(mesh)
+        radius = np.hypot(nodes.coordinates[:, 0], nodes.coordinates[:, 1])
+        faces = {
+            "x_lower": Dirichlet(0.0),
+            "x_upper": Dirichlet(1.0),
+            "z_lower": Neumann(0.0),
+            "z_upper": Neumann(0.0),
+        }
+        solver = NodalPoisson(mesh, faces=faces, backend="lu")
+        potential = solver.solve(source=np.zeros(nodes.num_nodes))
+        errors.append(np.sqrt(np.mean((potential - _log_solution(radius)) ** 2)))
+    assert errors[0] / errors[1] > 2.8 and errors[1] / errors[2] > 2.8
+
+
+def test_the_cell_operator_converges_on_the_annulus() -> None:
+    errors = []
+    a, b = 1.0, 2.0
+    constant = (b * b - a * a) / (4.0 * np.log(b / a))
+    offset = a * a / 4.0 - constant * np.log(a)
+    for n in (4, 8, 16):
+        mesh = annulus(n, max(1, n // 2))
+        faces = {
+            "x_lower": Dirichlet(0.0),
+            "x_upper": Dirichlet(0.0),
+            "z_lower": Neumann(0.0),
+            "z_upper": Neumann(0.0),
+        }
+        solver = CellOperator(mesh, faces=faces)
+        values = solver.solve(np.ones(solver.cells.num_cells))
+        radius = np.hypot(solver.cells.centers[:, 0], solver.cells.centers[:, 1])
+        exact = -(radius**2) / 4.0 + constant * np.log(radius) + offset
+        errors.append(np.sqrt(np.mean((values - exact) ** 2)))
+    assert errors[1] / errors[2] > 2.8
+
+
+def test_the_curl_curl_assembles_the_mapped_masses() -> None:
+    solver = CurlCurl(annulus(4, 3), beta=1.0, solver="lu")
+    edges, faces = solver.edges, solver.faces
+    operator = faces.curl.T @ faces.mass(lumped=True) @ faces.curl + edges.mass(
+        lumped=True, weight=1.0
+    )
+    reduction = sparse.csr_matrix(edges.reduction)
+    full = sparse.csr_matrix(reduction.T @ operator @ reduction)
+    np.testing.assert_array_equal(
+        solver.matrix.toarray(), full[solver.free][:, solver.free].toarray()
+    )
+
+
+def test_the_identity_map_keeps_the_curl_curl_bit_for_bit() -> None:
+    first = AMRHierarchy((4, 4, 4))
+    second = AMRHierarchy((4, 4, 4), map="identity")
+    left = CurlCurl(first, beta=1.0, solver="lu")
+    right = CurlCurl(second, beta=1.0, solver="lu")
+    np.testing.assert_array_equal(left.matrix.toarray(), right.matrix.toarray())
+    np.testing.assert_array_equal(
+        left.edges.mass(lumped=True).toarray(),
+        right.edges.mass(lumped=True).toarray(),
+    )
+
+
+def test_the_de_rham_complex_commutes_on_the_annulus() -> None:
+    mesh = annulus(4, 3)
+    mesh.add_patch(level=1, box=((0, 2), (2, 6), (0, 2)))
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    faces = CompositeFaces(edges)
+
+    phi = interpolate(nodes, lambda x, y, z: x * x - y * y + 0.5 * z * z, order=8)
+    grad = interpolate(edges, lambda x, y, z: (2.0 * x, -2.0 * y, z), order=8)
+    np.testing.assert_allclose(edges.gradient @ phi, grad, rtol=0.0, atol=1e-13)
+
+    def vector(x, y, z):
+        return -y, x, 0.5 * z
+
+    a = interpolate(edges, vector, order=8)
+    b = interpolate(
+        faces,
+        lambda x, y, z: (np.zeros_like(x), np.zeros_like(x), 2.0 + 0.0 * x),
+        order=8,
+    )
+    np.testing.assert_allclose(faces.curl @ a, b, rtol=0.0, atol=1e-13)
+
+
+def test_a_bessel_mode_commutes_with_the_curl() -> None:
+    """The coaxial Dirichlet mode of an annulus, ``A_theta(a) = A_theta(b) = 0``.
+
+    $A_\\theta = J_1(k r) + c\\,Y_1(k r)$ with $k$ the first root of the
+    Dirichlet condition and $c$ chosen to vanish at $r = a$; on a refined
+    mapped mesh its curl is the flux of $B_z = k (J_0 + c Y_0)$ to 1e-13.
+    """
+    mesh = annulus(4, 3)
+    mesh.add_patch(level=1, box=((0, 2), (2, 6), (0, 2)))
+    a, b = 1.0, 2.0
+
+    def cross(k: float) -> float:
+        return special.jv(1, k * a) * special.yv(1, k * b) - special.yv(
+            1, k * a
+        ) * special.jv(1, k * b)
+
+    k = brentq(cross, 3.0, 4.0)
+    scale = -special.jv(1, k * a) / special.yv(1, k * a)
+
+    def mode(radius):
+        return special.jv(1, k * radius) + scale * special.yv(1, k * radius)
+
+    assert abs(mode(a)) < 1e-12 and abs(mode(b)) < 1e-12
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    faces = CompositeFaces(edges)
+
+    def vector(x, y, z):
+        radius = np.hypot(x, y)
+        angle = np.arctan2(y, x)
+        tangential = mode(radius)
+        return (
+            -np.sin(angle) * tangential,
+            np.cos(angle) * tangential,
+            np.zeros_like(radius),
+        )
+
+    def curl(x, y, z):
+        radius = np.hypot(x, y)
+        values = k * (special.jv(0, k * radius) + scale * special.yv(0, k * radius))
+        return np.zeros_like(radius), np.zeros_like(radius), values
+
+    values = interpolate(edges, vector, order=12)
+    flux = interpolate(faces, curl, order=12)
+    np.testing.assert_allclose(faces.curl @ values, flux, rtol=0.0, atol=1e-13)
+
+
+def test_a_mapped_2d_cell_operator_converges() -> None:
+    errors = []
+    for n in (4, 8, 16):
+        mesh = AMRHierarchy(
+            (n, 2 * n),
+            ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+            periodic=(False, True),
+            map="annulus",
+        )
+        faces = {"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(1.0)}
+        solver = CellOperator(mesh, faces=faces)
+        values = solver.solve(np.zeros(solver.cells.num_cells))
+        radius = np.hypot(solver.cells.centers[:, 0], solver.cells.centers[:, 1])
+        errors.append(np.sqrt(np.mean((values - np.log(radius) / np.log(2.0)) ** 2)))
+    assert errors[0] / errors[1] > 2.8 and errors[1] / errors[2] > 2.8
+
+
+def test_a_mapped_cell_operator_takes_symmetric_coarse_fine_faces_only() -> None:
+    mesh = AMRHierarchy(
+        (4, 8),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    mesh.add_patch(level=1, box=((2, 6), (4, 12)))
+    default = CellOperator(mesh)
+    assert default.coarse_fine == "symmetric"
+    explicit = CellOperator(mesh, coarse_fine="symmetric")
+    np.testing.assert_array_equal(default.matrix.toarray(), explicit.matrix.toarray())
+    assert abs(default.matrix - default.matrix.T).max() < 1e-12
+    with pytest.raises(NotImplementedError, match="symmetric"):
+        CellOperator(mesh, coarse_fine="conservative")
+
+
+def test_a_mapped_2d_curl_curl_uses_the_cell_areas() -> None:
+    mesh = AMRHierarchy(
+        (4, 8),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    solver = CurlCurl(mesh, beta=1.0, solver="lu")
+    edges, faces = solver.edges, solver.faces
+    mapping = mesh.map
+    area = mapped_cell_volumes(
+        mapping, solver.nodes.logical_lower, solver.nodes.logical_span
+    )
+    operator = faces.cell_curl().T @ sparse.diags(
+        1.0 / area
+    ) @ faces.cell_curl() + edges.mass(lumped=True, weight=1.0)
+    reduction = sparse.csr_matrix(edges.reduction)
+    full = sparse.csr_matrix(reduction.T @ operator @ reduction)
+    np.testing.assert_array_equal(
+        solver.matrix.toarray(), full[solver.free][:, solver.free].toarray()
+    )
+
+
+def test_a_mapped_curl_curl_takes_the_gauge() -> None:
+    mesh = annulus(4, 3)
+    solver = CurlCurl(mesh, beta=1.0, gauge=1.0, solver="lu")
+    edges, faces = solver.edges, solver.faces
+    mapping = mesh.map
+    volume = mapped_cell_volumes(
+        mapping, solver.nodes.logical_lower, solver.nodes.logical_span
+    )
+    size = volume ** (1.0 / 3.0)
+    operator = (
+        faces.curl.T @ faces.mass(lumped=True) @ faces.curl
+        + edges.mass(lumped=True, weight=1.0)
+        + edges.mass(lumped=True, weight=1.0 / size**2)
+    )
+    reduction = sparse.csr_matrix(edges.reduction)
+    full = sparse.csr_matrix(reduction.T @ operator @ reduction)
+    np.testing.assert_array_equal(
+        solver.matrix.toarray(), full[solver.free][:, solver.free].toarray()
+    )
+
+
+def test_the_mapped_boundary_faces_have_their_area() -> None:
+    nodes = CompositeNodes(annulus())
+    assert np.isclose(nodes.face_pieces("x_lower")[1].sum(), 2.0 * np.pi * 1.0 * 1.0)
+    assert np.isclose(nodes.face_pieces("x_upper")[1].sum(), 2.0 * np.pi * 2.0 * 1.0)
+    assert np.isclose(nodes.face_pieces("z_upper")[1].sum(), np.pi * (2.0**2 - 1.0**2))
+
+
+def test_the_mapped_edges_and_faces_have_their_physical_measure() -> None:
+    nodes = CompositeNodes(annulus(4, 3))
+    edges = CompositeEdges(nodes)
+    faces = CompositeFaces(edges)
+    # the angular edges are arcs: r * dtheta, the radial and axial ones are straight
+    theta = edges.direction == 1
+    midpoint = 0.5 * (
+        np.hypot(
+            nodes.coordinates[edges.ends[:, 0], 0],
+            nodes.coordinates[edges.ends[:, 0], 1],
+        )
+        + np.hypot(
+            nodes.coordinates[edges.ends[:, 1], 0],
+            nodes.coordinates[edges.ends[:, 1], 1],
+        )
+    )
+    np.testing.assert_allclose(edges.length[theta], midpoint[theta] * 2.0 * np.pi / 8.0)
+    np.testing.assert_allclose(edges.length[edges.direction == 0], 0.25)
+    np.testing.assert_allclose(edges.length[edges.direction == 2], 1.0 / 3.0)
+    # the z faces are annuli: (r1^2 - r0^2) dtheta / 2
+    vertical = faces.normal == 2
+    hierarchy = nodes.hierarchy
+    spacing = hierarchy.spacing(0)
+    lower = hierarchy.lower_bound[0] + faces.lattice[vertical, 0] * spacing[0]
+    expected = 0.5 * ((lower + spacing[0]) ** 2 - lower**2) * 2.0 * np.pi / 8.0
+    np.testing.assert_allclose(faces.area[vertical], expected)
+    np.testing.assert_allclose(faces.area[faces.normal == 1], 0.25 / 3.0)
+
+
+def test_mapped_operations_that_need_the_jacobian_are_refused() -> None:
+    mesh = annulus()
+    nodes = CompositeNodes(mesh)
+    with pytest.raises(NotImplementedError, match="Jacobian"):
+        project(nodes, lambda x, y, z: x)
+    with pytest.raises(ValueError, match="fft"):
+        NodalPoisson(mesh, backend="fft")
+    with pytest.raises(ValueError, match="multigrid"):
+        NodalPoisson(mesh, backend="multigrid")
+    with pytest.raises(ValueError, match="cylindrical"):
+        nodes.mass(metric="cylindrical")
+
+
+def test_mapped_edge_and_face_fields_go_to_the_patches() -> None:
+    mesh = annulus(4, 3)
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    faces = CompositeFaces(edges)
+    for name in ("x-edge", "y-edge", "z-edge", "x-face", "y-face", "z-face"):
+        mesh.allocate_field(name, centering=name)
+    edge_values = np.ones(edges.num_edges)
+    edges.to_patches(edge_values, ("x-edge", "y-edge", "z-edge"))
+    np.testing.assert_allclose(
+        edges.from_patches(("x-edge", "y-edge", "z-edge")), edge_values, rtol=1e-12
+    )
+    face_values = np.ones(faces.num_faces)
+    faces.to_patches(face_values, ("x-face", "y-face", "z-face"))
+    np.testing.assert_allclose(
+        faces.from_patches(("x-face", "y-face", "z-face")), face_values, rtol=1e-12
+    )

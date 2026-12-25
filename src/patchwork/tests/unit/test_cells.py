@@ -14,6 +14,7 @@ from patchwork import (
     EmbeddedDirichlet,
     Neumann,
 )
+from patchwork.solvers.cell_operator import MAX_REUSE_ITERATIONS
 
 FACES = ("x_lower", "x_upper", "y_lower", "y_upper")
 
@@ -103,6 +104,65 @@ def test_a_manufactured_solution_converges_at_second_order(coarse_fine: str) -> 
         assert max_order.min() > 0.9
 
 
+def _default_and_explicit(mesh: AMRHierarchy, **options) -> dict:
+    """The matrices with ``coarse_fine`` not given and with each of its values."""
+    given = {"default": {}} | {
+        name: {"coarse_fine": name} for name in ("symmetric", "conservative")
+    }
+    return {
+        name: CellOperator(mesh, reaction=1.0, **option, **options).matrix.toarray()
+        for name, option in given.items()
+    }
+
+
+@pytest.mark.parametrize(
+    "ndim, geometry, component",
+    [
+        (1, "cartesian", "scalar"),
+        (2, "cartesian", "scalar"),
+        (3, "cartesian", "scalar"),
+        (2, "cylindrical", "scalar"),
+        (2, "cylindrical", "azimuthal"),
+    ],
+)
+def test_the_coarse_fine_faces_are_conservative_by_default(ndim, geometry, component):
+    mesh = AMRHierarchy(base_shape=(8,) * ndim, geometry=geometry)
+    mesh.add_patch(level=1, box=((4, 12),) * ndim)
+    assert CellOperator(mesh, component=component).coarse_fine == "conservative"
+    matrices = _default_and_explicit(mesh, component=component)
+    np.testing.assert_array_equal(matrices["default"], matrices["conservative"])
+    assert abs(matrices["default"] - matrices["symmetric"]).max() > 1e-3
+
+
+def test_one_level_has_the_same_matrix_with_both_coarse_fine_treatments() -> None:
+    matrices = _default_and_explicit(
+        AMRHierarchy(base_shape=(8, 8)), diffusion=_diffusion
+    )
+    np.testing.assert_array_equal(matrices["default"], matrices["symmetric"])
+    np.testing.assert_array_equal(matrices["default"], matrices["conservative"])
+
+
+def test_the_default_is_more_accurate_next_to_the_coarse_fine_edges() -> None:
+    # a Gaussian that reaches over the edges of the patches (the case of
+    # benchmarks/amrex): the edges set the largest error
+    def gaussian(x, y):
+        return np.exp(-((x - 0.5) ** 2 + (y - 0.5) ** 2) / 0.01)
+
+    def source(x, y):  # -laplacian u + u
+        r2 = (x - 0.5) ** 2 + (y - 0.5) ** 2
+        return (401.0 - 4.0e4 * r2) * gaussian(x, y)
+
+    errors = {}
+    for name, option in {
+        "default": {},
+        "symmetric": {"coarse_fine": "symmetric"},
+    }.items():
+        solver = CellOperator(_refined(32), reaction=1.0, **option)
+        difference = solver.solve(source) - gaussian(*solver.cells.centers.T)
+        errors[name] = np.abs(difference).max()
+    assert errors["default"] < 0.5 * errors["symmetric"], errors
+
+
 def test_a_patch_over_the_whole_domain_is_the_uniform_fine_grid() -> None:
     covered = AMRHierarchy(base_shape=(8, 8))
     covered.add_patch(level=1, box=((0, 16), (0, 16)))
@@ -179,7 +239,10 @@ def test_a_complex_skin_layer_matches_its_closed_form(coarse_fine: str) -> None:
 def test_the_operator_is_complex_symmetric() -> None:
     mesh = _refined(8)
     solver = CellOperator(
-        mesh, diffusion=_diffusion, reaction=lambda x, y: 1.0 + 2j * x
+        mesh,
+        diffusion=_diffusion,
+        reaction=lambda x, y: 1.0 + 2j * x,
+        coarse_fine="symmetric",
     )
     matrix = solver.matrix
     assert np.iscomplexobj(matrix.data)
@@ -311,3 +374,70 @@ def test_conditions_are_checked() -> None:
         CellOperator(AMRHierarchy(base_shape=(4, 4)), diffusion=0.0)
     with pytest.raises(ValueError, match="coarse_fine"):
         CellOperator(AMRHierarchy(base_shape=(4, 4)), coarse_fine="other")
+
+
+@pytest.mark.parametrize("coarse_fine", ["symmetric", "conservative"])
+@pytest.mark.parametrize("bodies", [False, True], ids=["free", "body"])
+def test_set_diffusion_is_a_new_assembly(coarse_fine, bodies) -> None:
+    """A new coefficient on the kept pattern gives the matrix of a fresh operator."""
+    mesh = _refined(8)
+    embedded = (
+        [
+            EmbeddedDirichlet(
+                lambda p: (p[0] - 0.3) ** 2 + (p[1] - 0.6) ** 2 < 0.01, value=1.0
+            )
+        ]
+        if bodies
+        else []
+    )
+    faces = {"x_lower": Dirichlet(_exact), "y_upper": Neumann(0.5)}
+    options = {"faces": faces, "coarse_fine": coarse_fine, "embedded": embedded}
+    operator = CellOperator(mesh, diffusion=1.0, reaction=_reaction, **options)
+    operator.set_diffusion(_diffusion)
+    fresh = CellOperator(mesh, diffusion=_diffusion, reaction=_reaction, **options)
+    assert abs(operator.matrix - fresh.matrix).max() < 1e-13
+    assert abs(operator.stiffness - fresh.stiffness).max() < 1e-13
+    np.testing.assert_allclose(
+        operator.solve(_source), fresh.solve(_source), rtol=0, atol=1e-12
+    )
+    with pytest.raises(ValueError, match="must not be negative"):
+        operator.set_diffusion(-1.0)
+
+
+def test_a_reused_factorization_preconditions_until_it_is_too_far_off() -> None:
+    mesh = _refined(8)
+    faces = {"x_lower": Dirichlet(_exact)}
+    operator = CellOperator(
+        mesh,
+        diffusion=_diffusion,
+        reaction=1e3,
+        faces=faces,
+        coarse_fine="conservative",
+        reuse_factorization=True,
+    )
+    operator.solve(_source)
+    assert operator.last_solve == "direct"
+    # a small change: a few corrections with the old factorization
+    operator.set_diffusion(lambda x, y: 1.01 * _diffusion(x, y))
+    operator.set_reaction(1.01e3)
+    assert operator._factorization is None
+    u = operator.solve(_source)
+    assert isinstance(operator.last_solve, int)
+    assert 0 < operator.last_solve <= MAX_REUSE_ITERATIONS
+    fresh = CellOperator(
+        mesh,
+        diffusion=lambda x, y: 1.01 * _diffusion(x, y),
+        reaction=1.01e3,
+        faces=faces,
+        coarse_fine="conservative",
+    )
+    exact = fresh.solve(_source)
+    np.testing.assert_allclose(u, exact, rtol=0, atol=1e-10 * np.abs(exact).max())
+    # a large one: factorized again
+    operator.set_reaction(1.0)
+    operator.solve(_source)
+    assert operator.last_solve == "direct"
+    # a complex reaction is never preconditioned by a real factorization
+    operator.set_reaction(1e3 + 1e2j)
+    operator.solve(_source)
+    assert operator.last_solve == "direct"

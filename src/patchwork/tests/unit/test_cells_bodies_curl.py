@@ -75,7 +75,12 @@ def test_the_operator_with_floating_bodies_is_symmetric():
     ring = EmbeddedFloating(
         lambda p: np.abs(np.hypot(p[0] - 0.5, p[1] - 0.5) - 0.3) < 0.03
     )
-    operator = CellOperator(mesh, reaction=lambda x, y: 2.0 + 1j * x, embedded=[ring])
+    operator = CellOperator(
+        mesh,
+        reaction=lambda x, y: 2.0 + 1j * x,
+        embedded=[ring],
+        coarse_fine="symmetric",
+    )
     matrix = operator.matrix
     assert abs(matrix - matrix.T).max() < 1e-12
     # an isolated floating ring takes no net flux: the solution's flux into it is 0

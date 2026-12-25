@@ -1,0 +1,544 @@
+"""The CUDA kernels and the device paths of locate and deposit, without a GPU.
+
+The CUDA kernels' bodies run on the CPU through cunumpy's emulation (one thread at a
+time, atomics as plain additions) and are compared with the host kernels. The device
+paths of `AMRHierarchy.locate`, `AMRHierarchy.wrap` and `CompositeNodes.deposit` run on
+cunumpy's fake CuPy in a child process, with every launch emulated and no fallback to
+the host kernels allowed.
+"""
+
+from __future__ import annotations
+
+import itertools
+import shutil
+
+import numpy as np
+import pytest
+from cunumpy import kernel_testing
+
+from patchwork import AMRHierarchy
+from patchwork.kernels import (
+    block_cg,
+    block_chebyshev,
+    block_prolong,
+    block_restrict,
+    block_stencil,
+    csr_apply,
+    csr_relax,
+    deposit_nodes,
+    deposit_nodes_1d,
+    deposit_nodes_3d,
+    gather_blocks,
+    locate_points,
+    multigrid_vcycle,
+    scatter_blocks,
+)
+from patchwork.mesh import hierarchy
+from patchwork.spaces.nodes import CompositeNodes, _deposit_kernel
+from patchwork.tests.unit.test_gap_walls import gapped, wall_points
+from patchwork.tests.unit.test_kernels import _meshes, _points
+
+pytestmark = pytest.mark.skipif(shutil.which("c++") is None, reason="no C++ compiler")
+
+MESHES = list(_meshes())
+
+
+def test_every_kernel_has_a_cuda_version() -> None:
+    for module in (
+        locate_points,
+        deposit_nodes,
+        deposit_nodes_1d,
+        deposit_nodes_3d,
+        gather_blocks,
+        scatter_blocks,
+        multigrid_vcycle,
+        block_stencil,
+        block_cg,
+        block_chebyshev,
+        block_prolong,
+        block_restrict,
+        csr_apply,
+        csr_relax,
+    ):
+        assert module.kernel.has_cuda, module.__name__
+
+
+@pytest.mark.parametrize("name", MESHES)
+def test_the_cuda_locate_gives_what_the_host_one_gives(name: str) -> None:
+    mesh = _meshes()[name]
+    coordinates = _points(mesh)
+    found, cell, wrapped = mesh._cells(coordinates)
+    size = coordinates[0].size
+    points = np.zeros((3, size))
+    for axis, values in enumerate(mesh.logical_points(coordinates)):
+        points[axis] = values
+    found_d = np.empty(size, dtype=np.int64)
+    cell_d = np.empty((3, size), dtype=np.int64)
+    wrapped_d = np.empty((3, size))
+    kernel_testing.emulate_cuda_kernel(
+        locate_points.kernel.cuda_kernel,
+        points,
+        *mesh._locator(),
+        found_d,
+        cell_d,
+        wrapped_d,
+        n_threads=size,
+    )
+    assert np.array_equal(found, found_d)
+    for axis in range(mesh.ndim):
+        assert np.array_equal(cell[axis], cell_d[axis])
+        assert np.allclose(wrapped[axis], wrapped_d[axis], atol=1e-14, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("name", MESHES)
+def test_the_cuda_deposit_gives_what_the_host_one_gives(name: str, dtype: type) -> None:
+    mesh = _meshes()[name]
+    nodes = CompositeNodes(mesh)
+    points = np.stack(_points(mesh)).astype(dtype)
+    charges = np.linspace(0.5, 1.5, points.shape[1], dtype=dtype)
+    patches = np.empty(charges.size, dtype=np.int64)
+    charge = nodes.deposit(points, charges, patches=patches)
+    patches_d = np.empty_like(patches)
+    charge_d = np.zeros_like(charge)
+    kernel_testing.emulate_cuda_kernel(
+        _deposit_kernel(mesh.ndim).cuda_kernel.instantiate(Real=dtype, Charge=dtype),
+        points,
+        charges,
+        *nodes._deposit_maps(on_device=False),
+        patches_d,
+        charge_d,
+        n_threads=charges.size,
+    )
+    assert np.array_equal(patches, patches_d)
+    assert np.allclose(charge, charge_d, rtol=1e-12, atol=1e-12)
+    assert charge.sum() > 0
+
+
+@pytest.mark.parametrize("periodic", [None, (0, 5), (2, 7)])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_cuda_deposit_at_the_walls_of_a_gap(ndim: int, periodic) -> None:
+    """On the walls, by rounding on either side of them, and clearly in the gap."""
+    mesh = gapped(ndim, 0.1, 1.1, 7)
+    gap = 3.5  # the middle of a cell in the gap
+    if periodic:  # the cells of the domain: the gap ends at the seam
+        gap = 5.5 if periodic[0] == 0 else 0.5
+        boxes = [(periodic, *((0, 7),) * (ndim - 1))]
+        mesh = AMRHierarchy(
+            (7,) * ndim, ((0.1, 1.2),) * ndim, periodic=(True,) * ndim, base_boxes=boxes
+        )
+    nodes = CompositeNodes(mesh)
+    walls = nodes.coordinates.T if periodic else wall_points(nodes)
+    points = np.hstack([np.nextafter(walls, to) for to in (-9.0, 9.0)] + [walls])
+    points = np.hstack([points, np.full((ndim, 1), 0.1 + 1.1 * gap / 7)])
+    count = points.shape[1]
+    charge, patches = np.zeros(nodes.num_nodes), np.empty(count, dtype=np.int64)
+    kernel_testing.emulate_cuda_kernel(
+        _deposit_kernel(ndim).cuda_kernel.instantiate(Real=float, Charge=float),
+        points,
+        np.ones(count),
+        *nodes._deposit_maps(on_device=False),
+        patches,
+        charge,
+        n_threads=count,
+    )
+    assert charge.sum() == pytest.approx(count - 1, rel=1e-12)
+    np.testing.assert_allclose(
+        charge, nodes.deposit(points, np.ones(count)), rtol=0, atol=1e-10
+    )
+    np.testing.assert_array_equal(patches, mesh.locate(*points))
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_the_cuda_deposit_at_a_corner_with_the_gap_all_around(ndim: int) -> None:
+    boxes = itertools.product(((0, 2), (0, 4)), repeat=ndim)
+    cases = [(box, False, 2.0) for box in boxes]
+    cases.append((((2, 4),) * ndim, True, 0.0))  # at the seams of all axes
+    for box, periodic, at in cases:
+        mesh = AMRHierarchy((4,) * ndim, base_boxes=[box], periodic=(periodic,) * ndim)
+        nodes = CompositeNodes(mesh)
+        cell = [1.3 if part == (0, 4) else at for part in box]
+        point = np.array(cell)[:, None] / 4
+        charge = np.zeros(nodes.num_nodes)
+        kernel_testing.emulate_cuda_kernel(
+            _deposit_kernel(ndim).cuda_kernel.instantiate(Real=float, Charge=float),
+            point,
+            np.ones(1),
+            *nodes._deposit_maps(on_device=False),
+            np.empty(1, dtype=np.int64),
+            charge,
+            n_threads=1,
+        )
+        assert np.abs(charge).sum() == pytest.approx(1.0, abs=1e-12)
+        np.testing.assert_allclose(
+            charge, nodes.deposit(point, np.ones(1)), rtol=0, atol=1e-12
+        )
+
+
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_cuda_deposit_at_an_outer_bound_beyond_a_gap(ndim: int) -> None:
+    """Without a periodic axis a charge there is not wrapped to the other end."""
+    for cells, bound in (((0, 3), 1.0), ((1, 4), 0.0)):
+        boxes = [(cells, *((0, 4),) * (ndim - 1))]
+        nodes = CompositeNodes(AMRHierarchy((4,) * ndim, base_boxes=boxes))
+        charge = np.zeros(nodes.num_nodes)
+        kernel_testing.emulate_cuda_kernel(
+            _deposit_kernel(ndim).cuda_kernel.instantiate(Real=float, Charge=float),
+            np.array([[bound], *[[0.4]] * (ndim - 1)]),
+            np.ones(1),
+            *nodes._deposit_maps(on_device=False),
+            np.empty(1, dtype=np.int64),
+            charge,
+            n_threads=1,
+        )
+        assert not charge.any()
+
+
+@pytest.mark.parametrize("name", MESHES)
+def test_many_points_are_located_a_part_at_a_time(name: str, monkeypatch) -> None:
+    mesh = _meshes()[name]
+    coordinates = _points(mesh)
+    whole = mesh.locate(*coordinates)
+    sizes = []
+    cells = mesh._cells
+    monkeypatch.setattr(hierarchy, "LOCATE_CHUNK", 7)
+    monkeypatch.setattr(
+        mesh, "_cells", lambda points: (sizes.append(points[0].size), cells(points))[1]
+    )
+    found = mesh.locate(*coordinates)
+    assert np.array_equal(found, whole)
+    assert found.dtype == whole.dtype
+    assert max(sizes) == 7
+    assert sum(sizes) == whole.size
+
+
+DEVICE_CHECK = """
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+
+from patchwork import AMRHierarchy
+from patchwork.spaces.nodes import CompositeNodes
+from patchwork.tests.unit.test_kernels import _meshes, _points
+
+graded = AMRHierarchy(
+    (8, 6), (None, (0.0, 2.0)), periodic=(False, True),
+    axis_nodes=(np.array([0, 0.05, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1.0]), None),
+)
+graded.add_patch(level=1, box=((2, 10), (0, 12)))
+meshes = {**_meshes(), "graded": graded}
+for name, mesh in meshes.items():
+    coordinates = _points(mesh)
+    host = mesh.locate(*coordinates)
+    nodes = CompositeNodes(mesh)
+    points = np.stack(coordinates)
+    charges = np.linspace(0.5, 1.5, points.shape[1])
+    patches = np.empty(charges.size, dtype=np.int64)
+    charge = nodes.deposit(points, charges, patches=patches)
+    wrapped = np.array(points)
+    mesh.wrap(wrapped)
+    with kernel_testing.fake_cupy_session(), \\
+            xp.kernels.use_device_kernel_implementation("cuda"):
+        found = mesh.locate(*[xp.asarray(values) for values in coordinates])
+        patches_d = xp.empty(charges.size, dtype=np.int64)
+        charge_d = nodes.deposit(xp.asarray(points), xp.asarray(charges), patches=patches_d)
+        wrapped_d = xp.asarray(points)
+        mesh.wrap(wrapped_d)
+        assert xp.is_gpu(found) and xp.is_gpu(charge_d), name
+        assert np.array_equal(host, xp.to_numpy(found)), name
+        assert np.array_equal(patches, xp.to_numpy(patches_d)), name
+        assert np.allclose(charge, xp.to_numpy(charge_d), rtol=1e-12, atol=1e-12), name
+        assert np.allclose(wrapped, xp.to_numpy(wrapped_d), equal_nan=True), name
+
+    # float32 markers: read as they are, the same charge as of their float64 copies
+    single = points.astype(np.float32), charges.astype(np.float32)
+    charge = nodes.deposit(*(each.astype(float) for each in single))
+    with kernel_testing.fake_cupy_session(), \\
+            xp.kernels.use_device_kernel_implementation("cuda"):
+        charge_d = nodes.deposit(*(xp.asarray(each) for each in single))
+        assert np.allclose(charge, xp.to_numpy(charge_d), rtol=1e-12, atol=1e-12), name
+        assert mesh.wrapped(xp.asarray(single[0])).dtype == np.float32, name
+"""
+
+
+def test_locate_deposit_and_wrap_stay_on_the_device() -> None:
+    kernel_testing.run_in_fake_cupy_subprocess(DEVICE_CHECK, timeout=900)
+
+
+def _block_arguments(ndim: int, seed: int) -> tuple:
+    """Markers in the blocks of three patches: ``rel``, ``count``, ``stride``, ``base``."""
+    rng = np.random.default_rng(seed)
+    num = 300
+    shapes = rng.integers(3, 7, size=(3, ndim))
+    sizes = np.prod(shapes, axis=1)
+    starts = np.concatenate([[0], np.cumsum(sizes)])
+    patch = rng.integers(0, 3, num)
+    count = shapes[patch].T.copy()
+    # C order in each block: the last axis varies fastest
+    stride = np.ones((ndim, num), dtype=np.int64)
+    for axis in range(ndim - 2, -1, -1):
+        stride[axis] = stride[axis + 1] * count[axis + 1]
+    rel = rng.uniform(-0.3, 1.0, (ndim, num)) * (count - 1) + 0.1
+    base = starts[patch].astype(np.int64)
+    return rel, count.astype(np.int64), stride, base, int(starts[-1])
+
+
+@pytest.mark.parametrize("degree", [0, 1, 2, 3])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_cuda_block_scatter_and_gather_give_what_the_host_ones_give(
+    ndim: int, degree: int
+) -> None:
+    rel, count, stride, base, total = _block_arguments(ndim, 10 * ndim + degree)
+    values = np.random.default_rng(degree).standard_normal(rel.shape[1])
+    values[::7] = 0.0
+    buffer, buffer_d = np.zeros(total), np.zeros(total)
+    scatter_blocks.kernel(rel, count, stride, base, values, degree, buffer)
+    kernel_testing.emulate_cuda_kernel(
+        scatter_blocks.kernel.cuda_kernel,
+        rel, count, stride, base, values, degree, buffer_d,
+        n_threads=rel.shape[1],
+    )  # fmt: skip
+    assert np.allclose(buffer, buffer_d, rtol=1e-12, atol=1e-12)
+    field = np.random.default_rng(7).standard_normal(total)
+    result, result_d = np.empty(rel.shape[1]), np.empty(rel.shape[1])
+    gather_blocks.kernel(rel, count, stride, base, degree, field, result)
+    kernel_testing.emulate_cuda_kernel(
+        gather_blocks.kernel.cuda_kernel,
+        rel, count, stride, base, degree, field, result_d,
+        n_threads=rel.shape[1],
+    )  # fmt: skip
+    assert np.allclose(result, result_d, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("name", ["periodic", "3d", "even-body"])
+def test_the_cuda_block_kernels_give_what_the_host_ones_give(name: str) -> None:
+    """Every block kernel on every level, every mode: one thread per node or cell."""
+    from patchwork.tests.unit.test_block_poisson import (
+        _run,
+        block_levels,
+        kernel_arguments,
+    )
+
+    for depth, level in enumerate(block_levels(name)):
+        for case, (kernel, arguments) in kernel_arguments(level, depth).items():
+            host = _run(kernel, arguments)
+            device = _run(
+                lambda *a, kernel=kernel: kernel_testing.emulate_cuda_kernel(
+                    kernel.cuda_kernel,
+                    *a,
+                    n_threads=kernel.cuda_kernel.n_threads_from(a),
+                ),
+                arguments,
+            )
+            for a, b in zip(host, device, strict=True):
+                np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12, err_msg=case)
+
+
+def _gauss_seidel_poisson(singular: bool = False):
+    from patchwork.solvers.multigrid import MultigridBackend
+    from patchwork.solvers.nodal_poisson import NodalPoisson
+    from patchwork.spaces.boundaries import Neumann
+
+    mesh = AMRHierarchy(base_shape=(24, 16))
+    mesh.add_patch(level=1, box=((12, 36), (8, 24)))
+    faces = None
+    if singular:
+        names = ("x_lower", "x_upper", "y_lower", "y_upper")
+        faces = {face: Neumann(0.0) for face in names}
+    backend = MultigridBackend(
+        smoother="gauss-seidel", smoothing_steps=1, coarsest_unknowns=60
+    )
+    return NodalPoisson(mesh, faces=faces, backend=backend)
+
+
+@pytest.mark.parametrize("singular", [False, True])
+def test_the_cuda_vcycle_gives_what_the_host_one_gives(singular: bool) -> None:
+    multigrid = _gauss_seidel_poisson(singular).solver
+    arguments = multigrid._compiled
+    assert arguments is not None and multigrid.num_levels > 2
+    b = np.random.default_rng(3).standard_normal(multigrid.matrix.shape[0])
+    order = multigrid._orders[0]
+    host = multigrid.cycle(b)
+    renumbered = np.empty_like(b)
+    work = tuple(np.zeros_like(array) for array in arguments["work"])
+    kernel_testing.emulate_cuda_kernel(
+        multigrid_vcycle.kernel.cuda_kernel,
+        arguments["levels"], arguments["offsets"], *arguments["a"],
+        *arguments["p"], *arguments["r"], arguments["coarse"],
+        *arguments["colours"], multigrid.smoothing_steps, 1,
+        np.ascontiguousarray(b[order]), renumbered, *work,
+        grid=1, block=64,
+    )  # fmt: skip
+    device = np.empty_like(b)
+    device[order] = renumbered
+    assert np.allclose(device, host, rtol=0, atol=1e-12 * abs(host).max())
+
+
+SOLVE_CHECK = """
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+
+from patchwork.tests.unit.test_device import _gauss_seidel_poisson
+
+for singular in (False, True):
+    multigrid = _gauss_seidel_poisson(singular).solver
+    b = np.random.default_rng(4).standard_normal(multigrid.matrix.shape[0])
+    host = multigrid.solve(b)
+    iterations = multigrid.iterations
+    with kernel_testing.fake_cupy_session(), \\
+            xp.kernels.use_device_kernel_implementation("cuda"):
+        device = multigrid.solve(xp.asarray(b))
+        assert xp.is_gpu(device)
+        assert multigrid.iterations == iterations, (multigrid.iterations, iterations)
+        assert np.allclose(xp.to_numpy(device), host, rtol=0, atol=1e-9 * abs(host).max())
+"""
+
+
+def test_the_multigrid_solve_stays_on_the_device() -> None:
+    kernel_testing.run_in_fake_cupy_subprocess(SOLVE_CHECK, timeout=900)
+
+
+FIELDS_CHECK = """
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+
+from patchwork.tests.unit.test_markers import hierarchy, markers
+
+
+def run(degree, device):
+    mesh = hierarchy(halo=2)
+    mesh.allocate_field("u", halo=1)  # cell-centered: interpolated halos, mean restriction
+    x, y, q, _ = markers()
+    if device:
+        x, y, q = (xp.asarray(a) for a in (x, y, q))
+    mesh.deposit(x, y, q, "q", splines=degree)
+    mesh.accumulate_halos("q")
+    mesh.exchange_halos("q")
+    for patch in mesh.local_patches:
+        u = patch.field("u").local
+        i, j = np.meshgrid(*(np.arange(lo, hi) for lo, hi in patch.box), indexing="ij")
+        u[...] = xp.asarray(np.sin(0.3 * i + 0.1 * j)) if device else np.sin(0.3 * i + 0.1 * j)
+    mesh.restrict("u")
+    mesh.exchange_halos("u")
+    mesh.exchange_halos("u", interpolation="quadratic")
+    values = mesh.interpolate(x, y, "q", splines=degree)
+    assert xp.is_gpu(values) == device
+    assert all(xp.is_gpu(patch.field("q").local) == device for patch in mesh.local_patches)
+    fields = [
+        xp.to_numpy(patch.field(name).local_with_halos)
+        for name in ("q", "u") for patch in mesh.local_patches
+    ]
+    return xp.to_numpy(values), fields
+
+
+for degree in (1, 2):
+    host = run(degree, False)
+    with kernel_testing.fake_cupy_session(), \\
+            xp.kernels.use_device_kernel_implementation("cuda"):
+        device = run(degree, True)
+    assert np.allclose(host[0], device[0], rtol=0, atol=1e-12), degree
+    for a, b in zip(host[1], device[1], strict=True):
+        assert np.allclose(a, b, rtol=0, atol=1e-12), degree
+"""
+
+
+def test_deposit_halos_restriction_and_gather_stay_on_the_device() -> None:
+    kernel_testing.run_in_fake_cupy_subprocess(FIELDS_CHECK, timeout=900)
+
+
+POISSON_CHECK = """
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+from cunumpy.profiling import count_transfers
+
+from patchwork import NodalPoisson
+from patchwork.tests.unit.test_device import _gauss_seidel_poisson
+
+multigrid = _gauss_seidel_poisson()
+lu = NodalPoisson(multigrid.nodes.hierarchy)
+x, y = multigrid.nodes.coordinates.T
+source = np.exp(-((x - 0.4) ** 2 + (y - 0.6) ** 2) / 0.02)
+for solver in (multigrid, lu):
+    host = solver.solve(source)
+    with kernel_testing.fake_cupy_session(), \\
+            xp.kernels.use_device_kernel_implementation("cuda"):
+        device = solver.solve(xp.asarray(source))
+        assert xp.is_gpu(device)
+        assert np.allclose(xp.to_numpy(device), host, rtol=0, atol=1e-8 * abs(host).max())
+        charge = xp.asarray(source * solver.volumes)
+        assert np.allclose(
+            xp.to_numpy(solver.solve(charge=charge)), host, rtol=0,
+            atol=1e-8 * abs(host).max(),
+        )
+        if solver is multigrid:
+            # the operators and maps stay on the device: a second solve copies nothing
+            with count_transfers() as counter:
+                solver.solve(xp.asarray(source) * 2.0)
+            copies = [event for event in counter.events if event.kind == "to_device"]
+            assert len(copies) <= 1, copies  # the source itself
+"""
+
+
+def test_a_nodal_solve_stays_on_the_device() -> None:
+    """A CuPy source: the multigrid's potential on the device, the LU's through the host."""
+    kernel_testing.run_in_fake_cupy_subprocess(POISSON_CHECK, timeout=900)
+
+
+BLOCK_CHECK = """
+import mpiarray as mpa
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+from cunumpy.profiling import count_transfers
+from maybempi import MPI
+
+from patchwork import BlockMultigridBackend, BlockPoisson, Dirichlet, PetscBackend
+from patchwork.solvers.distributed import has_petsc
+
+shape = (17, 13)
+faces = {"x_lower": Dirichlet(1.0), "y_upper": Dirichlet(-0.5)}
+x, y = np.meshgrid(np.linspace(0, 1, shape[0]), np.linspace(0, 1, shape[1]), indexing="ij")
+source = np.exp(-((x - 0.4) ** 2 + (y - 0.6) ** 2) / 0.02)
+backends = [BlockMultigridBackend(rtol=1e-12, coarsest_nodes=20)]
+if has_petsc():
+    backends.append(PetscBackend(rtol=1e-12))
+def build(backend):
+    return BlockPoisson(
+        mpa.Layout(shape, comm=MPI.COMM_WORLD), ((0.0, 1.0), (0.0, 1.0)),
+        faces=faces, backend=backend,
+    )
+
+
+for backend in backends:
+    built_on_host = build(backend)
+    host = built_on_host.solve(source)
+    with kernel_testing.fake_cupy_session():
+        # a solver built on the host takes a CuPy source too (through copies)
+        device = built_on_host.solve(xp.asarray(source))
+        assert xp.is_gpu(device)
+        assert np.allclose(xp.to_numpy(device), host, rtol=0, atol=1e-8 * abs(host).max())
+        block = build(backend)
+        device = block.solve(xp.asarray(source))
+        assert xp.is_gpu(device)
+        assert np.allclose(xp.to_numpy(device), host, rtol=0, atol=1e-8 * abs(host).max())
+        if isinstance(backend, BlockMultigridBackend):
+            assert block.system.device and not built_on_host.system.device
+            # and one built on the device a NumPy source
+            assert np.allclose(block.solve(source), host, rtol=0, atol=1e-8 * abs(host).max())
+            # only the source and the gathered coarsest level's vectors are copied
+            coarsest = block.system.levels[-1].num_nodes
+            assert len(block.system.levels) > 1
+            with count_transfers() as counter:
+                block.solve(xp.asarray(source) * 2.0)
+            sizes = [e.nbytes for e in counter.events if e.kind == "to_device"]
+            assert sizes.count(source.nbytes) <= 1, sizes
+            assert all(s <= 8 * coarsest for s in sizes if s != source.nbytes), sizes
+"""
+
+
+def test_a_block_solve_stays_on_the_device() -> None:
+    """A CuPy source of `BlockPoisson`: the block multigrid on the device, PETSc through the host."""
+    kernel_testing.run_in_fake_cupy_subprocess(BLOCK_CHECK, timeout=900)

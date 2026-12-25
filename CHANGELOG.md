@@ -3,6 +3,817 @@
 All notable changes to this project are documented in this file and maintained manually. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-25
+
+### Added
+
+- `Line.graded_toward(lower, upper, cells, wall=...)`: the line of `cells` cells whose sizes
+  grow from `wall` at one or both walls, geometrically or along a tanh, with no two neighbours
+  further apart than `max_ratio`; `Line.from_tags(line, tags)` splits the tagged cells of a
+  line and grades around them within the same bound.
+- `exchange_halos` and `restrict` scale across MPI ranks with sparse, plan-cached
+  communication: the halo exchange packs only the rows this rank reads or writes, uses a
+  cached local halo-copy plan, copies the local same-level halos before one blocking
+  `Alltoallv`, and groups interpolation rows that share one coarse stencil so each stencil
+  is loaded once; the flat transfer copies index runs with AVX2 and prefetches upcoming
+  destinations. Restrictions compute local means in a structured kernel (or a uniform row kernel for
+  general schedules) and gather means to each coarse owner with one collective. Per-rank
+  schedules, plans, grouped rows and local copy plans are reused until a patch changes; large
+  partner messages are split into chunked `Alltoallv` calls (including the one-owner `Gatherv`
+  path), every transport execution records sent/received bytes, messages and collective count
+  in the `patchwork.mpi_transport` profile region and on the plan, and the compiled fast paths
+  fall back to the row kernels when unavailable or for other centerings and dtypes. The fast
+  schedule geometry keeps a patch's own shared nodes untouched for node/face/edge centerings.
+- `exchange_halos` and `restrict` use one compiled flat-buffer kernel per call on a rank
+  (`fast_halo_apply`, `fast_restrict`, with `fast_schedules`/`fast_schedule_sizes` for the
+  geometry rows and capacities) for whole-domain schedules, including a direct restriction
+  fast path; the Python/NumPy rows and fallback kernels give the same values to round-off.
+- Solver setup reuse on the same mesh: `CellOperator.set_diffusion`/`set_reaction` and
+  `NodalPoisson.set_coefficient`/`set_reaction` keep the numbering, sparsity pattern and the
+  geometric multigrid spaces (the multigrid operators are recomputed on those spaces so a
+  high-contrast coefficient change still solves like a fresh solver); LU backends keep their
+  factors (`LaggedLU` while a GMRES solve reaches `LAG_RTOL` within `LAG_MAX_ITERATIONS` = 10
+  iterations and refactorize otherwise; `CellOperator`'s `reuse_factorization` defect
+  correction keeps them while the residual falls tenfold and converges within
+  `MAX_REUSE_ITERATIONS` = 8 iterations, else factorizes again). `set_conditions` updates the
+  right-hand side for value changes; a face condition kind change or new embedded bodies
+  invalidates the pattern/fixed rows and rebuilds the solver.
+  `solver_setups`, `solver_updates`, `condition_updates` and `cache_invalidations` count fresh
+  setups, reused updates, value-only updates and invalidations; `close()` evicts the cached
+  solver state (a later solve sets it up again, host or device) and `rebuild(hierarchy)`
+  builds a solver for a new hierarchy, reusing the whole setup when the patch layout is
+  unchanged (with independent copies of conditions, values and solver containers, so the
+  rebuilt and original solvers do not share mutable state) and keeping the configuration
+  (diffusion, reaction, conditions, bodies, ...) when it changed. One solver is kept per
+  `CellOperator`/`NodalPoisson`; the old solver's state is released on `rebuild` and `close`.
+  Any change of patches, levels, bounds, periodic axes, metric (including map parameters
+  changed in place) or graded axes raises `ValueError` instead of using stale numbering
+  (`solvers/reuse.py`).
+  `stiffness_blocks` uses a fast diagonal path for lumped isotropic coefficients (15x faster on
+  a 40k-cell patch hierarchy); `NodalPoisson.set_coefficient` falls from 0.15-0.22x to
+  0.05-0.08x of a fresh setup with LU, and multigrid updates reuse the V-cycle bounds and are
+  about 2-3x faster. Tutorial 18 shows the reuse.
+- `CellOperator(backend=...)`: `"auto"` (the default) takes the direct LU when the operator
+  has at most `AUTO_LU_UNKNOWNS` unknowns and `CellMultigrid` (bilinear cell-centred
+  coarsening over the hierarchy, Galerkin coarse operators, Chebyshev--Jacobi smoothing, CG
+  or GMRES, no LU factorization) above it; `"lu"` keeps the old path bit for bit,
+  `"multigrid"`, `"amg"` (`AMGBackend`) and `"petsc"` (`PetscBackend`) are the iterative
+  choices. Complex reactions fall back to the LU; mapped hierarchies take the LU and more
+  than one rank refuses the iterative backends. `set_diffusion`, `set_reaction` and
+  `set_conditions` work with the iterative path, and `bench_solve.py` passes `--backend` to
+  `CellOperator`.
+- Fields and their compiled kernels moved into patchwork from the former mpifield package:
+  `patchwork.fields` holds `Field`, `Weighting` (`LINEAR`, `QUADRATIC`, `CUBIC`), `EdgeWeighting`
+  (`WHITNEY`, `QUADRATIC_EDGES`, `CUBIC_EDGES`), `Splines`/`splines(p)`, `bsplines`, `BlockGrid`,
+  `Bounds`, `LineGrid`, `FaceField`, `axial_potential` and `electric_field_from_potential`, and
+  all their public names are exported from `patchwork`; the kernels, shared headers and catalog
+  are in `patchwork.kernels`. Pyccel (not on Pyodide) and xarray are now core dependencies, and
+  the field tests, examples, tutorials and docs pages are part of patchwork; the old `mpifield`
+  package is no longer a dependency.
+- `AMRHierarchy.cell_key`: the patch-and-cell key of every marker in one compiled
+  `cell_keys` call (C, Pyccel, NumPy fallback and CUDA): the finest patch's index and the
+  finest-lattice cell after the periodic wrap, packed into one int64 (`-1` outside the
+  domain, in a gap or non-finite). It matches `locate` and the benchmark's old Python
+  key, and drives sorting markers by cell. A hierarchy whose keys would exceed int64
+  raises `OverflowError` before building its block map.
+- `AMRHierarchy.owner_mask(x, y, name=..., rank=...)`: the bool mask of markers whose
+  `owner` is `rank` (default this rank), in one compiled `owner_masks` call: a map of every
+  field block's owner on the finest lattice and a vectorized int32 C kernel on uniform
+  non-periodic 2D/3D grids, with Pyccel, NumPy and CUDA versions. `owner` itself now runs a
+  compiled `owner_points` kernel from the same block map; both fall back to the general
+  path on mapped, cylindrical, graded and replicated fields. `benchmarks/amrex` uses the
+  mask for the B7 marker migration owner test, where the compiled map replaces the Python
+  `np.where`/comparison scan.
+- `AMRHierarchy.interpolate` gathers the linear field at all markers and patches in one
+  compiled call (`patchwork.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
+  the fused deposit: same finest-lattice patch map and flat node blocks, one pass after
+  `exchange_halos`, exact transpose to round-off, with the Pyccel/NumPy fallback and the
+  existing per-patch path for higher splines, device arrays and measured `times`. Every
+  finite position matches the existing per-patch path; non-finite positions gather zero.
+
+- `patchwork.time.TimeStepper` and `patchwork.time.AmrLevel`: an AMR time-stepping driver without
+  physics, matching AMReX's `Amr`/`AmrLevel` loop. A user callback `advance(level, dt)` takes the
+  fields and step on each level; the driver fills each level's halos at its time from the level
+  below interpolated bilinearly in space and linearly in time between old and new coarse states
+  (`fill_patch`), subcycles finer levels with an integer `ratio` (`subcycle=False` advances all
+  levels with the same `dt`), calls `FluxRegister.reflux` after the finer levels catch up, and
+  supports a regrid hook at level-0 steps (and `regrid` between synchronized steps). It works on
+  1D/2D/3D, periodic and notched domains, cylindrical and mapped hierarchies, multiple fields,
+  node- and cell-centered fields, and raises on every rank when a callback fails. Tutorial 23;
+  `benchmarks/time/` compares the driver's final field and step table with an AMReX `AmrLevel`
+  subcycling run and measures its overhead against the hand-written loop (`tests/unit/test_time.py`,
+  also under `mpirun`).
+- `CutCellGeometry` (`spaces/cut_cells.py`) and `EmbeddedBody` (`mesh/embedded.py`):
+  embedded bodies on the leaf cells of a Cartesian hierarchy from simgeometry shapes
+  (`from_simgeometry`), signed level-set callbacks (`implicit_body`) or Boolean membership
+  callbacks (`membership_body`), selected by `embedded_body`. Per leaf cell: fluid volume
+  fraction and volume, fluid centroid, outward body normal on cut cells and fluid/body
+  marker membership; per internal and boundary face: fluid aperture, open area and open-area
+  centroid; `cut_faces` lists the partly covered faces. `measure_boxes` integrates the body
+  over arbitrary axis-aligned boxes by Gauss-Legendre quadrature plus exact line roots, exact
+  for grid-aligned shapes and second-order or better for curved boundaries; works across
+  coarse-fine faces, periodic axes and `base_boxes` domains. `box_surface_measures` and
+  `box_surface_quadrature` give the body-interface area, first moment and surface samples;
+  `CutCellGeometry` exposes them per leaf cell as `interface_area`, `interface_centroid`,
+  `interface_vector` and the `interface_sample_*` arrays. Mapped and cylindrical
+  hierarchies are refused with a message. Tests in `src/patchwork/tests/unit/test_embedded.py`;
+  Tutorial 23.
+- `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
+  fluid leaf cells of a Cartesian hierarchy, built on `CutCellGeometry`. Conservative
+  face fluxes with least-squares gradient corrections give second order on curved cut
+  cells (2D disc L2 order 1.9–2.1, max 1.6–1.8; 3D sphere L2 order 1.81–1.87, max 1.7–2.1)
+  and on coarse-fine cut edges; Dirichlet and Neumann conditions on the embedded boundary
+  and domain faces, including bodies touching the domain boundary and corner, multiple
+  bodies (last listed condition wins on overlap), disconnected fluid regions and periodic
+  seams. Sliver cut cells (volume fraction <= `min_fraction`, including 1e-6..1e-12) are
+  merged conservatively into their best-connected neighbour (`redistribution="merge"`),
+  with bounded condition numbers and round-off conservation; `redistribution="none"` keeps
+  the raw operator. Variable real diffusion (with abrupt-jump resistance/harmonic face
+  means), complex reaction and complex values fall back to complex LU;
+  `coarse_fine="symmetric"` assembles a symmetric matrix for energy checks. 1D/2D/3D
+  supported; mapped/cylindrical hierarchies and disconnected fluid pieces within one cell
+  are refused. Tests in `src/patchwork/tests/unit/test_cut_cell_operator.py`; Tutorial 24.
+- Cut-cell solvers and markers (stream C step 6.3): `CutCellOperator` takes `backend=`
+  (`"lu"`, `"gmres"`/`"iterative"`, `"petsc"`, `"amg"`/`"multigrid"` via PETSc GAMG,
+  `"auto"`, `"distributed"` row-split GMRES), `rtol`, `maxiter`, `solver_info` and
+  `backend_used`; PETSc/pyamg absence and complex matrices fall back to GMRES, and a
+  distributed solve works on 1-4 ranks including a rank with zero rows. `EmbeddedFloating`
+  conductors add one unknown each with the body flux row equal to their `source` (zero for
+  an isolated body); `EmbeddedDirichlet`/`EmbeddedNeumann` are accepted on the cut boundary.
+  `CellOperator(cut_cells=, cut_boundary=, ...)` delegates `solve`/`apply`/`gradient`/
+  `curl`/`set_conditions`/`set_diffusion`/`set_reaction`/`floating_values` to the cut-cell
+  operator; `NodalPoisson(cut_cells=, cut_boundary=)` handles Dirichlet/Neumann embedded
+  bodies on the geometry's body (floating, callable body values and mapped/cylindrical
+  hierarchies are refused). `CutCellGeometry.deposit`/`gather` and
+  `CompositeCells.deposit`/`gather(cut_cells=)` place marker charge only in fluid leaf
+  cells with full Q0 weight, exact charge conservation and collective MPI summation.
+  Mapped/cylindrical hierarchies and non-scalar components are refused. Tests in
+  `src/patchwork/tests/unit/test_cut_cell_solvers.py` and `_mpi_cut_cell_job.py` (1-4
+  ranks); Tutorial 25; AMReX EB comparison in `benchmarks/amrex/eb_cut_cells/RESULTS.md`.
+- `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
+  `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
+  a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
+- Tutorials 18 to 21: the solver backends, floating conductors and bodies made of cells,
+  `CellOperator` in r–z, and the flux register, each against an analytic solution.
+- `AMRHierarchy.save` and `AMRHierarchy.load`: a hierarchy with its fields in one HDF5 file (the
+  `hdf5` extra), for output and for a restart on any number of ranks, with the values exactly as
+  saved. Every rank writes its blocks with an MPI build of h5py, rank 0 otherwise.
+- `AMRHierarchy.to_xarray`: the fields of a level or of a patch as an `xarray.Dataset` (the
+  `xarray` extra), with the physical positions on mapped hierarchies.
+- `allocate_field` takes `units` and `long_name`, and `AMRHierarchy.attrs` holds free attributes
+  (the time, the step), which `regrid`, `save` and `to_xarray` keep.
+- `FluxRegister.update` takes several fields in one call (a list of names, with `fluxes(patch)`
+  returning one tuple of face fluxes per field): the areas, volumes and coarse-fine faces of a
+  patch are found once. The fields and records equal those of separate calls exactly. Six fields
+  on 25 patches: 3.2 ms per step instead of 9.4 (one core).
+- `DistributedMultigridBackend` (`backend="distributed-multigrid"`): the geometric multigrid of
+  `MultigridBackend` with its rows split over the MPI ranks, without PETSc. The unknowns are split
+  by recursive bisection into blocks of nearly equal size, whatever ranks the patches are on; the
+  Gauss-Seidel sweeps exchange their ghosts after every colour, so a V-cycle is the serial one to
+  round-off on any number of ranks; levels of at most `gathered_unknowns` unknowns run on every
+  rank. Refined patches, bodies (GMRES), periodic and singular operators, `set_coefficient`,
+  `set_reaction`, `update_reaction` and `solve_owned`. On the host, also with CuPy as
+  the active backend.
+  `benchmarks/scaling/bench_multigrid.py` times it.
+- `coarser_hierarchies` halves a base level whose boxes fill the rectangle also when their bounds
+  are odd (a grid split over ranks), so its multigrid coarsens as that of one box does.
+- The split geometric multigrid scales further in 3D: its default smoother is Chebyshev in single
+  precision (one ghost exchange per step instead of after every colour; `smoother="gauss-seidel"`
+  keeps the serial V-cycle to round-off) with an FMG starting guess (`initial_guess="zero"` to
+  disable), its rows are extracted without copying the sparse patterns, and its setup skips graph
+  colouring for Chebyshev. `AutoBackend` (`backend="auto"`) now resolves by mesh size and rank count:
+  direct FFT/LU on one rank, the split multigrid on refined meshes and on several ranks, with PETSc
+  or pyamg only where geometric multigrid cannot go and a `reason` saying so; on CuPy arrays it
+  solves on the host with a warning. `solve_owned` detects the solver's `solve_local` itself, so an
+  `auto` backend resolved to LU/FFT works with it.
+- `PetscBackend` / `DistributedMultigridBackend` solve only the owned rows prepared by
+  `NodalPoisson`'s distributed numbering (`CompositeNodes.node_ranks`), and a rank with no unknowns
+  still joins every collective.
+- Kernels `csr_apply` and `csr_relax` (products with, and Gauss-Seidel over, some rows of a matrix).
+- `FFTBackend` takes embedded bodies (Dirichlet or Neumann, 2D and 3D, one rank, a Dirichlet axis):
+  `CapacitanceSolver` solves the box by FFT and corrects the rows next to the bodies by Woodbury's
+  identity, two transforms and a dense solve of the corrected rows; the capacitance matrix comes
+  from the box's Green's function by images (one FFT of the reflected box), without a
+  factorization. `AutoBackend` takes it over the LU on boxes of at least `CAPACITANCE_MIN_UNKNOWNS`
+  unknowns and at most `CAPACITANCE_MAX_ROWS` corrected rows: a 2D box with a disc,
+  513^2 15 ms per solve against the LU's 32, 1025^2 83 against 140, setup 5 s against 10.
+- `LUBackend` keeps its factors for a new operator of the same unknowns (`LaggedLU`): after
+  `set_coefficient` or `set_reaction` the solves run GMRES on the new operator, right-preconditioned
+  by the kept factors, to the direct solve's round-off, and factorize again only when that takes
+  more than `LAG_MAX_ITERATIONS` iterations. A new coefficient per step (the direct implicit PIC
+  step) on a 2D box, per step: 257^2 290 -> 125 ms, 513^2 1.5 -> 0.67 s.
+- `BlockScatter`: the sum of per-cell blocks whose rows and columns stay, one `bincount` per call;
+  `NodalPoisson` keeps one per mesh for its coefficient operator.
+- `BlockFFTBackend` for `BlockPoisson`: a direct solve of a uniform grid split into blocks
+  (`BlockFFT`), for a Cartesian box without bodies whose every axis is periodic or has one kind
+  of condition on both faces, one of them Dirichlet. That axis is solved by tridiagonal lines,
+  split over the ranks along it by the responses to the values beyond every rank's ends (one
+  `Allgather` of two rows); the other axes are transformed: the real FFT on one periodic axis
+  (half the data from then on), the complex FFT on the others, sine (Dirichlet) and cosine
+  (Neumann) transforms. A split transformed axis is moved to a pencil and back by
+  `mpiarray.RedistributePlan`; the line axis never moves. The lines run in the compiled
+  `line_sweep` and `line_correct` kernels. On 129 x 128 x 128 nodes it takes 36, 24 and 14 ms per
+  solve on 1, 2 and 4 ranks (2 x 1 x 2 blocks: two moves of half a block).
+  `BlockFFTBackend(precision="single")` runs the transforms, the moves and the lines in 32-bit
+  floats (relative round-off about 1e-7; the potential stays 64-bit).
+- `CoreDiscMap` evaluates the Jacobian at the four corner nodes of the logical square just inside, so the
+  metric of a lumped edge mass is finite there.
+- On a mapped hierarchy `restrict` and the conservative regrid weigh the fine cells by their volumes, so a cell
+  field keeps its `integral` (round-off) through restriction and regridding.
+- `CompositeNodes.deposit` takes a mapped hierarchy (a point charge needs no Jacobian) and `logical=True` for
+  points already in the hierarchy's logical coordinate.
+- Coordinate maps for the hierarchy: `patchwork.mesh.mapping.CoordinateMap`, `IdentityMap` and
+  `AnnulusMap` (`map="annulus"`), `ColellaMap` (`map="colella"`, the smooth non-affine map of the unit square onto a rectangle), `CoreDiscMap` (`map="core_disc"`, a disc on one logical square: a Cartesian core and four Coons-patch blocks in a pinwheel, every kink on a cell face so a solve is second order; `det DF` vanishes at the four corners, which the hierarchy accepts for maps with `singular_corners`, and a map's `kinks` must be cell faces of the base lattice), with F, DF, its inverse, det and the metric at logical points,
+  and `AMRHierarchy(map=...)` with logical bounds, point conversion and Gauss-quadrature volumes
+  and face areas. Construction refuses a left-handed map, an axis, a periodic map that does not
+  close and a map combined with graded axes. The identity map keeps the Cartesian path bit for
+  bit. Tutorial "Mapped domains".
+- `verification/`: Dafny proofs of the index-box helpers (`verification/index_box.dfy`):
+  refining then coarsening a box gives it back, the reverse holds exactly for aligned boxes,
+  coarsening rounds down by less than a cell, refinement keeps boxes valid and multiplies
+  cells and shared cells by rᵈ, and `_overlap` agrees with `_shared_cells`. `make verify`
+  checks them, and so does CI (`verify_dafny.yml`). `test_index_box_properties.py` asserts
+  the same lemmas on the Python functions with Hypothesis, now in the `test` extra. The
+  boxes are refined and coarsened by the new `_refine_box` and `_coarsen_box` in
+  `mesh/hierarchy.py` (used by `add_patch`, the leaf masks and both regrid methods).
+- Edge and face fields on the patches: `CompositeEdges.to_patches` / `from_patches` and the
+  same for `CompositeFaces` move composite values (line integrals, fluxes) to and from the
+  `x-edge` ... `z-face` patch fields (means, the staggered Yee field), restricting where
+  finer cells cover a patch (`spaces/transfer.py`).
+- `interpolate(space, f)`, the de Rham interpolants of the four spaces (node values, line
+  integrals, fluxes, cell integrals; they commute with the gradient, curl and divergence),
+  and `project(space, f)`, the L² projection, lumped or consistent, Cartesian or on the rings
+  (`spaces/projections.py`).
+- The face space's marker side: `CompositeFaces.gather` (compiled: the rotated edge gather in
+  2D, mpifield's face weighting in 3D) and `CompositeFaces.deposit`, its transpose.
+- `metric="cylindrical"` for `CompositeNodes.mass`, `CompositeEdges.mass`,
+  `CompositeFaces.mass` and `CurlCurl` (the meridional field on an r–z hierarchy, the axis
+  natural); the mass blocks take `radius`.
+- Distributed edges and faces: `edge_ranks` / `face_ranks`, `owned`, `owned_index`,
+  `fetch`, `edge_sum` / `face_sum`, and `CurlCurl.solve_owned`, whose rows (also AMS's) are
+  the edges each rank owns.
+
+- A Profiling section in the docs, written by `scope-profiler site` from the runs that
+  `scope-profiler jobs` uploads to max-models/profiling-catalog (`make profiling`); its first
+  case, `profiling/amr_pic.toml`, is the quadtree PIC cycle of `benchmarks/quadtree` from 1 to
+  64 ranks with three meshes. `bench_quadtree.py --profile-out` profiles itself and writes its
+  mesh beside the profile. Guide "Profiling".
+- The mesh regions report their work (scope-profiler's `work=`): cells of the rank for halos,
+  restriction, deposit accumulation and regridding, markers for migration, deposit and
+  interpolation, points for `locate`, so profiles give a time per cell or marker.
+- B2, B4 (2D and 3D) and B6 as profiling cases, strong and weak scaling up to 512 ranks
+  (`profiling/poisson_3d.toml`, `halos.toml`, `markers.toml`): the drivers of
+  `benchmarks/amrex` profile themselves with `--profile-out`, name their timed parts as the
+  AMReX drivers do (`b4.fill`, ...) and grow with the ranks with `--weak`.
+- The AMReX drivers carry the same scope-profiler regions (C API, `profile_out=`), and the
+  B2, B4 and B6 cases run both codes at every rank count (`benchmarks/amrex/run_code.py`), so
+  a case page of the Profiling section compares patchwork and AMReX region by region.
+- A C version of the 2D deposit kernel `deposit_nodes` (`CompositeNodes.deposit` on a 2D
+  mesh): the same patches, the charge to round-off (the same bits as a Pyccel build without
+  fused multiply-adds), 13-14 to 8.2 ns per point on one core
+  (picnic's `extraction_2d`, 31k points on 9595 nodes). The Pyccel version stays for strided
+  arrays and builds without a C compiler.
+- `CellOperator.set_diffusion`: a new diffusion coefficient on the kept geometry and
+  sparsity pattern (the faces, metrics and coarse–fine stencils of the first assembly,
+  each entry's face and weight; a new assembly is a gather and a `bincount`). The CSR
+  `stiffness` is built when asked for. `CellOperator(reuse_factorization=True)`: a new
+  matrix is not factorized; `solve` corrects the last factorization's solution (defect
+  correction) to `rtol` and factorizes again only after `MAX_REUSE_ITERATIONS`
+  corrections or when one stalls (`last_solve` tells which). A backward-Euler step whose
+  coefficients change a little each step costs, on 64 x 32 cells, 1.8 ms instead of 8.3
+  (4–6 corrections, 1e-12 from the direct solve). `CompositeCells` keeps its faces per
+  axis.
+- `CellOperator` in 3D. A coarse–fine face has two directions along it: the coarse value
+  at the middle of the fine face is the coarse cell's plus the quadratic corrections along
+  each (five coarse cells). Symmetric and conservative variants both converge at second
+  order on nested cubes; the conservative one is exact for linear fields. `CompositeCells`
+  faces in 3D are rectangles: `start` and `count` are `(m, 2)` and `face_metric` gives the
+  area and the middle along both other axes.
+- Face- and edge-centered patch fields: `allocate_field(..., centering="x-face")` (a node
+  along x, a cell centre along the other axes), `"x-edge"` (the opposite), and the same for y
+  and z (`CENTERINGS`, `staggering`). Halo exchange (same level, periodic images, linear or
+  quadratic interpolation of the level below), restriction and the regrid transfer take each
+  axis by its kind; restriction averages over the cell axes and takes the coinciding fine
+  point along the node axes, so the curl of a restricted edge potential has the fine fluxes
+  through every coarse face (constrained transport on the composite mesh in 3D). Cartesian
+  only. `Patch.local_coordinates` gives the points of a field of any centering.
+- `exchange_halos(name, interpolation="quadratic")`: the halo points filled from the level
+  below take three coarse points per axis (Lagrange, biquadratic in 2D, triquadratic in 3D,
+  quadratic in 1D; one-sided next to a non-periodic wall, across periodic faces as before)
+  instead of two, for node and cell fields. The halo values are third order, so the 5-point
+  Laplacian of a node potential at a coarse-fine edge (the current of an MHD potential) is
+  first order in the maximum norm instead of O(1): its largest error at the edge goes 8.1,
+  3.9, 1.9, 0.97, 0.48 for 8 to 128 base cells, against about 38 for all of them with the
+  bilinear halos. The patch's own points, the nodes it shares with the level below included,
+  keep their values; where a coarse point of the stencil is on no patch, the point falls back
+  to the bilinear weights. Bilinear stays the default. New tutorial "Halo interpolation".
+- Quadtree regridding: `AMRHierarchy.regrid(method="quadtree", block_size=16)` places the
+  patches as the blocks of a quadtree (an octree in 3D) instead of Berger-Rigoutsos clusters:
+  every level is cut into aligned square blocks of `block_size` cells, a block holding a tag is
+  a patch, the blocks of a level are the children of those below, and the tree is balanced by
+  the nesting margin. Blocks at the edge of the domain or of forbidden cells are cut to their
+  allowed cells. `quadtree_boxes` gives the boxes on their own. More cells are refined than
+  with clusters, but all patches have one size and a regrid keeps most of them. Tutorial
+  "Quadtree patches".
+- `placement="morton"`: `regrid` puts the patches on the ranks along a Morton curve
+  (`curve_ranks`), all levels on one curve keyed in cells of the finest level, cut into runs
+  of about equal cells with the base level's cells counted.
+- Morton cuts weighted by cost: `regrid(..., placement="morton", cost=...)` weighs every patch
+  by its cells plus the cost of its leaf cells (`box_costs`), e.g. the markers of
+  `marker_counts` times what a marker costs against a cell; `rebalance(cost)` places the
+  patches of a hierarchy again by them and moves the fields.
+- The halo geometry of every patch (its copies and interpolation weights) is kept on the
+  hierarchy and handed on by `regrid`: a patch with the same box and ranks and the same
+  patches within reach of its halo reuses it instead of finding it again.
+- Benchmark `benchmarks/quadtree`: clusters against quadtree blocks in a particle-in-cell
+  cycle, serially and under MPI with both placements (`RESULTS.md`).
+- `marker_tags(hierarchy, x, y, per_cell=..., levels=...)`: tag the cells that hold more than
+  `per_cell` markers, counted over all ranks.
+- Graded axes: `AMRHierarchy(axis_nodes=...)` takes, per axis, `None` (uniform) or the
+  physical positions of the base nodes. The map from the logical coordinate (the one of the
+  patches, levels and kernels) to the physical one is linear in every base cell, so every leaf
+  cell is a physical box and finer levels split the base cells evenly. `node_positions`,
+  `cell_sizes`, `to_logical` and `to_physical` (periodic axes map by whole periods) give the
+  geometry; `cell_volumes` and `face_areas` take one index array per axis and return physical
+  measures (also in r–z). `locate`, `owner`, `migrate`, `deposit` and `interpolate` convert the
+  points; the coordinates of patches, `CompositeNodes`, `CompositeCells`, `CompositeEdges` and
+  `CompositeFaces` are physical, and so are their sizes, volumes, lengths and areas.
+  `NodalPoisson` (planar and r–z, with Shortley–Weller rows from the physical arms) and
+  `CellOperator` (the coarse values on coarse-fine faces interpolated through the physical
+  centres) converge at second order on graded meshes with patches; `CompositeEdges.deposit_paths`
+  cuts a path where it crosses a base plane of a graded axis and keeps the charge to round-off,
+  and `gather` divides by the physical cell size. The multigrid's coarse levels keep every other
+  base node; the FFT backend and `solve_poisson` take uniform axes only. Tutorial "Graded axes".
+- `graded_nodes(lower, upper, spacing, through=...)`: the nodes of a graded axis whose cells
+  follow a local size (a function of `x` or `(x, dx)` pairs, linear between them), with
+  neighbouring cells that change smoothly, and nodes at the `through` positions (electrode
+  faces, aperture edges), each stretch between them graded on its own.
+- `PatchHierarchy.deposit` and `interpolate` take `splines=`, the B-spline degree of the shape
+  (1, the default and the cloud-in-cell weights so far, 2 or 3) or an `mpifield.Splines`;
+  the field needs a halo of `mpifield.splines(p).halo` nodes (2 from degree 2 on). From degree
+  2 on a stencil that would reach past the edge of the marker's patch folds onto the patch's
+  edge nodes (as at a bounded wall), so `accumulate_halos` drops nothing and the total is
+  kept; `interpolate` stays the transpose of the deposit. `CompositeNodes` and
+  `CompositeEdges` stay at degree 1 (leaf cells with hanging nodes).
+- patchwork runs in the browser with Pyodide, and a live demo page in the docs refines a mesh
+  there: controls for the charges, their width, the refinement threshold, the number of levels
+  and the longest patch side regrid a hierarchy around Gaussian charges and solve their
+  potential with `NodalPoisson`, drawn on the patches of every level. It uses
+  starlight-theme's `PyodideDemo`; the docs workflow builds the wheels it installs
+  (`pyodide: true`), and a Pyodide check in CI (`.github/workflows/pyodide.yml`) installs the
+  wheel, imports every module and runs the demo.
+- `CompositeEdges.gather(points, e)`: the field of an edge field at points, `evaluation`
+  applied to `e` with mpifield's compiled edge gather (`mpifield.WHITNEY`) on the block of each
+  point's patch.
+
+### Changed
+
+- On a 1D mesh without gaps `CompositeEdges.deposit_paths` and `gather` run on the line kernels
+  instead of patch by patch: 1e5 paths on a three-level line take 1.5 ms instead of 9.5 ms,
+  the gather 0.6 ms instead of 4.0 ms. `gather` there also checks the number of edge values.
+- Distributed marker deposit and gather keep one fused `scatter_patches_*` or
+  `gather_patches_*` call per rank, using only the rank's local patch blocks and a single
+  collective check of the owners; no field or marker array is allgathered. `accumulate_halos`
+  now starts the halo exchanges of every local patch together (`wait=False`), moves copies
+  owned by this rank directly in the host flat field, and packs only copies owned by another
+  rank into one `Neighbor_alltoallv` of `(owner patch, node indices..., charge)` over a
+  symmetric neighbour graph (one-time allgather of the ranks' possible destinations; no
+  all-rank all-to-all per step). Charge stays exact on 1-4 ranks with uneven markers, equal or
+  unequal patch placement, periodic seams and notched domains; mpiarray creates its peer graph
+  communicator when its cached neighbour set changes. On free cores, B7 markers2d deposit
+  medians (1/2/4 ranks, strong 4M / weak 16M markers, 3 runs) are 19.50/10.61/5.06 ms strong
+  and 19.84/21.59/22.92 ms weak versus AMReX 34.50/19.47/10.42 and 34.76/41.82/49.58 ms
+  (0.57/0.55/0.49x and 0.57/0.52/0.46x); strong speedup 1->4 is 3.85x and weak growth 1.16x,
+  and gather is 0.39-0.66x AMReX at 1-4 ranks. The marker benchmark takes the active-marker
+  copies outside the deposit timer, `_point_matrix` reads a pooled column base without
+  copying, the CPU `accumulate_halos` dispatches without a per-step `Allreduce`, and `uv.lock`
+  uses the mpiarray graph cache. On 4 ranks the strong/weak transport is at most
+  12,384/329,088 remote bytes per rank (field 107,736/430,944 bytes per rank). There is no
+  fixed marker cap; a rank packs `(remote copies, ndim + 2)` float64 rows and an oversized
+  allocation raises `MemoryError`.
+
+- `AMRHierarchy.deposit` makes one compiled call (`patchwork.kernels.scatter_patches_1d`,
+  `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
+  patch map, the blocks' flat node arrays and their metadata, in C++ (OpenMP) or the
+  Pyccel/NumPy fallback on the CPU (the kernels also have a CUDA version; patchwork's
+  device fields keep their existing GPU path for 5.2). The exact charge is unchanged and
+  `accumulate_halos` moves the duplicate nodes with flat indices.
+- `CellOperator` takes `coarse_fine="conservative"` when it is not given (it was `"symmetric"`):
+  second order in the maximum norm next to coarse-fine edges too, at the same cost. The matrix is
+  then not symmetric; ask for `"symmetric"` where conjugate gradients or an energy balance need
+  it. A mapped hierarchy takes only `"symmetric"` and uses that.
+- `add_patch` and the check of `base_boxes` look only at the patches near a new one, so building or
+  regridding a hierarchy is linear in the number of patches, not quadratic: 17 ms instead of 1.8 s
+  to add 2416 patches to 1024 (one core).
+- `regrid` moves the fields with index arrays over all patches at once instead of a loop over the
+  new patches, shared by the fields of one centering and kind of fill (`mesh/transfer.py`): 0.10 s
+  instead of 1.19 s for a cell and a node field on 2439 patches (one core), 0.11 s instead of
+  1.22 s on two ranks. The values are the same to the last bit.
+- The README and the docs say what exists: 1D, 2D and 3D, the distributed solve
+  (`backend="petsc"`), and a comparison with AMReX from `benchmarks/amrex/RESULTS.md`.
+- The first new diagonal of the multigrid (`set_reaction`, `update_diagonal`) looks the pairs
+  of the interpolations up in the coarse matrix instead of sorting them all: 0.66 s instead of
+  2.7 with 419 000 unknowns, the same matrices bit for bit.
+- `locate_points` has a C version (`locate_points_c.c`), bit for bit the Pyccel one and 1.7
+  times faster per point (12 ns against 20 on a 2D two-level spoke case): `locate` and the
+  owner of a marker on split patches, once per marker and step in a migration.
+
+- `NodeFetch` and `NodeSum` are `Fetch` and `RankSum`, shared by the nodes, edges and faces.
+- The halo exchange and the restriction are index schedules: their geometry comes from a
+  compiled kernel (`mesh_schedules`, C++ with a Pyccel version), as rows of points, and they
+  run on one flat array per field and rank, which the patch arrays now live in
+  (`patchwork.mesh.schedules`). Between ranks the values travel in one `mpiarray.IndexPlan`.
+  On B4's meshes (one core) the first fill and restriction, schedules included, take 23 ms
+  instead of 9.9 s for 1024 patches in 2D, a halo fill 0.077 ms instead of 15 and a
+  restriction 0.10 ms instead of 8.7 (AMReX: 0.91 and 0.42); 512 patches in 3D: 0.61 and
+  0.15 ms (AMReX 1.09 and 0.15). Between ranks a coarse value is averaged on the rank of its
+  fine samples and only the mean travels.
+  The halo geometry is no longer kept across `add_patch` and `regrid`: finding it again
+  costs less than looking it up did.
+- `NodalPoisson` needs about half the memory to build. Its operator is summed edge by edge,
+  one axis at a time, with int32 indices; without a reaction `stiffness` and `matrix` are one
+  matrix, which the multigrid keeps without a copy (`CompositeMultigrid.update_operator`
+  takes `copy=`); `set_reaction` adds the reaction to the reduced stiffness, so the operator
+  on all nodes is dropped after the build. `CompositeNodes` drops its table over the finest
+  lattice once it is built and finds the domain's boundary without the leaf-cell map, which
+  is now built only for markers. Peak memory on B2 (3D, base 64, 690k unknowns): 837 MB
+  instead of 1973 with `multigrid`, 812 instead of 1938 with `amg`; B1 (2D, base 512): 563
+  instead of 796 MB; the operator is built in 0.6 s instead of 2.8. The matrices are the
+  same.
+- `CellOperator` needs less memory to assemble and to factorize again. Its sparsity pattern
+  is summed one pair of stencil columns at a time and the entries are placed in it by a
+  search, with 32-bit positions, instead of two sorts of all entries; it keeps the CSR
+  stiffness instead of the raw entries and takes the CSC free block from it. A new
+  factorization (`set_reaction`, `set_diffusion`) drops the old factors before computing
+  the new ones. `CompositeCells.owner` holds 32-bit cell numbers. On B3 (2D, base 512, LU)
+  the build peaks at 1385 MB instead of 1627 (symmetric) and 1349 instead of 1513
+  (conservative); refactorizing peaks at 1535 MB instead of 2230, and in 3D (base 32) at
+  1565 instead of 2657. The matrices are the same.
+- The multigrid's coarse levels: `CompositeNodes.evaluation` (and so the interpolations)
+  stores only the corners with a weight, `CompositeNodes` numbers its nodes without an
+  array of all corners' coordinates and with a 32-bit lattice table, and the multigrid
+  keeps the lattice coordinates of its levels only for the Gauss-Seidel smoother. B2 (3D,
+  base 64) with `multigrid`: 757 MB instead of 848; B1 (2D, base 512): 514 instead of 562.
+- The Gauss–Seidel smoother's compiled V-cycle: the kernel's concatenated level matrices
+  and transfers are filled in place, one level at a time, instead of from int64 copies of
+  every level; of the renumbered patterns only the (32-bit) positions of their values are
+  kept; and a new operator drops the last kernel arguments before building its own. B1
+  (2D, base 512) with `smoother="gauss-seidel"`: 851 MB instead of 1117, and 664 MB kept
+  instead of 769; 3D (base 48): 526 MB instead of 689. The solutions are the same.
+- `CompositeNodes.deposit(..., patches=out)` gives every point its patch (what
+  `AMRHierarchy.locate` returns) in the same pass as the deposit, from the new
+  `CompositeNodes.cell_patch`; and `points` may have more columns than there are charges
+  (the first are deposited), so a marker store with room to spare needs no copy. The 2D
+  and 3D deposit kernels split the points over the OpenMP threads, each into its own row of
+  a buffer summed in thread order (reproducible for a given number of threads), and
+  `locate_points` runs its loop in parallel. On picnic's 2D spoke case (570 000 markers,
+  6 patches, 4 threads) locate plus deposit took 25 ms, the fused deposit takes 3 ms.
+- Placement along a Hilbert curve (`placement="hilbert"`, cunumpy's `hilbert_encode`) next to
+  the Morton curve: `morton_ranks` is now `curve_ranks(..., curve="morton" | "hilbert")`.
+  `placement="balanced"` takes `cost` too, cut by `knapsack_ranks` (the largest cost first to
+  the least loaded rank). `cost` may also map a patch `(level, box)` to a measured cost, which
+  `deposit(..., times=...)` and `interpolate(..., times=...)` collect per patch;
+  `rebalance(cost, placement=...)` places by any of them.
+- `deposit` and `interpolate` add the markers of all patches in one pass into a buffer of the
+  blocks: cloud-in-cell by one `bincount`, the quadratic and cubic B-splines in one compiled
+  call (the new `scatter_blocks` and `gather_blocks` kernels, with mpifield's `spline_cell`;
+  10-35% faster than mpifield's kernels patch by patch); other shapes keep their kernels per
+  patch. The `accumulate_halos` schedule is built from the nodes of all local patches at once
+  (68 to 11 ms on the quadtree benchmark's 8-cell blocks); a marker's owner comes from a table where its patch is on one rank; the halo
+  signatures test all patches of a level at once.
+- `regrid(..., fields=[...])`: the fields whose values are moved (default: all); the others
+  are allocated on the new hierarchy and zero.
+- `CompositeNodes` finds the cells under finer patches from one coverage mask per level (it
+  compared every patch with every patch of the next level); the `accumulate_halos` schedule
+  takes the rank of a node's owner from a table; halo copies between two patches are kept
+  per pair across regrids; `in_domain` is a bounds check where the domain fills its box.
+- `deposit`, `interpolate`, `owner` and `migrate` group the markers by patch with one sort
+  instead of a scan of all markers per patch, and `marker_counts` histograms only the finest
+  level and sums it into the coarser ones: the quadtree benchmark's cycle 20-27% faster
+  (with mpiarray's faster `CopyPlan`).
+- `locate_points` (Pyccel) is about twice as fast (35.7 to 15.9 ns per point on a two-level
+  hierarchy of picnic's extraction case), with the same results: the cell on each level is the
+  finest cell divided by the level's span in double precision instead of Pyccel's integer floor
+  division, which takes tens of cycles per division.
+- `AMRHierarchy.cell_volumes(level, *index)` and `face_areas(level, axis, *index)` take one
+  index array per axis (they broadcast), since the measures depend on every index on a graded
+  axis.
+- The halo and restriction schedules find a patch's neighbours through a bin index of each
+  level's boxes instead of testing every pair of patches: building them is linear in the number
+  of patches. The first `exchange_halos` with 1024 patches of a 2D level took 9.9 s, now 0.4 s;
+  512 patches in 3D 4.7 s, now 0.8 s (`benchmarks/amrex`, B4). The schedules are unchanged.
+- `CompositeEdges.deposit_paths` runs mpifield's compiled path deposit (`mpifield.WHITNEY`)
+  patch by patch in 1D, 2D and 3D: each path is clipped to the leaf cells of every patch (its
+  box without its children's, shifted by whole periods on a periodic axis) and integrated on
+  the patch's block, whose edges map to the composite ones. The same current as the NumPy
+  pieces to round-off; 1e5 paths on a 2D three-level hierarchy 490 → 31 ms (scope-profiler,
+  medians of 10 calls, four threads). patchwork's own `deposit_paths_1d` kernel is gone: on a
+  line the composition takes 22 ms for 1e5 paths where it took 12 ms. Needs mpifield with
+  `WHITNEY`.
+
+- `plot_patches` options for drawing a hierarchy as part of another figure: `transpose`
+  (the second axis horizontal, e.g. `x` of an `(r, x)` hierarchy), `scale` (e.g. `1e3` for
+  millimetres), `mask_covered=False` (every level's grid in full, not hidden under the finer
+  patches), `colors` and `labels` per level, and `title`. The legend entries are the labels
+  of the plotted cell lines (or outlines), so a legend drawn later on the axes keeps them.
+
+- `CompositeMultigrid.update_reaction(weights)`: the operator without a reaction plus the
+  lumped reaction `T^T diag(w) T` (`T` the hanging nodes from the unknowns), its finest and
+  first coarse levels from precomputed maps of the weights instead of Galerkin products. A
+  Newton step of a Boltzmann species takes its Jacobian this way on refined hierarchies too,
+  where `update_diagonal` does not apply.
+
+- The compiled multigrid V-cycle (`smoother="gauss-seidel"`) runs on OpenMP threads
+  (`MultigridBackend(num_threads=...)`, by default `OMP_NUM_THREADS` or the usable cores):
+  multicolour Gauss–Seidel, red-black on seven-point stencils and the eight lattice parities
+  on the coarse 27-point ones (independent sets of the graph on composite levels), each level
+  numbered colour by colour. The result does not depend on the threads; on 413 000 unknowns
+  a cycle takes 24 ms on one thread and 8.8 ms on four.
+
+- `NodalPoisson(metric="cylindrical")`: the axisymmetric Poisson problem on an r–z hierarchy,
+  finite volumes over the rings (each conductance weighted by 2π times the mean radius of its
+  half cell, each control volume by its quarter cells', the 1/r term in the Shortley–Weller
+  rows), second order also across coarse–fine interfaces and with embedded bodies; the axis
+  takes no condition. `NodalPoisson.volumes` are the control volumes in the metric. Lumped
+  mass only, no coefficient. Example "Axisymmetric potential around a rod".
+- `NodalPoisson(reaction=...)` and `set_reaction(c)`: a lumped reaction term `c phi`, e.g. the
+  Jacobian of a Newton step for a Boltzmann species; only the reduction is redone.
+  `stiffness` is the operator without it, `unknowns` the order of the columns and `values`
+  the prescribed values. The FFT backend refuses a reaction (`"auto"` takes the LU).
+- `MultigridBackend(smoother="gauss-seidel")`: symmetric Gauss–Seidel smoothing, with the whole
+  V-cycle in a compiled kernel (`multigrid_vcycle`) when the coarsest level has at most 2000
+  unknowns. `CompositeMultigrid.update_diagonal` and `update_operator` take a new operator
+  without the system; one that differs only on its diagonal (a reaction, `set_reaction`) gets
+  its first coarse level from a precomputed map instead of a Galerkin product. With the Jacobian
+  of every Newton step: a 3D Boltzmann extraction (55 000 nodes) 3.7 → 2.0 ms per V-cycle,
+  25 → 10 ms per update; `preconditioner` as on `AMGSolver`.
+
+
+- Compiled kernels for the node deposit in 1D and 3D (`deposit_nodes_1d`,
+  `deposit_nodes_3d`; only 2D had one): `CompositeNodes.deposit` of 1e5 markers on a line
+  5.0 → 0.59 ms, in 3D 21 → 7.5 ms. The deposit no longer copies points and charges that are
+  already C-ordered (the copies cost as much as the kernel).
+- The edge space on a line: `CompositeEdges` takes 1D hierarchies (the edges are the leaf
+  cells; none hangs), and `deposit_paths` walks each path in a compiled kernel there
+  (`deposit_paths_1d`): 1e5 paths 50 → 3.1 ms.
+- Examples "Multigrid over patches" (3D: the LU's setup grows much faster than the multigrid's,
+  1.7 s against 0.12 s at 32^3, a step with a new coefficient 11x faster; iterations do not
+  grow with the patches) and "Anisotropic coefficients" (a tensor turned against the grid: second
+  order with its off-diagonal terms, no convergence without them; multigrid iterations
+  independent of the mesh up to an anisotropy of about ten).
+- A variable coefficient for `NodalPoisson`: `-div(K grad phi)` with `K` per leaf cell (a
+  number, a diagonal or a symmetric tensor, whose off-diagonal entries couple the edges of
+  different axes) or per edge (`edge_coefficient`, e.g. a deposited susceptibility), lumped or
+  consistent, in 1D, 2D and 3D; `set_coefficient` reassembles it for a new coefficient
+  (`spaces.mass.stiffness_blocks`, `edge_cross_blocks`). `CompositeNodes.cell_centers`.
+- `backend="multigrid"` (`MultigridBackend`, `CompositeMultigrid`): geometric multigrid over
+  the patches. The levels are the hierarchy without its finest levels, then its base level
+  coarsened by two; Galerkin operators, Chebyshev/Jacobi smoothing, CG (GMRES with bodies),
+  also the singular operators. 8-12 iterations independent of the refinement levels and the
+  cell count with a variable tensor coefficient; `set_coefficient` keeps the interpolations,
+  and one V-cycle is a preconditioner on its own. Tutorial "Variable coefficients".
+- Three dimensions. Hierarchies, `locate` (the kernels take three axes), clustering and
+  regridding, halos and restriction, `CompositeNodes` (a hanging node on a coarse edge or in a
+  coarse face takes the multilinear interpolant of the coarse cell's corners), the node deposit
+  and `NodalPoisson` (faces `z_lower` and `z_upper`; Dirichlet, Neumann and bodies) in 3D; the
+  boundary of a 3D mesh is made of quads (`CompositeNodes.face_pieces`). BoomerAMG through
+  `backend="petsc"` solves the 3D nodal Poisson. `CellOperator` stays 1D and 2D and says so.
+  Tests in `test_3d.py`, also under `mpirun`.
+- The edge space in 3D: twelve Whitney edges per cell, hanging edges on coarse edges and inside
+  coarse faces, the gather, the mass and the charge-conserving path deposit (Simpson's rule
+  along each piece).
+- The face space `CompositeFaces` (lowest-order Raviart–Thomas, 2D and 3D): fluxes through the
+  faces of the leaf cells, hanging faces, the divergence to the leaf cells, the curl from the
+  edges (3D; `cell_curl` in 2D), the face interpolant and the lumped or consistent face mass
+  (`spaces.mass.face_mass_blocks`). `C G = 0`, `D C = 0` and `C T1 = T2 C T1` hold exactly.
+  The mass matrices take a coefficient per leaf cell (`mass(lumped, weight=...)`).
+- `CurlCurl`: `curl(nu curl A) + beta A = J` on the edges of a 2D or 3D hierarchy, electric
+  or magnetic faces, lumped or consistent mass, an optional weak Coulomb gauge, solved by
+  SuperLU (also complex `beta`) or by conjugate gradients with hypre's AMS
+  (`solver="ams"`, rows split over the ranks; also the singular magnetostatic problem). The
+  PETSc CI job runs its tests. Tutorial "Three dimensions".
+
+- Lumped or consistent mass per space, from one set of per-cell blocks
+  (`patchwork.spaces.mass`: `node_mass_blocks`, `edge_mass_blocks`, in any dimension):
+  `CompositeNodes.mass(lumped=...)` (lumped: the control volumes; consistent: the Q1 mass),
+  `CompositeEdges.mass` now assembled from the same blocks, and
+  `NodalPoisson(mass="lumped" | "consistent")`: the finite-difference five-point stencil or
+  the Q1 finite elements, both `T^T G^T M1 G T` with the edge mass of that kind and the source
+  integrated with the node mass of that kind. The consistent scheme is exact for bilinear
+  potentials across coarse–fine interfaces; it takes no embedded bodies, and the FFT backend
+  declines it (`LinearSystem.mass`; `"auto"` takes the LU). Section "Finite differences or
+  finite elements" in the edge-space tutorial.
+
+- A guide to the MPI communication in the docs (`guides/mpi-communication`, a Guides section
+  in the header and sidebar): the communicators of the patches, mpiarray's copy plan behind
+  every exchange, the sources of the halo cells, the interpolation buffers, restriction, the
+  deposit with its migration and accumulation, regridding, refluxing and the composite
+  solves, with eight figures (`docs/mpi_figures.py`, `make docs-figures`), a summary table of
+  the MPI calls of every operation and a checklist for code under MPI. An interactive
+  explorer (`docs/src/components/HaloExplorer.astro`) shows, for a chosen number of ranks,
+  placement and periodicity, where every halo cell comes from and the message matrix of the
+  halo exchange's `Alltoallv`.
+
+- Method cards (methodcard) on the numerical methods: the hierarchy and its $(r, z)$ metric,
+  the marker deposit and its accumulation, halos, restriction and the conservative fill,
+  tagging, clustering and regridding, the composite nodes and the nodal Poisson operator (with
+  the cut edges and Shortley-Weller rows), the cell operator (energy, coarse-fine treatments,
+  walls, axis, bodies) with its gradient and curl, the edge space (gradient, Whitney
+  interpolant, mass matrices, charge-conserving path deposit), refluxing, the solver backends
+  and the legacy cell Poisson solve, with their assumptions and references.
+  `test_method_cards.py` checks them: SymPy rules for ten closed forms, the observed order of
+  `NodalPoisson`, `CellOperator`, `CellOperator.gradient` and `HaloExchange`, and the cards of
+  the docs against those of the code. Adds the `methodcard` dependency.
+- A Numerics section in the docs (header and sidebar): an overview of the methods
+  (`docs/src/content/docs/numerics/index.mdx`, with the main cards) and one page per module
+  (starlight-theme's `methodcard: { pages: true }`, theme 0.7.4).
+
+- `CompositeEdges`: the lowest-order edge space of a 2D hierarchy, one line integral of the
+  field per edge of the leaf cells. A coarse edge on a patch edge is two hanging half-edges
+  (`reduction`, which commutes with the gradient: `G T = T1 G T`). `gradient` (the incidence of
+  edges and nodes), `mass(lumped=True|False)` (lumped, `G^T M1 G` is `NodalPoisson`'s
+  operator), `evaluation(points)` (the field at points, the gradient of the bilinear potential
+  for `G phi`) and `deposit(points, vectors)`, its transpose. `CompositeNodes.point_cells`
+  gives the leaf cell of points and where in it they are. Tutorial: the edge space.
+
+- `CompositeEdges.deposit_paths(start, end, charges)`: the current of charges moving along
+  straight paths, each path split at every cell face it crosses (patch edges and periodic
+  seams included) and integrated exactly against the edge functions. The charge is conserved
+  to round-off: `(G T)^T j` is the change of the deposited nodal charge. A NumPy reference.
+
+- `AMRHierarchy.wrap(points)` and `wrapped(points)`: points beyond a periodic face moved back
+  into the domain, in place or as a copy (the array itself when nothing needs wrapping), and
+  `AMRHierarchy.node_grid(patch)`: a patch's nodes as an `mpifield.BlockGrid`, for compiled
+  kernels that run on a patch's node array. The private copies in `cells` and `nodal` are gone.
+
+- Solver backends (`patchwork.backends`): `NodalPoisson(backend=...)` takes a `Backend` or
+  its name, and every backend solves the same assembled operator (`LinearSystem`).
+  `"lu"` (`LUBackend`, the default) factorizes it with SuperLU, or with LAPACK's tridiagonal
+  LU (LDL^T when symmetric) on a line; `"fft"` (`FFTBackend`) solves a uniform mesh without
+  bodies with fast transforms (FFT on periodic axes, DST-I between Dirichlet faces, DCT-I
+  between Neumann faces), also the singular operators (every axis periodic or Neumann: the
+  solution of zero mean), and `spectral=True` inverts the exact Laplacian on a periodic box;
+  `"petsc"` (`PetscBackend(rtol=, options=)`) is the distributed solve; `"auto"` takes the
+  LU on a line, the FFT where it applies and the LU elsewhere. A backend refuses what it
+  cannot solve with a reason (`Backend.unsupported`).
+
+- `AMRHierarchy.interpolate(x, y, name)`: a node-centered field at markers, each read in the
+  finest patch that holds it (the transpose of `deposit`), for fields computed patch by patch
+  such as an electric field that jumps at a coarse-fine edge. The markers are on their
+  owners (`migrate`) and the halos filled (`exchange_halos`).
+
+- `FluxRegister`: conservative explicit steps of a cell-centered field on the patches
+  (Berger–Colella refluxing). `update` advances every patch by the divergence of the face
+  fluxes a model computes from its halos and records the fluxes through coarse–fine faces;
+  `reflux` gives the coarse cells next to finer levels the fine fluxes instead of their own
+  and restricts onto the covered cells. The `integral` is conserved to round-off, in the
+  Cartesian plane, in r–z and on a line, with one time step for all levels or with fine
+  levels subcycling (their fluxes summed over their steps), and with multi-stage methods
+  (`scale`).
+- `AMRHierarchy.face_areas`: the face areas that go with `cell_volumes` (rings in r–z, 1 on
+  a line).
+- `exchange_halos(name, level=, below=)`: the halos of one level only, interpolated from
+  another field of the level below (the coarse values at the time of a subcycled step);
+  `restrict(name, level=)`: onto one level only.
+- `NodalPoisson(backend="petsc")`: a distributed solve. Every rank assembles only the rows
+  of the unknowns it owns (`CompositeNodes.node_ranks`, from the ranks of the patches), from
+  the leaf cells around them, and PETSc solves them together: conjugate gradients (GMRES
+  with embedded bodies) and BoomerAMG, or GAMG without hypre, to `rtol`, with GMRES and
+  block Jacobi as a fallback. The potential agrees with the SuperLU solve (still the
+  default) to the solver tolerance on any number of ranks, on lines and planes.
+  `PetscSystem`, the `petsc` extra (petsc4py), `CompositeNodes.cell_ranks` and
+  `examples/distributed_scaling.py`.
+- 1D hierarchies: `AMRHierarchy(base_shape=(nx,))` is a line (a uniform 1D grid is a
+  hierarchy of one level), with `bounds=((x0, x1),)` and `periodic=(flag,)`; `ndim` gives
+  the number of dimensions. The 2D code paths are now written for either: patches and
+  fields, `exchange_halos` and `restrict` (on MPI ranks too), `integral`, tagging,
+  `cluster` (on a 1D array of tags), `regrid` with conservative fields, `forbid` and
+  `min_patch_size`, `locate`, `owner`, `migrate`, `deposit` and `accumulate_halos`
+  (`locate(x)`, `owner(x, name)`, `migrate(x, *arrays, name=)`, `deposit(x, charge, name)`
+  in 1D), `CompositeNodes`, `NodalPoisson` (the three-point stencil; no node hangs),
+  `CompositeCells`, `CellOperator` with both coarse–fine treatments, bodies, floating
+  bodies and `gradient`, and `plot_patches` (a line plot). Functions of the position take
+  `(x)` in 1D. Tests: `test_line_patches.py` (also under `mpirun`) and
+  `test_line_solvers.py`, the 1D counterparts of the 2D ones: second-order manufactured
+  solutions across coarse–fine points, charge conservation of the deposit, conservation
+  through restriction and regridding, and picnic's `DirichletPoisson1D` (the same
+  potential to round-off) and `SheetField1D` (deposited sheets give its exact potential at
+  the nodes, on refined lines too).
+- `stiffness_blocks` with batched products instead of one einsum: `set_coefficient` about 4x
+  faster (0.3 s instead of 1.7 s for 40^3 cells).
+- Three layers (`patchwork.mesh`, `patchwork.spaces`, `patchwork.solvers`), each importing
+  only the ones below it when it loads (`test_layers.py`):
+  - `patchwork.mesh`: `hierarchy` (was `patchwork.mesh`), `halos`, `regrid`, `accumulate`,
+    `reflux`, `plotting`.
+  - `patchwork.spaces`: `nodes` (`CompositeNodes`, from `patchwork.nodal`), `edges`, `cells`
+    (`CompositeCells` and `cell_body`, from `patchwork.cells`) and `boundaries` (`Dirichlet`,
+    `Neumann`, `EmbeddedDirichlet`, `EmbeddedFloating`, the domain's faces and the surface
+    location on mesh edges).
+  - `patchwork.solvers`: `nodal_poisson` (`NodalPoisson`, `solve_nodal_poisson`, from
+    `patchwork.nodal`), `cell_operator` (`CellOperator`, from `patchwork.cells`), `backends`,
+    `distributed`, `poisson`.
+  The names exported by `patchwork` are unchanged; code that imported the old modules
+  (`patchwork.nodal`, `patchwork.cells`, `patchwork.backends`, ...) imports from the new ones.
+
+- `NodalPoisson`: `backend="superlu"` is now `"lu"`; `rtol=` and `petsc_options=` moved to
+  `PetscBackend(rtol=, options=)`; `solver.system` is the `LinearSystem` and `solver.solver`
+  what the backend set up (a factorization, a `PetscSystem`, an `FFTSolver`).
+- `AMRHierarchy.deposit` runs mpifield's compiled linear weighting
+  (`mpifield.LINEAR.scatter_block`) on each patch block instead of a NumPy `bincount`; the
+  result is unchanged to round-off. New dependency: `mpifield`.
+- The kernels are built with cunumpy's `KernelPackage` (`patchwork.kernels.KERNEL_PACKAGE`):
+  `kernels/_build.py` is gone, the build cache is still `PATCHWORK_KERNEL_CACHE`.
+
+- `locate` (and `owner`, `migrate`, `deposit`) runs a compiled kernel (Pyccel, the new
+  `pyccel` extra, also in `test`; its NumPy version runs without it): one pass over the
+  points, one division per axis and a lookup per level, instead of NumPy passes per level.
+  A point's cell is now its cell on the finest lattice divided down to its patch's level,
+  the leaf cell `CompositeNodes` puts it in. 25,000 markers on five patches: 4.6 to 0.9 ms;
+  200,000 on 338 patches: 45 to 16 ms (one thread, a loaded machine).
+- `CompositeNodes.deposit` in 2D runs a compiled kernel (one pass, no matrix): 2.9 to
+  1.0 ms and 38 to 20 ms in the same two cases.
+- `CompositeNodes` keeps `patch_nodes` (read-only now) and which patch `from_patches`
+  reads every node from, found at the first call on a mesh; on one rank `from_patches`
+  reads the patch arrays in place: 1.1 to 0.18 ms and 31 to 3 ms (the first call on a
+  mesh costs about one and a half calls of before).
+- `accumulate_halos` on one rank skips the transport and adds the copies along paths
+  found at the first call: 0.41 to 0.12 ms and 49 to 5.5 ms.
+- cunumpy is a direct dependency (the kernel dispatch and the Pyccel build cache).
+- `AMRHierarchy`'s `bounds` and `periodic` default to `None`: the unit interval or square,
+  and no periodic axis. `IndexBox`, `spacing`, `level_shape`, `lower_bound` and the patch
+  coordinates have one entry per axis. `solve_poisson` stays 2D (use `CellOperator`), as
+  do the r–z geometry and `CellOperator.curl`.
+- `PetscSystem` gets its PETSc communicator from `maybempi.petsc_comm` (maybempi devel)
+  instead of converting it by hand.
+
+### Removed
+
+- `benchmarks/scaling/campaign.py`, its job scripts and efficiency tables: the profiling cases
+  and the Profiling section replace them. `bench_mhd.py` stays, for carafe's section.
+
+### Fixed
+
+- `CompositeEdges.deposit_paths` deposits a path once when it runs along a face shared by two
+  patches (it was counted twice, which broke the continuity equation), and a path that lies
+  beyond the wall of a gap by rounding deposits its current.
+- The `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a periodic
+  position the same way in C, CUDA, NumPy and Pyccel (an exact `fmod`, nothing multiplied).
+  A position a few periods out, next to a seam, could be located outside the domain, and the
+  versions could put it on opposite sides of the seam.
+- The CUDA `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a
+  position just below a periodic seam at 0, whose quotient by the length underflows (e.g.
+  `-5e-324`), into the domain, as the CPU versions do; it counted as outside before.
+- A marker on the wall of a gap or on a re-entrant corner of the domain (`base_boxes` that do not
+  fill the rectangle) keeps its charge in `CompositeNodes.deposit`, and a point there its value in
+  `evaluation` and in the edge and face gathers: rounding could put it in the gap, where it had
+  neither. Also at a gap that ends at a periodic seam, and with the right cell size on a graded
+  axis. Beyond a gap one cell wide at an outer face the bound has no weight; it extrapolated.
+- The base nodes of a graded axis are at the given positions to the last bit in `node_positions` and
+  `CompositeNodes.coordinates`.
+- A marker exactly on the upper bound of an axis keeps its charge, and a point there its value and
+  field, whatever the bounds and the number of cells: its position in cells could round to just
+  outside. (In float64; not at the inner walls of a domain with gaps.)
+- `NodalPoisson` with one unknown on a line no longer fails in the tridiagonal factorization.
+- `AMRHierarchy.exchange_halos` fills a halo that is wider than a periodic axis (one layer of cells
+  with `halo=2`), wrapping as many times as it takes: the outer points kept their old value, without
+  an error, and refined patches interpolated from them.
+- `NodalPoisson(metric="cylindrical")` keeps the weight of the rings with a coefficient:
+  `set_coefficient` assembled the Cartesian operator without a word. The constructor takes a
+  coefficient with this metric too (a number, per cell, diagonal, or per edge).
+- A `Neumann` value on a z face of a cylindrical problem is shared by the corners of each piece
+  by their rings: the potential on the axis was first order (`phi = z` off by 3% on 16 cells),
+  and is now exact there.
+- With CuPy as cunumpy's active backend `CompositeNodes.fetch`, `deposit_owned` and `node_sum` (also of
+  the edges and faces) no longer fail: the exchange packs arrays of that backend and the sums are
+  added on the host (`HostExchange`).
+- `FFTSolver` transforms the axes of one kind in one call: a 511^2 solve 9.4 -> 5.7 ms on one
+  thread. It stays on one thread unless given `workers`: after a compiled kernel the OpenMP
+  threads spin for tens of milliseconds (cunumpy's `GOMP_SPINCOUNT`) and the transforms' threads
+  find no free core.
+  `NodalPoisson.solve_reduced` fills unknowns that are a box of a lattice-numbered mesh by a
+  strided copy instead of a scatter.
+- The multigrid backend (`CompositeMultigrid`, `BlockMultigrid`) runs BLAS on one thread while its compiled
+  V-cycle runs its OpenMP threads (`threadpoolctl`, a new dependency): OpenBLAS's spinning threads took the
+  cores the cycle needed. A 513² solve with a body on 4 cores 803 → 81 ms, 129² 394 → 6 ms. GMRES's
+  preconditioner states its dtype, which saves the cycle SciPy ran to find it.
+- The wheel ships the C kernels (`*.c`, and `*.h` for their headers): an installed (not
+  editable) patchwork had no `deposit_nodes_c.c` and deposited with the Pyccel version.
+- The multigrid's interpolations drop the round-off weights (below 1e-12) of fine nodes on
+  coarse nodes: they widened the Galerkin stencils to two cells (10% more entries on a
+  halved 3D level).
+- The multigrid coarsens base levels with an odd number of cells along an axis on their node
+  lattice (linear interpolation, the last interval one fine cell), where it stopped and solved
+  the whole base level by LU before.
+- The math in the docstrings renders on the API pages: `$$` blocks and `$...$` instead of reST
+  `.. math::` and `:math:` (shown as code), and code spans instead of `:class:`, `:meth:` and
+  the other roles. The module docstring of `cells` gives the radial conductance of an
+  azimuthal component as the code computes it, over $r_f r_m$ (not $r_f^2$).
+
+- `integral` counted a replicated field (`split=None`) once per rank of a patch on several
+  ranks.
+
 ## [0.2.0] - 2026-10-22
 
 The first release on PyPI, as `patchwork-amr`.

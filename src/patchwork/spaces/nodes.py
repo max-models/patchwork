@@ -1,0 +1,1657 @@
+r"""The node space of a patch hierarchy: the lowest-order H¹ (Q1) space.
+
+The unknowns sit on the cell corners of the composite mesh: the cells of every
+patch that no finer patch covers (the *leaf cells*). Nodes that patches share
+are one unknown. A node of a fine cell in the middle of a coarser cell's edge is
+*hanging*: its value is the linear interpolant of that edge's ends, so a nodal
+field is continuous across coarse-fine interfaces. In 1D a coarse–fine
+interface is a node of both levels and no node hangs.
+
+`CompositeNodes` numbers the nodes, finds the hanging ones and their
+interpolation, the control volumes, the deposit of point charges (the transposed
+interpolation) and the maps to and from the patches. The Poisson operator on
+these nodes is `patchwork.solvers.nodal_poisson.NodalPoisson`.
+"""
+
+from __future__ import annotations
+
+import itertools
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
+import cunumpy as xp
+import numpy as np
+import scipy.sparse as sparse
+import scope_profiler as sp
+from methodcard import Rule, method
+
+from patchwork._profiling import PROFILE_TAGS
+from patchwork.spaces.boundaries import INNER, faces_of
+from patchwork.spaces.mapped import (
+    cell_volumes as mapped_cell_volumes,
+)
+from patchwork.spaces.mapped import (
+    logical_cells,
+)
+from patchwork.spaces.mass import (
+    index_type,
+    metric_radius,
+    node_mass_blocks,
+    scatter_blocks,
+)
+
+if TYPE_CHECKING:
+    from patchwork.mesh.hierarchy import AMRHierarchy, Patch
+    from patchwork.spaces.owned import Fetch, OwnedDeposit, RankSum
+
+#: `CompositeNodes` numbers its nodes with a table over the finest
+#: lattice when the lattice has at most this many points per cell corner, and
+#: by sorting the corners otherwise (a deep hierarchy with small fine patches).
+#: The table is dropped once the space is built.
+_DENSE_TABLE_FACTOR = 16
+
+
+def _corner_offsets(ndim: int) -> np.ndarray:
+    """The corners of a cell, ``(2**ndim, ndim)``, the first axis varying fastest."""
+    return np.array(
+        [[(k >> axis) & 1 for axis in range(ndim)] for k in range(2**ndim)],
+        dtype=np.int64,
+    )
+
+
+def _has_c_strides(array: np.ndarray) -> bool:
+    """Whether ``array`` has the strides of a C-ordered array of its shape.
+
+    A ``(2, 1)`` slice is flagged C-contiguous but can keep F strides, which the
+    compiled kernels refuse.
+    """
+    strides, step = [], array.itemsize
+    for size in reversed(array.shape):
+        strides.append(step)
+        step *= size
+    return array.flags.c_contiguous and array.strides == tuple(reversed(strides))
+
+
+def _c_order(array: np.ndarray) -> np.ndarray:
+    """``array`` with C strides, copied only when it has other strides.
+
+    A copy of a large array costs as much as the deposit. A CuPy array stays on the
+    device.
+    """
+    if _has_c_strides(array):
+        return array
+    return xp.get_array_module(array).array(array, order="C")
+
+
+def _real(array: Any) -> Any:
+    """``array`` as it is if it is float32 or float64, else a float64 copy."""
+    return array if array.dtype in (np.float32, np.float64) else array.astype(float)
+
+
+def _metal_takes(points: int, nodes: int) -> bool:
+    """Whether the Metal deposit takes ``points`` on ``nodes``.
+
+    From ``MIN_POINTS`` points on (a launch costs more than the CPU deposit of fewer), on
+    at most ``SHARED_NODES`` nodes (more take atomics on the device, slow for crowded
+    points).
+    """
+    from patchwork.kernels.deposit_nodes import deposit_nodes_metal
+
+    return (
+        points >= deposit_nodes_metal.MIN_POINTS
+        and nodes <= deposit_nodes_metal.SHARED_NODES
+    )
+
+
+def _deposit_kernel(ndim: int) -> Any:
+    """The compiled deposit kernel of a mesh of ``ndim`` axes."""
+    if ndim == 1:
+        from patchwork.kernels.deposit_nodes_1d import kernel
+    elif ndim == 2:
+        from patchwork.kernels.deposit_nodes import kernel
+    else:
+        from patchwork.kernels.deposit_nodes_3d import kernel
+    return kernel
+
+
+def _deposit_rules() -> dict:
+    """The SymPy rule of `CompositeNodes.deposit` (for the tests)."""
+    import sympy
+
+    from patchwork.mesh.hierarchy import AMRHierarchy
+
+    x, y, q = sympy.symbols("x y q", real=True)
+    nodes = CompositeNodes(AMRHierarchy(base_shape=(4, 4)))
+    # the lower-left corner of the cell [1/4, 1/2]^2
+    corner = int(np.argmin(np.abs(nodes.lattice - (1, 1)).sum(axis=1)))
+
+    def charge(x: float, y: float, q: float) -> float:
+        return float(nodes.deposit(np.array([[x], [y]]), np.array([q]))[corner])
+
+    return {
+        "bilinear": Rule(
+            q * (2 - 4 * x) * (2 - 4 * y),
+            implementation=charge,
+            ranges={"x": (0.26, 0.49), "y": (0.26, 0.49), "q": (0.5, 2.0)},
+        )
+    }
+
+
+@method(
+    equations={
+        "lattice": r"\mathbf{k} = \mathbf{i}_L\, r^{L_\mathrm{max} - L}",
+        "hanging": r"\phi_\mathrm{hanging} = \Big(1 - \frac{k}{s}\Big)\phi_a + \frac{k}{s}\,\phi_b \quad \text{(from the ends } a, b \text{ of the coarsest edge it lies in, span } s\text{)}",
+        "composition": r"T \leftarrow T\,T \quad \text{until no master hangs (at most } L_\mathrm{max} + 1 \text{ times)}",
+        "control_volume": r"V_p = \sum_{K \ni p} \frac{|K|}{2^d}",
+    },
+    assumptions=(
+        "nodes shared by patches are one unknown; a periodic axis wraps the lattice",
+        "in 1D no node hangs: a coarse-fine interface is a node of both levels",
+        "a node is owned by the lowest rank of its leaf cells",
+    ),
+)
+class CompositeNodes:
+    """The nodes and leaf cells of a hierarchy, and the maps to its patches.
+
+    Nodes are addressed on the *finest lattice*: the nodes of the finest level
+    extended over the whole domain, ``lattice = level index * ratio**(finest -
+    level)``. On a periodic axis the lattice wraps around, so the last node of
+    the axis is the first.
+
+    The arrays below have one column per axis (``ndim``, 1 or 2) and a cell has
+    ``2**ndim`` corners.
+
+    Attributes:
+        hierarchy: The patch hierarchy.
+        lattice: Finest-lattice coordinates of the nodes, ``(n, ndim)`` integers.
+        coordinates: Physical coordinates of the nodes, ``(n, ndim)``.
+        cell_corners: Node numbers of the corners of every leaf cell,
+            ``(m, 2**ndim)``: lower, upper in 1D; lower-left, lower-right,
+            upper-left, upper-right in 2D.
+        cell_span: Edge length of every leaf cell on the finest lattice.
+        cell_lower: Finest-lattice coordinates of the lower (lower-left) corners.
+        cell_size: Physical edge lengths of every leaf cell, ``(m, ndim)``.
+        cell_centers: Physical coordinates of the centre of every leaf cell,
+            ``(m, ndim)``: where a coefficient per leaf cell is evaluated.
+        cell_ranks: The rank of the hierarchy's communicator that holds every
+            leaf cell: one of its patch's ranks, the rows of a patch on several
+            ranks split over them as its arrays are.
+        node_ranks: The rank that owns every node in a distributed solve: the
+            lowest of the ranks of the leaf cells around it.
+        volumes: Control volume of every node: a share of each cell around it
+            (a half in 1D, a quarter in 2D).
+        hanging: Whether a node is hanging (interpolated from other nodes).
+        reduction: The interpolation ``T``: ``T @ u`` fills the hanging nodes of
+            ``u`` from the others (which it leaves unchanged).
+    """
+
+    # Construction -------------------------------------------------------------#
+    def _key(self, *index: np.ndarray) -> np.ndarray:
+        """One integer per finest-lattice point, the same for periodic images.
+
+        ``index`` holds one array of lattice coordinates per axis.
+        """
+        key = np.zeros(np.shape(index[0]), dtype=np.int64)
+        for axis, values in enumerate(index):
+            values = np.asarray(values, dtype=np.int64)
+            if self._periodic[axis]:
+                values = values % self._cells[axis]
+            key = key * (int(self._cells[axis]) + 1) + values
+        return key
+
+    def _lookup(self, *index: np.ndarray) -> np.ndarray:
+        """Node numbers of finest-lattice points, -1 where there is no node."""
+        keys = self._key(*index)
+        if self._table is not None:
+            inside = (keys >= 0) & (keys < self._table.size)
+            return np.where(inside, self._table[np.where(inside, keys, 0)], -1)
+        if self._keys is None:
+            self._keys = self._key(*np.asarray(self.lattice).T)
+        position = np.searchsorted(self._keys, keys)
+        position = np.minimum(position, self.num_nodes - 1)
+        return np.where(self._keys[position] == keys, position, -1)
+
+    def _number(self, keys: np.ndarray) -> None:
+        """Number the distinct lattice keys of the cell corners in increasing order.
+
+        Sets `num_nodes`, `cell_corners` and the sorted keys. Where
+        the finest lattice is not much larger than the corners, a table over the
+        lattice replaces the sort and makes `_lookup` a gather while the space is
+        built; `__init__` drops it once the numbering is done.
+        """
+        size = int(np.prod(self._cells + 1))
+        self._table: np.ndarray | None = None
+        #: Whether the nodes were numbered with the lattice table (else by sorting).
+        self._by_table = size <= _DENSE_TABLE_FACTOR * keys.size
+        if self._by_table:
+            present = np.zeros(size, dtype=bool)
+            present[keys.reshape(-1)] = True
+            self._keys = np.flatnonzero(present)
+            # 32-bit node numbers where they fit: the table covers the lattice
+            table = np.full(size, -1, dtype=index_type(self._keys.size))
+            table[self._keys] = np.arange(self._keys.size)
+            self._table = table
+            self.cell_corners = table[keys]
+        else:
+            self._keys, inverse = np.unique(keys, return_inverse=True)
+            self.cell_corners = inverse.reshape(keys.shape).astype(
+                index_type(self._keys.size)
+            )
+        self.num_nodes = int(self._keys.size)
+
+    def _find_hanging_nodes(self) -> None:
+        """Find the nodes on coarser cells' edges and faces and their interpolation.
+
+        A node on the boundary of a coarser leaf cell (not one of its corners)
+        hangs: it takes the multilinear interpolant of that cell's corners, from
+        the coarsest such cell. In 2D that is the linear interpolant along the
+        coarse edge; in 3D also the bilinear one on a coarse face. In 1D a
+        cell's faces are nodes, and no node hangs.
+
+        Only the coarse cells next to a finer patch can carry a hanging node:
+        the boundary points of the other coarse cells are corners of no leaf
+        cell. Their edge and face points are looked up in the node numbering.
+        """
+        if self.ndim == 1:
+            self.hanging = np.zeros(self.num_nodes, dtype=bool)
+            self.reduction = sparse.csr_matrix(sparse.identity(self.num_nodes))
+            return
+        ndim = self.ndim
+        corners = _corner_offsets(ndim)  # (2**ndim, ndim)
+        ratio = self.hierarchy.refinement_ratio
+        slaves, masters, weights, spans = [], [], [], []
+        for span in np.unique(self.cell_span)[::-1]:
+            if span == 1:
+                continue
+            span = int(span)
+            level = self._finest
+            step = 1
+            while step < span and level > 0:
+                step *= ratio
+                level -= 1
+            if step != span:  # pragma: no cover - spans are refinements of one
+                continue
+            cells = np.nonzero(self.cell_span == span)[0]
+            if not cells.size:
+                continue
+            # cells of this level under a finer patch
+            shape = tuple(int(n) for n in self.hierarchy.level_shape(level))
+            covered = np.zeros(shape, dtype=bool)
+            for patch in self.hierarchy.patches:
+                if patch.level <= level:
+                    continue
+                scale = ratio ** (patch.level - level)
+                index = tuple(
+                    slice(
+                        max(int(np.floor(lo / scale)), 0),
+                        min(int(np.ceil(hi / scale)), n),
+                    )
+                    for (lo, hi), n in zip(patch.box, shape, strict=True)
+                )
+                covered[index] = True
+            if not covered.any():
+                continue
+            # the coarse cells that touch a covered cell (also at an edge or corner)
+            padded = covered
+            for axis in range(ndim):
+                width = [(0, 0)] * ndim
+                width[axis] = (1, 1)
+                padded = np.pad(
+                    padded,
+                    width,
+                    mode="wrap" if self._periodic[axis] else "constant",
+                )
+            near = np.zeros(shape, dtype=bool)
+            for shift in itertools.product((-1, 0, 1), repeat=ndim):
+                if not any(shift):
+                    continue
+                near |= padded[
+                    tuple(
+                        slice(1 + d, 1 + d + n)
+                        for d, n in zip(shift, shape, strict=True)
+                    )
+                ]
+            local = np.asarray(self.cell_lower[cells], dtype=np.int64) // span
+            cells = cells[near[tuple(local.T)]]
+            if not cells.size:
+                continue
+            # the lattice points on the cell's boundary that are not its corners
+            grid = np.stack(
+                np.meshgrid(*([np.arange(span + 1)] * ndim), indexing="ij"), axis=-1
+            ).reshape(-1, ndim)
+            ends = (grid == 0) | (grid == span)
+            offsets = grid[ends.any(axis=1) & ~ends.all(axis=1)]
+            # the multilinear weight of every corner at every such point
+            fraction = offsets / span  # (p, ndim)
+            weight = np.prod(
+                np.where(
+                    corners[None, :, :] == 1,
+                    fraction[:, None, :],
+                    1.0 - fraction[:, None, :],
+                ),
+                axis=2,
+            )  # (p, 2**ndim)
+            lower = self.cell_lower[cells]
+            for offset, row in zip(offsets, weight, strict=True):
+                point = lower + offset
+                node = self._lookup(*(point[:, axis] for axis in range(ndim)))
+                found = node >= 0
+                if not found.any():
+                    continue
+                slaves.append(node[found])
+                masters.append(self.cell_corners[cells[found]])
+                weights.append(np.broadcast_to(row, (int(found.sum()), row.size)))
+                spans.append(np.full(int(found.sum()), span))
+        self.hanging = np.zeros(self.num_nodes, dtype=bool)
+        identity = sparse.csr_matrix(sparse.identity(self.num_nodes))
+        if not slaves or not sum(part.size for part in slaves):
+            self.reduction = identity
+            return
+        slave = np.concatenate(slaves)
+        master = np.concatenate(masters)  # (k, 2**ndim)
+        weight = np.concatenate(weights)  # (k, 2**ndim)
+        span = np.concatenate(spans)
+        # one constraint per node, from the coarsest cell on whose boundary it lies
+        order = np.lexsort((-span, slave))
+        slave, master, weight = slave[order], master[order], weight[order]
+        first = np.concatenate(([True], slave[1:] != slave[:-1]))
+        slave, master, weight = slave[first], master[first], weight[first]
+        self.hanging[slave] = True
+        free = np.nonzero(~self.hanging)[0]
+        nonzero = weight != 0.0
+        reduction = sparse.csr_matrix(
+            sparse.coo_matrix(
+                (
+                    np.concatenate((np.ones(free.size), weight[nonzero])),
+                    (
+                        np.concatenate(
+                            (
+                                free,
+                                np.broadcast_to(slave[:, None], weight.shape)[nonzero],
+                            )
+                        ),
+                        np.concatenate((free, master[nonzero])),
+                    ),
+                ),
+                shape=(self.num_nodes, self.num_nodes),
+            )
+        )
+        # an end of the edge may itself hang on a still coarser cell
+        for _ in range(self._finest + 1):
+            if not reduction[:, slave].nnz:
+                break
+            reduction = sparse.csr_matrix(reduction @ reduction)
+            reduction.eliminate_zeros()
+        else:
+            raise RuntimeError("the hanging-node constraints do not close")
+        self.reduction = reduction
+
+    def _mapped_geometry(self) -> tuple[np.ndarray, np.ndarray]:
+        r"""The physical edge lengths and centres of the mapped leaf cells.
+
+        The lengths are those of the logical edges at the cell's centre,
+        ``|\partial F/\partial\xi_a| h_a``; the centre is ``F`` of the logical
+        centre. A mapped cell is curved, so these are the lengths of its axes
+        through the centre, not a box's.
+        """
+        centers = self.logical_lower + 0.5 * self.logical_span
+        coordinates = tuple(centers[:, axis] for axis in range(self.ndim))
+        physical = np.column_stack(self.hierarchy.physical_points(coordinates))
+        jacobian = self.hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
+        lengths = self.logical_span * np.sqrt(np.sum(jacobian**2, axis=0)).T
+        return lengths, physical
+
+    def _physical(self, logical: np.ndarray) -> np.ndarray:
+        """Physical coordinates ``(k, ndim)`` of logical ones (the same on uniform axes)."""
+        if not (self.hierarchy.graded or self.hierarchy.mapped):
+            return logical
+        return np.column_stack(
+            self.hierarchy.physical_points(tuple(logical.T))
+        ).reshape(logical.shape)
+
+    # The boundary ----------------------------------------------------------------#
+    def _find_boundary_nodes(self) -> None:
+        """The node numbers on every part of the boundary, without its pieces."""
+        hierarchy = self.hierarchy
+        base_span = hierarchy.refinement_ratio**self._finest
+        domain = np.zeros(hierarchy.level_shape(0), dtype=bool)
+        for patch in hierarchy.patches_at_level(0):
+            domain[tuple(slice(i0, i1) for i0, i1 in patch.box)] = True
+        offsets = _corner_offsets(self.ndim)
+        lower = self.cell_lower
+        span = self.cell_span
+        empty = np.zeros(0, dtype=self.cell_corners.dtype)
+        nodes: dict[str, np.ndarray] = {}
+        inner: list[np.ndarray] = []
+        for face, (axis, side) in faces_of(self.ndim).items():
+            beyond = lower[:, axis] + (span if side else -1)
+            at_rectangle = (beyond < 0) | (beyond >= self._cells[axis])
+            if self._periodic[axis]:
+                beyond = beyond % self._cells[axis]
+                at_rectangle[:] = False
+            where = [lower[:, a] for a in range(self.ndim)]
+            where[axis] = np.clip(beyond, 0, self._cells[axis] - 1)
+            outside = at_rectangle | ~domain[tuple(w // base_span for w in where)]
+            on_side = np.flatnonzero(offsets[:, axis] == side)
+            cells = np.nonzero(outside & at_rectangle)[0]
+            nodes[face] = (
+                np.unique(self.cell_corners[cells][:, on_side].reshape(-1))
+                if cells.size
+                else empty
+            )
+            cells = np.nonzero(outside & ~at_rectangle)[0]
+            if cells.size:
+                inner.append(
+                    np.unique(self.cell_corners[cells][:, on_side].reshape(-1))
+                )
+        nodes[INNER] = np.unique(np.concatenate(inner)) if inner else empty
+        self._face_nodes = nodes
+
+    def _cell_lengths(self, cells: np.ndarray | slice, axis: int) -> np.ndarray:
+        """Physical lengths along ``axis`` of the leaf cells ``cells``."""
+        span = self.cell_span[cells]
+        if self.hierarchy.axis_nodes[axis] is None:
+            return span * self._spacing[axis]
+        positions = self.hierarchy.node_positions(self._finest, axis)
+        low = self.cell_lower[cells, axis]
+        return positions[low + span] - positions[low]
+
+    def _find_boundary(self) -> None:
+        """Find the sides of leaf cells on the boundary of the domain and name their face.
+
+        A side of a leaf cell (an edge in 2D, a face in 3D) is on the boundary if
+        there is no cell beyond it: on a face of the bounding box (``"x_lower"``,
+        ...), or inside the box where the domain does not fill it (``"inner"``).
+        In 1D the side is the cell's end node, of measure 1 (per unit area).
+        """
+        # the base cells in the domain: the leaf cells tile them, so a lattice
+        # cell is in a leaf cell where its base cell is in the domain
+        hierarchy = self.hierarchy
+        base_span = hierarchy.refinement_ratio**self._finest
+        domain = np.zeros(hierarchy.level_shape(0), dtype=bool)
+        for patch in hierarchy.patches_at_level(0):
+            domain[tuple(slice(i0, i1) for i0, i1 in patch.box)] = True
+        faces = faces_of(self.ndim)
+        edges = {face: ([], [], []) for face in (*faces, INNER)}
+        offsets = _corner_offsets(self.ndim)
+        lower = self.cell_lower
+        span = self.cell_span
+        for face, (axis, side) in faces.items():
+            beyond = lower[:, axis] + (span if side else -1)
+            at_rectangle = (beyond < 0) | (beyond >= self._cells[axis])
+            if self._periodic[axis]:
+                beyond = beyond % self._cells[axis]
+                at_rectangle[:] = False
+            where = [lower[:, a] for a in range(self.ndim)]
+            where[axis] = np.clip(beyond, 0, self._cells[axis] - 1)
+            outside = at_rectangle | ~domain[tuple(w // base_span for w in where)]
+            # the corners on that side of a cell, the lowest first: its two ends
+            # in 2D (one node twice in 1D), the four corners of a face in 3D
+            on_side = np.flatnonzero(offsets[:, axis] == side)
+            if self.ndim == 1:
+                on_side = np.repeat(on_side, 2)
+            for name, cells in (
+                (face, np.nonzero(outside & at_rectangle)[0]),
+                (INNER, np.nonzero(outside & ~at_rectangle)[0]),
+            ):
+                if self.mapped:
+                    from patchwork.mesh.mapping import face_measures
+
+                    position = self.logical_lower[cells].copy()
+                    if side:
+                        position[:, axis] += self.logical_span[cells, axis]
+                    face_span = self.logical_span[cells].copy()
+                    face_span[:, axis] = 0.0
+                    mapping = hierarchy.map
+                    assert mapping is not None
+                    area = face_measures(
+                        mapping,
+                        axis,
+                        tuple(position[:, a] for a in range(self.ndim)),
+                        tuple(face_span[:, a] for a in range(self.ndim)),
+                    )
+                else:
+                    area = np.ones(cells.size)
+                    for other in range(self.ndim):
+                        if other != axis:
+                            area = area * self._cell_lengths(cells, other)
+                edges[name][0].append(self.cell_corners[cells][:, on_side])
+                edges[name][1].append(area)
+                # the middle of each boundary piece, physical only on mapped or graded axes
+                midpoint = np.empty((cells.size, self.ndim))
+                for a in range(self.ndim):
+                    if a == axis:
+                        midpoint[:, a] = lower[cells, a] + (span[cells] if side else 0)
+                    else:
+                        midpoint[:, a] = lower[cells, a] + 0.5 * span[cells]
+                edges[name][2].append(
+                    self._physical(self._origin + midpoint * self._spacing)
+                )
+        width = max(2, 2 ** (self.ndim - 1))
+        self._boundary = {
+            face: (
+                np.concatenate(corners).reshape(-1, width),
+                np.concatenate(measure),
+                np.concatenate(midpoint).reshape(-1, self.ndim),
+            )
+            for face, (corners, measure, midpoint) in edges.items()
+        }
+
+    def _keep_the_walls_inside(self) -> None:
+        """Round the spacing up where a point on an upper wall would lie past the last cell.
+
+        The kernels divide by it, or multiply by its inverse, in float64 and take a point
+        inside up to ``position <= cells``; without this either can round to just above and
+        a marker exactly on an upper bound of the domain loses its charge. A few units in
+        the last place.
+        """
+        hierarchy = self.hierarchy
+        for axis, (_, upper) in enumerate(hierarchy.bounds):
+            if self._periodic[axis]:
+                continue
+            wall = upper
+            if hierarchy.axis_nodes[axis] is not None:
+                wall = float(hierarchy.to_logical(axis, np.array([upper]))[0])
+            length = wall - self._origin[axis]
+            cells = self._cells[axis]
+            while (
+                length / self._spacing[axis] > cells
+                or length * (1.0 / self._spacing[axis]) > cells
+            ):
+                self._spacing[axis] = np.nextafter(self._spacing[axis], np.inf)
+
+    @sp.profile("patchwork.composite_nodes", tags=PROFILE_TAGS)
+    def __init__(self, hierarchy: AMRHierarchy, *, coarse: bool = False) -> None:
+        """Number the nodes of ``hierarchy`` and find its leaf cells and hanging nodes.
+
+        ``coarse`` builds the pieces a multigrid coarse level needs: no control
+        volumes and only the boundary node sets (not the pieces, measures and
+        midpoints).
+        """
+        self.hierarchy = hierarchy
+        ratio = hierarchy.refinement_ratio
+        finest = hierarchy.max_level
+        self.ndim = ndim = hierarchy.ndim
+        self._finest = finest
+        self._cells = np.asarray(hierarchy.level_shape(finest), dtype=np.int64)
+        self._periodic = tuple(hierarchy.periodic)
+        self._spacing = np.array(hierarchy.spacing(finest), dtype=float)
+        self._origin = np.asarray(hierarchy.lower_bound, dtype=float)
+        self._keep_the_walls_inside()
+        # the mesh arguments of the deposit kernels (`_deposit_maps`)
+        self._maps: tuple[Any, ...] | None = None
+
+        # the cells of every level under a finer patch (one may lie over several patches)
+        under = {}
+        for level in range(finest):
+            mask = np.zeros(hierarchy.level_shape(level), dtype=bool)
+            for child in hierarchy.patches_at_level(level + 1):
+                mask[tuple(slice(c0 // ratio, c1 // ratio) for c0, c1 in child.box)] = (
+                    True
+                )
+            under[level] = mask
+        lowers, spans, patch_of = [], [], []
+        for number, patch in enumerate(hierarchy.patches):
+            span = ratio ** (finest - patch.level)
+            if patch.level in under:
+                covered = under[patch.level][
+                    tuple(slice(i0, i1) for i0, i1 in patch.box)
+                ]
+            else:
+                covered = np.zeros(patch.shape, dtype=bool)
+            index = np.nonzero(~covered)
+            lowers.append(
+                np.column_stack(
+                    [
+                        (values + i0) * span
+                        for values, (i0, _) in zip(index, patch.box, strict=True)
+                    ]
+                )
+            )
+            spans.append(np.full(index[0].size, span, dtype=np.int32))
+            patch_of.append(np.full(index[0].size, number, dtype=np.int32))
+        # the finest-lattice numbers fit 32 bits (one cell corner is one node)
+        self.cell_lower = np.concatenate(lowers).astype(np.int32)
+        self.cell_span = np.concatenate(spans)
+        #: The patch of every leaf cell: its index in ``hierarchy.patches``.
+        self.cell_patch = np.concatenate(patch_of)
+        self._cell_ranks: np.ndarray | None = None
+        self._node_ranks: np.ndarray | None = None
+        #: Whether a coordinate map takes the logical cells to the physical domain.
+        self.mapped = bool(hierarchy.mapped)
+        self._logical_lower: np.ndarray | None = None
+        self._logical_span: np.ndarray | None = None
+        self._cell_size: np.ndarray | None = None
+        self._cell_centers: np.ndarray | None = None
+
+        # the lattice keys of the cells' corners (`_key`), (m, 2**ndim), one axis
+        # at a time
+        offsets = _corner_offsets(ndim)
+        keys = np.zeros((self.cell_lower.shape[0], offsets.shape[0]), dtype=np.int64)
+        for axis in range(ndim):
+            values = (
+                self.cell_lower[:, None, axis]
+                + self.cell_span[:, None] * (offsets[None, :, axis])
+            )
+            if self._periodic[axis]:
+                values %= self._cells[axis]
+            keys *= int(self._cells[axis]) + 1
+            keys += values
+            del values
+        self._number(keys)
+        del keys
+        assert self._keys is not None
+        # the lattice table has served the numbering: `_lookup` searches the
+        # sorted keys from here on (a coarser level's nodes are found by
+        # their lattice coordinates and the leaf map, not the table)
+        self._table = None
+        self.lattice = np.column_stack(
+            np.unravel_index(self._keys, tuple(int(n) + 1 for n in self._cells))
+        ).astype(index_type(int(self._cells.max()) + 1))
+        if hierarchy.mapped:
+            self.coordinates = self._physical(
+                self._origin + self.lattice * self._spacing
+            )
+        else:
+            # on a graded axis the base nodes to the last bit, the ends on the bounds
+            self.coordinates = np.column_stack(
+                [
+                    hierarchy.node_positions(self._finest, axis)[self.lattice[:, axis]]
+                    for axis in range(self.ndim)
+                ]
+            )
+
+        if self.mapped:
+            mapping = hierarchy.map
+            assert mapping is not None
+            self._cell_size, self._cell_centers = self._mapped_geometry()
+            volumes = mapped_cell_volumes(
+                mapping, self.logical_lower, self.logical_span
+            )
+        else:
+            # the physical cell lengths only where a cell is asked for them
+            # (uniform axes: span times spacing exactly)
+            if any(nodes is not None for nodes in hierarchy.axis_nodes):
+                volumes = np.ones(self.cell_span.size)
+                for axis in range(ndim):
+                    if hierarchy.axis_nodes[axis] is None:
+                        volumes *= self.cell_span * self._spacing[axis]
+                    else:
+                        positions = hierarchy.node_positions(self._finest, axis)
+                        low = self.cell_lower[:, axis]
+                        volumes *= positions[low + self.cell_span] - positions[low]
+            else:
+                volumes = (self.cell_span.astype(float) ** ndim) * float(
+                    np.prod(self._spacing)
+                )
+        self._leaf_map: np.ndarray | None = None
+        self._find_hanging_nodes()
+        self._patch_nodes: dict[tuple, np.ndarray] = {}
+        self._reads: list | None = None
+        self._outside: dict[int, np.ndarray | None] = {}
+        self._face_nodes: dict[str, np.ndarray] | None = None
+        if coarse:
+            self.volumes = np.zeros(0)
+            self._boundary = {}
+            self._find_boundary_nodes()
+        else:
+            self.volumes = np.bincount(
+                self.cell_corners.reshape(-1),
+                weights=np.repeat(volumes / 2**ndim, 2**ndim),
+                minlength=self.num_nodes,
+            )
+            self._find_boundary()
+        # the sorted keys are only needed by `_lookup`: rebuild them from the
+        # lattice when a lookup is asked for after the build
+        self._keys = None
+        # the distributed transports (`owned`, `deposit_owned`), made when first used
+        self._owned_deposit: OwnedDeposit | None = None
+
+    # Lazy leaf-cell geometry and ranks -----------------------------------------#
+    @property
+    def cell_size(self) -> np.ndarray:
+        """Physical edge lengths of every leaf cell, ``(m, ndim)``."""
+        if self._cell_size is None:
+            size = np.empty((self.cell_span.size, self.ndim))
+            for axis in range(self.ndim):
+                if self.hierarchy.axis_nodes[axis] is None:
+                    size[:, axis] = self.cell_span * self._spacing[axis]
+                else:
+                    positions = self.hierarchy.node_positions(self._finest, axis)
+                    low = self.cell_lower[:, axis]
+                    size[:, axis] = positions[low + self.cell_span] - positions[low]
+            self._cell_size = size
+        return self._cell_size
+
+    @property
+    def cell_centers(self) -> np.ndarray:
+        """Physical centres of every leaf cell, ``(m, ndim)``."""
+        if self._cell_centers is None:
+            lower = self._physical(self._origin + self.cell_lower * self._spacing)
+            self._cell_centers = lower + self.cell_size / 2
+        return self._cell_centers
+
+    @property
+    def logical_lower(self) -> np.ndarray:
+        """Logical lower corners of the leaf cells, ``(m, ndim)``."""
+        if self._logical_lower is None:
+            self._logical_lower, self._logical_span = logical_cells(self)
+        return self._logical_lower
+
+    @property
+    def logical_span(self) -> np.ndarray:
+        """Logical edge lengths of the leaf cells, ``(m, ndim)``."""
+        if self._logical_span is None:
+            self._logical_lower, self._logical_span = logical_cells(self)
+        return self._logical_span
+
+    @property
+    def cell_ranks(self) -> np.ndarray:
+        """The rank of the hierarchy's communicator that holds every leaf cell."""
+        if self._cell_ranks is None:
+            ranks = np.empty(self.cell_span.size, dtype=np.int32)
+            patches = self.hierarchy.patches
+            starts = np.searchsorted(
+                self.cell_patch, np.arange(len(patches) + 1), side="left"
+            )
+            ratio = self.hierarchy.refinement_ratio
+            for number, patch in enumerate(patches):
+                first, last = int(starts[number]), int(starts[number + 1])
+                if first == last:
+                    continue
+                # a patch on several ranks: its rows of cells split over them as
+                # its arrays are (near-even, along the first axis)
+                span = ratio ** (self._finest - patch.level)
+                rows = (
+                    np.asarray(self.cell_lower[first:last, 0], dtype=np.int64) // span
+                    - patch.box[0][0]
+                )
+                chunks = np.array_split(np.arange(patch.shape[0]), len(patch.ranks))
+                row_rank = np.concatenate(
+                    [
+                        np.full(chunk.size, rank, dtype=np.int32)
+                        for chunk, rank in zip(chunks, patch.ranks, strict=True)
+                    ]
+                )
+                ranks[first:last] = row_rank[rows]
+            self._cell_ranks = ranks
+        return self._cell_ranks
+
+    @property
+    def node_ranks(self) -> np.ndarray:
+        """The rank that owns every node in a distributed solve."""
+        if self._node_ranks is None:
+            ranks = np.full(self.num_nodes, np.iinfo(np.int32).max, dtype=np.int32)
+            np.minimum.at(
+                ranks,
+                self.cell_corners.reshape(-1),
+                np.repeat(self.cell_ranks, 2**self.ndim),
+            )
+            self._node_ranks = ranks
+        return self._node_ranks
+
+    def _leaf_cells(self) -> np.ndarray:
+        """The leaf cell that covers every cell of the finest lattice."""
+        if self._leaf_map is None:
+            ndim = self.ndim
+            leaf = np.full(
+                tuple(self._cells), -1, dtype=index_type(max(self.cell_span.size, 1))
+            )
+            for span in np.unique(self.cell_span):
+                cells = np.nonzero(self.cell_span == span)[0]
+                offsets = np.arange(int(span))
+                index = []
+                for axis in range(ndim):
+                    # the cells along the first axis, the span along each axis after
+                    shape = [1] * (ndim + 1)
+                    shape[axis + 1] = int(span)
+                    index.append(
+                        self.cell_lower[cells, axis].reshape(-1, *[1] * ndim)
+                        + offsets.reshape(shape)
+                    )
+                leaf[tuple(index)] = cells.reshape(-1, *[1] * ndim)
+            self._leaf_map = leaf
+        return self._leaf_map
+
+    def _logical(self, points: np.ndarray) -> np.ndarray:
+        """Logical coordinates ``(ndim, k)`` of physical points (the same on uniform axes)."""
+        if not (self.hierarchy.graded or self.hierarchy.mapped):
+            return points
+        module = xp.get_array_module(points)
+        return module.stack(
+            [
+                module.asarray(row, dtype=float)
+                for row in self.hierarchy.logical_points(tuple(points))
+            ]
+        ).reshape(points.shape)
+
+    def arm_lengths(self, nodes: np.ndarray, axis: int, step: np.ndarray) -> np.ndarray:
+        """Physical distances from ``nodes`` to the lattice points ``step`` away along ``axis``.
+
+        ``step`` (an array, or a number) is in finest-lattice units and may be
+        negative. On a periodic axis the step wraps around; elsewhere the lattice
+        point must be in the domain. On a uniform axis ``|step| h``; on a mapped
+        hierarchy the chord between the two physical points.
+        """
+        if self.hierarchy.mapped:
+            return self.point_lengths(self.lattice[nodes], axis, step)
+        return self.lattice_lengths(self.lattice[nodes, axis], axis, step)
+
+    def point_lengths(
+        self, start: np.ndarray, axis: int, step: np.ndarray
+    ) -> np.ndarray:
+        """Physical chord lengths from full lattice points ``start`` ``(k, ndim)``.
+
+        ``step`` is along ``axis`` in finest-lattice units. On a periodic axis the
+        point beyond the seam is the map's periodic image, so no wrap is needed.
+        """
+        hierarchy = self.hierarchy
+        start = np.asarray(start, dtype=np.int64)
+        step = np.broadcast_to(np.asarray(step, dtype=np.int64), (start.shape[0],))
+        target = start.copy()
+        target[:, axis] += step
+        if not self._periodic[axis] and (
+            (target[:, axis] < 0).any() or (target[:, axis] > self._cells[axis]).any()
+        ):
+            raise ValueError("an arm leaves the domain along a non-periodic axis")
+        logical = self._origin + start * self._spacing
+        beyond = self._origin + target * self._spacing
+        first = np.column_stack(hierarchy.physical_points(tuple(logical.T)))
+        second = np.column_stack(hierarchy.physical_points(tuple(beyond.T)))
+        return np.linalg.norm(second - first, axis=1)
+
+    def lattice_lengths(
+        self, start: np.ndarray, axis: int, step: np.ndarray
+    ) -> np.ndarray:
+        """Physical distances from finest-lattice coordinates ``start`` along ``axis`` by ``step``.
+
+        As `arm_lengths`, from lattice coordinates instead of nodes.
+        """
+        hierarchy = self.hierarchy
+        start = np.asarray(start, dtype=np.int64)
+        step = np.broadcast_to(np.asarray(step, dtype=np.int64), start.shape)
+        if hierarchy.axis_nodes[axis] is None:
+            return np.abs(step) * self._spacing[axis]
+        positions = hierarchy.node_positions(self._finest, axis)
+        count = int(self._cells[axis])
+        target = start + step
+        shift = np.zeros_like(target)
+        if self._periodic[axis]:
+            shift = np.floor_divide(target, count)
+            target = target - shift * count
+        elif (target < 0).any() or (target > count).any():
+            raise ValueError("an arm leaves the domain along a non-periodic axis")
+        period = positions[-1] - positions[0]
+        return np.abs(positions[target] + shift * period - positions[start])
+
+    # Patches -------------------------------------------------------------------#
+    def patch_nodes(self, patch: Patch) -> np.ndarray:
+        """Node numbers of the nodes of ``patch``, in its node shape (read-only).
+
+        Found at the first call for a patch and kept: a patch's nodes are the same
+        as long as the hierarchy is.
+        """
+        key = (patch.level, patch.box)
+        nodes = self._patch_nodes.get(key)
+        if nodes is None:
+            span = self.hierarchy.refinement_ratio ** (self._finest - patch.level)
+            index = np.meshgrid(
+                *(np.arange(lo, hi + 1) * span for lo, hi in patch.box), indexing="ij"
+            )
+            nodes = self._lookup(*index)
+            if (nodes < 0).any():
+                raise RuntimeError("a patch node is not a node of the composite mesh")
+            nodes.flags.writeable = False
+            self._patch_nodes[key] = nodes
+        return nodes
+
+    def _patch_reads(self) -> list[tuple[np.ndarray, tuple[np.ndarray, ...]]]:
+        """For every patch, the nodes whose value `from_patches` takes from it.
+
+        One entry per patch of `AMRHierarchy.patches`: the node numbers and
+        where those nodes are in the patch's node array (one index array per axis).
+        A node shared by several patches is read from the finest, the last of that
+        level in the order of the patches; a node on a periodic seam that a patch
+        holds twice, from the upper copy. Built at the first call.
+        """
+        if self._reads is None:
+            patches = self.hierarchy.patches
+            nodes = [self.patch_nodes(patch).reshape(-1) for patch in patches]
+            sizes = np.array([part.size for part in nodes])
+            every = np.concatenate(nodes)  # coarse to fine, C order in a patch
+            # the last copy of every node: the finest patch's, the upper on a seam
+            last = every.size - 1 - np.unique(every[::-1], return_index=True)[1]
+            if last.size != self.num_nodes:
+                raise RuntimeError("a node of the composite mesh is in no patch")
+            starts = np.concatenate(([0], np.cumsum(sizes)))
+            holder = np.searchsorted(starts, last, side="right") - 1
+            order = np.argsort(holder, kind="stable")
+            bounds = np.searchsorted(holder[order], np.arange(len(patches) + 1))
+            self._reads = []
+            for number, box in enumerate(patch.box for patch in patches):
+                chosen = last[order[bounds[number] : bounds[number + 1]]]
+                shape = tuple(hi - lo + 1 for lo, hi in box)
+                self._reads.append(
+                    (every[chosen], np.unravel_index(chosen - starts[number], shape))
+                )
+        return self._reads
+
+    def to_patches(self, values: np.ndarray, name: str) -> None:
+        """Write node values ``(n,)`` into the node-centered field ``name``."""
+        for patch in self.hierarchy.local_patches:
+            array = patch.field(name)
+            block = tuple(slice(b0, b1) for b0, b1 in array.layout.index_bounds)
+            array.local[...] = values[self.patch_nodes(patch)][block]
+
+    def from_patches(self, name: str) -> np.ndarray:
+        """Node values ``(n,)`` of the node-centered field ``name``.
+
+        Where patches share a node the finest one's value is taken. Collective:
+        every patch array is gathered (on one rank, read in place). Which nodes come from which patch is found at the first call.
+        Fields on the device give a device array.
+        """
+        module, on_gpu = np, False
+        for patch in self.hierarchy.local_patches:
+            local = patch.field(name).local
+            module, on_gpu = xp.get_array_module(local), xp.is_gpu(local)
+            break
+        values = module.empty(self.num_nodes)
+        hierarchy = self.hierarchy
+        serial = hierarchy.comm.Get_size() == 1
+        for patch, (nodes, index) in zip(
+            hierarchy.patches, self._patch_reads(), strict=True
+        ):
+            if serial:
+                data = patch.field(name).local  # the whole patch, without halos
+            else:
+                data = hierarchy.gather(patch, name)
+            if on_gpu:
+                nodes = module.asarray(nodes)
+                index = tuple(module.asarray(part) for part in index)
+            values[nodes] = module.asarray(data)[index]
+        return values
+
+    def face_pieces(self, face: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The sides of leaf cells on a part of the boundary.
+
+        ``face`` is a face of the bounding box (``"x_lower"``, ...) or
+        ``"inner"``. Returns the corner nodes of every piece, ``(k, 2**(ndim-1))``
+        (in 1D the node twice), its measure (length in 2D, area in 3D, 1 in 1D)
+        and its midpoint ``(k, ndim)``.
+        """
+        return self._boundary[face]
+
+    def face_edges(
+        self, face: str
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """The cell edges on a part of the boundary of a 1D or 2D mesh.
+
+        Returns the two end nodes of every edge, its length and its midpoint
+        ``(k, ndim)``. In 1D an edge is a node: both ends are that node and its
+        length is 1. In 3D the boundary is made of faces: see `face_pieces`.
+        """
+        if self.ndim == 3:
+            raise ValueError("a 3D boundary is made of faces: use face_pieces")
+        corners, measure, midpoint = self._boundary[face]
+        return corners[:, 0], corners[:, -1], measure, midpoint
+
+    def face_nodes(self, face: str) -> np.ndarray:
+        """Node numbers of the nodes on a part of the boundary (see `face_pieces`)."""
+        if self._face_nodes is not None:
+            return self._face_nodes[face]
+        return np.unique(self._boundary[face][0])
+
+    def face_measure(self, face: str) -> np.ndarray:
+        """Measure of a part of the boundary that belongs to every node: zero away from it.
+
+        Each piece's measure is shared equally by its corners.
+        """
+        corners, measure, _ = self._boundary[face]
+        share = np.zeros(self.num_nodes)
+        np.add.at(
+            share,
+            corners.reshape(-1),
+            np.repeat(measure / corners.shape[1], corners.shape[1]),
+        )
+        return share
+
+    # Mass ------------------------------------------------------------------------#
+    @method(
+        equations={
+            "mass": r"u^\top M_0 u = \int u_h^2\, dV, \qquad M_0 = \sum_K P_K^\top M_{0,K} P_K",
+            "lumped": r"M_0 = \mathrm{diag}(V_p)",
+        },
+        assumptions=(
+            "on all nodes, hanging ones included: for the free nodes use $T^\\top M_0 T$",
+            "Cartesian measure, also on an $(r, z)$ hierarchy",
+        ),
+        components=("patchwork.spaces.mass.node_mass_blocks",),
+    )
+    def mass(
+        self,
+        lumped: bool = True,
+        weight: np.ndarray | float | None = None,
+        metric: str = "cartesian",
+    ) -> sparse.csr_matrix:
+        """The node mass matrix ``M0``: ``u^T M0 u`` is the integral of ``u_h**2``.
+
+        ``u_h`` is the (bi)linear interpolant of the node values in every leaf
+        cell. ``lumped`` takes the vertex quadrature: ``diag(volumes)``, the
+        control volumes of the finite-difference scheme; otherwise the exact
+        (consistent) Q1 mass. For values on the free nodes, use ``T^T M0 T``.
+        ``weight`` is a coefficient per leaf cell (a number or an array).
+        ``metric="cylindrical"`` integrates over the rings of an r–z hierarchy
+        (``2 pi r dr dz``, the radius the first axis); lumped, the vertex
+        quadrature of that integral.
+        """
+        radius = metric_radius(self, metric)
+        if self.mapped:
+            from patchwork.spaces.mapped import node_mass_blocks as mapped_node_mass
+            from patchwork.spaces.mass import cylindrical
+
+            cylindrical(self.hierarchy, metric)
+            if lumped and weight is None:
+                return sparse.csr_matrix(sparse.diags(self.volumes))
+            mapping = self.hierarchy.map
+            assert mapping is not None
+            blocks = mapped_node_mass(
+                mapping, self.logical_lower, self.logical_span, lumped
+            )
+            if weight is not None:
+                weight = np.broadcast_to(np.asarray(weight), blocks.shape[:1])
+                blocks = blocks * weight[:, None, None]
+            return scatter_blocks(
+                blocks,
+                self.cell_corners,
+                self.cell_corners,
+                (self.num_nodes, self.num_nodes),
+            )
+        if lumped and weight is None and radius is None:
+            return sparse.csr_matrix(sparse.diags(self.volumes))
+        blocks = node_mass_blocks(self.cell_size, lumped=lumped, radius=radius)
+        if weight is not None:
+            weight = np.broadcast_to(np.asarray(weight), blocks.shape[:1])
+            blocks = blocks * weight[:, None, None]
+        return scatter_blocks(
+            blocks,
+            self.cell_corners,
+            self.cell_corners,
+            (self.num_nodes, self.num_nodes),
+        )
+
+    # Interpolation ---------------------------------------------------------------#
+    def level_shape(self, level: int) -> tuple[int, ...]:
+        """Number of nodes of a level's lattice over the whole domain, per axis.
+
+        A periodic axis has as many nodes as cells: the last node is the first.
+        """
+        cells = self.hierarchy.level_shape(level)
+        return tuple(
+            n if periodic else n + 1
+            for n, periodic in zip(cells, self._periodic, strict=True)
+        )
+
+    def _bilinear(
+        self, lower: Sequence[np.ndarray], fraction: Sequence[np.ndarray], level: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Columns and weights ``(n, 2**ndim)`` of (bi)linear interpolation on a level lattice."""
+        shape = self.level_shape(level)
+        index, weight = [], []
+        for axis in range(self.ndim):
+            upper = lower[axis] + 1
+            if self._periodic[axis]:
+                upper = upper % shape[axis]
+            else:
+                upper = np.minimum(upper, shape[axis] - 1)
+            index.append((lower[axis], upper))
+            weight.append((1.0 - fraction[axis], fraction[axis]))
+        corners = list(itertools.product((0, 1), repeat=self.ndim))
+        columns = np.column_stack(
+            [
+                np.ravel_multi_index(
+                    tuple(index[axis][c] for axis, c in enumerate(corner)), shape
+                )
+                for corner in corners
+            ]
+        )
+        weights = np.column_stack(
+            [
+                np.prod([weight[axis][c] for axis, c in enumerate(corner)], axis=0)
+                for corner in corners
+            ]
+        )
+        return columns, weights
+
+    def from_level(self, level: int) -> sparse.csr_matrix:
+        """(Bi)linear interpolation from a level's lattice to the composite nodes.
+
+        The matrix has shape ``(n, nodes of the level lattice)``, the lattice in
+        C order with `level_shape`. It prolongs a field known on the
+        uniform grid of ``level`` (e.g. the base grid) to every node.
+        """
+        span = self.hierarchy.refinement_ratio ** (self._finest - level)
+        cells = self.hierarchy.level_shape(level)
+        lower, fraction = [], []
+        for axis in range(self.ndim):
+            position = self.lattice[:, axis]
+            index = np.minimum(position // span, cells[axis] - 1)
+            lower.append(index)
+            fraction.append((position - index * span) / span)
+        columns, weights = self._bilinear(lower, fraction, level)
+        rows = np.repeat(np.arange(self.num_nodes), 2**self.ndim)
+        shape = self.level_shape(level)
+        matrix = sparse.csr_matrix(
+            sparse.coo_matrix(
+                (weights.reshape(-1), (rows, columns.reshape(-1))),
+                shape=(self.num_nodes, int(np.prod(shape))),
+            )
+        )
+        matrix.eliminate_zeros()
+        return matrix
+
+    def evaluation(self, points: np.ndarray) -> sparse.csr_matrix:
+        """The composite interpolant at ``points`` ``(ndim, k)``: a ``(k, n)`` matrix.
+
+        Each point takes the linear (1D) or bilinear (2D) interpolant of the
+        leaf cell it is in.
+        Apply it to node values that have their hanging nodes filled (as
+        `NodalPoisson.solve` returns them). A point outside the domain
+        gets an empty row: the value zero.
+        """
+        points = np.asarray(points, dtype=float)
+        corners, weights = self.cell_weights(points)
+        # only the corners with a weight: a point on a lattice line or node of its
+        # cell has fewer (one of 2**ndim on a node)
+        keep = weights != 0.0
+        indptr = np.zeros(points.shape[1] + 1, dtype=np.int64)
+        np.cumsum(keep.sum(axis=1), out=indptr[1:])
+        integer = index_type(max(self.num_nodes, int(indptr[-1])))
+        matrix = sparse.csr_matrix(
+            (weights[keep], corners[keep].astype(integer), indptr.astype(integer)),
+            shape=(points.shape[1], self.num_nodes),
+        )
+        matrix.sum_duplicates()  # a periodic axis one cell wide: a node twice
+        return matrix
+
+    def _deposit_maps(self, *, on_device: bool) -> tuple[Any, ...]:
+        """The arguments of the deposit kernels that describe the mesh, on the host or device."""
+        if self._maps is None:
+
+            def as64(array: np.ndarray) -> np.ndarray:
+                return np.ascontiguousarray(array, dtype=np.int64)
+
+            self._maps = (
+                self._origin,
+                self._spacing,
+                as64(self._cells),
+                np.asarray(self._periodic, dtype=np.int64),
+                as64(self._leaf_cells()),
+                as64(self.cell_corners),
+                as64(self.cell_lower),
+                as64(self.cell_span),
+                as64(self.cell_patch),
+            )
+        if on_device:
+            return self.hierarchy._device_copies.get(("deposit", id(self)), self._maps)
+        return self._maps
+
+    def _deposit_metal(
+        self, points: np.ndarray, charges: np.ndarray, patches: np.ndarray | None
+    ) -> np.ndarray:
+        """`deposit` of float32 ``points`` on a 2D mesh by the Metal ``deposit_nodes``."""
+        from patchwork.kernels.deposit_nodes.deposit_nodes_metal import deposit_nodes
+
+        charges = charges.reshape(-1)
+        count = charges.shape[0]
+        if count > points.shape[1]:
+            raise ValueError(f"{points.shape[1]} points but {count} charges")
+        if patches is None:
+            patches = np.empty(count, dtype=np.int64)
+        elif patches.shape != (count,) or patches.dtype != np.int64:
+            raise ValueError(
+                f"patches must be an int64 array of {count}, got "
+                f"{patches.dtype} {patches.shape}"
+            )
+        charge = np.zeros(self.num_nodes)
+        # the maps are a tuple of the kernel's mesh arguments, as for the C kernels
+        kernel: Any = deposit_nodes
+        kernel(
+            _c_order(points),
+            charges,
+            *self._deposit_maps(on_device=False),
+            patches,
+            charge,
+        )
+        return charge
+
+    @method(
+        equations={
+            "bilinear": r"Q_c = \sum_k q_k\, w_c(\mathbf{x}_k), \qquad w_{00} = (1-\xi)(1-\eta),\ w_{10} = \xi(1-\eta),\ w_{01} = (1-\xi)\eta,\ w_{11} = \xi\eta",
+            "transpose": r"Q = E^\top q, \qquad E_{kc} = w_c(\mathbf{x}_k) \quad (\texttt{evaluation})",
+            "hanging": r"Q_F = (T^\top Q)_F \quad \text{(in } \texttt{NodalPoisson.solve(charge=)}\text{): the total is kept}",
+        },
+        assumptions=(
+            r"$(\xi, \eta)$ the fractions of the point in its leaf cell, from its lower-left corner; linear weights in 1D",
+            "points outside the domain deposit nothing",
+        ),
+        symbolic=_deposit_rules,
+    )
+    def deposit(
+        self,
+        points: np.ndarray,
+        charges: np.ndarray,
+        *,
+        patches: np.ndarray | None = None,
+        logical: bool = False,
+    ) -> np.ndarray:
+        """The charges of point particles at ``points`` ``(ndim, k)`` on the nodes: ``(n,)``.
+
+        The points are physical; with ``logical`` they are in the hierarchy's
+        logical coordinate (the uniform one of a graded axis, the map's domain
+        on a mapped hierarchy), which skips the inversion of the map. On a mapped
+        hierarchy the weights are the logical (bi)linear ones: a point charge is
+        an invariant of the map, so no Jacobian enters (a density would carry it
+        into the markers' weights).
+
+        Each charge is spread over the corners of its leaf cell with the
+        (bi)linear weights of `evaluation`, whose transpose this is: the
+        work a field interpolated with `evaluation` does on the particles
+        is the work their deposited charge feels, and no particle pushes
+        itself through the coupling. Hanging nodes receive charge like any
+        other; `NodalPoisson.solve` with ``charge=`` hands it to the
+        nodes they hang from with the transposed interpolation, so the total
+        charge is kept. Points outside the domain deposit nothing. A compiled
+        kernel (``deposit_nodes_1d``, ``deposit_nodes``, ``deposit_nodes_3d``) makes one
+        pass over the points, split over the OpenMP threads.
+
+        ``points`` may have more columns than there are ``charges``, ``k``: only
+        the first ``k`` are deposited, so a marker store with room to spare
+        (C-ordered) is passed without a copy.
+
+        ``patches``, an int64 array of ``k``, gets the patch of every point in the
+        same pass: what `AMRHierarchy.locate` returns for it (-1 outside the
+        domain), without a second pass over the points. In 2D the compiled kernels
+        round a position otherwise than `locate`, so a point within rounding of a
+        lattice line can get the patch on the other side of the line.
+
+        CuPy ``points`` and ``charges`` are deposited on the GPU by the kernel's CUDA
+        version (atomic additions; float32 ones are read as they are, not copied to
+        float64), and the charge and ``patches`` are CuPy arrays:
+        the maps of the mesh are copied to the device once. After
+        ``cunumpy.kernels.use_metal()``, float32 NumPy ``points`` of a 2D mesh with
+        uniform axes go to the Metal version as they are (float32, atomic additions in
+        threadgroup memory), from ``MIN_POINTS`` points on and on meshes of at most
+        ``SHARED_NODES`` nodes (others cost less on the CPU).
+        """
+        if (
+            self.ndim == 2
+            and type(points) is np.ndarray
+            and points.dtype == np.float32
+            and not self.hierarchy.graded
+            and xp.kernels.metal_in_use()
+            and _metal_takes(np.size(charges), self.num_nodes)
+        ):
+            return self._deposit_metal(points, np.asarray(charges), patches)
+        module = xp.get_array_module(points, charges)
+        on_gpu = any(
+            map(
+                xp.is_gpu,
+                (
+                    points,
+                    charges,
+                ),
+            )
+        )
+        if on_gpu:
+            # the CUDA kernel reads float32 as well: no float64 copy of the markers
+            points, charges = (_real(module.asarray(a)) for a in (points, charges))
+        else:
+            points = module.asarray(points, dtype=float)
+            charges = module.asarray(charges, dtype=float)
+        charges = charges.reshape(-1)
+        count = charges.shape[0]
+        if count > points.shape[1]:
+            raise ValueError(f"{points.shape[1]} points but {count} charges")
+        charge = module.zeros(self.num_nodes)
+        if patches is None:
+            patches = module.empty(count, dtype=np.int64)
+        elif patches.shape != (count,) or patches.dtype != np.int64:
+            raise ValueError(
+                f"patches must be an int64 array of {count}, got "
+                f"{patches.dtype} {patches.shape}"
+            )
+        if count:
+            if count < points.shape[1] and (
+                self.hierarchy.graded or not _has_c_strides(points)
+            ):
+                points = points[:, :count]  # copied anyway: only the points needed
+            # one pass of the compiled kernel, the same cells and weights
+            deposit_nodes = _deposit_kernel(self.ndim)
+            deposit_nodes(
+                _c_order(points if logical else self._logical(points)),
+                _c_order(charges),
+                *self._deposit_maps(on_device=on_gpu),
+                patches,
+                charge,
+            )
+        return charge
+
+    @property
+    def owned(self) -> np.ndarray:
+        """The nodes this rank owns in a distributed solve: not hanging, `node_ranks` the rank.
+
+        In node order. The rows of `NodalPoisson.solve_owned`, and what
+        `fetch` and `deposit_owned` move values to and from.
+        """
+        from patchwork.spaces.owned import owned
+
+        return owned(self)
+
+    @property
+    def owned_index(self) -> np.ndarray:
+        """Every node's place in its owner's `owned` (-1 for a hanging node)."""
+        from patchwork.spaces.owned import owned_index
+
+        return owned_index(self)
+
+    def fetch(self, wanted: Any) -> Fetch:
+        """The `Fetch` of the nodes ``wanted`` from their owners; collective.
+
+        ``fetch(wanted)(values)`` gives the values at ``wanted`` from every
+        rank's ``values`` on its `owned` nodes, hanging nodes interpolated.
+        Build it once per mesh: the ranks exchange their requests here.
+        """
+        from patchwork.spaces.owned import Fetch
+
+        return Fetch(self, wanted)
+
+    def node_sum(self, support: Any) -> RankSum:
+        """The `RankSum` of this rank's values on the nodes ``support``; collective.
+
+        ``node_sum(support)(values)`` adds every rank's values of a node (any
+        node, hanging ones included) and gives each rank the sums on its
+        ``support``; ``.to_owned(values)`` the sums of ``T^T values`` on this
+        rank's `owned` nodes. Build it once per mesh: the ranks exchange their
+        requests here.
+        """
+        from patchwork.spaces.owned import RankSum
+
+        return RankSum(self, support)
+
+    def deposit_owned(
+        self, points: Any, charges: Any, *, patches: Any = None
+    ) -> np.ndarray:
+        """The charge of every rank's points on this rank's `owned` nodes; collective.
+
+        Each rank deposits its own points (`deposit`; ``patches`` as there),
+        the charge on hanging nodes goes to the nodes they hang from, and every
+        node's charge is added on its owner (`OwnedDeposit`, built on the
+        first call): what `NodalPoisson.solve_owned` takes as ``charge``. No
+        vector of all nodes is reduced over the ranks.
+        """
+        if self._owned_deposit is None:
+            from patchwork.spaces.owned import OwnedDeposit
+
+            self._owned_deposit = OwnedDeposit(self)
+        return self._owned_deposit(points, charges, patches=patches)
+
+    def point_cells(
+        self, points: np.ndarray
+    ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray]:
+        """The leaf cell of each point ``(ndim, k)``, where in it, and whether it is inside.
+
+        Returns the leaf cell (0 for a point outside the domain), the fraction
+        of the cell's span from its lower corner per axis (one array per axis),
+        and whether the point is in the domain. A point on the wall of a gap in
+        the domain, within the rounding of its position, is in the cell at that wall.
+        """
+        from patchwork.kernels.deposit_nodes_1d.deposit_nodes_1d_numpy import (
+            cells_across_walls,
+        )
+
+        points = np.asarray(points, dtype=float)
+        ndim = self.ndim
+        if points.shape[0] != ndim:
+            raise ValueError(
+                f"points of a {ndim}D mesh are ({ndim}, k), got {points.shape}"
+            )
+        position = (self._logical(points) - self._origin[:, None]) / self._spacing[
+            :, None
+        ]
+        cell, local = [], []
+        for axis in range(ndim):
+            if self._periodic[axis]:
+                # wrap the local position, then limit the cell from below too
+                # (a negative subnormal stays just below 0, as in the kernels)
+                wrapped = position[axis] - self._cells[axis] * np.floor(
+                    position[axis] / self._cells[axis]
+                )
+                index = np.clip(
+                    np.floor(wrapped).astype(np.int64), 0, self._cells[axis] - 1
+                )
+            else:
+                wrapped = position[axis]
+                index = np.clip(
+                    np.floor(wrapped).astype(np.int64), 0, self._cells[axis] - 1
+                )
+            cell.append(index)
+            local.append(wrapped)
+        leaf_map = self._leaf_cells()
+        leaf = leaf_map[tuple(cell)]
+        # a point on the wall of a gap in the domain may have its cell in the gap
+        cells_across_walls(
+            leaf,
+            cell,
+            local,
+            leaf_map,
+            self._origin,
+            self._spacing,
+            self._cells,
+            self._periodic,
+        )
+        inside = leaf >= 0
+        for axis in range(ndim):
+            if not self._periodic[axis]:
+                # beyond a non-periodic face: no value (the clipped cell would
+                # extrapolate)
+                inside &= (position[axis] >= 0.0) & (
+                    position[axis] <= self._cells[axis]
+                )
+        leaf = np.where(inside, leaf, 0)
+        span = self.cell_span[leaf]
+        fraction = [
+            (local[axis] - self.cell_lower[leaf, axis]) / span for axis in range(ndim)
+        ]
+        return leaf, fraction, inside
+
+    def cell_weights(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Corner nodes and (bi)linear weights, ``(k, 2**ndim)``, of the leaf cell of each point.
+
+        The corners are in the order of `cell_corners`; a point outside
+        the domain has weights zero.
+        """
+        leaf, fraction, inside = self.point_cells(points)
+        ndim = self.ndim
+        weights = np.empty((fraction[0].size, 1 << ndim))
+        weights[:, 0] = 1.0
+        stride = 1
+        for axis in range(ndim):
+            part = weights[:, :stride]
+            values = fraction[axis]
+            weights[:, stride : 2 * stride] = part * values[:, None]
+            part *= (1.0 - values)[:, None]
+            stride *= 2
+        weights[~inside] = 0.0  # outside the domain: no value
+        return self.cell_corners[leaf], weights
+
+    def to_level(self, level: int) -> sparse.csr_matrix:
+        """The composite interpolant on a level's lattice over the whole domain.
+
+        Shape ``(nodes of the level lattice, n)``, the lattice in C order with
+        `level_shape`: the solution sampled on a uniform grid.
+        """
+        shape = self.level_shape(level)
+        spacing = np.asarray(self.hierarchy.spacing(level))
+        index = np.meshgrid(*(np.arange(n) for n in shape), indexing="ij")
+        points = (
+            self._origin[:, None]
+            + np.vstack([values.ravel() for values in index]) * spacing[:, None]
+        )
+        return self.evaluation(self._physical(points.T).T)
+
+    def _nodes_outside(self, level: int) -> np.ndarray | None:
+        """The nodes of a level's lattice outside the domain; None if there are none."""
+        if level not in self._outside:
+            hierarchy = self.hierarchy
+            scale = hierarchy.refinement_ratio**level
+            cells = np.zeros(hierarchy.level_shape(level), dtype=bool)
+            for patch in hierarchy.patches_at_level(0):
+                cells[tuple(slice(lo * scale, hi * scale) for lo, hi in patch.box)] = (
+                    True
+                )
+            if cells.all():
+                self._outside[level] = None
+            else:
+                # a node is in the domain if one of the cells around it is
+                around = cells
+                for axis in range(self.ndim):
+                    width = [(0, 0)] * self.ndim
+                    width[axis] = (1, 1)
+                    around = np.pad(
+                        around,
+                        width,
+                        mode="wrap" if self._periodic[axis] else "constant",
+                    )
+                inside = np.zeros([n - 1 for n in around.shape], dtype=bool)
+                for shift in itertools.product((0, 1), repeat=self.ndim):
+                    inside |= around[
+                        tuple(
+                            slice(None, -1) if s == 0 else slice(1, None) for s in shift
+                        )
+                    ]
+                shape = self.level_shape(level)
+                self._outside[level] = ~inside[tuple(slice(0, n) for n in shape)]
+        return self._outside[level]
+
+    def _refine(self, array: np.ndarray, axis: int, ratio: int) -> np.ndarray:
+        """Linear interpolation of a lattice to ``ratio`` times as many cells on one axis."""
+        periodic = self._periodic[axis]
+        count = array.shape[axis]
+        shape = list(array.shape)
+        shape[axis] = count * ratio if periodic else (count - 1) * ratio + 1
+        fine = np.empty(shape, dtype=array.dtype)
+        index: list[slice | int] = [slice(None)] * array.ndim
+
+        def along(part: slice | int) -> tuple:
+            index[axis] = part
+            return tuple(index)
+
+        fine[along(slice(None, None, ratio))] = array
+        lower = array[along(slice(None, -1))]
+        upper = array[along(slice(1, None))]
+        for step in range(1, ratio):
+            # written into the strided target, without temporaries
+            target = fine[along(slice(step, (count - 1) * ratio, ratio))]
+            if 2 * step == ratio:
+                np.add(lower, upper, out=target)
+                target *= 0.5
+            else:
+                weight = step / ratio
+                np.multiply(lower, 1.0 - weight, out=target)
+                target += weight * upper
+            if periodic:
+                # between the last node and the first
+                weight = step / ratio
+                fine[along((count - 1) * ratio + step)] = (1.0 - weight) * array[
+                    along(count - 1)
+                ] + weight * array[along(0)]
+        return fine
+
+    def _sample_scalar(self, arrays: Sequence[np.ndarray], level: int) -> np.ndarray:
+        """`sample_patches` of one value per node."""
+        ratio = self.hierarchy.refinement_ratio
+        patches = self.hierarchy.patches
+        # zero where the domain does not fill its rectangle
+        current = np.zeros(self.level_shape(0), dtype=arrays[0].dtype)
+        for depth in range(level + 1):
+            if depth:
+                for axis in range(self.ndim):
+                    current = self._refine(current, axis, ratio)
+            for patch, array in zip(patches, arrays, strict=True):
+                if patch.level != depth:
+                    continue
+                where, source = [], []
+                for axis, (lo, hi) in enumerate(patch.box):
+                    # on a periodic axis the lattice has no copy of its first node
+                    stop = min(hi + 1, current.shape[axis])
+                    where.append(slice(lo, stop))
+                    source.append(slice(0, stop - lo))
+                current[tuple(where)] = array[tuple(source)]
+        for patch, array in zip(patches, arrays, strict=True):
+            if patch.level <= level:
+                continue
+            # a finer patch: its nodes that are nodes of this lattice too
+            stride = ratio ** (patch.level - level)
+            where, source = [], []
+            for axis, (lo, hi) in enumerate(patch.box):
+                first = (-lo) % stride
+                start = (lo + first) // stride
+                stop = min(hi // stride + 1, current.shape[axis])
+                where.append(slice(start, stop))
+                source.append(slice(first, first + (stop - start) * stride, stride))
+            current[tuple(where)] = array[tuple(source)]
+        outside = self._nodes_outside(level)
+        if outside is not None:
+            current[outside] = 0
+        return current
+
+    def sample_patches(
+        self,
+        arrays: Sequence[np.ndarray],
+        level: int | None = None,
+        out: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Patch-wise node fields on a level's lattice over the whole domain.
+
+        For fields that are computed patch by patch and are not one composite
+        function, such as a gradient. ``arrays`` holds one array per patch, in
+        the order of ``hierarchy.patches``, each of the patch's ``node_shape``
+        (further axes, e.g. vector components, are carried along). Every node
+        of the lattice of ``level`` (the finest by default) takes its value from
+        the finest patch whose nodes surround it, a patch's own boundary nodes
+        included: by bilinear interpolation between the nodes of a coarser
+        patch, and directly from the coinciding node of a finer one. Nodes
+        outside a domain that does not fill its rectangle are zero.
+
+        Returns an array of `level_shape` plus the further axes, ``out``
+        if given.
+        """
+        level = self._finest if level is None else level
+        ndim = self.ndim
+        patches = self.hierarchy.patches
+        if len(arrays) != len(patches):
+            raise ValueError(f"expected {len(patches)} patch arrays, got {len(arrays)}")
+        arrays = [np.asarray(array) for array in arrays]
+        for patch, array in zip(patches, arrays, strict=True):
+            if array.shape[:ndim] != patch.node_shape:
+                raise ValueError(
+                    f"a level-{patch.level} patch needs an array of "
+                    f"{patch.node_shape} nodes, got {array.shape[:ndim]}"
+                )
+        extra = arrays[0].shape[ndim:]
+        if out is None:
+            out = np.empty((*self.level_shape(level), *extra), dtype=arrays[0].dtype)
+        if not extra:
+            out[...] = self._sample_scalar(arrays, level)
+            return out
+        # one component at a time: loops over a short last axis are slow
+        components = out.reshape(*out.shape[:ndim], -1)
+        for number in range(components.shape[-1]):
+            components[..., number] = self._sample_scalar(
+                [
+                    array.reshape(*array.shape[:ndim], -1)[..., number]
+                    for array in arrays
+                ],
+                level,
+            )
+        return out

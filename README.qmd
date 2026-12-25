@@ -15,7 +15,7 @@ format:
 [![PyPI](https://img.shields.io/pypi/v/patchwork-amr)](https://pypi.org/project/patchwork-amr/)
 [![Python](https://img.shields.io/pypi/pyversions/patchwork-amr)](https://pypi.org/project/patchwork-amr/)
 
-Patchwork is a small 2D block-structured adaptive mesh library. It stores
+Patchwork is a small block-structured adaptive mesh library in 1D, 2D and 3D. It stores
 cell-centered or node-centered fields on nested rectangular patches using
 [`mpiarray`](https://github.com/max-models/mpiarray). The same API works
 without MPI installed or launched; under `mpiexec`, after installing the
@@ -33,12 +33,20 @@ storage, plotting, and composite linear solves:
 - `NodalPoisson`: node-centered, the five-point Laplacian wherever the mesh is
   uniform, with Dirichlet and Neumann faces, periodic axes and embedded bodies
   at fixed potentials. It is factorized once and solved many times, which is
-  what a particle-in-cell code needs.
+  what a particle-in-cell code needs. With `backend="petsc"` (the `petsc`
+  extra) every rank assembles only the rows of its patches' nodes and PETSc
+  solves them together (a Krylov method with algebraic multigrid).
+  With `coefficient=` it is `-div(K grad phi)`, a scalar or a symmetric
+  tensor per leaf cell (the implicit particle step's permittivity plus
+  susceptibility), and `backend="multigrid"` solves it by geometric multigrid
+  over the patches, in a number of iterations that does not grow with the
+  refinement levels or the cell count; `backend="distributed-multigrid"` splits
+  that multigrid over the MPI ranks, without PETSc.
 - `CellOperator`: cell-centered, `-div(a grad u) + c u = f` with a variable
   diffusion coefficient and a real or complex reaction (a skin layer, an
   inductive field), the same faces, periodic axes and bodies, quadratic
-  interpolation along coarse-fine faces (symmetric, or conservative face by
-  face), factorized once; fixed and floating bodies (`EmbeddedFloating`, one
+  interpolation along coarse-fine faces (conservative face by face, or
+  symmetric), factorized once; fixed and floating bodies (`EmbeddedFloating`, one
   unknown with a given net flux), bodies made of cells (`cell_body`), and the
   gradient and curl of a solution from the operator's own faces.
 
@@ -50,21 +58,66 @@ A hierarchy can also be the axisymmetric r–z plane
 
 `regrid` places the patches itself: tag the cells that need finer cells (by a
 field's change across a cell, a function of the position, or by hand), and it
-covers them with properly nested patches (Berger-Rigoutsos clustering) and moves
-the fields over.
+covers them with properly nested patches (Berger-Rigoutsos clustering, or the blocks of a quadtree with
+`method="quadtree"`) and moves the fields over; `marker_tags` tags the cells
+that hold too many markers.
 
-Markers live on the patches too: `locate` finds the finest patch of each point,
+Markers live on the patches too: `locate` finds the finest patch of each point
+(a compiled kernel; the NumPy versions run without a compiler),
 `owner` and `migrate` put each marker on the rank that holds its cell, and
 `deposit` spreads the charge of the markers over the nodes (cloud-in-cell) patch
 by patch. `accumulate_halos` then brings it to the composite nodes: the halos of
 the blocks and the copies of a node in several patches are added to one copy, the
 one `CompositeNodes.from_patches` reads, so the charge is that of
-`CompositeNodes.deposit`, to round-off. `regrid` can fill the halos afterwards
+`CompositeNodes.deposit`, to round-off. `interpolate` is the transpose: each marker
+reads a node field in its own patch (after `exchange_halos`), so a field computed
+patch by patch is seen as its patch has it. Both run patchwork's compiled linear
+weighting on each patch block. `regrid` can fill the halos afterwards
 (`fill_halos`), keep patches off given cells (`forbid`, for example a periodic
 seam) and off one-cell-wide shapes (`min_patch_size`); a patch can be placed by a
 function (`placement`) and a large one split over ranks (`max_cells_per_rank`).
 
-A distributed composite solve is planned next.
+The composite solve is distributed too: with `backend="petsc"` no rank holds the whole matrix,
+and the ranks solve the refined mesh together, in 2D and 3D (see the
+[distributed solve](https://max-models.github.io/patchwork/numerics/solvers-distributed/)).
+
+## Fields on uniform grids
+
+`patchwork.fields` holds `Field`: the values on the nodes of a uniform 1D, 2D or 3D grid
+(one or more components per node) as an `mpiarray` distributed array with halo nodes. It
+interpolates the field at marker positions (`Field.gather`) and deposits marker values onto
+the nodes (`Field.scatter`) with linear (cloud-in-cell), quadratic or cubic B-spline weights,
+or a weighting of your own, through kernels compiled with Pyccel (CPU, OpenMP), CUDA (CuPy
+arrays) or Metal (Apple-silicon GPUs), with NumPy versions as the fallback. `Weighting` holds
+a pair of deposit and gather kernels; `splines(p)` returns the matching node and edge
+weightings for any degree, `edge_weighting` (`WHITNEY`) handles edge fields and current
+paths, `LineGrid` lines of graded nodes, and `FaceField` a divergence-free magnetic field on
+faces from its vector potential. Fields support arithmetic and ufuncs, gradients, smoothing,
+reductions, `deposit_density` with `node_volumes`, evaluation to xarray, plotting through
+plasma-plots and NetCDF export/load:
+
+```python
+import numpy as np
+
+from patchwork import QUADRATIC, Field
+
+phi = Field(
+    ndim=2, lower_bound=(0.0, 0.0), upper_bound=(0.1, 0.05), num_gridpoints=(101, 51)
+)
+x, y = np.meshgrid(*phi.get_grid_points(), indexing="ij")
+phi.set_field_data(1000.0 * np.exp(-((x - 0.05) ** 2 + (y - 0.025) ** 2) / 1e-4))
+E = -phi.gradient()
+positions = np.random.default_rng(0).random((2, 10_000)) * [[0.1], [0.05]]
+E_at_markers = E.gather(positions)
+density = Field(
+    ndim=2, lower_bound=(0.0, 0.0), upper_bound=(0.1, 0.05), num_gridpoints=(101, 51)
+)
+density.scatter(positions, np.ones((1, 10_000)), QUADRATIC)
+```
+
+The fields and their kernels have a [Fields](https://max-models.github.io/patchwork/fields/)
+section and examples in the docs, and `patchwork.kernels` holds the compiled gather, scatter,
+spline, edge and path kernels behind them.
 
 ## Quick example
 
@@ -160,6 +213,47 @@ uniform mesh, which also needs 0.9 s to factorize; the two potentials agree to
 
 ![The potential of a moving charge, with the patches that follow it](docs/public/figures/regrid_moving_charge.png)
 
+## Output and restart
+
+One HDF5 file holds a hierarchy with its fields, and loads on any number of ranks (with the
+`hdf5` extra); a level or a patch is an xarray dataset (`xarray` is a core dependency):
+
+```python
+mesh.attrs["time"] = 2.5e-7
+mesh.save("state.h5")
+mesh = AMRHierarchy.load("state.h5")
+data = mesh.to_xarray(level=0, length_units="m")  # coordinates, units and names
+```
+
+[`tutorials/17_output_and_restart.ipynb`](tutorials/17_output_and_restart.ipynb) shows both.
+
+## Compared with AMReX
+
+[`benchmarks/amrex`](benchmarks/amrex) runs the same problems in patchwork and in
+[AMReX](https://amrex-codes.github.io/amrex/). The numbers below are from
+[`RESULTS.md`](benchmarks/amrex/RESULTS.md) (November and December 2026, one core of an Intel
+Xeon at 2.10 GHz unless ranks are given; differences under about 20% are within the noise):
+
+| case | patchwork | AMReX |
+|---|---|---|
+| 2D Poisson, 657k unknowns, one more solve (LU) | 0.12 s | 1.15 s |
+| the same, building the solver (LU) | 6.5 s | 0.01 s |
+| 3D Poisson, 752k unknowns, one more solve (`multigrid`) | 1.37 s | 1.44 s |
+| the same, building the solver | 6.3 s | 0.008 s |
+| the same, peak memory | 1.9 GB | 0.14 GB |
+| 3D Poisson on 4 ranks, one solve (`petsc`) | 2.4 s | 0.53 s |
+| fill the halos of 1024 fine patches, 2D | 0.08 ms | 0.91 ms |
+| fill the halos of 8 fine patches, 3D | 0.26 ms | 0.10 ms |
+| tag and regrid a moving charge, one step | 12 ms | 0.25 ms |
+| deposit 10 million markers, 2D | 1.5 s | 0.20 s |
+
+Patchwork is faster where one mesh is solved many times in 2D (the LU is ahead from about the
+seventh solve) and where a level has many small patches. AMReX is faster at building a solver,
+regridding, depositing and gathering markers, and on a few large patches, and it needed 5 to 14
+times less memory on the largest Poisson problems. Only the halo rows were measured again in
+December: patchwork's solvers have needed less memory since (757 MB in the 3D case, see the
+[changelog](CHANGELOG.md)). The runs stop at 4 ranks and leave out GPUs.
+
 ## Profiling
 
 patchwork ships [scope-profiler](https://github.com/max-models/scope-profiler)
@@ -179,6 +273,10 @@ or, without editing the code, `SCOPE_PROFILER_ENABLE_TAGS=patchwork`,
 `scope-profiler run --enable-tag patchwork`, or `enable_tags` in the TOML
 configuration. Switched off, a region costs less than 0.2 µs per call.
 
+The [Profiling](https://max-models.github.io/patchwork/profiling/) section of the docs shows
+profiling runs of patchwork with these regions on, across rank counts and over time; the cases
+are `scope-profiler jobs` case files in `profiling/`.
+
 ## Install
 
 With [uv](https://docs.astral.sh/uv/):
@@ -188,25 +286,17 @@ make install    # uv sync --extra dev, plus the pre-commit hooks
 uv run python examples/two_level_mesh.py
 ```
 
-Or create and activate a Python environment (3.10 or newer):
-
-```bash
-python -m venv env
-source env/bin/activate
-pip install --upgrade pip
-```
-
 Install the release from PyPI, where the package is called `patchwork-amr` (`patchwork` there
 is an unrelated project); the import is `import patchwork`:
 
 ```bash
-pip install patchwork-amr
+uv add patchwork-amr
 ```
 
-Or install the code and requirements from a clone with pip:
+Or install the code and requirements from a clone with uv:
 
 ```bash
-pip install -e ".[plot]"  # add ,mpi for MPI-enabled runs
+uv sync --extra plot  # add --extra mpi for MPI-enabled runs
 ```
 
 Run the code with:
@@ -215,11 +305,16 @@ Run the code with:
 python examples/two_level_mesh.py
 ```
 
-The `plot` extra installs Matplotlib. The `test`, `docs` and `dev` extras install the test
-runner, documentation tooling and linters:
+The `plot` extra installs Matplotlib and plasma-plots, `mpi` mpi4py for runs under `mpiexec`,
+`gpu` CuPy for the CUDA kernels, `metal` MLX for the Apple-silicon kernels, and `hdf5` h5py
+for `AMRHierarchy.save`/`load`. The `test`, `docs` and `dev` extras install the test runner,
+documentation tooling and linters. Pyccel and xarray are core requirements; the CPU kernels
+compile on first use and cache under `~/.cache/patchwork/kernels` (`PATCHWORK_KERNEL_CACHE`);
+`PATCHWORK_OPENMP=0` builds them serial, and `cunumpy.kernels.set_host_kernel_implementation("numpy")`
+runs the NumPy versions without a compiler:
 
 ```bash
-pip install -e ".[dev]"
+uv sync --extra dev
 ```
 
 ## Development
@@ -229,8 +324,9 @@ Formatting and linting use [ruff](https://docs.astral.sh/ruff/), type checking
 and in CI:
 
 ```bash
-make lint     # ruff check, ruff format --check, pyright
+make lint     # the pre-commit hooks on every file, and pyright
 make test     # pytest with coverage
+mpiexec -n 2 .venv/bin/python -m pytest --with-mpi src/patchwork/tests/fields src/patchwork/tests/kernels
 ```
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/); see
@@ -246,6 +342,7 @@ Node 22 or newer.
 ```bash
 make docs-install     # npm packages and the Python docs extra
 make docs-notebooks   # execute tutorials/*.ipynb and convert them to pages
+make docs-examples    # run the field example scripts and publish their plots
 make docs-dev         # live preview at http://localhost:4321/patchwork/
 make docs-build       # the static site in docs/dist
 ```

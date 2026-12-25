@@ -174,3 +174,7 @@ junit/
 # Quarto
 .quarto/
 README_files/
+
+# profiling runs: the work folder of `scope-profiler jobs` and the runs fetched for the docs
+_profiling_jobs/
+profiling/data/

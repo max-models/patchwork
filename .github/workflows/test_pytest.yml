@@ -5,10 +5,8 @@ on:
     branches:
       - main
       - devel
+  # any base: a stacked pull request targets the branch below it
   pull_request:
-    branches:
-      - main
-      - devel
 
 env:
   # A PR to main or a push to main (the release) uses PyPI versions only; devel uses the
@@ -46,6 +44,91 @@ jobs:
           files: coverage.xml
           flags: python-${{ matrix.python-version }}
           fail_ci_if_error: false
+
+  # The distributed solve (NodalPoisson(backend="petsc")) and the other MPI tests under
+  # mpirun: PETSc, petsc4py and Open MPI from conda-forge, which has binaries (the petsc
+  # extra from PyPI builds PETSc from source).
+  pytest-petsc:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up PETSc, petsc4py and MPI
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: petsc
+          # h5py built for MPI: every rank writes its blocks in AMRHierarchy.save
+          create-args: python=3.12 petsc4py mpi4py openmpi h5py=*=mpi_openmpi*
+          cache-environment: true
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Install project
+        run: uv pip install --python "$(which python)" -e ".[test,mpi,plot]"
+
+      - name: Run the PETSc and MPI tests
+        env:
+          OMP_NUM_THREADS: "1"
+          # Open MPI's UCX cannot open the network card of some runners (Azure MANA:
+          # "uct_iface_open ... Address not valid") and the ranks then fail or hang;
+          # on one machine the shared-memory transport of ob1 is all the tests need
+          OMPI_MCA_pml: ob1
+          OMPI_MCA_osc: ^ucx
+        run: |
+          python -c "from petsc4py import PETSc; print(PETSc.Sys.getVersion())"
+          python -m pytest -ra src/patchwork/tests/unit/test_distributed.py src/patchwork/tests/unit/test_distributed_multigrid.py src/patchwork/tests/unit/test_block_poisson.py src/patchwork/tests/unit/test_mpi.py src/patchwork/tests/unit/test_curl_curl.py
+
+
+  # The same fields and kernel tests under mpiexec: the parallel ones check that fields and
+  # deposits do not depend on the number of ranks.
+  mpi:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ranks: [2, 4]
+
+    # a rank that waits for another forever would hold the runner for six hours
+    timeout-minutes: 30
+    env:
+      # Open MPI 5.0.10's shared-memory BTL can hang in Waitall (open-mpi/ompi#12979)
+      OMPI_MCA_pml: ob1
+      OMPI_MCA_btl: self,tcp
+      OMPI_MCA_btl_tcp_if_include: lo
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Open MPI
+        uses: mpi4py/setup-mpi@v1
+        with:
+          mpi: openmpi
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install project with mpi4py built against Open MPI
+        run: |
+          uv sync --extra test
+          uv pip install --no-binary mpi4py mpi4py
+
+      - name: Run the fields and kernel tests under mpiexec -n ${{ matrix.ranks }}
+        run: |
+          mpiexec -n ${{ matrix.ranks }} --oversubscribe .venv/bin/python -m pytest -q \
+            -p no:cacheprovider --with-mpi -o faulthandler_timeout=600 \
+            src/patchwork/tests/fields src/patchwork/tests/kernels
+
+      - name: Run the MPI example
+        run: mpiexec -n ${{ matrix.ranks }} --oversubscribe .venv/bin/python examples/mpi/deposit_on_ranks.py
 
   # PyPI rejects a release whose metadata has a direct reference (name @ git+...), so a pull
   # request to main fails here instead of the release after the merge.

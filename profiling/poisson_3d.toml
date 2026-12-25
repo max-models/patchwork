@@ -1,0 +1,52 @@
+# B2: the 3D node-centred Poisson solve on three levels (NodalPoisson, PETSc with BoomerAMG),
+# strong and weak scaling (benchmarks/amrex/bench_solve.py): setup and solves.
+#
+#   scope-profiler jobs run profiling/poisson_3d.toml --upload              # both variants
+#   scope-profiler jobs run profiling/poisson_3d.toml --variant weak --upload
+#
+# Weak scaling grows the cells per axis by ranks**(1/3) (--weak). Needs patchwork's petsc extra.
+#
+# Every rank count runs patchwork and AMReX (benchmarks/amrex/cpp, with the same regions), as
+# variants of one run size (np4 · patchwork, np4 · amrex): set AMREX_BENCH_DIR to the
+# directory of the AMReX builds drv2/ and drv3/ (benchmarks/amrex/README.md); without them
+# the AMReX runs are listed as failed.
+
+[case]
+label = "poisson_3d"
+name = "Nodal Poisson in 3D"
+description = "NodalPoisson on three levels with PETSc and BoomerAMG: numbering, assembly and AMG setup, then the solves."
+command = ["python", "{case_dir}/run_code.py", "--profile-out", "{profile}", "{args}"]
+# the AMReX runs write one trace per rank: merged into the profile after each run
+postprocess = ["python", "{case_dir}/run_code.py", "--merge", "{run_dir}", "{profile}"]
+inputs = ["../benchmarks/amrex/bench_solve.py", "../benchmarks/amrex/profiled.py", "../benchmarks/amrex/run_code.py"]
+env = { OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" }
+metadata = { benchmark = "B2" }
+
+[variants.strong]
+name = "Nodal Poisson in 3D, strong scaling"
+args = []
+[variants.weak]
+name = "Nodal Poisson in 3D, weak scaling"
+args = ["--weak"]
+
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+args = ["--code", "patchwork", "--driver", "bench_solve",
+        "--mode", "nodal", "--ndim", "3", "--nlevels", "3", "--backend", "petsc",
+        "--placement", "balanced", "--n", "64"]
+sbatch = { time = "00:20:00" }
+metadata = { code = "patchwork" }
+
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+args = ["--code", "amrex", "--driver", "bench_solve",
+        "--mode", "nodal", "--ndim", "3", "--nlevels", "3", "--backend", "petsc",
+        "--placement", "balanced", "--n", "64"]
+sbatch = { time = "00:20:00" }
+metadata = { code = "amrex" }
+
+[store]
+url = "https://github.com/max-models/profiling-catalog.git"
+path = "patchwork/{label}"
+public = true
+after_push = ["gh workflow run docs.yml -R max-models/patchwork --ref devel"]

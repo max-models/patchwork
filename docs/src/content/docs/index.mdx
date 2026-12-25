@@ -1,6 +1,6 @@
 ---
 title: patchwork
-description: 2D block-structured adaptive meshes with mpiarray-backed patch fields.
+description: 1D, 2D and 3D block-structured adaptive meshes with mpiarray-backed patch fields.
 template: splash
 hero:
   tagline: Nested rectangular patches, serial arrays or optional MPI-backed arrays, and clear plots of the grid at every level.
@@ -14,30 +14,21 @@ hero:
       variant: minimal
 ---
 
-import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
-
 ## What is included
 
-<CardGrid>
-	<Card title="Nested patches" icon="open-book">
-		Build aligned 2D refinement levels from rectangular, half-open cell boxes.
-	</Card>
-	<Card title="mpiarray fields" icon="rocket">
-		Allocate cell-centered patch fields with halo storage. The same API works in serial without MPI.
-	</Card>
-	<Card title="Patch plots" icon="document">
-		Plot the active grid at each level or color patches by a field.
-	</Card>
-	<Card title="Small starting scope" icon="setting">
-		Includes a composite finite-volume Poisson solve; particle coupling and dynamic regridding are next.
-	</Card>
-</CardGrid>
+- **Nested patches.** Build aligned 1D, 2D or 3D refinement levels from half-open cell boxes.
+- **mpiarray fields.** Allocate cell-centered patch fields with halo storage. The same API works in serial without MPI.
+- **Patch plots.** Plot the active grid at each level or color patches by a field.
+- **Composite solves.** Solve Poisson and diffusion problems across all levels, by LU, multigrid or FFT, or distributed over the ranks with PETSc.
+- **Regridding and markers.** Place the patches by tagging cells, and deposit, gather and migrate particles on them.
+- **Fields on uniform grids.** `Field` with compiled Pyccel, CUDA and Metal gather and scatter kernels, B-spline weightings, splines, edge currents, graded lines and face fields.
 
 ## Start here
 
-<CardGrid>
-	<LinkCard title="Installation" href="/patchwork/getting-started/installation/" description="Install Patchwork and its optional plotting tools." />
-	<LinkCard title="Quickstart" href="/patchwork/getting-started/quickstart/" description="Create and plot a two-level mesh." />
-	<LinkCard title="Tutorials" href="/patchwork/tutorials/" description="Executed notebooks with their outputs." />
-	<LinkCard title="API reference" href="/patchwork/api/patchwork/" description="Generated from the docstrings." />
-</CardGrid>
+- [Installation](/patchwork/getting-started/installation/): install Patchwork and its optional plotting tools.
+- [Quickstart](/patchwork/getting-started/quickstart/): create and plot a two-level mesh.
+- [Live demo](/patchwork/getting-started/live-demo/): refine a mesh around charges and solve their potential in your browser.
+- [Fields](/patchwork/fields/): fields on uniform grids, their weightings, kernels and [quickstart](/patchwork/fields/quickstart/).
+- [Examples](/patchwork/examples/): executed notebooks with their outputs.
+- [MPI communication](/patchwork/guides/mpi-communication/): how the ranks exchange halos, restrict, deposit and regrid, with figures and an explorer.
+- [API reference](/patchwork/api/patchwork/): generated from the docstrings.

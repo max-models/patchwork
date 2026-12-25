@@ -2,7 +2,7 @@ name: Docs
 
 # The Astro + Starlight site in docs/: hand-written pages, the executed notebooks and the API
 # reference. Built on every push and pull request with the shared workflow of
-# max-models/starlight-theme; deployed to GitHub Pages from devel.
+# max-models/maxpages; deployed to GitHub Pages from devel.
 
 on:
   push:
@@ -22,10 +22,35 @@ concurrency:
 
 jobs:
   docs:
-    uses: max-models/starlight-theme/.github/workflows/docs.yml@v0.4.0
+    uses: max-models/maxpages/.github/workflows/docs.yml@v0
     with:
+      node-version: "24"
+      extras: docs mpi
+      apt-packages: "libopenmpi-dev openmpi-bin"
+      pyodide: true
+      # fetch the profiling runs and write the Profiling section (profiling/profiling.yaml),
+      # and run the field example scripts into the Scripts section of the Examples
+      pre-build: make profiling PYTHON=.venv/bin/python && uv run python docs/tools/examples.py
       smoke-paths: |
         getting-started/installation/index.html
-        tutorials/01-first-hierarchy/index.html
+        getting-started/live-demo/index.html
+        fields/index.html
+        fields/quickstart/index.html
+        fields/live-demo/index.html
+        examples/01-first-hierarchy/index.html
+        examples/getting-started/index.html
+        examples/gather-and-scatter/index.html
+        examples/mpi-and-halos/index.html
+        examples/kernels/index.html
+        examples/prescribed-fields/index.html
+        example-scripts/index.html
+        example-scripts/01-cloud-in-cell-density/index.html
+        numerics/index.html
+        numerics/solvers-nodal-poisson/index.html
+        numerics/fields-weighting/index.html
         api/patchwork/index.html
-        api/patchwork/main/index.html
+        api/patchwork/fields/field/index.html
+        guides/profiling/index.html
+        profiling/index.html
+        profiling/cycles/amr-pic/index.html
+        profiling/mesh/halos-2d-strong/index.html

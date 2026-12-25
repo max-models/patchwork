@@ -1,45 +1,188 @@
-"""Patchwork: block-structured adaptive meshes backed by mpiarray."""
+"""Patchwork: adaptive meshes, fields and solvers backed by mpiarray.
+
+Four parts: `patchwork.mesh` (the hierarchy, halos, regridding, refluxing),
+`patchwork.spaces` (the lowest-order de Rham complex on it: nodes, edges, faces, cells),
+`patchwork.fields` (fields on uniform grids: gather, scatter, weightings and splines)
+and `patchwork.solvers` (operators on the spaces and their backends). Their public
+names are exported here.
+"""
 
 import scope_profiler as sp
 
 from patchwork._profiling import PROFILE_TAGS
-from patchwork.cells import CellOperator, CompositeCells, EmbeddedFloating, cell_body
-from patchwork.mesh import AMRHierarchy, IndexBox, Patch
-from patchwork.nodal import (
+from patchwork.fields import bsplines
+from patchwork.fields._types import BlockGrid, Bounds
+from patchwork.fields.edges import CUBIC_EDGES, QUADRATIC_EDGES, WHITNEY, EdgeWeighting
+from patchwork.fields.faces import FaceField
+from patchwork.fields.field import Field
+from patchwork.fields.line import LineGrid
+from patchwork.fields.prescribed import axial_potential, electric_field_from_potential
+from patchwork.fields.splines import CLAMPED_SPLINES, SPLINES, Splines, splines
+from patchwork.fields.weighting import CUBIC, LINEAR, QUADRATIC, Weighting
+from patchwork.mesh import (
+    AMRHierarchy,
+    AnnulusMap,
+    ColellaMap,
+    CoordinateMap,
+    CoreDiscMap,
+    EmbeddedBody,
+    FluxRegister,
+    IdentityMap,
+    IndexBox,
+    Line,
+    Patch,
+    box_costs,
+    box_surface_measures,
+    box_surface_quadrature,
+    cluster,
+    curve_ranks,
+    embedded_body,
+    from_simgeometry,
+    function_tags,
+    graded_nodes,
+    gradient_tags,
+    implicit_body,
+    knapsack_ranks,
+    marker_counts,
+    marker_tags,
+    measure_boxes,
+    membership_body,
+    plot_patches,
+    quadtree_boxes,
+)
+from patchwork.solvers import (
+    AMGBackend,
+    AMGSolver,
+    AutoBackend,
+    Backend,
+    BlockFFT,
+    BlockFFTBackend,
+    BlockMultigrid,
+    BlockMultigridBackend,
+    BlockPoisson,
+    CellOperator,
+    CompositeMultigrid,
+    CurlCurl,
+    CutCellOperator,
+    DistributedMultigrid,
+    DistributedMultigridBackend,
+    FFTBackend,
+    LinearSystem,
+    LUBackend,
+    MultigridBackend,
+    NodalPoisson,
+    PetscBackend,
+    PetscSystem,
+    solve_nodal_poisson,
+    solve_poisson,
+)
+from patchwork.spaces import (
+    CompositeCells,
+    CompositeEdges,
+    CompositeFaces,
     CompositeNodes,
+    CutCellGeometry,
     Dirichlet,
     EmbeddedDirichlet,
+    EmbeddedFloating,
+    EmbeddedNeumann,
     Neumann,
-    NodalPoisson,
-    solve_nodal_poisson,
+    cell_body,
+    interpolate,
+    project,
 )
-from patchwork.plotting import plot_patches
-from patchwork.poisson import solve_poisson
-from patchwork.regrid import cluster, function_tags, gradient_tags
 
 # patchwork's profiling regions are off unless an application enables the tag
 sp.register_opt_in_tag(*PROFILE_TAGS)
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AMRHierarchy",
+    "AMGBackend",
+    "AMGSolver",
+    "AnnulusMap",
+    "ColellaMap",
+    "CoreDiscMap",
+    "AutoBackend",
+    "Backend",
+    "BlockFFT",
+    "BlockFFTBackend",
+    "BlockMultigrid",
+    "BlockMultigridBackend",
+    "BlockPoisson",
     "CellOperator",
+    "CutCellOperator",
+    "CompositeMultigrid",
+    "CoordinateMap",
+    "CurlCurl",
     "CompositeCells",
+    "CompositeEdges",
+    "CompositeFaces",
     "CompositeNodes",
     "Dirichlet",
+    "DistributedMultigrid",
+    "DistributedMultigridBackend",
+    "EmbeddedBody",
     "EmbeddedDirichlet",
     "EmbeddedFloating",
+    "CutCellGeometry",
+    "embedded_body",
+    "from_simgeometry",
+    "implicit_body",
+    "measure_boxes",
+    "membership_body",
+    "EmbeddedNeumann",
+    "FFTBackend",
+    "FluxRegister",
+    "IdentityMap",
     "IndexBox",
+    "LUBackend",
+    "Line",
+    "LinearSystem",
+    "MultigridBackend",
     "Neumann",
     "NodalPoisson",
     "Patch",
+    "PetscBackend",
+    "PetscSystem",
+    "CLAMPED_SPLINES",
+    "CUBIC",
+    "CUBIC_EDGES",
+    "LINEAR",
+    "QUADRATIC",
+    "QUADRATIC_EDGES",
+    "SPLINES",
+    "WHITNEY",
+    "BlockGrid",
+    "Bounds",
+    "EdgeWeighting",
+    "FaceField",
+    "Field",
+    "LineGrid",
+    "Splines",
+    "Weighting",
+    "axial_potential",
+    "bsplines",
+    "electric_field_from_potential",
+    "splines",
     "__version__",
     "cell_body",
+    "box_costs",
+    "box_surface_measures",
+    "box_surface_quadrature",
     "cluster",
+    "curve_ranks",
     "function_tags",
+    "graded_nodes",
     "gradient_tags",
+    "interpolate",
+    "knapsack_ranks",
+    "marker_counts",
+    "marker_tags",
     "plot_patches",
+    "project",
+    "quadtree_boxes",
     "solve_nodal_poisson",
     "solve_poisson",
 ]

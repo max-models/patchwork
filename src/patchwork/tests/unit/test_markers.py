@@ -12,7 +12,7 @@ import pytest
 from maybempi import MPI
 
 from patchwork import AMRHierarchy, function_tags
-from patchwork.nodal import CompositeNodes
+from patchwork.spaces.nodes import CompositeNodes
 
 WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
@@ -75,6 +75,9 @@ def test_owner_is_a_rank_of_the_patch_and_the_same_on_every_rank() -> None:
     assert np.array_equal(ranks, WORLD.bcast(ranks, root=0))
     assert np.all(ranks[found < 0] == -1)
     assert np.all(found[ranks < 0] < 0)
+    mask = mesh.owner_mask(x, y, "q")
+    assert mask.dtype == np.bool_
+    assert np.array_equal(mask, (ranks >= 0) & (ranks == RANK))
     patches = mesh.patches
     for number, owner in zip(found, ranks, strict=True):
         if number >= 0:
@@ -310,3 +313,248 @@ def test_the_owners_are_found_again_after_a_patch_is_added() -> None:
 
     assert after[0] == SIZE - 1
     assert before[0] in range(SIZE)
+
+
+@pytest.mark.parametrize(
+    ("halo", "placed"),
+    [(1, True), (2, True), (1, False)],
+    ids=["placed", "wide halo", "all ranks"],
+)
+def test_interpolation_is_the_composite_interpolant_and_the_deposit_s_transpose(
+    halo, placed
+) -> None:
+    mesh = hierarchy(halo=halo, placed=placed)
+    x, y, q, _ = markers()
+    nodes = CompositeNodes(mesh)
+    values = np.random.default_rng(5).normal(size=nodes.num_nodes)
+    nodes.to_patches(values, "q")
+    mesh.exchange_halos("q")
+
+    nx, ny, nq = mesh.migrate(*share(x, y, q), name="q")
+    found = mesh.interpolate(nx, ny, "q")
+    old = mesh.interpolate(nx, ny, "q", times={})
+    np.testing.assert_allclose(found, old, rtol=1e-14, atol=1e-14)
+
+    expected = nodes.evaluation(np.array([nx, ny])) @ values
+    assert found.shape == nx.shape
+    assert np.abs(found - expected).max() < 1e-12
+    # the transpose of the deposit: the work of the markers' charges in the field
+    work = WORLD.allreduce(float(nq @ found), op=MPI.SUM)
+    assert work == pytest.approx(float(nodes.deposit(np.array([x, y]), q) @ values))
+
+
+def test_every_marker_reads_the_field_of_its_own_patch() -> None:
+    mesh = hierarchy()
+    # a field that jumps at every patch edge: each patch holds its own number
+    for number, patch in enumerate(mesh.patches):
+        if patch.is_local:
+            patch.field("q").local_with_halos[...] = float(number)
+    x, y, _, _ = markers()
+    nx, ny = mesh.migrate(*share(x, y), name="q")
+
+    found = mesh.interpolate(nx, ny, "q")
+
+    # the weights sum to one up to round-off
+    assert np.abs(found - mesh.locate(nx, ny)).max() < 1e-12
+
+
+@pytest.mark.parametrize("degree", [2, 3])
+def test_spline_deposits_keep_the_charge_and_interpolation_is_their_transpose(
+    degree,
+) -> None:
+    """Degree 2 and 3: nothing lost at patch edges, walls and seams; the work is kept."""
+    mesh = hierarchy(halo=2)
+    mesh.allocate_field("rho", centering="node", halo=2)
+    x, y, q, _ = markers()
+    nodes = CompositeNodes(mesh)
+    nx, ny, nq = mesh.migrate(*share(x, y, q), name="rho")
+    mesh.deposit(nx, ny, nq, "rho", splines=degree)
+    mesh.accumulate_halos("rho")
+
+    charge = nodes.from_patches("rho")
+    assert charge.sum() == pytest.approx(float(q.sum()), abs=1e-9)
+    for patch in mesh.local_patches:  # the halos are empty after the accumulation
+        array = patch.field("rho")
+        assert array.local_with_halos.sum() == pytest.approx(
+            float(array.local.sum()), abs=1e-12
+        )
+    # a wider stencil than the cloud-in-cell one
+    linear = nodes.deposit(np.array([x, y]), q)
+    assert np.abs(charge - linear).max() > 1e-3
+
+    values = np.random.default_rng(6).normal(size=nodes.num_nodes)
+    nodes.to_patches(values, "q")
+    mesh.exchange_halos("q")
+    found = mesh.interpolate(nx, ny, "q", splines=degree)
+    work = WORLD.allreduce(float(nq @ found), op=MPI.SUM)
+    assert work == pytest.approx(float(charge @ values), rel=1e-12, abs=1e-10)
+
+
+def test_a_constant_field_is_interpolated_exactly_with_every_degree() -> None:
+    mesh = hierarchy(halo=2)
+    for patch in mesh.local_patches:
+        patch.field("q").local_with_halos[...] = 2.5
+    x, y, _, _ = markers()
+    nx, ny = mesh.migrate(*share(x, y), name="q")
+    for degree in (1, 2, 3):
+        found = mesh.interpolate(nx, ny, "q", splines=degree)
+        assert np.abs(found - 2.5).max() < 1e-12
+
+
+def test_spline_degrees_check_the_halo() -> None:
+    mesh = hierarchy()  # a halo of one node
+    x, y, q, _ = markers(20)
+    nx, ny, nq = mesh.migrate(*share(x, y, q), name="q")
+
+    with pytest.raises(ValueError, match="degree 2 needs a halo of at least 2 nodes"):
+        mesh.deposit(nx, ny, nq, "q", splines=2)
+    with pytest.raises(ValueError, match="degree 3 needs a halo of at least 2 nodes"):
+        mesh.interpolate(nx, ny, "q", splines=3)
+    with pytest.raises(ValueError, match="no built-in splines of degree 7"):
+        mesh.deposit(nx, ny, nq, "q", splines=7)
+
+
+def test_interpolation_outside_the_domain_is_zero_and_checks_its_field() -> None:
+    mesh = hierarchy()
+    mesh.allocate_field("cells")
+    for patch in mesh.local_patches:
+        patch.field("q").local_with_halos[...] = 1.0
+    x, y, _, _ = markers(40)
+    nx, ny = mesh.migrate(*share(x, y), name="q")
+
+    found = mesh.interpolate(
+        np.concatenate([nx, [-0.3, 1.4]]), np.concatenate([ny, [0.5, 0.5]]), "q"
+    )
+
+    assert np.allclose(found[:-2], 1.0) and np.array_equal(found[-2:], [0.0, 0.0])
+    with pytest.raises(ValueError, match="node-centered"):
+        mesh.interpolate(nx, ny, "cells")
+    if SIZE > 1:
+        with pytest.raises(ValueError, match="rank that owns them"):
+            mesh.interpolate(x, y, "q")  # every rank has all of them
+
+
+def test_points_beyond_a_periodic_face_are_wrapped_into_the_domain() -> None:
+    mesh = hierarchy()
+    inside = np.array([[0.2, 0.7], [0.0, 0.5]])
+    assert mesh.wrapped(inside) is inside  # nothing to wrap: no copy
+    points = np.array([[0.2, 0.7, 1.5], [1.25, -0.25, 1.0]])
+    wrapped = mesh.wrapped(points)
+    np.testing.assert_allclose(wrapped, [[0.2, 0.7, 1.5], [0.25, 0.75, 0.0]])
+    assert points[1, 0] == 1.25  # a copy
+    mesh.wrap(points)  # in place; x is not periodic and stays
+    np.testing.assert_array_equal(points, wrapped)
+    np.testing.assert_array_equal(mesh.locate(*wrapped), mesh.locate(*points))
+
+
+def test_the_node_grid_of_a_patch_holds_its_nodes() -> None:
+    mesh = hierarchy()
+    for patch in mesh.patches:
+        grid = mesh.node_grid(patch)
+        dx, dy = mesh.spacing(patch.level)
+        (i0, _), (j0, _) = patch.box
+        np.testing.assert_allclose(grid.bounds.lower_bound, (i0 * dx, j0 * dy))
+        np.testing.assert_allclose(grid.grid_spacing, (dx, dy))
+        assert tuple(grid.num_gridpoints) == patch.node_shape
+        assert grid.periodic == (False, False)
+        assert grid.geometry == (i0 * dx, j0 * dy, dx, dy, *patch.node_shape, 0, 0)
+
+
+@pytest.mark.parametrize("degree", [1, 2, 3])
+@pytest.mark.parametrize("periodic", [(False, False), (True, False)])
+def test_one_pass_deposit_and_gather_equal_the_kernels_patch_by_patch(
+    periodic, degree
+) -> None:
+    from patchwork import splines
+
+    mesh = AMRHierarchy(base_shape=(8, 8), periodic=periodic)
+    mesh.add_patch(1, ((4, 12), (4, 12)), ranks=0)
+    mesh.add_patch(2, ((10, 18), (8, 16)), ranks=0)
+    mesh.allocate_field("q", centering="node", halo=2)
+    rng = np.random.default_rng(WORLD.Get_rank())
+    x, y = rng.uniform(0, 1, (2, 2000))
+    charge = rng.uniform(0.5, 1.5, x.size)
+    x, y, charge = mesh.migrate(x, y, charge, name="q")
+    mesh.deposit(x, y, charge, "q", splines=degree)
+    gathered = mesh.interpolate(x, y, "q", splines=degree)
+    # the same with patchwork's compiled kernels, one patch at a time
+    linear = splines(degree)
+    flat, _ = mesh._points((x, y))
+    found, _, wrapped = mesh._cells(flat)
+    expected_gather = np.zeros(x.size)
+    for patch in mesh.local_patches:
+        storage, grid = mesh._patch_block(patch, "q", degree)
+        reference = np.zeros_like(np.asarray(storage))
+        number = mesh.patches.index(patch)
+        chosen = np.flatnonzero(found == number)
+        positions = np.array([w[chosen] for w in wrapped])
+        linear.nodes.scatter_block(
+            positions, charge[chosen], reference[..., None], grid
+        )
+        np.testing.assert_allclose(storage, reference, rtol=1e-12, atol=1e-12)
+        result = np.zeros((1, chosen.size))
+        linear.nodes.gather_block(
+            positions, np.asarray(storage)[..., None], result, grid
+        )
+        expected_gather[chosen] = result[0]
+    np.testing.assert_allclose(gathered, expected_gather, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("degree", [1, 2, 3])
+def test_a_rank_without_markers_deposits_and_gathers_nothing(degree) -> None:
+    mesh = AMRHierarchy(base_shape=(8, 8))
+    mesh.allocate_field("q", centering="node", halo=2)
+    empty = np.zeros(0)
+    mesh.deposit(empty, empty, empty, "q", splines=degree)
+    assert mesh.interpolate(empty, empty, "q", splines=degree).size == 0
+    assert all(not np.any(p.field("q").local) for p in mesh.local_patches)
+
+
+def _cell_key_reference(mesh: AMRHierarchy, x: np.ndarray, y: np.ndarray):
+    """The patch-and-cell key from locate and the finest lattice cell."""
+    found, _, wrapped = mesh._cells((x, y))
+    finest = mesh.level_shape(mesh.max_level)
+    spacing = mesh.spacing(mesh.max_level)
+    cells = [int(finest[axis]) if axis < mesh.ndim else 1 for axis in range(3)]
+    fine = [np.zeros(found.shape, dtype=np.int64) for _ in range(3)]
+    inside = found >= 0
+    for axis in range(mesh.ndim):
+        values = wrapped[axis][inside]
+        index = ((values - mesh.bounds[axis][0]) / spacing[axis]).astype(np.int64)
+        fine[axis][inside] = np.minimum(index, cells[axis] - 1)
+    key = np.full(found.shape, -1, dtype=np.int64)
+    key[inside] = (
+        (found[inside] * cells[0] + fine[0][inside]) * cells[1] + fine[1][inside]
+    ) * cells[2] + fine[2][inside]
+    return key
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_cell_key_matches_locate_on_every_rank_including_shared_patches(
+    empty: bool,
+) -> None:
+    mesh = hierarchy()
+    x, y, _, ids = markers()
+    global_keys = mesh.cell_key(x, y)
+    assert np.array_equal(global_keys, _cell_key_reference(mesh, x, y))
+    if empty:  # more ranks than markers: only rank 0 holds one marker
+        keep = ids == 0 if RANK == 0 else np.zeros(ids.size, dtype=bool)
+        mine = tuple(a[keep] for a in (x, y, ids))
+    else:
+        mine = share(x, y, ids)
+    mx, my, mids = mine
+    keys = mesh.cell_key(mx, my)
+    expected = _cell_key_reference(mesh, mx, my)
+    assert keys.shape == mx.shape
+    assert np.array_equal(keys, expected)
+    assert np.array_equal(
+        np.argsort(keys, kind="stable"), np.argsort(expected, kind="stable")
+    )
+    if empty:
+        assert keys.size == (1 if RANK == 0 else 0)
+    everyone = np.concatenate(WORLD.allgather(keys))
+    everyone_ids = np.concatenate(WORLD.allgather(mids))
+    order = np.argsort(everyone_ids)
+    wanted = np.sort(ids[ids == 0] if empty else ids)
+    assert np.array_equal(everyone_ids[order], wanted)
+    assert np.array_equal(everyone[order], global_keys[everyone_ids[order]])

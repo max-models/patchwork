@@ -16,9 +16,14 @@
     "astro": "astro"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.42.6",
-    "@max-models/starlight-theme": "github:max-models/starlight-theme#v0.4.0",
-    "astro": "^7.4.0",
-    "sharp": "^0.35.3"
+    "@astrojs/starlight": "^0.43.3",
+    "@max-models/maxpages": "github:max-models/maxpages#v0",
+    "@scope-profiler/plotly": "^0.4.0",
+    "astro": "^7.5.2",
+    "plotly.js-dist-min": "^4.3.1",
+    "sharp": "^0.35.6"
+  },
+  "starlight-notebooks": {
+    "section": "examples"
   }
 }

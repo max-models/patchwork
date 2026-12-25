@@ -1,0 +1,1340 @@
+r"""Geometric multigrid over the patches of a hierarchy (`MultigridBackend`).
+
+The composite node spaces of a hierarchy are nested: dropping its finest level
+leaves a hierarchy whose leaf cells are unions of the leaf cells of the full
+one, and whose continuous, piecewise (bi-, tri-)linear functions (hanging nodes
+interpolated) are functions of the full space too. Dropping levels one by one
+down to the base level, and then coarsening the base level by two along every
+axis while its boxes allow it, gives a sequence of spaces
+
+$$
+V_0 \subset V_1 \subset \dots \subset V_L,
+$$
+
+each the `CompositeNodes` of a hierarchy (`coarser_hierarchies`). The
+interpolation from one to the next evaluates the coarse function at the fine
+unknowns (`CompositeNodes.evaluation` after the coarse hanging nodes are
+filled), the coarse operators are the Galerkin products $P^\top A P$, so a
+variable coefficient, Neumann faces, embedded bodies and the r-z metric need
+no stencils of their own: whatever the finest operator is, the coarse ones
+are its restrictions. Each level is smoothed by Chebyshev iteration with Jacobi
+preconditioning, the coarsest is solved by LU; the V-cycle preconditions
+conjugate gradients (GMRES for a non-symmetric operator, with embedded bodies).
+
+A base level that cannot be halved as a hierarchy (an odd number of cells
+along an axis) is coarsened on its node lattice instead: every other node and
+the last one along each axis, with linear interpolation between them (the last
+interval of an odd axis spans one fine cell), as long as the base level has no
+refinement and no periodic axis.
+
+``smoother="gauss-seidel"`` smooths by multicolour Gauss--Seidel: the unknowns
+of a level are split into colours that do not couple (parities of the lattice, red-black
+on a seven-point stencil, else independent sets of the operator's graph), swept in
+order before the coarse correction and in reverse after it. With a coarsest level of at most
+`DENSE_COARSEST` unknowns the whole V-cycle is then one compiled kernel
+(``multigrid_vcycle``), each colour in parallel over OpenMP threads
+(``num_threads``, by default ``OMP_NUM_THREADS`` or the usable cores) with a result
+that does not depend on their number. An operator that differs from the last one only on its
+diagonal (the reaction of a Newton step: `NodalPoisson.set_reaction`,
+`CompositeMultigrid.update_diagonal`) gets its first coarse operator from a
+precomputed linear map of the diagonal change, not from a new Galerkin product.
+
+A refined patch is a level of the multigrid: the refinement is what the
+coarse levels remove first, so the number of iterations does not grow with
+the number of refinement levels or with the cell count (`test_multigrid.py`).
+The smoother works on all unknowns of a level, also those outside the newest
+patch: a level costs the composite mesh's unknowns, not only the patch's.
+
+The whole system is on every rank, as with ``"lu"``;
+`patchwork.solvers.distributed_multigrid` splits it over the ranks.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import cunumpy as xp
+import numpy as np
+import scipy.sparse as sparse
+import scipy.sparse.linalg
+import scope_profiler as sp
+from methodcard import method
+
+from patchwork._profiling import PROFILE_TAGS
+from patchwork.solvers.backends import (
+    BACKENDS,
+    Backend,
+    DeviceOperators,
+    LinearSystem,
+    one_blas_thread,
+)
+from patchwork.spaces.boundaries import Dirichlet
+from patchwork.spaces.mass import index_type
+from patchwork.spaces.nodes import CompositeNodes
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator, Sequence
+
+    from patchwork.mesh.hierarchy import AMRHierarchy
+
+#: Stop coarsening the base level once a level has at most this many unknowns.
+COARSEST_UNKNOWNS = 1000
+
+#: Power iterations for the largest eigenvalue of the Jacobi-preconditioned operator.
+POWER_ITERATIONS = 20
+
+#: Interpolation weights below this are round-off and dropped (`prolongation`).
+ROUND_OFF_WEIGHT = 1.0e-12
+
+#: The smoothers of `CompositeMultigrid`.
+SMOOTHERS = ("chebyshev", "gauss-seidel")
+
+#: The compiled V-cycle inverts the coarsest operator densely up to this size.
+DENSE_COARSEST = 2000
+
+#: The threads of the one block the CUDA V-cycle runs in.
+CUDA_BLOCK = 256
+
+
+def _num_threads() -> int:
+    """The compiled V-cycle's OpenMP threads: ``OMP_NUM_THREADS``, else the usable cores."""
+    import os
+
+    value = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
+    if value.isdigit() and int(value) > 0:
+        return int(value)
+    affinity = getattr(os, "sched_getaffinity", None)
+    return len(affinity(0)) if affinity is not None else os.cpu_count() or 1
+
+
+def _blas_limited(threads: int) -> Any:
+    """A context that runs BLAS on one thread while the compiled V-cycle uses ``threads``.
+
+    The Krylov loop around the cycle calls BLAS (dot products, norms, GMRES's
+    Hessenberg updates); OpenBLAS's threads then spin on the cores the cycle's
+    OpenMP threads need, and each slows the other down by an order of magnitude
+    (a 513^2 solve with a body on 4 cores: 800 ms against 80). With one cycle
+    thread there is nothing to share and BLAS keeps its threads.
+    """
+    import contextlib
+
+    if threads <= 1:
+        return contextlib.nullcontext()
+    return one_blas_thread()
+
+
+def _rebuilt(
+    hierarchy: AMRHierarchy,
+    base_shape: tuple[int, ...],
+    base: list[tuple],
+    patches: list[tuple],
+    axis_nodes: tuple | None = None,
+) -> AMRHierarchy:
+    """A hierarchy on the same domain and ranks as ``hierarchy``, without fields.
+
+    ``base`` holds the base boxes and their ranks, ``patches`` the level, box
+    and ranks of the finer patches; ``axis_nodes`` the base nodes of graded
+    axes (those of ``hierarchy`` by default). The communicators of ``hierarchy``
+    are reused, so building it is not collective.
+    """
+    from patchwork.mesh.hierarchy import AMRHierarchy
+
+    new = AMRHierarchy.__new__(AMRHierarchy)
+    new._communicators = hierarchy._communicators
+    new.__init__(
+        base_shape,
+        tuple((lower, upper) for lower, upper in hierarchy.bounds),
+        refinement_ratio=hierarchy.refinement_ratio,
+        periodic=hierarchy.periodic,
+        base_boxes=[box for box, _ in base],
+        base_ranks=[ranks for _, ranks in base],
+        comm=hierarchy.comm,
+        geometry=hierarchy.geometry,
+        axis_nodes=hierarchy.axis_nodes if axis_nodes is None else axis_nodes,
+    )
+    for level, box, ranks in patches:
+        new.add_patch(level, box, ranks=ranks)
+    return new
+
+
+def _halved(hierarchy: AMRHierarchy) -> AMRHierarchy | None:
+    """The base level of ``hierarchy`` coarsened by two; ``None`` if its boxes do not allow it.
+
+    Every axis must have an even number of cells and keep at least two, and every
+    bound of every base box must be even. Boxes that fill the rectangle may have odd
+    bounds (a grid split over ranks): the coarse level is then one box.
+    """
+    patches = hierarchy.patches_at_level(0)
+    shape = hierarchy.base_shape
+    if any(n % 2 or n < 4 for n in shape):
+        return None
+    boxes = [patch.box for patch in patches]
+    base = [
+        (tuple((lo // 2, hi // 2) for lo, hi in patch.box), patch.ranks)
+        for patch in patches
+    ]
+    if any(bound % 2 for box in boxes for pair in box for bound in pair):
+        cells = sum(int(np.prod([hi - lo for lo, hi in box])) for box in boxes)
+        if cells != int(np.prod(shape)):
+            return None
+        base = [(tuple((0, n // 2) for n in shape), patches[0].ranks)]
+    # a graded axis keeps every other base node
+    axis_nodes = tuple(
+        None if nodes is None else nodes[::2] for nodes in hierarchy.axis_nodes
+    )
+    return _rebuilt(hierarchy, tuple(n // 2 for n in shape), base, [], axis_nodes)
+
+
+def coarser_hierarchies(
+    hierarchy: AMRHierarchy, unknowns: int = COARSEST_UNKNOWNS
+) -> list[AMRHierarchy]:
+    """The hierarchies of the coarse spaces of the multigrid, from the finest down.
+
+    First ``hierarchy`` without its finest level, then without the next, down
+    to its base level; then the base level coarsened by two (`_halved`)
+    while it has more than ``unknowns`` nodes and its boxes allow it.
+    ``hierarchy`` itself is not in the list.
+    """
+    base = [(patch.box, patch.ranks) for patch in hierarchy.patches_at_level(0)]
+    result = []
+    for top in range(hierarchy.max_level - 1, -1, -1):
+        patches = [
+            (patch.level, patch.box, patch.ranks)
+            for patch in hierarchy.patches
+            if 0 < patch.level <= top
+        ]
+        result.append(_rebuilt(hierarchy, hierarchy.base_shape, base, patches))
+    current = result[-1] if result else hierarchy
+    while int(np.prod([n + 1 for n in current.base_shape])) > unknowns:
+        coarser = _halved(current)
+        if coarser is None:
+            break
+        result.append(coarser)
+        current = coarser
+    return result
+
+
+def _unknowns(nodes: CompositeNodes, system: LinearSystem) -> np.ndarray:
+    """The unknowns of a coarse space: neither hanging nor on a Dirichlet face of ``system``."""
+    keep = ~nodes.hanging
+    for face, condition in system.faces.items():
+        if isinstance(condition, Dirichlet):
+            keep[nodes.face_nodes(face)] = False
+    return np.nonzero(keep)[0]
+
+
+def prolongation(
+    coarse: CompositeNodes,
+    coarse_unknowns: np.ndarray,
+    fine: CompositeNodes,
+    fine_unknowns: np.ndarray,
+    filled: sparse.csr_matrix | None = None,
+) -> sparse.csr_matrix:
+    """The interpolation from the coarse space's unknowns to the fine one's.
+
+    The coarse function (hanging nodes filled by its `CompositeNodes.reduction`,
+    prescribed nodes zero) evaluated at the fine unknowns:
+    ``(fine unknowns, coarse unknowns)``. ``filled`` is
+    ``coarse.reduction[:, coarse_unknowns]``, for callers that take the rows in parts.
+    """
+    points = fine.coordinates[fine_unknowns].T
+    if filled is None:
+        filled = coarse.reduction[:, coarse_unknowns]
+    matrix = coarse.evaluation(points) @ filled
+    matrix = sparse.csr_matrix(matrix)
+    # the round-off weights of a fine node on a coarse one would widen the stencils
+    matrix.data[np.abs(matrix.data) < ROUND_OFF_WEIGHT] = 0.0
+    matrix.eliminate_zeros()
+    return matrix
+
+
+def _linear_1d(n: int) -> sparse.csr_matrix:
+    """Linear interpolation from every other of ``n`` nodes (and the last) to all ``n``.
+
+    The coarse nodes are the even ones and, when ``n - 1`` is odd, the last one,
+    whose interval then spans a single fine cell: ``(n, coarse nodes)``. Two
+    nodes are not coarsened (the identity).
+    """
+    if n <= 2:
+        return sparse.csr_matrix(sparse.identity(n))
+    coarse = np.arange(0, n, 2)
+    if coarse[-1] != n - 1:
+        coarse = np.append(coarse, n - 1)
+    fine = np.arange(n)
+    right = np.clip(np.searchsorted(coarse, fine, side="right"), 1, coarse.size - 1)
+    left = right - 1
+    weight = (fine - coarse[left]) / (coarse[right] - coarse[left])
+    rows = np.concatenate([fine, fine])
+    columns = np.concatenate([left, right])
+    values = np.concatenate([1.0 - weight, weight])
+    matrix = sparse.csr_matrix((values, (rows, columns)), shape=(n, coarse.size))
+    matrix.eliminate_zeros()
+    return matrix
+
+
+def _lattice_prolongations(
+    shape: tuple[int, ...],
+    fine_unknowns: np.ndarray,
+    system: LinearSystem,
+    unknowns: int,
+) -> tuple[list[sparse.csr_matrix], list[np.ndarray]]:
+    """Interpolations coarsening a structured node lattice, from ``shape`` down.
+
+    For base levels that `_halved` cannot coarsen (an odd number of cells): the
+    tensor product of `_linear_1d` along every axis, from the unknowns
+    ``fine_unknowns`` (flat C-order indices into ``shape``) to the coarse nodes
+    neither on a Dirichlet face of ``system`` nor without a fine unknown to
+    interpolate to (inside a body). Stops once a level has at most ``unknowns``
+    nodes or no axis shrinks. Returns the interpolations, the finest first, and the
+    lattice coordinates of each coarse level's unknowns.
+    """
+    from patchwork.spaces.boundaries import faces_of
+
+    result = []
+    coordinates: list[np.ndarray] = []
+    shape = tuple(int(n) for n in shape)
+    while int(np.prod(shape)) > unknowns:
+        factors = [_linear_1d(n) for n in shape]
+        coarse_shape = tuple(int(np.shape(f)[1]) for f in factors)
+        if coarse_shape == shape:
+            break
+        full = factors[0]
+        for factor in factors[1:]:
+            full = sparse.kron(full, factor, format="csr")
+        keep = np.ones(coarse_shape, dtype=bool)
+        for face, (axis, side) in faces_of(len(shape)).items():
+            if isinstance(system.faces.get(face), Dirichlet):
+                index: list[Any] = [slice(None)] * len(shape)
+                index[axis] = 0 if side == 0 else -1
+                keep[tuple(index)] = False
+        matrix = sparse.csr_matrix(full[fine_unknowns][:, np.flatnonzero(keep)])
+        matrix.eliminate_zeros()
+        used = np.flatnonzero(np.diff(matrix.tocsc().indptr))
+        coarse_unknowns = np.flatnonzero(keep)[used]
+        if not coarse_unknowns.size:
+            break
+        result.append(sparse.csr_matrix(matrix[:, used]))
+        coordinates.append(
+            np.column_stack(np.unravel_index(coarse_unknowns, coarse_shape))
+        )
+        shape, fine_unknowns = coarse_shape, coarse_unknowns
+    return result, coordinates
+
+
+def _concatenated(
+    structures: Sequence[tuple[np.ndarray, np.ndarray]],
+    values: Iterable[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """CSR matrices one after the other, for the ``multigrid_vcycle`` kernel.
+
+    ``structures`` holds each matrix's row pointers and columns, ``values`` its
+    values, one matrix at a time (a generator keeps a single matrix's values
+    besides the result). Returns the row pointers (absolute positions), the
+    start of each matrix's pointers, the columns and the values.
+    """
+    rows = sum(int(pointer.size) for pointer, _ in structures)
+    entries = sum(int(pointer[-1]) for pointer, _ in structures)
+    pointers = np.empty(rows, dtype=np.int64)
+    starts = np.empty(len(structures), dtype=np.int64)
+    columns = np.empty(entries, dtype=np.int64)
+    data = np.empty(entries)
+    row = position = 0
+    for k, ((pointer, column), value) in enumerate(
+        zip(structures, values, strict=True)
+    ):
+        size = int(pointer[-1])
+        pointers[row : row + pointer.size] = pointer
+        pointers[row : row + pointer.size] += position
+        columns[position : position + size] = column[:size]
+        data[position : position + size] = value[:size]
+        starts[k] = row
+        row += int(pointer.size)
+        position += size
+    return pointers, starts, columns, data
+
+
+def _csr_parts(
+    matrices: Sequence[sparse.csr_matrix],
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], Iterator[np.ndarray]]:
+    """The structures and the values of CSR matrices, as `_concatenated` takes them."""
+    return [(m.indptr, m.indices) for m in matrices], (m.data for m in matrices)
+
+
+def _galerkin_of_diagonal(
+    interpolation: sparse.csr_matrix,
+    coarse: sparse.csr_matrix,
+    left: sparse.csr_matrix | None = None,
+) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+    """The map from a diagonal ``d`` of the fine operator to ``P^T diag(d) P``.
+
+    Returns ``coarse`` on a pattern that holds ``P^T diag(d) P`` for every ``d``
+    (with explicit zeros), and the matrix that maps ``d`` to that product's values
+    on the pattern: ``sum_i P[i, a] d_i P[i, b]`` at the position of ``(a, b)``.
+    With ``left`` (``Q``) the product is ``Q^T diag(d) P``, ``coarse`` holding its
+    rows: some rows of the whole one when ``Q`` is some columns of ``P``.
+    """
+    p = sparse.csr_matrix(interpolation)
+    p.sum_duplicates()
+    q = p if left is None else sparse.csr_matrix(left)
+    q.sum_duplicates()
+    fine, size = np.shape(p)
+    rows_of_coarse = int(np.shape(coarse)[0])
+    rows = np.repeat(np.arange(fine), np.diff(q.indptr))
+    per_entry = np.diff(p.indptr)[rows]
+    first = np.repeat(np.arange(q.nnz), per_entry)
+    row_of = rows[first]
+    group = np.arange(first.size) - np.repeat(
+        np.cumsum(per_entry) - per_entry, per_entry
+    )
+    second = p.indptr[row_of] + group
+    pair_keys = q.indices[first].astype(np.int64) * size + p.indices[second]
+    coarse = sparse.csr_matrix(coarse)
+    coarse.sum_duplicates()
+    coarse_rows = np.repeat(np.arange(rows_of_coarse), np.diff(coarse.indptr))
+    coarse_keys = coarse_rows.astype(np.int64) * size + coarse.indices
+    # `coarse` is sorted, and as a Galerkin product it nearly always holds every pair:
+    # look them up there instead of sorting them all
+    positions = np.searchsorted(coarse_keys, pair_keys)
+    held = np.zeros(pair_keys.size, dtype=bool)
+    inside = positions < coarse_keys.size
+    held[inside] = coarse_keys[positions[inside]] == pair_keys[inside]
+    if held.all():
+        pattern = coarse
+        entries = coarse_keys.size
+    else:
+        keys = np.union1d(coarse_keys, pair_keys[~held])
+        values = np.zeros(keys.size)
+        values[np.searchsorted(keys, coarse_keys)] = coarse.data
+        indptr = np.concatenate(
+            [[0], np.cumsum(np.bincount(keys // size, minlength=rows_of_coarse))]
+        )
+        pattern = sparse.csr_matrix(
+            (values, (keys % size).astype(np.int64), indptr),
+            shape=(rows_of_coarse, size),
+        )
+        positions = np.searchsorted(keys, pair_keys)
+        entries = keys.size
+    mapping = sparse.csr_matrix(
+        (q.data[first] * p.data[second], (positions, row_of)),
+        shape=(entries, fine),
+    )
+    return pattern, mapping
+
+
+def _colour_groups(
+    matrix: sparse.csr_matrix, coordinates: np.ndarray | None = None
+) -> list[np.ndarray]:
+    """The rows of ``matrix`` in colours that do not couple (for Gauss--Seidel).
+
+    With the lattice ``coordinates`` of the rows, the parity colourings come
+    first: red-black (the sum of the coordinates) and then one colour per parity
+    of every coordinate, the first that leaves no two coupled rows in one colour.
+    They keep the rows of a colour in lattice order, close in memory. Otherwise each colour is a maximal independent set of the remaining rows in the
+    graph of ``matrix + matrix^T``: rows whose (fixed, pseudo-random) weight is
+    the largest among their remaining neighbours join it, round after round,
+    until no row next to none of the colour is left (Jones and Plassmann's
+    method, vectorised). Returns the rows of each colour, in increasing order.
+    """
+    size = int(np.shape(matrix)[0])
+    graph = sparse.csr_matrix(abs(matrix) + abs(matrix.T))
+    graph.setdiag(0.0)
+    graph.eliminate_zeros()
+    graph.sort_indices()
+    indptr, indices = graph.indptr, graph.indices
+    if coordinates is not None and len(coordinates) == size:
+        lattice = np.asarray(coordinates, dtype=np.int64) % 2
+        rows = np.repeat(np.arange(size), np.diff(indptr))
+        weights = 2 ** np.arange(lattice.shape[1])
+        for colour in (lattice.sum(axis=1) % 2, lattice @ weights):
+            if not np.any(colour[rows] == colour[indices]):
+                return [
+                    g
+                    for g in (np.flatnonzero(colour == c) for c in np.unique(colour))
+                    if g.size
+                ]
+    weights = 1.0 + np.random.default_rng(0).random(size)
+    remaining = np.ones(size, dtype=bool)
+    nonempty = np.diff(indptr) > 0
+    starts = indptr[:-1][nonempty]
+    groups = []
+    while remaining.any():
+        candidate = remaining.copy()
+        colour = np.zeros(size, dtype=bool)
+        while candidate.any():
+            active = np.where(candidate, weights, 0.0)
+            largest = np.zeros(size)
+            if indices.size:
+                largest[nonempty] = np.maximum.reduceat(active[indices], starts)
+            chosen = candidate & (active > largest)
+            colour |= chosen
+            touched = np.zeros(size, dtype=bool)
+            if indices.size:
+                hits = np.zeros(size)
+                hits[nonempty] = np.add.reduceat(chosen[indices].astype(float), starts)
+                touched = hits > 0
+            candidate &= ~chosen & ~touched
+        groups.append(np.flatnonzero(colour))
+        remaining &= ~colour
+    return groups
+
+
+def _colour_bounds(groups: list[list[np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+    """The colour ranges of the levels, numbered colour by colour, for the kernel.
+
+    Returns the bounds of the colours within their level (one more than the colours
+    per level) and where each level's bounds begin (one more than the levels).
+    """
+    starts: list[int] = []
+    levels = [0]
+    for level in groups:
+        starts.extend(int(b) for b in np.cumsum([0, *(g.size for g in level)]))
+        levels.append(len(starts))
+    return np.asarray(starts, dtype=np.int64), np.asarray(levels, dtype=np.int64)
+
+
+def _renumbered(
+    matrix: sparse.csr_matrix, order: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``matrix[order][:, order]``'s pattern and where its values come from.
+
+    Returns the row pointers, the columns and the positions in ``matrix.data`` of
+    the renumbered matrix's values, so that a matrix of the same pattern is
+    renumbered by indexing its values.
+    """
+    positions = sparse.csr_matrix(
+        (np.arange(1.0, matrix.nnz + 1.0), matrix.indices, matrix.indptr),
+        shape=matrix.shape,
+    )
+    renumbered = sparse.csr_matrix(positions[order][:, order])
+    renumbered.sort_indices()
+    source = np.rint(renumbered.data).astype(index_type(matrix.nnz)) - 1
+    return (
+        renumbered.indptr,
+        renumbered.indices,
+        source,
+    )
+
+
+def _unit_diagonal_where_empty(matrix: sparse.csr_matrix) -> sparse.csr_matrix:
+    """``matrix`` with a one on the diagonal of its rows without a diagonal entry."""
+    empty = matrix.diagonal() == 0.0
+    if not empty.any():
+        return matrix
+    return sparse.csr_matrix(matrix + sparse.diags(empty.astype(float)))
+
+
+class _Level:
+    """One level of the V-cycle: its operator and its smoother.
+
+    Chebyshev iteration with Jacobi preconditioning (``estimate``: its interval from
+    the largest eigenvalue), else multicolour Gauss--Seidel over the rows ``groups``
+    of each colour (`_colour_groups`): forward through the colours, or backward.
+    """
+
+    def __init__(
+        self,
+        matrix: sparse.csr_matrix,
+        steps: int,
+        seed: int,
+        estimate: bool = True,
+        groups: list[np.ndarray] | None = None,
+        bounds: tuple[float, float] | None = None,
+    ) -> None:
+        """Estimate the largest eigenvalue of the Jacobi-preconditioned operator."""
+        size = int(np.shape(matrix)[0])
+        self.matrix = matrix
+        diagonal = matrix.diagonal()
+        self.inverse_diagonal = 1.0 / diagonal
+        self.steps = int(steps)
+        self.chebyshev = bool(estimate)
+        self.groups = groups
+        if not estimate:
+            self.lower = self.upper = 0.0
+            return
+        if bounds is not None:
+            self.lower, self.upper = bounds
+            return
+        vector = np.random.default_rng(seed).standard_normal(size)
+        largest = 1.0
+        for _ in range(POWER_ITERATIONS):
+            vector /= np.linalg.norm(vector)
+            vector = self.inverse_diagonal * (matrix @ vector)
+            largest = float(np.linalg.norm(vector))
+        # PETSc's default interval for a Chebyshev smoother: [0.1, 1.1] x the estimate
+        self.lower, self.upper = 0.1 * largest, 1.1 * largest
+
+    def smooth(self, x: np.ndarray, b: np.ndarray, forward: bool = True) -> np.ndarray:
+        """``steps`` Chebyshev iterations (or Gauss--Seidel sweeps) on ``A x = b`` from ``x``."""
+        if not self.chebyshev:
+            assert self.groups is not None
+            off = sparse.csr_matrix(self.matrix - sparse.diags(self.matrix.diagonal()))
+            order = self.groups if forward else self.groups[::-1]
+            x = np.array(x, dtype=float)
+            for _ in range(self.steps):
+                for group in order:
+                    x[group] = (b[group] - off[group] @ x) * self.inverse_diagonal[
+                        group
+                    ]
+            return x
+        theta = 0.5 * (self.upper + self.lower)
+        delta = 0.5 * (self.upper - self.lower)
+        sigma = theta / delta
+        rho = 1.0 / sigma
+        residual = b - self.matrix @ x
+        step = self.inverse_diagonal * residual / theta
+        for k in range(self.steps):
+            x = x + step
+            if k == self.steps - 1:
+                break
+            residual = residual - self.matrix @ step
+            rho_next = 1.0 / (2.0 * sigma - rho)
+            step = (
+                rho_next * rho * step
+                + 2.0 * rho_next / delta * self.inverse_diagonal * residual
+            )
+            rho = rho_next
+        return x
+
+
+class VCycle:
+    """The V-cycle of given levels: their Galerkin operators, smoothers and compiled kernel.
+
+    `CompositeMultigrid` builds the interpolations from a hierarchy and runs the Krylov
+    iteration around it; `DistributedMultigrid` runs it on the levels it gathers.
+    ``interpolations`` are from each level to the next finer one, the finest first,
+    ``coordinates`` the lattice coordinates of every level's unknowns (for the colours of
+    the Gauss--Seidel smoother; empty with Chebyshev). `take_levels` sets the operators.
+    """
+
+    def __init__(
+        self,
+        interpolations: list[sparse.csr_matrix],
+        coordinates: list[np.ndarray],
+        *,
+        smoother: str,
+        smoothing_steps: int,
+        num_threads: int,
+        singular: bool = False,
+    ) -> None:
+        """Keep the interpolations; no operators yet."""
+        if smoother not in SMOOTHERS:
+            raise ValueError(f"smoother must be one of {SMOOTHERS}, got {smoother!r}")
+        self.interpolations = interpolations
+        self.num_levels = len(interpolations) + 1
+        self._coordinates = coordinates
+        self.smoother = smoother
+        self.smoothing_steps = int(smoothing_steps)
+        self.num_threads = int(num_threads)
+        self.singular = bool(singular)
+        self._patterns: list[tuple[np.ndarray, np.ndarray]] | None = None
+        self._groups: list[list[np.ndarray]] = []
+        self._orders: list[np.ndarray] = []
+        # where each renumbered level's values are in its operator's data
+        self._renumbering: list[np.ndarray] = []
+        self._transfer: tuple | None = None
+        self._compiled: dict[str, Any] | None = None
+        self._device_host: tuple[dict[str, Any], tuple] | None = None
+        # device copies of the kernel's arguments and of the operator, for CuPy vectors
+        self._device = DeviceOperators()
+
+    def _compiled_arguments(
+        self,
+        operators: list[sparse.csr_matrix],
+        previous: dict[str, Any] | None,
+        structures: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+    ) -> dict[str, Any]:
+        """The arguments of the ``multigrid_vcycle`` kernel for these level operators.
+
+        The structure of ``previous`` (the last arguments, given when every
+        level's pattern is the same) is kept: then only the values are copied,
+        from `_renumbering`. Otherwise the levels' renumbered patterns are
+        ``structures`` (`_renumbered`), or found again.
+        """
+        sources = self._renumbering
+        sizes = [int(np.shape(m)[0]) for m in operators]
+        offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+        coarsest = operators[-1].toarray()
+        n = coarsest.shape[0]
+        dense = np.zeros((n, n))
+        if self.singular:  # the coarsest level keeps its numbering
+            # x[1:] = A[1:, 1:]^-1 (b[1:] - mean(b)), x[0] = 0, as `_coarsest_solve`
+            inverse = np.linalg.inv(coarsest[1:, 1:])
+            dense[1:, 1:] = inverse
+            dense[1:, :] -= inverse.sum(axis=1)[:, None] / n
+        else:
+            dense = np.linalg.inv(coarsest)
+        if previous is not None:
+            # the pattern of the last arguments: only the values are new
+            pointers, starts, columns, _ = previous["a"]
+            values = np.concatenate(
+                [m.data[source] for m, source in zip(operators, sources, strict=True)]
+            )
+            a = (pointers, starts, columns, values)
+        else:
+            if structures is None:
+                structures = [
+                    _renumbered(m, order)
+                    for m, order in zip(operators, self._orders, strict=True)
+                ]
+            a = _concatenated(
+                [(pointer, column) for pointer, column, _ in structures],
+                (
+                    m.data[source]
+                    for m, (_, _, source) in zip(operators, structures, strict=True)
+                ),
+            )
+        if self._transfer is None:
+            orders = self._orders
+            interpolations = [
+                sparse.csr_matrix(p[orders[k]][:, orders[k + 1]])
+                for k, p in enumerate(self.interpolations)
+            ]
+            prolongations = _concatenated(*_csr_parts(interpolations))
+            interpolations = [sparse.csr_matrix(p.T) for p in interpolations]
+            self._transfer = (prolongations, _concatenated(*_csr_parts(interpolations)))
+            del interpolations
+        p, r = self._transfer
+        total = int(offsets[-1])
+        colours = (
+            previous["colours"]
+            if previous is not None
+            else _colour_bounds(self._groups)
+        )
+        return {
+            "levels": len(operators),
+            "offsets": offsets,
+            "a": a,
+            "p": p,
+            "r": r,
+            "coarse": np.ascontiguousarray(dense),
+            "work": (
+                previous["work"]
+                if previous is not None
+                else (np.zeros(total), np.zeros(total), np.zeros(total))
+            ),
+            "colours": colours,
+        }
+
+    def take_levels(self, operators: list[sparse.csr_matrix]) -> None:
+        """Take the finest levels' ``operators``; the Galerkin products below, the smoothers and the kernel."""
+        operators = list(operators)
+        for interpolation in self.interpolations[len(operators) - 1 :]:
+            operators.append(
+                _unit_diagonal_where_empty(
+                    sparse.csr_matrix(interpolation.T @ operators[-1] @ interpolation)
+                )
+            )
+        patterns = [(m.indptr, m.indices) for m in operators]
+        old = self._patterns
+        same = old is not None and len(old) == len(patterns)
+        if same:
+            assert old is not None
+            same = all(
+                np.array_equal(old_ptr, ptr) and np.array_equal(old_idx, idx)
+                for (old_ptr, old_idx), (ptr, idx) in zip(old, patterns, strict=True)
+            )
+        self._patterns = patterns
+        gauss_seidel = self.smoother == "gauss-seidel"
+        if gauss_seidel and not same:
+            self._groups = [
+                _colour_groups(m, c)
+                for m, c in zip(operators[:-1], self._coordinates, strict=False)
+            ]
+            # every level numbered colour by colour for the compiled cycle
+            self._orders = [np.concatenate(g) for g in self._groups]
+            self._orders.append(np.arange(np.shape(operators[-1])[0]))
+            structures = [
+                _renumbered(m, order)
+                for m, order in zip(operators, self._orders, strict=True)
+            ]
+            # the renumbered patterns go into the kernel's arguments; a new
+            # operator of the same pattern needs only where its values come from
+            self._renumbering = [source for _, _, source in structures]
+            self._transfer = None
+        else:
+            structures = None
+        previous_levels = getattr(self, "levels", None)
+        self.levels = [
+            _Level(
+                matrix,
+                self.smoothing_steps,
+                depth,
+                estimate=not gauss_seidel,
+                groups=self._groups[depth] if gauss_seidel else None,
+                bounds=(
+                    (previous_levels[depth].lower, previous_levels[depth].upper)
+                    if same
+                    and previous_levels is not None
+                    and depth < len(previous_levels)
+                    else None
+                ),
+            )
+            for depth, matrix in enumerate(operators[:-1])
+        ]
+        coarsest = operators[-1]
+        self._coarsest_operator = coarsest
+        self._coarsest = None  # factorised when the uncompiled cycle needs it
+        # the last arguments only for their pattern: dropped before new ones are built
+        previous = self._compiled if same else None
+        self._compiled = None
+        self._device_host = None
+        # one level is the coarsest solve alone: nothing to cycle over
+        if (
+            gauss_seidel
+            and len(operators) > 1
+            and np.shape(coarsest)[0] <= DENSE_COARSEST
+        ):
+            self._compiled = self._compiled_arguments(operators, previous, structures)
+
+    def _coarsest_solve(self, b: np.ndarray) -> np.ndarray:
+        """The coarsest level's direct solve (up to a constant if singular)."""
+        if self._coarsest is None:
+            # a singular coarsest operator (the constants): pin its first unknown
+            start = 1 if self.singular else 0
+            self._coarsest = scipy.sparse.linalg.splu(
+                sparse.csc_matrix(self._coarsest_operator[start:, start:]),
+                permc_spec="MMD_AT_PLUS_A",
+            )
+        if not self.singular:
+            return self._coarsest.solve(b)
+        result = np.zeros(b.size)
+        result[1:] = self._coarsest.solve(b[1:] - b.mean())
+        return result
+
+    def _cycle(self, depth: int, b: np.ndarray) -> np.ndarray:
+        """A V-cycle from level ``depth`` (0 the finest) on ``A x = b`` from zero."""
+        if depth == self.num_levels - 1:
+            return self._coarsest_solve(b)
+        level = self.levels[depth]
+        interpolation = self.interpolations[depth]
+        x = level.smooth(np.zeros(b.size), b)
+        residual = b - level.matrix @ x
+        x = x + interpolation @ self._cycle(depth + 1, interpolation.T @ residual)
+        return level.smooth(x, b, forward=False)
+
+    def _device_arguments(self) -> dict[str, Any]:
+        """The arguments of the ``multigrid_vcycle`` kernel on the device."""
+        arguments = self._compiled
+        assert arguments is not None
+        keys = [key for key, value in arguments.items() if not isinstance(value, int)]
+        # one host tuple per compiled set, so the copy is made once, not every cycle
+        if self._device_host is None or self._device_host[0] is not arguments:
+            self._device_host = (arguments, tuple(arguments[key] for key in keys))
+        copies = self._device.array("vcycle", self._device_host[1])
+        return {**arguments, **dict(zip(keys, copies, strict=True))}
+
+    def cycle(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """One V-cycle from zero: the preconditioner applied to ``right_hand_side``.
+
+        With ``smoother="gauss-seidel"`` and a small coarsest level, the compiled
+        ``multigrid_vcycle`` kernel. A CuPy ``right_hand_side`` gets a CuPy result:
+        the kernel's CUDA version (one thread block of ``CUDA_BLOCK`` threads, the
+        operators copied to the device once), or with another smoother a cycle on
+        the host and two copies.
+        """
+        module = xp.get_array_module(right_hand_side)
+        on_gpu = xp.is_gpu(right_hand_side)
+        b = module.asarray(right_hand_side, dtype=float)
+        arguments = self._compiled
+        if arguments is None:
+            if not on_gpu:
+                return self._cycle(0, b)
+            return xp.to_cupy(self._cycle(0, xp.to_numpy(b)))
+        from patchwork.kernels.multigrid_vcycle import kernel
+
+        order = self._orders[0]
+        launch = {}
+        if on_gpu:
+            arguments = self._device_arguments()
+            order = self._device.array("order", order)
+            launch = {"grid": 1, "block": CUDA_BLOCK}
+        renumbered = module.empty_like(b)
+        kernel(
+            arguments["levels"], arguments["offsets"], *arguments["a"],
+            *arguments["p"], *arguments["r"], arguments["coarse"],
+            *arguments["colours"], self.smoothing_steps, self.num_threads,
+            module.ascontiguousarray(b[order]), renumbered, *arguments["work"],
+            **launch,
+        )  # fmt: skip
+        x = module.empty_like(b)
+        x[order] = renumbered
+        return x
+
+
+@method(
+    equations={
+        "spaces": r"V_0 \subset \dots \subset V_L: \ \text{the composite nodes of the hierarchy without its finest levels, then of its base level coarsened by } 2^k",
+        "interpolation": r"P_k = E_{k}\big(\mathbf{x}^{(k+1)}_\mathrm{free}\big)\, T_k \Big|_{\mathrm{free}}, \qquad A_{k} = P_k^\top A_{k+1} P_k \ (\text{Galerkin})",
+        "cycle": r"\text{V-cycle: Chebyshev/Jacobi smoothing on } [0.1, 1.1]\,\lambda_{\max}(D^{-1}A) \text{ (or Gauss--Seidel), LU on } V_0; \ \text{CG (GMRES if } A \ne A^\top\text{)}, \ \|r\| \le \texttt{rtol}\,\|b\|",
+        "diagonal": r"A_1 = P_0^\top (A + \operatorname{diag} d) P_0 = A_1^{\mathrm{ref}} + W d, \qquad W_{(a,b), i} = (P_0)_{ia} (P_0)_{ib}",
+        "singular": r"b \to b - \bar b, \qquad \sum_p V_p (T\phi)_p = 0 \quad \text{(no Dirichlet face, no body; all nodes, the hanging ones too)}",
+    },
+    assumptions=(
+        "the coarse spaces are nested in the fine one: a refinement level is a multigrid level",
+        "the base level halves while every bound of its boxes is even and every axis keeps two cells; else its LU is the coarsest solve",
+        "the whole system on every rank (like 'lu')",
+        "a base level with an odd number of cells along an axis coarsens on its node lattice (linear interpolation)",
+        "smoother='gauss-seidel': multicolour symmetric Gauss--Seidel, the V-cycle compiled (OpenMP over each colour) when the coarsest level is small",
+        "point (Jacobi) smoothing: a strongly anisotropic coefficient (magnetized susceptibility) slows it down",
+    ),
+    references=(
+        "W. L. Briggs, V. E. Henson and S. F. McCormick, A Multigrid Tutorial, 2nd ed., SIAM (2000)",
+        "[McCormick and Thomas, Math. Comp. 46, 439 (1986)](https://doi.org/10.1090/S0025-5718-1986-0829618-0): the fast adaptive composite grid method",
+        "[Adams, Brezina, Hu and Tuminaro, J. Comput. Phys. 188, 593 (2003)](https://doi.org/10.1016/S0021-9991(03)00194-3): Chebyshev smoothers",
+    ),
+    components=(CompositeNodes,),
+)
+class CompositeMultigrid(VCycle):
+    """A geometric multigrid V-cycle over the levels of a hierarchy, preconditioning CG.
+
+    See the module docstring. `solve` runs the Krylov iteration to ``rtol``;
+    `cycle` applies one V-cycle (the preconditioner alone, e.g. for an outer
+    nonlinear iteration's own Krylov method); `update` takes a new operator on
+    the same unknowns (a new coefficient) and keeps the interpolations.
+
+    Attributes:
+        num_levels: The levels of the V-cycle (1: a direct solve).
+        interpolations: ``P_k`` from each level to the next finer one, the
+            finest first.
+        hierarchies: The hierarchies of the coarse spaces, the finest first.
+        iterations: The Krylov iterations of the last solve.
+        residuals: The relative residual after each iteration of the last solve.
+    """
+
+    @staticmethod
+    def _lattice_levels(
+        fine: CompositeNodes,
+        fine_unknowns: np.ndarray,
+        system: LinearSystem,
+        coarsest_unknowns: int,
+    ) -> tuple[list[sparse.csr_matrix], list[np.ndarray]]:
+        """The levels below a base level that `_halved` cannot coarsen (`_lattice_prolongations`).
+
+        Only for a base level without refinement and periodic axes, whose nodes
+        are the points of its lattice; otherwise none. Returns the interpolations
+        and the lattice coordinates of each new level's unknowns.
+        """
+        hierarchy = fine.hierarchy
+        if (
+            hierarchy.max_level > 0
+            or any(hierarchy.periodic)
+            or fine.hanging.any()
+            or fine_unknowns.size <= coarsest_unknowns
+        ):
+            return [], []
+        shape = tuple(int(n) + 1 for n in hierarchy.base_shape)
+        lattice = np.asarray(fine.lattice, dtype=np.int64)
+        if fine.num_nodes != int(np.prod(shape)):
+            return [], []  # a domain that does not fill its rectangle
+        flat = np.asarray(np.ravel_multi_index(tuple(lattice.T), shape))
+        return _lattice_prolongations(
+            shape, flat[fine_unknowns], system, coarsest_unknowns
+        )
+
+    @sp.profile("patchwork.multigrid_setup", tags=PROFILE_TAGS)
+    def __init__(
+        self,
+        system: LinearSystem,
+        rtol: float = 1.0e-10,
+        max_iterations: int = 200,
+        smoothing_steps: int = 2,
+        coarsest_unknowns: int = COARSEST_UNKNOWNS,
+        smoother: str = "chebyshev",
+        num_threads: int | None = None,
+    ) -> None:
+        """Build the coarse spaces and their interpolations, then the levels."""
+        self.rtol = float(rtol)
+        self.max_iterations = int(max_iterations)
+        self._reference: sparse.csr_matrix | None = None
+        self._diagonal_map: sparse.csr_matrix | None = None
+        self._diagonal_positions: np.ndarray | None = None
+        self._off_diagonal: np.ndarray | None = None
+        self._diagonal_ready = False
+        self._stiffness: sparse.csr_matrix | None = None
+        self._reaction_maps: (
+            list[tuple[sparse.csr_matrix, sparse.csr_matrix]] | None
+        ) = None
+        # all nodes from the unknowns (hanging nodes interpolated), for
+        # `update_reaction`: built when a reaction map is first asked for
+        self._node_transfer: sparse.csr_matrix | None = None
+        self._reaction_nodes = (system.nodes, np.asarray(system.unknowns))
+        fine = system.nodes
+        fine_unknowns = np.asarray(system.unknowns)
+        self.hierarchies = coarser_hierarchies(fine.hierarchy, coarsest_unknowns)
+        interpolations: list[sparse.csr_matrix] = []
+        # lattice coordinates of every level's unknowns, for the colours of the
+        # Gauss-Seidel smoother (none for Chebyshev)
+        colours = smoother == "gauss-seidel"
+        coordinates = [np.asarray(fine.lattice)[fine_unknowns]] if colours else []
+        for hierarchy in self.hierarchies:
+            coarse = CompositeNodes(hierarchy, coarse=True)
+            coarse_unknowns = _unknowns(coarse, system)
+            if not coarse_unknowns.size:
+                break
+            interpolations.append(
+                prolongation(coarse, coarse_unknowns, fine, fine_unknowns)
+            )
+            if colours:
+                coordinates.append(np.asarray(coarse.lattice)[coarse_unknowns])
+            fine, fine_unknowns = coarse, coarse_unknowns
+        else:
+            more, more_coordinates = self._lattice_levels(
+                fine, fine_unknowns, system, coarsest_unknowns
+            )
+            interpolations += more
+            if colours:
+                coordinates += more_coordinates
+        super().__init__(
+            interpolations,
+            coordinates,
+            smoother=smoother,
+            smoothing_steps=smoothing_steps,
+            num_threads=_num_threads() if num_threads is None else num_threads,
+        )
+        # the control volumes of the hanging nodes go to the nodes they hang from:
+        # sum_p V_p phi_p over all nodes, phi on the unknowns
+        nodes = system.nodes
+        self._volumes = (nodes.reduction.T @ nodes.volumes)[system.unknowns]
+        self.iterations = 0
+        self.residuals: list[float] = []
+        self.update(system)
+
+    @sp.profile("patchwork.multigrid_update", tags=PROFILE_TAGS)
+    def update(self, system: LinearSystem) -> None:
+        """Take the operator of ``system`` (same unknowns): the Galerkin products and smoothers.
+
+        An operator that differs from the one of the last full update only on its
+        diagonal (a new reaction, as in the Newton steps of a Boltzmann species)
+        takes the first coarse level as that level's operator plus the
+        Galerkin image of the diagonal change, a precomputed linear map
+        (`_galerkin_of_diagonal`).
+        """
+        self.update_operator(
+            system.matrix,
+            symmetric=system.symmetric,
+            singular=system.singular,
+            copy=False,
+        )
+        if not system.reaction:
+            # the operator without a reaction, which `update_reaction` adds to
+            self._stiffness = self.matrix
+            self._reaction_maps = None
+        self._reaction_nodes = (system.nodes, np.asarray(system.unknowns))
+
+    def _take(self, operator: sparse.csr_matrix, change: np.ndarray | None) -> None:
+        """The levels of ``operator``: the reference's plus a diagonal ``change``, or new."""
+        self.matrix = operator
+        if change is None:
+            self._reference = operator
+            self._off_diagonal = None
+            self._diagonal_positions = None
+            self._diagonal_ready = False
+        operators = [operator]
+        if self.interpolations:
+            if change is None:
+                self._diagonal_map = None
+                first = self.interpolations[0]
+                coarse = _unit_diagonal_where_empty(
+                    sparse.csr_matrix(first.T @ operator @ first)
+                )
+                self._reference_coarse = coarse
+            else:
+                if self._diagonal_map is None:
+                    self._reference_coarse, self._diagonal_map = _galerkin_of_diagonal(
+                        self.interpolations[0], self._reference_coarse
+                    )
+                base = self._reference_coarse
+                coarse = sparse.csr_matrix(
+                    (
+                        base.data + self._diagonal_map @ change,
+                        base.indices,
+                        base.indptr,
+                    ),
+                    shape=base.shape,
+                )
+            operators.append(coarse)
+        self.take_levels(operators)
+
+    def update_reaction(self, weights: np.ndarray) -> None:
+        r"""Take the operator without a reaction plus the lumped reaction ``weights``.
+
+        The operator becomes $K + T^\top \operatorname{diag}(w)\, T$: $K$ the
+        operator of the last `update` whose system had no reaction, $T$ the
+        interpolation of all nodes from the unknowns (the hanging nodes from the
+        nodes they hang from) and $w$ one weight per node, e.g. the control
+        volume times the reaction coefficient (`NodalPoisson.set_reaction`).
+        The fine operator and the first coarse one are $K$'s and its Galerkin
+        product plus precomputed linear maps of $w$ (`_galerkin_of_diagonal` of
+        $T$ and of $T P_0$), so a Newton step's Jacobian is taken without a
+        product on the finest levels, with refined patches too.
+        """
+        stiffness = self._stiffness
+        if stiffness is None:
+            raise ValueError("update_reaction needs an update without a reaction first")
+        if self._reaction_maps is None:
+            if self._node_transfer is None:
+                nodes, unknowns = self._reaction_nodes
+                self._node_transfer = sparse.csr_matrix(nodes.reduction[:, unknowns])
+            transfer = self._node_transfer
+            maps = [_galerkin_of_diagonal(transfer, stiffness)]
+            if self.interpolations:
+                first = self.interpolations[0]
+                coarse = _unit_diagonal_where_empty(
+                    sparse.csr_matrix(first.T @ stiffness @ first)
+                )
+                maps.append(
+                    _galerkin_of_diagonal(sparse.csr_matrix(transfer @ first), coarse)
+                )
+            self._reaction_maps = maps
+        weights = np.asarray(weights, dtype=float)
+        operators = [
+            sparse.csr_matrix(
+                (base.data + mapping @ weights, base.indices, base.indptr),
+                shape=base.shape,
+            )
+            for base, mapping in self._reaction_maps
+        ]
+        self.matrix = operators[0]
+        self.take_levels(operators)
+
+    def _find_diagonal_positions(self) -> None:
+        """Find the diagonal entries of `_reference` and the off-diagonal mask, once."""
+        if self._diagonal_ready:
+            return
+        reference = self._reference
+        if reference is None:
+            return
+        rows = np.repeat(np.arange(np.shape(reference)[0]), np.diff(reference.indptr))
+        on = reference.indices == rows
+        self._off_diagonal = ~on
+        positions = np.flatnonzero(on)
+        complete = positions.size == np.shape(reference)[0]
+        self._diagonal_positions = positions if complete else None
+        self._diagonal_ready = True
+
+    def update_diagonal(self, diagonal: np.ndarray) -> None:
+        """Take the operator of the last full update with ``diagonal`` on its diagonal.
+
+        The cheap update of a Newton iteration whose Jacobian changes only on
+        the diagonal (a reaction): nothing is compared or copied but the values
+        (`update_operator` takes a whole matrix instead).
+        """
+        reference = self._reference
+        if reference is None:
+            raise ValueError(
+                "update_diagonal needs a full update with every diagonal entry first"
+            )
+        self._find_diagonal_positions()
+        if self._diagonal_positions is None:
+            raise ValueError(
+                "update_diagonal needs a full update with every diagonal entry first"
+            )
+        operator = sparse.csr_matrix(
+            (reference.data.copy(), reference.indices, reference.indptr),
+            shape=reference.shape,
+        )
+        diagonal = np.asarray(diagonal, dtype=float)
+        operator.data[self._diagonal_positions] = diagonal
+        self._take(operator, diagonal - reference.data[self._diagonal_positions])
+
+    def _diagonal_change(self, operator: sparse.csr_matrix) -> np.ndarray | None:
+        """``operator``'s diagonal minus the reference's, if nothing else changed."""
+        reference = self._reference
+        if (
+            reference is None
+            or reference.shape != operator.shape
+            or not np.array_equal(reference.indptr, operator.indptr)
+            or not np.array_equal(reference.indices, operator.indices)
+        ):
+            return None
+        self._find_diagonal_positions()
+        assert self._off_diagonal is not None
+        off = self._off_diagonal
+        if not np.array_equal(operator.data[off], reference.data[off]):
+            return None
+        return operator.diagonal() - reference.diagonal()
+
+    def update_operator(
+        self,
+        matrix: sparse.spmatrix,
+        *,
+        symmetric: bool | None = None,
+        singular: bool | None = None,
+        copy: bool = True,
+    ) -> None:
+        """Take a new operator on the same unknowns, as `update` (see there).
+
+        For callers that assemble the operator themselves, such as a Newton
+        iteration adding a reaction to the diagonal; ``symmetric`` and ``singular``
+        default to those of the last operator. ``copy=False`` keeps ``matrix``'s
+        arrays instead of a copy, for a caller that does not change them
+        afterwards (`update`: a `LinearSystem`'s matrix is replaced, not changed).
+        """
+        operator = sparse.csr_matrix(matrix, dtype=float, copy=copy)
+        operator.sum_duplicates()
+        if symmetric is not None:
+            self.symmetric = bool(symmetric)
+        if singular is not None:
+            self.singular = bool(singular)
+        self._take(operator, self._diagonal_change(operator))
+
+    def _device_product(self, x: Any) -> Any:
+        """``self.matrix @ x`` for a CuPy ``x``: a segment sum over the stored entries."""
+        return self._device.product("matrix", self.matrix, x)
+
+    @property
+    def preconditioner(self) -> scipy.sparse.linalg.LinearOperator:
+        """The V-cycle as a SciPy `LinearOperator`, as `AMGSolver.preconditioner`."""
+        return self.as_linear_operator()
+
+    def as_linear_operator(self) -> scipy.sparse.linalg.LinearOperator:
+        """The V-cycle as a SciPy `LinearOperator` (a preconditioner ``M``)."""
+        size = int(np.shape(self.matrix)[0])
+        return scipy.sparse.linalg.LinearOperator(
+            (size, size),
+            matvec=self.cycle,  # pyright: ignore[reportCallIssue]
+            dtype=float,  # pyright: ignore[reportCallIssue] (else SciPy runs a cycle to find it)
+        )
+
+    def _conjugate_gradients(self, b: np.ndarray) -> np.ndarray:
+        """Preconditioned CG from zero, on the device for a CuPy ``b``."""
+        module = xp.get_array_module(b)
+        on_gpu = xp.is_gpu(b)
+        product = self.matrix.__matmul__ if not on_gpu else self._device_product
+        norm = float(module.linalg.norm(b))
+        x = module.zeros(b.size)
+        self.residuals = []
+        if norm == 0.0:
+            self.iterations = 0
+            return x
+        residual = b.copy()
+        z = self.cycle(residual)
+        direction = z.copy()
+        rz = residual @ z
+        for iteration in range(1, self.max_iterations + 1):
+            image = product(direction)
+            alpha = rz / (direction @ image)
+            x += alpha * direction
+            residual -= alpha * image
+            relative = float(module.linalg.norm(residual)) / norm
+            self.residuals.append(relative)
+            if relative <= self.rtol:
+                self.iterations = iteration
+                return x
+            z = self.cycle(residual)
+            rz_next = residual @ z
+            direction = z + (rz_next / rz) * direction
+            rz = rz_next
+        raise RuntimeError(
+            f"the multigrid solve did not converge in {self.max_iterations} "
+            f"iterations (relative residual {self.residuals[-1]:.2e})"
+        )
+
+    def _gmres(self, b: np.ndarray) -> np.ndarray:
+        """Right-preconditioned GMRES (SciPy) from zero, for a non-symmetric operator."""
+        norm = np.linalg.norm(b)
+        self.residuals = []
+        if norm == 0.0:
+            self.iterations = 0
+            return np.zeros(b.size)
+        x, info = scipy.sparse.linalg.gmres(
+            self.matrix,
+            b,
+            rtol=self.rtol,
+            atol=0.0,
+            restart=50,
+            maxiter=self.max_iterations,
+            M=self.as_linear_operator(),
+            callback=self.residuals.append,
+            callback_type="pr_norm",
+        )
+        self.iterations = len(self.residuals)
+        if info != 0:
+            raise RuntimeError(
+                f"the multigrid solve did not converge in {self.max_iterations} "
+                f"iterations (GMRES info {info})"
+            )
+        return x
+
+    @sp.profile("patchwork.multigrid_solve", tags=PROFILE_TAGS)
+    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """The unknowns for the right-hand side (of all rows), to ``rtol``.
+
+        A singular operator (no Dirichlet face, no body) gets the right-hand side
+        without its mean and gives the solution of zero volume-weighted mean.
+
+        A CuPy right-hand side gets a CuPy solution: a symmetric operator is solved
+        by CG on the device (the V-cycle's CUDA kernel with
+        ``smoother="gauss-seidel"``), a non-symmetric one by GMRES on the host.
+        """
+        module = xp.get_array_module(right_hand_side)
+        on_gpu = xp.is_gpu(right_hand_side)
+        b = module.asarray(right_hand_side, dtype=float)
+        if on_gpu and not self.symmetric:
+            return xp.to_cupy(self.solve(xp.to_numpy(b)))
+        if self.singular:
+            b = b - b.mean()
+        threads = self.num_threads if self._compiled is not None and not on_gpu else 1
+        with _blas_limited(threads):
+            x = self._conjugate_gradients(b) if self.symmetric else self._gmres(b)
+        if self.singular:
+            volumes = self._volumes
+            if on_gpu:
+                volumes = self._device.array("volumes", volumes)
+            x -= (volumes @ x) / float(volumes.sum())
+        return x
+
+
+class MultigridBackend(Backend):
+    """Geometric multigrid over the patches (`CompositeMultigrid`), on every rank.
+
+    Any hierarchy, conditions, embedded bodies (GMRES) and the singular
+    operators (the solution of zero volume-weighted mean). The tolerance is
+    relative: a direct solver's answer to about ``rtol`` times the condition
+    number. With `NodalPoisson.set_coefficient` the interpolations are kept
+    and only the Galerkin operators are built again.
+    """
+
+    name = "multigrid"
+    device = True
+
+    def __init__(
+        self,
+        rtol: float = 1.0e-10,
+        max_iterations: int = 200,
+        smoothing_steps: int = 2,
+        coarsest_unknowns: int = COARSEST_UNKNOWNS,
+        smoother: str = "chebyshev",
+        num_threads: int | None = None,
+    ) -> None:
+        """The options of `CompositeMultigrid`."""
+        self.options: dict[str, Any] = {
+            "rtol": rtol,
+            "max_iterations": max_iterations,
+            "smoothing_steps": smoothing_steps,
+            "coarsest_unknowns": coarsest_unknowns,
+            "smoother": smoother,
+            "num_threads": num_threads,
+        }
+
+    def unsupported(self, system: LinearSystem) -> str | None:
+        """Every system: also the singular ones."""
+        hierarchy = system.nodes.hierarchy
+        if getattr(hierarchy, "mapped", False):
+            return (
+                "geometric multigrid on mapped patches is not built yet: "
+                "use backend='lu', 'petsc' or 'amg'"
+            )
+        return None
+
+    def setup(self, system: LinearSystem) -> CompositeMultigrid:
+        """Build the levels."""
+        return CompositeMultigrid(system, **self.options)
+
+    def __repr__(self) -> str:
+        """The backend and its options."""
+        options = ", ".join(f"{key}={value!r}" for key, value in self.options.items())
+        return f"MultigridBackend({options})"
+
+
+BACKENDS[MultigridBackend.name] = MultigridBackend

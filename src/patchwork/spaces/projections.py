@@ -1,0 +1,414 @@
+r"""Given fields onto the spaces: the de Rham interpolants and the L² projection.
+
+`interpolate` gives the degrees of freedom of a field in each space, exactly
+as the spaces define them: the values at the nodes, the line integrals along
+the edges, the fluxes through the faces and the integrals over the leaf cells,
+by Gauss–Legendre quadrature of ``order`` points per axis. These are the
+commuting (de Rham) interpolants: the incidence matrices map one to the next,
+
+$$
+G\,\Pi_0 \phi = \Pi_1 \nabla\phi, \qquad C\,\Pi_1 \mathbf{A} = \Pi_2 \nabla\times\mathbf{A},
+\qquad D\,\Pi_2 \mathbf{B} = \Pi_3 \nabla\cdot\mathbf{B},
+$$
+
+to the quadrature error (none for polynomials of degree below ``2 order``).
+Every entity gets its own integral, hanging ones included; ``T @ values``
+replaces those of the hanging entities by the constrained ones of the
+conforming field.
+
+`project` gives the L² projection instead: the conforming field (hanging
+entities constrained) closest to the given one in the norm of the space's
+mass matrix, lumped or consistent, Cartesian or over the rings of an r–z
+hierarchy. It reproduces a field of the space exactly with the consistent
+mass.
+
+The degrees of freedom do not depend on the metric (they are integrals in the
+plane of the coordinates); the metric enters through the mass matrices only.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+import scipy.sparse as sparse
+import scipy.sparse.linalg
+from methodcard import method
+
+from patchwork.spaces.cells import CompositeCells
+from patchwork.spaces.edges import CompositeEdges
+from patchwork.spaces.faces import CompositeFaces
+from patchwork.spaces.mass import cylindrical
+from patchwork.spaces.nodes import CompositeNodes
+
+#: A scalar field ``f(x, y, ...)`` or a vector one returning a component per axis.
+Field = Callable[..., Any]
+
+Space = CompositeNodes | CompositeEdges | CompositeFaces | CompositeCells
+
+
+def _gauss(order: int) -> tuple[np.ndarray, np.ndarray]:
+    """Gauss–Legendre points and weights on ``[0, 1]``."""
+    if order < 1:
+        raise ValueError(f"the quadrature order must be at least 1, got {order}")
+    points, weights = np.polynomial.legendre.leggauss(order)
+    return (points + 1.0) / 2.0, weights / 2.0
+
+
+def _tensor(order: int, ndim: int) -> tuple[np.ndarray, np.ndarray]:
+    """Tensor Gauss points ``(q, ndim)`` and weights ``(q,)`` on the unit box."""
+    if ndim == 0:
+        return np.zeros((1, 0)), np.ones(1)
+    x, w = _gauss(order)
+    grid = np.meshgrid(*([x] * ndim), indexing="ij")
+    weights = np.meshgrid(*([w] * ndim), indexing="ij")
+    return (
+        np.stack([g.reshape(-1) for g in grid], axis=1),
+        np.prod([g.reshape(-1) for g in weights], axis=0),
+    )
+
+
+def _scalar(function: Field, points: np.ndarray) -> np.ndarray:
+    """A scalar field at ``points`` ``(k, ndim)``, broadcast to ``(k,)``."""
+    value = np.asarray(function(*points.T), dtype=float)
+    return np.broadcast_to(value, (points.shape[0],))
+
+
+def _vector(function: Field, points: np.ndarray) -> list[np.ndarray]:
+    """A vector field at ``points`` ``(k, ndim)``: one ``(k,)`` array per axis."""
+    ndim = points.shape[1]
+    value = function(*points.T)
+    if len(value) != ndim:
+        raise ValueError(
+            f"a vector field on a {ndim}D mesh returns {ndim} components, "
+            f"got {len(value)}"
+        )
+    return [
+        np.broadcast_to(np.asarray(part, dtype=float), (points.shape[0],))
+        for part in value
+    ]
+
+
+def _space_kind(space: Any) -> str:
+    if isinstance(space, CompositeNodes):
+        return "nodes"
+    if isinstance(space, CompositeEdges):
+        return "edges"
+    if isinstance(space, CompositeFaces):
+        return "faces"
+    if isinstance(space, CompositeCells):
+        return "cells"
+    raise TypeError(
+        "expected a CompositeNodes, CompositeEdges, CompositeFaces or "
+        f"CompositeCells, got {type(space).__name__}"
+    )
+
+
+# The interpolants ---------------------------------------------------------------#
+def _mapped_edge_integrals(
+    edges: CompositeEdges, function: Field, order: int
+) -> np.ndarray:
+    r"""The line integral of the tangential component along every mapped edge.
+
+    Each edge is the image of the logical segment: ``F`` along the axis, the
+    tangent ``DF e_a`` at every Gauss point, so the integral carries the map.
+    """
+    nodes = edges.nodes
+    hierarchy = nodes.hierarchy
+    ndim = nodes.ndim
+    start = np.asarray(hierarchy.lower_bound, dtype=float) + np.asarray(
+        edges.lattice, dtype=float
+    ) * np.asarray(nodes._spacing, dtype=float)
+    length = (
+        np.asarray(edges.span, dtype=float)
+        * np.asarray(nodes._spacing)[edges.direction]
+    )
+    x, w = _gauss(order)
+    total = np.zeros(edges.num_edges)
+    for axis in range(ndim):
+        mine = np.nonzero(edges.direction == axis)[0]
+        if not mine.size:
+            continue
+        base = start[mine]
+        extent = length[mine]
+        for point, weight in zip(x, w, strict=True):
+            logical = base.copy()
+            logical[:, axis] += point * extent
+            coordinates = tuple(logical[:, a] for a in range(ndim))
+            where = np.column_stack(hierarchy.physical_points(coordinates))
+            jacobian = hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
+            tangent = jacobian[:, axis, :] * extent[None, :]
+            components = _vector(function, where)
+            total[mine] += weight * sum(components[a] * tangent[a] for a in range(ndim))
+    return total
+
+
+def _edge_integrals(edges: CompositeEdges, function: Field, order: int) -> np.ndarray:
+    """The line integral of the tangential component along every edge."""
+    if edges.nodes.mapped:
+        return _mapped_edge_integrals(edges, function, order)
+    nodes = edges.nodes
+    start = nodes.coordinates[edges.ends[:, 0]]
+    x, w = _gauss(order)
+    rows = np.arange(edges.num_edges)
+    total = np.zeros(edges.num_edges)
+    for point, weight in zip(x, w, strict=True):
+        where = start.copy()
+        where[rows, edges.direction] += point * edges.length
+        components = _vector(function, where)
+        tangential = np.choose(edges.direction, components)
+        total += weight * tangential
+    return total * edges.length
+
+
+def _mapped_face_integrals(
+    faces: CompositeFaces, function: Field, order: int
+) -> np.ndarray:
+    r"""The flux of the normal component through every mapped face.
+
+    The face is the image of a logical rectangle; its area vector is the
+    cofactor column of $\partial F/\partial\xi_a$, so the flux is
+    ``B . cof_a`` integrated over the rectangle.
+    """
+    nodes = faces.nodes
+    hierarchy = nodes.hierarchy
+    ndim = nodes.ndim
+    lower = np.asarray(hierarchy.lower_bound, dtype=float) + np.asarray(
+        faces.lattice, dtype=float
+    ) * np.asarray(nodes._spacing, dtype=float)
+    extents = (
+        np.asarray(faces.span, dtype=float)[:, None]
+        * np.asarray(nodes._spacing, dtype=float)[None, :]
+    )
+    x, w = _gauss(order)
+    total = np.zeros(faces.num_faces)
+    for normal in range(ndim):
+        mine = np.nonzero(faces.normal == normal)[0]
+        if not mine.size:
+            continue
+        tangential = [a for a in range(ndim) if a != normal]
+        base = lower[mine]
+        size = extents[mine]
+        area = np.prod(size[:, tangential], axis=1)
+        for corner in np.ndindex(*(x.size,) * len(tangential)):
+            logical = base.copy()
+            weight = float(np.prod([w[i] for i in corner]))
+            for k, axis in enumerate(tangential):
+                logical[:, axis] += x[corner[k]] * size[:, axis]
+            coordinates = tuple(logical[:, a] for a in range(ndim))
+            where = np.column_stack(hierarchy.physical_points(coordinates))
+            cofactor = hierarchy.map.cofactor(coordinates)  # type: ignore[union-attr]
+            components = _vector(function, where)
+            total[mine] += (
+                weight
+                * area
+                * sum(components[a] * cofactor[a, normal] for a in range(ndim))
+            )
+    return total
+
+
+def _face_integrals(faces: CompositeFaces, function: Field, order: int) -> np.ndarray:
+    """The flux of the normal component through every face."""
+    if faces.nodes.mapped:
+        return _mapped_face_integrals(faces, function, order)
+    nodes = faces.nodes
+    ndim = nodes.ndim
+    corner = nodes._lookup(*(faces.lattice[:, axis] for axis in range(ndim)))
+    if (corner < 0).any():
+        raise RuntimeError("a face corner is not a node of the composite mesh")
+    lower = nodes.coordinates[corner]
+    sizes = np.zeros((faces.num_faces, ndim))
+    for axis in range(ndim):
+        across = faces.normal != axis
+        sizes[across, axis] = nodes.arm_lengths(
+            corner[across], axis, faces.span[across]
+        )
+    unit, weights = _tensor(order, ndim - 1)
+    total = np.zeros(faces.num_faces)
+    for normal in range(ndim):
+        mine = np.nonzero(faces.normal == normal)[0]
+        tangential = [a for a in range(ndim) if a != normal]
+        for point, weight in zip(unit, weights, strict=True):
+            where = lower[mine].copy()
+            where[:, tangential] += point[None, :] * sizes[mine][:, tangential]
+            total[mine] += weight * _vector(function, where)[normal]
+    area = np.prod(np.where(sizes == 0.0, 1.0, sizes), axis=1)
+    return total * area
+
+
+def _cell_points(
+    centers: np.ndarray, sizes: np.ndarray, order: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Gauss points in every leaf cell: points ``(m q, ndim)``, the cell of each, weights."""
+    unit, weights = _tensor(order, centers.shape[1])
+    lower = centers - sizes / 2
+    points = lower[:, None, :] + unit[None, :, :] * sizes[:, None, :]
+    volume = np.prod(sizes, axis=1)
+    cells = np.repeat(np.arange(volume.size), unit.shape[0])
+    return (
+        points.reshape(-1, centers.shape[1]),
+        cells,
+        (volume[:, None] * weights).reshape(-1),
+    )
+
+
+def _cells_of(space: Any) -> tuple[np.ndarray, np.ndarray]:
+    """The centres and sizes of the leaf cells of any of the spaces."""
+    if isinstance(space, CompositeCells):
+        return space.centers, space.sizes
+    nodes = space if isinstance(space, CompositeNodes) else space.nodes
+    return nodes.cell_centers, nodes.cell_size
+
+
+def _mapped_cell_integrals(
+    cells: CompositeCells, function: Field, order: int
+) -> np.ndarray:
+    r"""The integral of a scalar over every mapped leaf cell: ``f det DF``."""
+    hierarchy = cells.hierarchy
+    unit, weights = _tensor(order, hierarchy.ndim)
+    lower = cells.logical_lower
+    span = cells.logical_span
+    logical = lower[:, None, :] + span[:, None, :] * unit[None, :, :]
+    count, points, ndim = logical.shape
+    flat = logical.reshape(-1, ndim)
+    coordinates = tuple(flat[:, a] for a in range(ndim))
+    where = np.column_stack(hierarchy.physical_points(coordinates))
+    determinant = hierarchy.map.det(coordinates)  # type: ignore[union-attr]
+    measure = (
+        determinant.reshape(count, points)
+        * np.prod(span, axis=1)[:, None]
+        * weights[None, :]
+    )
+    values = _scalar(function, where).reshape(count, points)
+    return np.sum(measure * values, axis=1)
+
+
+@method(
+    equations={
+        "nodes": r"(\Pi_0 \phi)_p = \phi(\mathbf{x}_p)",
+        "edges": r"(\Pi_1 \mathbf{E})_e = \int_e \mathbf{E}\cdot\mathbf{t}\, dl",
+        "faces": r"(\Pi_2 \mathbf{B})_f = \int_f \mathbf{B}\cdot\mathbf{n}\, dA",
+        "cells": r"(\Pi_3 \rho)_K = \int_K \rho\, dV",
+        "commuting": r"G\,\Pi_0 = \Pi_1 \nabla, \quad C\,\Pi_1 = \Pi_2 \nabla\times, \quad D\,\Pi_2 = \Pi_3 \nabla\cdot",
+    },
+    assumptions=(
+        "Gauss–Legendre quadrature with `order` points per axis: exact for polynomials of degree below 2 order",
+        "every entity, hanging ones included, gets its own integral; `T @ values` gives the conforming field",
+        "Cartesian measure: the degrees of freedom do not depend on the metric",
+    ),
+    references=(
+        "[Arnold, Falk and Winther, Acta Numer. 15, 1 (2006)](https://doi.org/10.1017/S0962492906210018)",
+        "[Bossavit, IEE Proc. A 135, 493 (1988)](https://doi.org/10.1049/ip-a-1.1988.0077)",
+    ),
+)
+def interpolate(space: Space, function: Field, *, order: int = 4) -> np.ndarray:
+    """The degrees of freedom of ``function`` in ``space``: the de Rham interpolant.
+
+    ``function(x, y[, z])`` takes arrays of coordinates and returns a scalar
+    (nodes, cells) or one component per axis (edges, faces). On nodes the
+    values at the nodes, on edges the line integrals of the tangential
+    component, on faces the fluxes (in 2D through the cell sides, normal to
+    their axis), on cells the integrals over the leaf cells, in the order of
+    the space's entities.
+    """
+    _space_kind(space)
+    if isinstance(space, CompositeNodes):
+        return _scalar(function, space.coordinates).copy()
+    if isinstance(space, CompositeEdges):
+        return _edge_integrals(space, function, order)
+    if isinstance(space, CompositeFaces):
+        return _face_integrals(space, function, order)
+    if isinstance(space, CompositeCells) and space.mapped:
+        return _mapped_cell_integrals(space, function, order)
+    points, cells, weights = _cell_points(space.centers, space.sizes, order)
+    return np.bincount(
+        cells, weights * _scalar(function, points), minlength=space.num_cells
+    )
+
+
+# The L2 projection ----------------------------------------------------------------#
+def _ring_weights(
+    space: Any, points: np.ndarray, weights: np.ndarray, metric: str
+) -> np.ndarray:
+    """Quadrature weights with ``2 pi r`` for the cylindrical metric."""
+    hierarchy = (
+        space.hierarchy
+        if isinstance(space, CompositeNodes | CompositeCells)
+        else space.nodes.hierarchy
+    )
+    if not cylindrical(hierarchy, metric):
+        return weights
+    return weights * 2.0 * np.pi * points[:, 0]
+
+
+@method(
+    equations={
+        "projection": r"\big(P^\top M P\big)\,u = P^\top b, \qquad b_i = \int \mathbf{f}\cdot\boldsymbol{\Lambda}_i\, d\mu, \qquad \Pi^{L^2} \mathbf{f} = P u",
+        "conforming": r"P = T_{:, \mathrm{free}}: \text{ the hanging entities constrained}",
+    },
+    assumptions=(
+        "the load by Gauss quadrature in every leaf cell, `order` points per axis; the measure the plane's or the rings' ($2\\pi r\\,dr\\,dz$)",
+        "the consistent mass reproduces a field of the space; the lumped one gives the diagonal (finite-difference) approximation",
+    ),
+)
+def project(
+    space: Space,
+    function: Field,
+    *,
+    lumped: bool = False,
+    metric: str = "cartesian",
+    order: int = 4,
+) -> np.ndarray:
+    """The L² projection of ``function`` onto ``space``, hanging entities filled.
+
+    ``function`` as for `interpolate`. Solves the mass system of the space
+    (``lumped`` or consistent, ``metric`` ``"cartesian"`` or ``"cylindrical"``)
+    on the entities that do not hang and fills the hanging ones (``T``). The
+    lumped ring mass is refused on a mesh that touches the axis, where the
+    vertex quadrature of ``2 pi r`` vanishes. On cells, the mean of the field over every leaf cell times its (Cartesian)
+    volume, in the metric's measure.
+    """
+    _space_kind(space)
+    from patchwork.spaces.mass import require_unmapped
+
+    require_unmapped(space, "the L2 projection")
+    hierarchy = (
+        space.hierarchy
+        if isinstance(space, CompositeNodes | CompositeCells)
+        else space.nodes.hierarchy
+    )
+    if (
+        lumped
+        and not isinstance(space, CompositeCells)
+        and cylindrical(hierarchy, metric)
+        and hierarchy.on_axis
+    ):
+        raise ValueError(
+            "the lumped ring mass gives the entities on the axis no mass (2 pi r = 0 "
+            "there): project with lumped=False on a mesh that touches the axis"
+        )
+    centers, sizes = _cells_of(space)
+    points, cells, weights = _cell_points(centers, sizes, order)
+    weights = _ring_weights(space, points, weights, metric)
+    if isinstance(space, CompositeCells):
+        measure = np.bincount(cells, weights, minlength=space.num_cells)
+        integral = np.bincount(
+            cells, weights * _scalar(function, points), minlength=measure.size
+        )
+        return integral / measure * np.prod(sizes, axis=1)
+    if isinstance(space, CompositeNodes):
+        load = space.evaluation(points.T).T @ (weights * _scalar(function, points))
+    else:
+        components = _vector(function, points)
+        load = sum(
+            matrix.T @ (weights * part)
+            for matrix, part in zip(space.evaluation(points.T), components, strict=True)
+        )
+    mass = space.mass(lumped=lumped, metric=metric)
+    reduction = sparse.csr_matrix(space.reduction)
+    free = np.nonzero(~np.asarray(space.hanging))[0]
+    conforming = sparse.csr_matrix(reduction[:, free])
+    system = sparse.csc_matrix(conforming.T @ mass @ conforming)
+    solution = scipy.sparse.linalg.spsolve(system, conforming.T @ load)
+    return conforming @ np.atleast_1d(solution)

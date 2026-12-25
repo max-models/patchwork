@@ -6,28 +6,37 @@ description: How this documentation site is built from Markdown pages, notebooks
 The site in `docs/` is built with [Astro](https://astro.build/) and
 [Starlight](https://starlight.astro.build/). It has three kinds of pages:
 
-- **Hand-written pages** in `docs/src/content/docs/`, as Markdown or MDX.
-- **Tutorials**, converted from the Jupyter notebooks in `tutorials/` by `starlight-notebooks`.
-  Each notebook is executed and its outputs (text, images, tables) are written into an MDX page.
+- **Hand-written pages** in `docs/src/content/docs/`, as Markdown or MDX. An MDX page can
+  use a component from `docs/src/components/`: the [MPI communication](/patchwork/guides/mpi-communication/)
+  guide embeds `HaloExplorer.astro`, an interactive figure written in plain JavaScript, and
+  its static figures are drawn by `docs/mpi_figures.py` into `docs/public/figures/mpi/`
+  (`make docs-figures`).
+- **Examples**, converted from the Jupyter notebooks in `tutorials/` by `starlight-notebooks`
+  (the `section` setting in `docs/package.json` publishes them under `examples/`). Each
+  notebook is executed and its outputs (text, images, tables) are written into an MDX page.
+- **Script pages**, generated from the numbered field scripts in `examples/` by
+  `docs/tools/examples.py` (`make docs-examples`).
 - **API reference**, generated from the docstrings by
   [starlight-pydocs](https://ewels.github.io/starlight-pydocs/), one page per module.
 
 The configuration (`defineDocs` in `docs/astro.config.mjs`), the look, the header, the notebook
 tool and the build workflow come from the shared
-[starlight-theme](https://github.com/max-models/starlight-theme) of the max-models projects;
+[maxpages](https://github.com/max-models/maxpages) of the max-models projects;
 change them there, and update the version in `docs/package.json` and
 `.github/workflows/docs.yml` to pick up a new release.
 
 ## Requirements
 
 - Node 22 or newer.
-- The package installed with the `docs` extra: `pip install -e ".[docs]"`.
+- The package installed with the `docs` extra: `uv sync --extra docs`.
 
 ## Commands
 
 ```bash
 make docs-install     # npm packages and the Python docs extra
 make docs-notebooks   # execute tutorials/*.ipynb and convert them to pages
+make docs-figures     # redraw the figures of the MPI communication guide
+make docs-examples    # run the field example scripts and publish their pages
 make docs-dev         # live preview at http://localhost:4321/patchwork/
 make docs-build       # the static site in docs/dist, as in CI
 make docs-preview     # serve docs/dist
@@ -37,7 +46,7 @@ make docs-clean       # remove generated pages and build output
 `make docs-notebooks` only reruns a notebook whose cells changed since the last run; pass
 `FORCE=1` to rerun all of them.
 
-## Writing tutorials
+## Writing example notebooks
 
 Put a notebook in `tutorials/`. Its first `# Heading` becomes the page title and the first
 paragraph its description. Cell tags control the output:

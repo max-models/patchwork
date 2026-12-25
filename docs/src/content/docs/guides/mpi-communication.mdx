@@ -1,0 +1,488 @@
+---
+title: MPI communication
+description: How patchwork moves data between ranks, step by step, with figures and an explorer - the communicators of the patches, the index plan behind every exchange, the halos, the restriction, the deposit and its accumulation, regridding, refluxing and the composite solves.
+---
+
+import HaloExplorer from '../../../components/HaloExplorer.astro';
+
+patchwork runs the same way on one process and on many: without an MPI launcher, mpiarray hands
+it a serial stand-in of a communicator, and every call below does its local work and skips the
+messages. Under MPI, three ideas organise all of the communication:
+
+1. **The hierarchy is the same on every rank; the data is not.** Every rank builds the same
+   patches with the same calls in the same order, so each rank knows every patch, its level,
+   its box and its ranks. A patch's *field* lives only on the patch's ranks, as an mpiarray
+   array split over them.
+2. **Schedules, built once and executed sparsely.** Every exchange between patches (halos,
+   restriction, the transfer of a regrid) is a list of values, each with the place it is read
+   from and the place it is written to. The whole-domain halo and restriction fast path groups
+   the schedule rows that share a coarse stencil, caches a rank-local sparse plan of only the
+   rows this rank reads or writes (built from the shared schedule rows without a consistency
+   collective), copies same-level halos with a cached local plan, and sends only the rows between
+   a rank and the neighbours it actually shares points with: one blocking `Alltoallv`, or one
+   `Gatherv` when a restriction has a single coarse owner. Large partner counts are split into
+   chunked `Alltoallv` calls. The general path,
+   periodic/notched/other centering and split patches use mpiarray's index plan (one `alltoall`
+   and an `allgather` when the plan is built, then one `Alltoallv`). patchwork keeps the plans
+   of the halos and the restriction per field until the patches change.
+3. **Two kinds of halo.** The halo at the *walls* of a patch is filled from the rest of the
+   hierarchy by patchwork; the halo *between the blocks* of one patch is mpiarray's business,
+   with point-to-point messages inside the patch's own communicator.
+
+The rest of this page goes through the operations one by one. The [explorer](#try-it) in the
+middle lets you change the number of ranks, the placement and the periodicity of a small
+hierarchy and shows what the halo exchange then sends. A [table](#summary) at the end lists
+every operation with its MPI calls, and a [checklist](#writing-code-that-runs-under-mpi) gives
+the rules for code that uses patchwork under MPI.
+
+## Ranks, patches and communicators
+
+![The patches of a hierarchy coloured by the rank that holds each block, and the tree of communicators: the hierarchy's communicator above, one per group of ranks below](/patchwork/figures/mpi/ranks.svg)
+
+`AMRHierarchy(..., comm=...)` takes the communicator of all ranks that take part (by default
+`MPI.COMM_WORLD`, or the serial stand-in). Each patch then lives on a *group* of those ranks:
+
+- `placement="all"` (the default) puts every patch on every rank;
+- `placement="balanced"` puts a patch on the one rank that holds the fewest cells so far
+  (ties go to the lower rank), and with `max_cells_per_rank=n` a patch of more than `n` cells is
+  split over as many of the least loaded ranks as it needs;
+- a function `placement(level, box)` returns the ranks, and `add_patch(..., ranks=...)` or
+  `base_ranks` name them outright.
+
+The placement is a pure function of the calls made so far, so every rank arrives at the same
+answer without a message. For each group of ranks the hierarchy makes **one communicator**, the
+first time the group is used, and keeps it in a cache that the patches share (and that the new
+hierarchy of a [regrid](#regridding) inherits):
+
+| group of ranks               | communicator                          | collective?                         |
+| ---------------------------- | ------------------------------------- | ----------------------------------- |
+| all ranks                    | the hierarchy's own `comm`            | no                                  |
+| one rank                     | `MPI.COMM_SELF` on that rank          | no                                  |
+| some ranks                   | `comm.Split(color, key=rank)`         | yes, over `comm`, once per group    |
+
+On a rank outside the group, `patch.comm` is `None`, `patch.is_local` is `False` and
+`patch.field(name)` raises: the patch exists there as a description only.
+`hierarchy.local_patches` lists the patches this rank holds a part of.
+
+`allocate_field(name, halo=h, split=0)` creates, on every patch this rank holds, an
+`mpiarray` array over the patch's communicator: split along the first axis over the patch's
+ranks (`split=0`, the default; a rank then needs at least one cell along that axis) or
+**replicated** on all of them (`split=None`, every rank holding all of it). Both carry `h`
+halo cells (or nodes) around the array. `gather(patch, name)` returns the whole array of one
+patch on every rank, or on `root` only: it is collective over the hierarchy, as the first rank
+of the patch broadcasts the array (`bcast`) or sends it to `root` (`send`/`recv`).
+
+## Blocks and the two kinds of halo
+
+![A 12 by 8 patch with halo 1 split over three ranks: the blocks, the halo at the patch walls filled by the index plan, the halo between blocks filled by update_halos, and the storage of the middle rank](/patchwork/figures/mpi/blocks.svg)
+
+Within a patch, mpiarray gives each rank a **block**: a near-even share of the first axis (the
+first `nx mod size` blocks have one cell more), `layout.index_bounds` in the patch's indices.
+`local` is the block, `local_with_halos` the block with its halo. The halo cells of a block
+are of two kinds, and two different pieces of code fill them:
+
+- at the **walls of the patch**, where the block's halo lies outside the patch: patchwork
+  fills them from the other patches (see [below](#filling-the-halos)), through the index plan;
+- along the **seams between blocks**: mpiarray's `update_halos` copies the neighbour's boundary
+  layer across, with one non-blocking send and receive per direction and per seam on the
+  patch's communicator (`Isend`/`Irecv` of a subarray datatype, in place; corners travel with
+  the faces because the layer spans the whole storage along the other axes).
+
+The index plan writes halo cells at the walls on the rank whose block touches that wall: a
+rank's **receiving region** is its block, extended by the halo width where the block is at
+the start or the end of the patch along an axis. So the halo along the unsplit axis belongs to
+every block, and the halo along the split axis to the first and the last block only; the
+corners at the seams come with the second kind of halo.
+
+## The transport: mpiarray's index plan
+
+On every rank, the storage of all patches of a field that the rank holds is one flat array, patch
+after patch. So a point of a patch is a rank and an index in that rank's array, and an exchange
+between patches is a list of **rows**, one per value: the rank, array and index it is read from,
+and the rank, array and index it is written to. The rows come from the boxes of the patches, which
+every rank knows, so no rank has to ask another for them; where a patch is split over several
+ranks, one `allgather` tells the bounds of its blocks.
+
+`mpiarray.IndexPlan` is built collectively from the rows. A rank passes the rows it takes part in,
+or more, and the plan keeps those it sends or receives. One `alltoall` of the counts checks that
+the ranks agree, and one `allgather` raises an error on every rank if they do not, so no rank is
+left waiting. The halo/restriction fast path instead builds a rank-local `_FastIndexPlan` from
+the same schedule rows without that consistency collective; the rows are identical on every rank,
+and each rank keeps only its own send and receive segments, so a rank with no patches or no
+points for a neighbour still takes part in the same collective with an empty segment.
+
+`plan.execute()` then does the same thing every time: it **gathers** what it sends into one
+buffer, ordered by destination rank, makes one blocking **`Alltoallv`**, and **scatters** what it
+received. Consecutive index runs are copied as vectorised runs. When all restriction means go to
+one coarse owner the plan uses one **`Gatherv`** instead, and when a partner's message exceeds
+`_MESSAGE_CHUNK_ELEMENTS` both the normal and gather path split the transfer into several
+chunked **`Alltoallv`** calls of at most that many elements per partner. Every execution records
+its sent and received bytes, messages and collective count in `plan._traffic` and as the
+`patchwork.mpi_transport` profile region (work in bytes). All sources are read before any target
+is written, so a plan may write into the array it reads from. On one rank no MPI call is made.
+The arrays can be on the GPU: the buffers are the backend's, and the exchange goes through
+staging buffers where MPI is not CUDA-aware.
+
+patchwork builds these plans:
+
+| schedule                                 | built by                              | plans                                  |
+| ---------------------------------------- | ------------------------------------- | -------------------------------------- |
+| `HaloExchange` (`exchange_halos`)        | `allocate_field` (default field) or first call | one, fast rank-local when whole domain |
+| `Restriction` (`restrict`, `reflux`)     | `allocate_field` (default field) or first call | one per fine level                     |
+| `transfer` (`regrid`)                    | every regrid, per kind of field        | one per level                          |
+
+The schedules of a field are kept in the hierarchy under their kind and name, and dropped when
+a patch is added: the next call builds them again. The build has its own profiling region,
+`patchwork.build_schedule`. The fast halo path also caches its local copy rectangles and its
+grouped interpolation rows per field and reuses them until the schedule is rebuilt.
+
+## Filling the halos
+
+`exchange_halos(name)` fills the halo of every patch of a field. The schedule it builds finds,
+for every halo cell (or node) of every patch, where the value comes from:
+
+![A hierarchy with a periodic x axis: the halo cells of one patch coloured by their source: a patch of the same level, its periodic image, the interpolation of the level below, the other block of the patch, or outside the domain](/patchwork/figures/mpi/halo_sources.svg)
+
+1. **A patch of the same level** that covers the halo cell, periodic images included (a
+   patch that spans a whole periodic axis takes its halo from itself): a copy of the cell.
+2. Otherwise, inside the domain and on a refined level, the **interpolation of the level
+   below**: bilinear (linear in 1D) for the halo exchange, with the weights of coarse points
+   on no patch dropped and the rest renormalised, and the two inside points extrapolated next
+   to a wall.
+3. **Outside the domain** the halo cell is left as it is, for the boundary conditions.
+4. The halo cells along the **seams between the blocks** of a patch are not in the schedule:
+   mpiarray fills them afterwards.
+
+The interpolation needs coarse values on the ranks of the fine patch, and those ranks may hold
+none of the coarse patch. The general path allocates a **buffer** on the fine patch's
+communicator of the coarse stencils of the uncovered halo cells and includes the copies that
+fill it in the same plan as the copies of the first kind; each rank of the fine patch then
+computes the weighted sums for the halo cells it stores with no further message. The
+whole-domain fast path sends only the distinct coarse entries its ranks need (sparse slots),
+groups the interpolation rows sharing a coarse stencil so each stencil is loaded once, and
+computes the weighted sums from the received sparse values:
+
+![The coarse buffer of the interpolation: the halo cells of a fine patch, the two-by-two coarse stencils of two of them, one next to a wall and clipped, and the dashed buffer box that the plan fills](/patchwork/figures/mpi/interpolation.svg)
+
+So `execute` is three steps, in this order: the cached local same-level copy, the plan's one
+sparse `Alltoallv` (or chunked calls when a partner is large), then the local interpolation from
+the received values or buffers (grouped by coarse stencil on the fast path) and `update_halos` on
+every local patch's array. The `level=` and
+`below=` arguments of `exchange_halos` (the halos of one level only, or the level below taken
+from another field, for subcycling) are separate schedules, kept under their own keys.
+
+### Try it
+
+The explorer below runs the rules above in your browser on a small two-dimensional hierarchy:
+a 12 × 12 base level, two level-1 patches that touch, one of them at the right wall, and a
+level-2 patch inside the first. Choose the number of ranks and the placement, make the x axis
+periodic, and pick a patch to see where each of its halo cells comes from. The table on the
+right is the message matrix of the one `Alltoallv` of `exchange_halos` for all four patches, as
+the schedule would build it for this layout; the diagonal is what a rank copies to itself
+through the same buffers.
+
+Things to look for: with `placement="all"` every patch is split over all ranks and most halo
+cells travel between ranks; with `"balanced"` every patch sits on one rank, the buffers of the
+interpolation are sent to one rank each, and the only messages are between patches on
+different ranks. The level-2 patch takes its right halo from two different level-1 patches
+through one buffer. With a periodic x axis the base level fills its own halo from its other
+end, and patch 2, at the right wall, interpolates across the seam from the far side of the
+base level.
+
+<HaloExplorer />
+
+The explorer is a model of the schedule's geometry, checked against patchwork's own
+`HaloExchange` for this hierarchy; it does not run MPI.
+
+## Restriction
+
+![Restriction of a fine patch on one rank onto a coarse patch split over two ranks: the fine values go into a replicated buffer on the coarse patch's ranks, each of which averages the two-by-two groups and writes the cells of its own block](/patchwork/figures/mpi/restriction.svg)
+
+`restrict(name)` gives the coarse points under finer patches the fine values: the mean of the
+fine cells of each coarse cell (weighted by their volumes in $(r, z)$), or the coinciding fine
+node. It runs **finest level first**, with one plan per fine level, so that a level hands on
+what it received from the level above. On the general path, for every fine patch and every
+coarse patch under it, the schedule allocates a replicated buffer on the *coarse* patch's
+communicator for the fine region, and one copy fills it. After the plan's `Alltoallv`, every
+rank of the coarse patch holds the fine values and averages them, but writes only the cells
+of its own block. On the whole-domain fast path, a rank holding all fine samples averages them
+locally with the structured kernel (or sends the samples to their owner), and the resulting
+coarse means travel to the coarse owner in one sparse `Gatherv` or `Alltoallv` (chunked when
+large); only the owner rank writes its coarse cell. The halos are left for `exchange_halos`.
+`restrict(name, level=L)` runs the plan of level $L + 1$ only.
+
+## Deposit, migration and accumulation
+
+A particle code keeps its markers on the ranks that hold their patches, deposits their charge
+patch by patch, and then sums the copies of every node. Three methods, with three kinds of
+communication:
+
+![Three panels: markers coloured by the rank that owns them with arrows for the ones that migrate; a marker next to a seam depositing into the halo nodes of its block; the copies of a node at a coarse-fine edge and across a periodic seam sending their charge to the owner copy](/patchwork/figures/mpi/deposit.svg)
+
+**Owners.** `owner(x, y, name)` gives the rank each marker belongs to: the rank that holds the
+block of field `name` in which the lower corner of the marker's cell lies, in the finest
+patch that holds it. The patch comes from the locator tables, built on every rank from the
+hierarchy alone; the block comes from a table of every rank's `index_bounds` for the field,
+gathered with **one `allgather`** the first time a field is used (kept as a schedule, like
+the others). The same points give the same owners on every rank. `owner` runs a compiled
+`owner_points` kernel from a block map of the field's owner ranks; `owner_mask(x, y, name,
+rank=...)` tests `owner == rank` in one compiled `owner_masks` call without a full owner
+array, which is the cheap per-marker test a migration uses.
+
+```python
+mine = mesh.owner_mask(x, y, name="rho", rank=rank)
+```
+
+**Cell keys.** `cell_key(x, y)` gives one int64 key per marker: the finest patch that holds
+it (`locate`) and its cell on the finest lattice, from one compiled kernel local to every
+rank. Sorting markers by it puts the markers of every patch and cell together, before a
+deposit or migrate: `mpiparticles.ParticleStore.sort_by_key(keys)` or
+`xp.algorithms.sort_by_key(keys, *columns)`. A point outside the domain, in a gap or
+non-finite gets `-1`.
+
+```python
+keys = mesh.cell_key(x, y)
+order = xp.algorithms.sort_by_key(keys, x, y, charge)[1]
+```
+
+**Migration.** `migrate(x, y, *arrays, name=...)` sends each marker, with any per-marker
+arrays, to its owner, with `mpiarray.migrate`: an `alltoall` of the row counts, then **one
+`Alltoallv` per array**, as raw buffers without pickling. Markers outside the domain are
+counted with an `allreduce` and raise on every rank (or are dropped with `outside="drop"`).
+Call it again on the hierarchy a regrid returns, for the markers whose patch changed ranks.
+
+**Deposit.** `deposit(x, y, charge, name)` is mostly local work: one fused patchwork compiled
+call (`scatter_patches_*`) spreads the charge of every marker in this rank's blocks of the
+finest patches that hold them, halo nodes included; its tables map the finest cells to the
+local blocks only, with nothing allgathered per step. The one collective call is the check
+that every marker is on its owner (an `allreduce` of a count), so that no deposit is silently
+lost. `interpolate` is the transpose, one fused `gather_patches_*` call with the same check;
+it needs the halos filled first.
+
+**Accumulation.** After the deposit, a node's charge is spread over several copies: the halo
+nodes of the blocks, and the copies of a node that several patches hold (the corners that
+touch or nest, and the two copies of a node on a periodic seam). `accumulate_halos(name)`
+brings it all to one copy, in two steps:
+
+1. on every local patch, mpiarray's `accumulate_halos(wait=False)` starts all halo
+   exchanges together (one neighbourhood exchange per split patch, persistent
+   `Isend`/`Irecv`, diagonal neighbours included) and waits for them; at the walls of the
+   patch the halo is dropped;
+2. the charge of every copy of a node goes to the **owner copy**: the one in the finest patch
+   that holds the node (the last of that level in the order of the patches; on a periodic
+   seam, the upper copy). The owners come from one table of the finest lattice of the whole
+   domain, painted patch by patch from the coarsest, built on every rank without a message.
+   Copies owned by this rank are added directly in the host flat field; only the copies whose
+   owner is on another rank are packed as `(owner patch, node indices..., charge)` rows and
+   travel in **one `mpiarray.migrate(..., neighbours=...)`**: an `Allreduce` of its flags, a
+   `Neighbor_alltoall` of counts and one `Neighbor_alltoallv`, over the symmetric graph of
+   ranks that share moving nodes (the peer set comes from a tiny one-time allgather of possible
+   destinations). No field or marker array is allgathered and no per-step all-rank all-to-all
+   is made.
+
+The other copies end up zero, the total is kept, and `CompositeNodes.from_patches` then reads
+the owner copies. On one rank the same paths are followed without MPI.
+
+On the B7 markers2d study (medians on a shared host, 1/2/4 ranks, strong 4M / weak 16M
+markers) the deposit takes 21.69/15.52/8.92 ms strong and 21.59/23.43/31.88 ms weak versus
+AMReX 36.56/19.41/13.45 and 40.11/44.72/50.66 ms (0.59/0.80/0.66x and 0.54/0.52/0.63x);
+gather is 0.37-0.40x AMReX at 1-4 ranks. On 4 ranks the strong/weak transport is at most
+12,384/329,088 remote bytes per rank (field 107,736/430,944 bytes per rank). There is no fixed
+marker cap: a rank packs `(remote copies, ndim + 2)` float64 rows, so an oversized allocation
+raises `MemoryError` rather than truncating the charge.
+
+## Regridding
+
+![Old and new level-1 patches of a regrid: the cells of the new patches that an old patch of the level covers are copied, the others interpolated from the new level below](/patchwork/figures/mpi/regrid.svg)
+
+`regrid(tags)` builds a new hierarchy and moves every field to it:
+
+1. **Tags.** Each rank tags from the data it holds; `combine_tags` combines them with one
+   **`Allreduce` (max)** per level, so every rank clusters the same cells.
+2. **The new hierarchy.** Every rank clusters the tags into the same boxes and adds the same
+   patches, placed by the hierarchy's `placement` (the largest first), so the new hierarchy
+   is again identical everywhere. It shares the cache of communicators, so a group of ranks
+   that already had one makes no new `Split`.
+3. **The transfer**, level by level from the coarsest: a point of a new patch takes the value
+   of an old patch of the same level that has it, else the interpolation of the *new* level
+   below (bilinear, or the conservative fill for a conservative field, which is first
+   restricted on the old hierarchy). The values from the old patches and the coarse ones to
+   interpolate from travel in **one plan per level**, coarsest first, since a level interpolates
+   from the one below. A patch that is kept on its ranks is copied there. A rank works out only
+   the patches it holds and those that read from it, and fields of the same centering and kind
+   of fill share this work.
+
+Halos are not filled unless `fill_halos=True`; markers are moved with `migrate` on the new
+hierarchy by the caller.
+
+## Refluxing, integrals and the composite solves
+
+**Refluxing.** `FluxRegister.update` is local: each rank advances its blocks and records
+the fluxes through the coarse-fine faces of its cells, times their weight. `reflux` sums the
+records of all ranks with **one `allreduce`** of a vector with one value per coarse face
+(the coarse and the fine side of a face can be on different ranks), corrects the coarse cells
+each rank holds, and then restricts.
+
+**Integrals.** `integral(name)` sums the leaf cells of this rank's blocks (a replicated field
+counts once, on the first rank of its patch) and **`allreduce`s** the total.
+
+**Composite solves.** `CompositeNodes` and `CompositeCells` are built from the description of
+the hierarchy, the same on every rank, without a message. `from_patches(name)` gathers the
+field of **every patch to every rank** (`gather`: one `bcast` per patch that is not on all
+ranks), so that the right-hand side of a solve is complete everywhere. With the `"lu"` and
+`"fft"` backends every rank then assembles and solves the whole system; `to_patches` writes the
+solution back into the blocks locally. With the `"petsc"` backend on several ranks,
+`NodalPoisson` builds a local node space (`DistributedNodes`) from each rank's patches and the
+halo cells around them instead of numbering all nodes on every rank: each node has an owner,
+`node_ranks` (the lowest rank among those that hold the leaf cells around it), the global node
+numbers are the owners' contiguous rank blocks from a prefix sum over the ranks, and the
+hanging nodes at the coarse–fine interfaces next to the patches are interpolated locally.
+Every rank assembles **only the rows of the nodes it owns**, in a numbering in which each
+rank's unknowns are contiguous, into a PETSc `MPIAIJ` matrix over the hierarchy's communicator,
+and PETSc's Krylov solve and multigrid preconditioner do the rest; a `Scatter.toAll` brings
+the solution to every rank at the end.
+
+**The geometric multigrid split over the ranks.** `NodalPoisson(backend="distributed-multigrid")`
+solves the same rows without PETSc, and `backend="auto"` takes it for refined meshes above
+`AUTO_LU_UNKNOWNS` on one rank and on every system it supports on several ranks (PETSc only for
+mapped patches; when PETSc or pyamg is missing, `AutoBackend.resolve` returns the distributed path
+and its `reason` says so). The unknowns are split anew by recursive bisection, so every rank
+smooths about as many of them, whatever ranks the patches and the bodies are on. The default
+smoother is Chebyshev iteration with Jacobi preconditioning on a single-precision copy of each
+rank's rows (a preconditioner only: the outer Krylov residual and its operator stay in double),
+with one ghost exchange per step; `smoother="gauss-seidel"` gives the multicolour Gauss--Seidel of
+`CompositeMultigrid` to round-off. The starting guess is a nested iteration (FMG) that restricts
+the right-hand side, solves the gathered levels and prolongates back with a smooth at every level;
+`initial_guess="zero"` starts from zero and no solve warms its start from the previous answer. The
+levels of at most `gathered_unknowns` unknowns are gathered by one `Allgatherv` and run on every
+rank. The composite nodes of every level stay on every rank; each rank assembles and keeps only
+its owned rows (`CompositeNodes.node_ranks`). The smoother and starting guess are options of the
+backend:
+
+```python
+from patchwork import DistributedMultigridBackend, NodalPoisson
+solver = NodalPoisson(
+    hierarchy,
+    faces=faces,
+    backend=DistributedMultigridBackend(smoother="chebyshev", initial_guess="fmg"),
+)
+# the serial V-cycle to round-off, starting from zero:
+reference = NodalPoisson(
+    hierarchy,
+    faces=faces,
+    backend=DistributedMultigridBackend(smoother="gauss-seidel", initial_guess="zero"),
+)
+```
+
+**Refined patches with nothing gathered.** The PETSc solve above still brings the whole
+solution to every rank, and a right-hand side from `deposit` is a vector of all nodes on every
+rank. Three calls keep every per-node value on the rank that needs it. `CompositeNodes.owned`
+are the nodes a rank owns (not hanging, `node_ranks` the rank). `deposit_owned` deposits this
+rank's markers, hands the charge of the hanging nodes to the nodes they hang from and adds the
+result on the owners with one `mpiarray.IndexPlan`. `NodalPoisson.solve_owned` solves the owned
+rows (`PetscSystem.solve_local`, `DistributedMultigrid.solve_local`) and returns the potential there. `fetch(wanted)` hands any rank
+the values at the nodes it names from their owners, hanging nodes interpolated, so the field of
+a rank's own patches needs only its nodes and their neighbours:
+
+```python
+solver = NodalPoisson(hierarchy, backend="petsc", faces=faces)
+nodes = solver.nodes
+ghosts = nodes.fetch(nodes_of_my_patches)  # built once per mesh: the requests exchanged
+charge = nodes.deposit_owned(points, charges)  # this rank's markers, summed on the owners
+potential = solver.solve_owned(charge)  # on nodes.owned
+values = ghosts(potential)  # at nodes_of_my_patches
+```
+
+`node_sum(support)` adds values that several ranks hold on the same nodes, hanging ones
+included: each rank names the nodes it has values on (the corners of its cells, a halo), the
+values of a node meet on its `node_ranks` rank and go back to every rank that named it (two
+`Alltoallv`s), or, with `to_owned`, go with the hanging nodes' share to their parents (`T^T`)
+and stay on the owners (one). A deposit that is not a point charge (a current's divergence, a
+density that keeps its hanging nodes' own values) is summed this way. A doubly periodic box
+takes `NodalPoisson(pinned=[0])`: node 0 is held at zero, which makes the operator nonsingular
+for PETSc (and the LU).
+
+**A uniform grid split into blocks.** `CompositeNodes` numbers every node on every rank, which a
+large uniform grid split over many ranks cannot afford. `BlockPoisson` takes the grid's nodes
+as an `mpiarray.Layout` splits them: every rank builds a `NodalPoisson` on its own block and one
+layer of its neighbours' nodes (with a zero-flux face between blocks), keeps the rows of its
+block, numbered as the layout numbers the blocks (no message): the source and the potential
+stay the rank's block, nothing is gathered. By default `BlockMultigrid` solves them (also on the
+GPU), a geometric multigrid whose every level is split as the grid is; with `PetscBackend`, PETSc
+does (`PetscSystem.solve_local`). A product with a level's rows fetches the ghosts' values
+with one `mpiarray.IndexPlan` exchange; the restriction sends the parts of other ranks' coarse
+nodes to them (another `IndexPlan`), where a sparse sum adds them up, and the interpolation fetches the coarse
+ghosts. The coarsest level (a few thousand nodes) is gathered on every rank and factorized once.
+A box without bodies, Cartesian, with the same kind of condition on both faces of every axis that
+is not periodic, takes `BlockFFTBackend`: a direct solve by transforms and lines (`BlockFFT`).
+One axis between Dirichlet faces, the one the blocks split most, is solved by tridiagonal lines
+and never moves: every rank solves its piece of each line, and one `Allgather` of the first and
+last rows corrects the pieces to the whole line. The other axes are transformed. A transform needs
+its axis whole on a rank, so a split transformed axis moves to a *pencil* (that axis whole, the
+cuts of the line axis kept) and back, each move one `Alltoallv` of a block's size
+(`mpiarray.RedistributePlan`); the axes the blocks hold whole are transformed in place.
+`BlockFFTBackend(precision="single")` runs the transforms, the moves and the lines in 32-bit
+floats: half the bytes to move and faster transforms, for a relative round-off of about 1e-7 in
+the potential, which stays a 64-bit array.
+
+## Summary
+
+| operation                          | once                                                 | every call                                                          |
+| ---------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------- |
+| `AMRHierarchy`, `add_patch`        | `comm.Split` per new group of some ranks             | none (the same calls on every rank)                                 |
+| `allocate_field`                   | none                                                 | none                                                                |
+| `gather`                           | none                                                 | `bcast` from the first rank of the patch, or `send`/`recv` to root  |
+| `exchange_halos`                   | none on the whole-domain fast path; `alltoall` + `allgather` for a general/split plan | one sparse blocking `Alltoallv` (chunked when large), plus the cached local copy; `Isend`/`Irecv` inside each split patch |
+| `restrict`                         | none on the whole-domain fast path; `alltoall` + `allgather` per fine level for a general plan | structured local means + one sparse `Gatherv` or `Alltoallv` per fine level (chunked when large) |
+| `owner`                            | `allgather` (the blocks of the field)                | none                                                                |
+| `migrate`                          | as `owner`                                           | `allreduce` (markers outside), `alltoall`, one `Alltoallv` per array |
+| `deposit`, `interpolate`           | as `owner`                                           | one fused kernel per rank; `allreduce` (the check of the owners)    |
+| `accumulate_halos`                 | as `owner`; one small allgather of destination ranks | `Isend`/`Irecv` for split patches; `Allreduce` + `Neighbor_alltoall(v)` for packed remote copies (local copies in the flat field); the peer graph communicator is created when mpiarray's cached neighbour set changes |
+| `regrid`                           |                                                      | `Allreduce` per tagged level; per level and kind of field a plan (`alltoall`, `allgather`), per field one `Alltoallv` |
+| `save`                             |                                                      | an MPI build of h5py: collective creation of the datasets, each rank writes its blocks; else a `gather` to rank 0 per field and patch |
+| `load`                             | as `AMRHierarchy`, `add_patch`                       | none for the values (each rank reads its blocks), `allgather` of the errors |
+| `to_xarray`                        | none                                                 | a `gather` per field and patch                                      |
+| `FluxRegister.reflux`              | as `restrict`                                        | `allreduce` of the face records, then as `restrict`                 |
+| `integral`                         | none                                                 | `allreduce`                                                         |
+| `CompositeNodes.from_patches`      | none                                                 | `bcast` per patch                                                   |
+| `NodalPoisson(backend="petsc")`    | local nodes/cells from patches and halos, prefix sum of node counts, `allgather` of row counts; PETSc's setup | PETSc's solve; `Scatter.toAll`                                      |
+| `NodalPoisson(backend="distributed-multigrid")` | `alltoall`s of rows and requests per split level | per split level of a V-cycle: one ghost exchange per Chebyshev step (after every colour with `smoother="gauss-seidel"`); `Allgatherv` of the gathered level; `Allreduce`s of the dot products; `Allgatherv` of the solution |
+| `CompositeNodes.fetch`, `deposit_owned` | `alltoall` of the requested nodes (the plan)      | one `Alltoallv`; `deposit_owned` also an `allreduce` of a count     |
+| `CompositeNodes.node_sum`          | `alltoall` of the requested nodes (the plans)        | `Alltoallv` to the owners and back; `to_owned` one                  |
+| `NodalPoisson.solve_owned` (PETSc) | as `NodalPoisson(backend="petsc")`                   | PETSc's solve                                                       |
+| `BlockPoisson` (PETSc)             | `allgather` of the row counts; PETSc's setup         | PETSc's solve                                                       |
+| `BlockPoisson` (`BlockFFT`)        | none                                                 | two `Alltoallv`s per split axis                                     |
+| `BlockPoisson` (`BlockMultigrid`)  | `alltoall` per level (plans, coarse rows); `allgather` of the coarsest | per V-cycle level: `Alltoallv`s of ghosts and coarse parts; `Allreduce`s of the dot products; `allgather` of the coarsest |
+
+An `Alltoallv` of an `mpiarray.IndexPlan` comes after an `Allreduce` of four flags (an input
+error, a missing graph, and two that tell whether all ranks hold the same graph). It is a `Neighbor_alltoallv` on a graph communicator of the peers when
+every rank has few of them.
+
+Every row is **collective**: all ranks of the hierarchy's communicator call it, whether they
+hold the patches involved or not.
+
+## Writing code that runs under MPI
+
+- Build the hierarchy with the **same calls in the same order** on every rank: `add_patch`,
+  `allocate_field`, `regrid` and the methods of the table above are collective. A rank that
+  skips one deadlocks the others.
+- Loop over `local_patches` for data and over `patches` for geometry; test `patch.is_local`
+  before `patch.field(name)`. Use `gather` for the whole array of a patch (every rank calls
+  it) and `local_node_coordinates` or `local_cell_centers` for the points of this rank's block.
+- Fields that markers are deposited into need `split=0` (the default): a replicated field has
+  no owner for a point. A replicated field is counted once by `integral`, `restrict` and the
+  flux register (its first rank).
+- Keep the hierarchy object: its schedules are built at the first call for each field and
+  reused until a patch is added. `regrid` returns a new hierarchy and leaves the old one
+  intact; move the markers with `migrate` afterwards.
+- Compute on `local`, read halos from `local_with_halos` after `exchange_halos`; write only
+  the block, the halos belong to the exchange.
+- Launch with `mpirun -n 4 python script.py` after `uv add patchwork-amr[mpi]`, and
+  profile the regions `patchwork.exchange_halos`, `patchwork.restrict`,
+  `patchwork.build_schedule`, `patchwork.migrate`, `patchwork.deposit`,
+  `patchwork.accumulate_halos`, `patchwork.mesh.regrid` and `patchwork.regrid_transfer` with
+  scope-profiler (`--enable-tag patchwork`).
+
+The figures of this page are drawn by `docs/mpi_figures.py` (`make docs-figures`); the cell
+classifications in them are computed with patchwork's own geometry and checked against the
+schedules it builds.

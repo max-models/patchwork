@@ -1,0 +1,599 @@
+"""Hierarchies in HDF5 files (output and restart), and their fields as xarray datasets.
+
+`save` writes the patches of a hierarchy, its geometry and its fields into one file, and
+`load` builds the hierarchy again, on any number of ranks; `to_xarray` labels the fields of
+one patch or of one level. They are the methods `AMRHierarchy.save`, `AMRHierarchy.load` and
+`AMRHierarchy.to_xarray`. (`mpiarray.save_hdf5` keeps arrays of one communicator and one
+layout each; the patches of a hierarchy are on communicators of their own.)
+
+The file::
+
+    /                       attributes "format" and "format_version"
+    /hierarchy              JSON: shape, bounds, geometry, map, placement, fields
+    /levels, /boxes         level and box (cells of the level) of every patch
+    /rank_groups            index of each patch's group of ranks in the JSON's "rank_groups"
+    /axis_nodes/<axis>      base nodes of a graded axis
+    /patches/<number>/<field>   the values of a field on a patch, without halos
+    /attributes             attributes: those of the hierarchy (`AMRHierarchy.attrs`)
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+from typing import TYPE_CHECKING, Any
+
+import cunumpy as xp
+import numpy as np
+import scope_profiler as sp
+
+from patchwork._profiling import PROFILE_TAGS
+from patchwork.mesh.hierarchy import AMRHierarchy, IndexBox, Patch, staggering
+from patchwork.mesh.mapping import MAPS
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    import xarray as xr
+
+FORMAT = "patchwork hierarchy"
+#: The version of the layout of the file; a file of another version is refused.
+FORMAT_VERSION = 1
+
+
+def _h5py() -> Any:
+    """Import h5py, with a hint if it is missing."""
+    try:
+        import h5py
+    except ImportError as error:
+        raise ImportError(
+            'saving and loading a hierarchy needs h5py: uv add "patchwork-amr[hdf5]"'
+        ) from error
+    return h5py
+
+
+def _dataset_name(field: str) -> str:
+    """The name of a field's datasets: ``/`` and a name of dots mean groups in HDF5."""
+    name = field.replace("%", "%25").replace("/", "%2F")
+    return name.replace(".", "%2E") if set(name) == {"."} else name
+
+
+#: The largest attribute, in bytes: HDF5 keeps attributes in a header of 64 kB.
+_ATTRIBUTE_BYTES = 60_000
+
+
+def _checked_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
+    """The attributes as HDF5 takes them, or an error that names the one it does not."""
+    checked = {}
+    for key, value in attrs.items():
+        try:
+            array = np.asarray(value)
+        except ValueError:  # a ragged list
+            array = np.asarray(None)
+        if not isinstance(key, str) or not key or array.dtype.kind not in "biufcU":
+            raise TypeError(
+                f"attrs[{key!r}] = {value!r} is not a number, a string or an array "
+                "of them, which is what the file can keep"
+            )
+        if array.nbytes > _ATTRIBUTE_BYTES:
+            raise ValueError(
+                f"attrs[{key!r}] has {array.nbytes} bytes, and an attribute of an HDF5 "
+                f"file at most {_ATTRIBUTE_BYTES}: allocate a field or write a file of "
+                "your own for it"
+            )
+        checked[key] = array.tolist() if array.dtype.kind == "U" else array[()]
+    return checked
+
+
+def _names(fields: str | Sequence[str]) -> list[str]:
+    """Field names given as a sequence, or one as a string."""
+    return [fields] if isinstance(fields, str) else list(fields)
+
+
+def _tuples(value: Any) -> Any:
+    """JSON lists as the tuples they were."""
+    return tuple(_tuples(item) for item in value) if isinstance(value, list) else value
+
+
+def _raise_together(comm: Any, error: Exception | None, action: str) -> None:
+    """Raise on every rank if one of them has an ``error``, so that none waits for it."""
+    if comm.Get_size() > 1:
+        texts = comm.allgather(
+            None if error is None else f"{type(error).__name__}: {error}"
+        )
+        failed = [(rank, text) for rank, text in enumerate(texts) if text is not None]
+        if error is None and failed:
+            raise RuntimeError(
+                f"{action} failed on rank {failed[0][0]}: {failed[0][1]}"
+            )
+    if error is not None:
+        raise error
+
+
+def _map_entry(mapping: Any) -> dict[str, Any] | None:
+    """What the file keeps of a coordinate map: its name and parameters, if it is ours."""
+    if mapping is None:
+        return None
+    for name, cls in MAPS.items():
+        if type(mapping) is cls:
+            parameters = inspect.signature(cls).parameters
+            return {
+                "name": name,
+                "parameters": {key: getattr(mapping, key) for key in parameters},
+            }
+    return {"name": None, "class": type(mapping).__qualname__}
+
+
+def _dtype(spec: dict[str, Any]) -> np.dtype:
+    """The type a field's arrays have (which the precision of cunumpy may narrow)."""
+    return np.dtype(str(xp.zeros((0,), dtype=spec["dtype"]).dtype))
+
+
+def _header(hierarchy: AMRHierarchy, groups: list[tuple[int, ...]]) -> str:
+    """The JSON text of everything but the arrays."""
+    placement = hierarchy.placement
+    fields = [
+        {**spec, "name": name, "dtype": _dtype(spec).str}
+        for name, spec in hierarchy._field_specs.items()
+    ]
+    return json.dumps(
+        {
+            "base_shape": hierarchy.base_shape,
+            "bounds": hierarchy.bounds,
+            "refinement_ratio": hierarchy.refinement_ratio,
+            "periodic": hierarchy.periodic,
+            "geometry": hierarchy.geometry,
+            "map": _map_entry(hierarchy.map),
+            # a function cannot be kept
+            "placement": None if callable(placement) else placement,
+            "max_cells_per_rank": hierarchy.max_cells_per_rank,
+            "size": hierarchy.comm.Get_size(),
+            "rank_groups": groups,
+            "fields": fields,
+        },
+        default=int,  # NumPy integers of a halo or a split
+    )
+
+
+def _write_mesh(handle: Any, hierarchy: AMRHierarchy, attrs: dict[str, Any]) -> None:
+    """Write everything but the fields."""
+    handle.attrs["format"] = FORMAT
+    handle.attrs["format_version"] = FORMAT_VERSION
+    patches = hierarchy._patches
+    groups = {ranks: i for i, ranks in enumerate({p.ranks: None for p in patches})}
+    # as bytes: an MPI-enabled h5py does not write strings of variable length
+    header = np.frombuffer(_header(hierarchy, list(groups)).encode(), dtype=np.uint8)
+    handle["hierarchy"] = header
+    handle["levels"] = np.array([p.level for p in patches], dtype=np.int64)
+    handle["boxes"] = np.array([p.box for p in patches], dtype=np.int64)
+    handle["rank_groups"] = np.array([groups[p.ranks] for p in patches], dtype=np.int64)
+    for axis, nodes in enumerate(hierarchy.axis_nodes):
+        if nodes is not None:
+            handle[f"axis_nodes/{axis}"] = nodes
+    group = handle.create_group("attributes")
+    for key, value in attrs.items():
+        group.attrs[key] = value
+
+
+def _dataset_path(number: int, name: str) -> str:
+    """Where the file keeps field ``name`` of the patch with this ``number``."""
+    return f"patches/{number:06d}/{_dataset_name(name)}"
+
+
+def _save_parallel(
+    h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
+) -> None:
+    """Every rank writes its own blocks into the file (an MPI-enabled h5py)."""
+    comm = hierarchy.comm
+    attrs = comm.bcast(attrs, root=0)
+    error = None
+    with h5py.File(path, "w", driver="mpio", comm=comm) as handle:
+        _write_mesh(handle, hierarchy, attrs)
+        for number, patch in enumerate(hierarchy._patches):
+            for name, spec in hierarchy._field_specs.items():
+                nodal = staggering(spec["centering"], hierarchy.ndim)
+                shape = tuple(n + on for n, on in zip(patch.shape, nodal, strict=True))
+                # creating a dataset is collective, writing a block is not
+                dataset = handle.create_dataset(
+                    _dataset_path(number, name), shape=shape, dtype=_dtype(spec)
+                )
+                if not patch.is_local:
+                    continue
+                array = patch.field(name)
+                split = array.layout.distributed
+                if split or comm.Get_rank() == patch.ranks[0]:
+                    try:
+                        block = xp.to_numpy(array.local)
+                        if block.size:
+                            dataset[array.layout.global_slices()] = block
+                    except Exception as problem:  # the other ranks go on creating
+                        error = error or problem
+    _raise_together(comm, error, "saving the hierarchy")
+
+
+def _save_gathered(
+    h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
+) -> None:
+    """Rank 0 writes the file and receives one field of one patch at a time."""
+    root = hierarchy.comm.Get_rank() == 0
+    handle, error = None, None
+    try:
+        if root:
+            try:
+                handle = h5py.File(path, "w")
+                _write_mesh(handle, hierarchy, attrs)
+            except Exception as problem:  # raised on every rank, together
+                error = problem
+        _raise_together(hierarchy.comm, error, "saving the hierarchy")
+        for number, patch in enumerate(hierarchy._patches):
+            for name in hierarchy.field_names:
+                data = hierarchy.gather(patch, name, root=0)
+                if handle is not None and error is None:
+                    try:
+                        handle[_dataset_path(number, name)] = data
+                    except Exception as problem:  # the gathers go on: no rank waits
+                        error = problem
+    finally:
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception as problem:  # a full disk shows when the file is flushed
+                error = error or problem
+    _raise_together(hierarchy.comm, error, "saving the hierarchy")
+
+
+@sp.profile("patchwork.mesh.save", tags=PROFILE_TAGS)
+def save(hierarchy: AMRHierarchy, path: str | os.PathLike[str]) -> None:
+    """Write ``hierarchy`` to an HDF5 file: see `AMRHierarchy.save`."""
+    h5py = _h5py()
+    comm = hierarchy.comm
+    root = comm.Get_rank() == 0
+    # a link stays a link: the file it names is replaced
+    path = os.path.realpath(os.fsdecode(path))
+    # an older file of this name stays until the new one is complete
+    partial = f"{path}.partial"
+    parallel = comm.Get_size() > 1 and bool(h5py.get_config().mpi)
+    attrs, error = {}, None
+    try:
+        attrs = _checked_attrs(hierarchy.attrs)
+    except (TypeError, ValueError) as problem:
+        error = problem
+    _raise_together(comm, error, "saving the hierarchy")
+    try:
+        (_save_parallel if parallel else _save_gathered)(
+            h5py, partial, hierarchy, attrs
+        )
+        if parallel:
+            comm.Barrier()
+        if root:
+            os.replace(partial, path)
+    except Exception as problem:
+        error = problem
+        if root and os.path.exists(partial):
+            os.remove(partial)
+    _raise_together(comm, error, "saving the hierarchy")
+
+
+def _read_header(handle: Any, path: str) -> dict[str, Any]:
+    """The JSON part of the file, once its format is checked."""
+    if handle.attrs.get("format") != FORMAT:
+        raise ValueError(f"{path} is not a file written by AMRHierarchy.save")
+    version = handle.attrs.get("format_version")
+    if version != FORMAT_VERSION:
+        raise ValueError(
+            f"{path} has version {version} of the file format, and this patchwork "
+            f"reads version {FORMAT_VERSION}"
+        )
+    return json.loads(handle["hierarchy"][()].tobytes().decode())
+
+
+def _parameters(entry: dict[str, Any]) -> dict[str, Any]:
+    """The arguments of a map's constructor."""
+    return {key: _tuples(value) for key, value in entry["parameters"].items()}
+
+
+def _loaded_map(entry: dict[str, Any] | None, given: Any) -> Any:
+    """The coordinate map of the file, or the one ``given`` for a map it cannot keep."""
+    if entry is None or entry["name"] is not None:
+        if given is not None:
+            raise ValueError(
+                "the file holds its own coordinate map (or none): map is only for a "
+                "hierarchy saved with a CoordinateMap of your own"
+            )
+        if entry is None:
+            return None
+        return MAPS[entry["name"]](**_parameters(entry))
+    if given is None:
+        raise ValueError(
+            f"the hierarchy was saved with the coordinate map {entry['class']}, which "
+            "the file cannot hold: pass it as map"
+        )
+    if type(given).__qualname__ != entry["class"]:
+        raise ValueError(
+            f"the hierarchy was saved with the coordinate map {entry['class']}, not "
+            f"{type(given).__qualname__}"
+        )
+    return given
+
+
+def _read_specs(
+    header: dict[str, Any], path: str, fields: str | Sequence[str] | None
+) -> dict[str, dict[str, Any]]:
+    """The options of `AMRHierarchy.allocate_field` for the ``fields`` to read, by name."""
+    specs = {spec.pop("name"): spec for spec in header["fields"]}
+    for spec in specs.values():
+        spec.update(halo=_tuples(spec["halo"]), split=_tuples(spec["split"]))
+    names = list(specs) if fields is None else _names(fields)
+    for name in names:
+        if name not in specs:
+            raise KeyError(f"{path} has no field {name!r}, it has {list(specs)}")
+    return {name: specs[name] for name in names}
+
+
+def _loaded_placement(header: dict[str, Any], given: Any, size: int) -> Any:
+    """The rule that places the patches: the one ``given``, or that of the file."""
+    if given is not None:
+        return given
+    if header["placement"] is None and size > 1:
+        raise ValueError(
+            "the hierarchy was saved with a function as placement, which the "
+            "file cannot hold: pass placement"
+        )
+    return header["placement"] or "all"
+
+
+def _read_axis_nodes(handle: Any, ndim: int) -> list[Any]:
+    """The base nodes of the graded axes, ``None`` for the uniform ones."""
+    paths = [f"axis_nodes/{axis}" for axis in range(ndim)]
+    return [handle[path][()] if path in handle else None for path in paths]
+
+
+def _read_patches(
+    handle: Any, header: dict[str, Any]
+) -> list[tuple[int, IndexBox, tuple[int, ...]]]:
+    """Level, box and ranks of every patch, in the order of the file's numbers."""
+    groups = [tuple(ranks) for ranks in header["rank_groups"]]
+    return [
+        (level, _tuples(box), groups[group])
+        for level, box, group in zip(
+            handle["levels"][()].tolist(),
+            handle["boxes"][()].tolist(),
+            handle["rank_groups"][()].tolist(),
+            strict=True,
+        )
+    ]
+
+
+def _plain(value: Any) -> Any:
+    """An HDF5 attribute, as a Python value where it is a scalar."""
+    return value.item() if isinstance(value, np.generic) else value
+
+
+def _read_field(handle: Any, number: int, patch: Patch, name: str) -> None:
+    """Read this rank's block of a field of one patch."""
+    where = f"field {name!r} on the level-{patch.level} patch {patch.box}"
+    dataset = handle.get(_dataset_path(number, name))
+    if dataset is None:
+        raise KeyError(f"{handle.filename} has no values of {where}")
+    array = patch.field(name)
+    if dataset.shape != tuple(array.shape):
+        raise ValueError(
+            f"{handle.filename} has {dataset.shape} values of {where}, not "
+            f"{tuple(array.shape)}"
+        )
+    if array.local.size:
+        array.local[...] = xp.asarray(dataset[array.layout.global_slices()])
+
+
+@sp.profile("patchwork.mesh.load", tags=PROFILE_TAGS)
+def load(
+    cls: type[AMRHierarchy],
+    path: str | os.PathLike[str],
+    *,
+    comm: Any = None,
+    placement: str | Callable[[int, IndexBox], Any] | None = None,
+    map: Any = None,
+    fields: str | Sequence[str] | None = None,
+    fill_halos: bool = False,
+) -> AMRHierarchy:
+    """Read a hierarchy from an HDF5 file: see `AMRHierarchy.load`."""
+    import mpiarray as mpa
+
+    h5py = _h5py()
+    path = os.fsdecode(path)
+    comm = mpa.default_comm() if comm is None else comm
+    size = comm.Get_size()
+    handle, error = None, None
+    header, options, specs, attrs, patches = {}, {}, {}, {}, []
+    try:
+        try:
+            handle = h5py.File(path, "r", locking=False)
+            header = _read_header(handle, path)
+            specs = _read_specs(header, path, fields)
+            options = {
+                "refinement_ratio": header["refinement_ratio"],
+                "periodic": header["periodic"],
+                "placement": _loaded_placement(header, placement, size),
+                "max_cells_per_rank": header["max_cells_per_rank"],
+                "geometry": header["geometry"],
+                "axis_nodes": _read_axis_nodes(handle, len(header["base_shape"])),
+                "map": _loaded_map(header["map"], map),
+            }
+            patches = _read_patches(handle, header)
+            stored = handle["attributes"].attrs
+            attrs = {key: _plain(value) for key, value in stored.items()}
+        except Exception as problem:  # raised on every rank, together
+            error = problem
+        _raise_together(comm, error, "loading the hierarchy")
+        # the ranks of the file are those of the patches on as many ranks again
+        keep = placement is None and size == header["size"]
+        base = [patch for patch in patches if patch[0] == 0]
+        hierarchy = cls(
+            tuple(header["base_shape"]),
+            header["bounds"],
+            base_boxes=[box for _, box, _ in base],
+            base_ranks=[ranks for _, _, ranks in base] if keep else None,
+            comm=comm,
+            **options,
+        )
+        refined: dict[int, list[IndexBox]] = {}
+        for level, box, ranks in patches:
+            if level > 0 and keep:
+                hierarchy.add_patch(level, box, ranks=ranks)
+            elif level > 0:
+                refined.setdefault(level, []).append(box)
+        hierarchy._add_patches(refined)
+        for name, spec in specs.items():
+            hierarchy.allocate_field(name, **spec)
+        hierarchy.attrs = attrs
+        numbers = {patch[:2]: number for number, patch in enumerate(patches)}
+        try:
+            for patch in hierarchy.local_patches:
+                for name in specs:
+                    _read_field(handle, numbers[patch.level, patch.box], patch, name)
+        except Exception as problem:
+            error = problem
+        _raise_together(comm, error, "loading the hierarchy")
+    finally:
+        if handle is not None:
+            handle.close()
+    if fill_halos:
+        for name in specs:
+            hierarchy.exchange_halos(name)
+    return hierarchy
+
+
+#: The names of the axes, by geometry; those of a mapped hierarchy are logical.
+_AXES = {"cartesian": ("x", "y", "z"), "cylindrical": ("r", "z")}
+_LOGICAL_AXES = {"xi": r"$\xi$", "eta": r"$\eta$", "zeta": r"$\zeta$"}
+
+
+def _coordinates(
+    hierarchy: AMRHierarchy,
+    level: int,
+    box: IndexBox,
+    centering: str,
+    length_units: str | None,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """The dimensions of a field on the cells ``box`` of ``level``, and its coordinates."""
+    unit = {} if length_units is None else {"units": length_units}
+    axes = (tuple(_LOGICAL_AXES) if hierarchy.mapped else _AXES[hierarchy.geometry])[
+        : hierarchy.ndim
+    ]
+    dims, coords, points = [], {}, []
+    for axis, (label, (lo, hi), on_nodes) in enumerate(
+        zip(axes, box, staggering(centering, hierarchy.ndim), strict=True)
+    ):
+        nodes = np.array(hierarchy.node_positions(level, axis)[lo : hi + 1])
+        dim = f"{label}_node" if on_nodes else label
+        values = nodes if on_nodes else 0.5 * (nodes[:-1] + nodes[1:])
+        attrs = (
+            {"long_name": _LOGICAL_AXES[label]}
+            if hierarchy.mapped
+            else {"long_name": label, **unit}
+        )
+        dims.append(dim)
+        points.append(values)
+        coords[dim] = (dim, values, attrs)
+    if hierarchy.mapped:  # the physical position of every point
+        suffix = "" if centering == "cell" else "_" + centering.replace("-", "_")
+        physical = hierarchy.physical_points(np.meshgrid(*points, indexing="ij"))
+        for label, values in zip("xyz", physical, strict=False):
+            attrs = {"long_name": label, **unit}
+            coords[label + suffix] = (tuple(dims), np.asarray(values), attrs)
+    return tuple(dims), coords
+
+
+def _joined(
+    blocks: Sequence[np.ndarray], patches: Sequence[Patch], box: IndexBox
+) -> np.ndarray:
+    """The values of several patches in one array over ``box``, NaN where no patch is."""
+    # one more point than cells along a node axis
+    extra = tuple(n - m for n, m in zip(blocks[0].shape, patches[0].shape, strict=True))
+    shape = tuple(hi - lo + e for (lo, hi), e in zip(box, extra, strict=True))
+    places = [
+        tuple(
+            slice(b0 - lo, b1 - lo + e)
+            for (b0, b1), (lo, _), e in zip(patch.box, box, extra, strict=True)
+        )
+        for patch in patches
+    ]
+    covered = np.zeros(shape, dtype=bool)
+    for place in places:
+        covered[place] = True
+    dtype = blocks[0].dtype
+    if not covered.all() and dtype.kind not in "fc":
+        dtype = np.dtype(float)  # integers have no NaN
+    joined = np.zeros(shape, dtype=dtype)
+    # patches that touch share nodes: the value is that of the first of them
+    for place, block in reversed(list(zip(places, blocks, strict=True))):
+        joined[place] = block
+    if not covered.all():
+        joined[~covered] = np.nan
+    return joined
+
+
+def to_xarray(
+    hierarchy: AMRHierarchy,
+    *,
+    level: int | None = None,
+    patch: Patch | None = None,
+    fields: str | Sequence[str] | None = None,
+    length_units: str | None = None,
+    root: int | None = None,
+) -> xr.Dataset | None:
+    """The fields of one level or patch, labelled: see `AMRHierarchy.to_xarray`."""
+    try:
+        import xarray as xr
+    except ImportError as error:
+        raise ImportError(
+            'to_xarray needs xarray: uv add "patchwork-amr[xarray]"'
+        ) from error
+    if (level is None) == (patch is None):
+        raise ValueError("give either a level or a patch")
+    if patch is not None:
+        patches: tuple[Patch, ...] = (patch,)
+        level = patch.level
+    else:
+        assert level is not None
+        patches = hierarchy.patches_at_level(level)
+        if not patches:
+            raise ValueError(f"the hierarchy has no level {level}")
+    box = tuple(
+        (min(p.box[axis][0] for p in patches), max(p.box[axis][1] for p in patches))
+        for axis in range(hierarchy.ndim)
+    )
+    wanted = root is None or hierarchy.comm.Get_rank() == root
+    variables, coords = {}, {}
+    for name in hierarchy.field_names if fields is None else _names(fields):
+        spec_centering = hierarchy.centering(name)
+        blocks = [hierarchy.gather(p, name, root=root) for p in patches]
+        if not wanted:
+            continue
+        dims, points = _coordinates(hierarchy, level, box, spec_centering, length_units)
+        coords.update(points)
+        spec = hierarchy._field_specs[name]
+        attrs = {"long_name": spec["long_name"] or name, "centering": spec_centering}
+        if spec["units"] is not None:
+            attrs["units"] = spec["units"]
+        values = _joined(blocks, patches, box) if len(patches) > 1 else blocks[0]
+        variables[name] = (dims, np.array(values), attrs)
+    taken = [name for name in variables if name in coords]
+    if not wanted:
+        return None
+    if taken:
+        raise ValueError(
+            f"field {taken[0]!r} has the name of a coordinate of the dataset, one of "
+            f"{list(coords)}: give it another name"
+        )
+    return xr.Dataset(
+        variables,
+        coords,
+        {
+            **hierarchy.attrs,
+            "level": level,
+            "box": np.array(box).ravel(),
+            "geometry": "mapped" if hierarchy.mapped else hierarchy.geometry,
+        },
+    )
