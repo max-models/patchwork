@@ -996,7 +996,7 @@ wheels = [
 [[package]]
 name = "cunumpy"
 version = "0.8.0"
-source = { git = "https://github.com/max-models/cunumpy?branch=devel#18a10fe00b4e6610658a0b19c6cdc756c77dfd07" }
+source = { git = "https://github.com/max-models/cunumpy?branch=devel#708a38189e352eec3ea12ae7adb4cda94c261da9" }
 dependencies = [
     { name = "array-api-compat" },
     { name = "maybempi" },
@@ -2716,8 +2716,8 @@ wheels = [
 
 [[package]]
 name = "maybempi"
-version = "0.1.2"
-source = { git = "https://github.com/max-models/maybempi?branch=devel#88df00e524607089fc5120a00ce98b7990696f72" }
+version = "0.2.0"
+source = { git = "https://github.com/max-models/maybempi?branch=devel#e9307150e88c8a38cddf3bcf2105eabbef94defc" }
 
 [[package]]
 name = "mdit-py-plugins"
@@ -2752,7 +2752,7 @@ wheels = [
 [[package]]
 name = "methodcard"
 version = "0.1.0"
-source = { git = "https://github.com/max-models/methodcard?branch=devel#cc1c7bd98faefc860c3dee8b8843045c69990430" }
+source = { git = "https://github.com/max-models/methodcard?branch=devel#842dcc700f4a8191d1cbe79598bf2ed3078b74a0" }
 dependencies = [
     { name = "griffe" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -2945,8 +2945,8 @@ wheels = [
 
 [[package]]
 name = "mpiarray"
-version = "0.2.1"
-source = { git = "https://github.com/max-models/mpiarray?branch=devel#9719424a79ee4a6ff26d3fa4b0fa2e128ee6fab3" }
+version = "0.3.0"
+source = { git = "https://github.com/max-models/mpiarray?branch=devel#c1306d36ee1e297df60cbf3ca8ad7bb8f348a9b2" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
@@ -3628,7 +3628,7 @@ wheels = [
 
 [[package]]
 name = "patchwork-amr"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "cunumpy" },
@@ -5313,8 +5313,8 @@ wheels = [
 
 [[package]]
 name = "scope-profiler"
-version = "0.9.0"
-source = { git = "https://github.com/max-models/scope-profiler?branch=devel#3f7909674991b7ff3402698244d750413e6fbf79" }
+version = "0.10.0"
+source = { git = "https://github.com/max-models/scope-profiler?branch=devel#0820ccb99f043cc1cdc5f46900d1192fb0181c28" }
 dependencies = [
     { name = "h5py" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -5359,11 +5359,12 @@ wheels = [
 
 [[package]]
 name = "simgeometry"
-version = "0.1.1"
-source = { git = "https://github.com/max-models/simgeometry?branch=devel#bf97439036e732dda769ed6e66189b2e2469399d" }
+version = "0.2.1"
+source = { git = "https://github.com/max-models/simgeometry?branch=devel#7ac2aa1d22696f1a44677aacef409db2423a761a" }
 dependencies = [
     { name = "cunumpy" },
     { name = "maybempi" },
+    { name = "methodcard" },
     { name = "mpiarray" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
