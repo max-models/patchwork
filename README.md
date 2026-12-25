@@ -63,14 +63,15 @@ moves the fields over; `marker_tags` tags the cells that hold too many
 markers.
 
 Markers live on the patches too: `locate` finds the finest patch of each
-point (a compiled kernel; the NumPy versions run without a compiler), `owner` and `migrate`
-put each marker on the rank that holds its cell, and `deposit` spreads
-the charge of the markers over the nodes (cloud-in-cell) patch by patch.
-`accumulate_halos` then brings it to the composite nodes: the halos of
-the blocks and the copies of a node in several patches are added to one
-copy, the one `CompositeNodes.from_patches` reads, so the charge is that
-of `CompositeNodes.deposit`, to round-off. `interpolate` is the
-transpose: each marker reads a node field in its own patch (after
+point (a compiled kernel; the NumPy versions run without a compiler),
+`owner` and `migrate` put each marker on the rank that holds its cell,
+and `deposit` spreads the charge of the markers over the nodes
+(cloud-in-cell) patch by patch. `accumulate_halos` then brings it to the
+composite nodes: the halos of the blocks and the copies of a node in
+several patches are added to one copy, the one
+`CompositeNodes.from_patches` reads, so the charge is that of
+`CompositeNodes.deposit`, to round-off. `interpolate` is the transpose:
+each marker reads a node field in its own patch (after
 `exchange_halos`), so a field computed patch by patch is seen as its
 patch has it. Both run patchwork’s compiled linear weighting on each
 patch block. `regrid` can fill the halos afterwards (`fill_halos`), keep
@@ -86,20 +87,23 @@ solve](https://max-models.github.io/patchwork/numerics/solvers-distributed/)).
 
 ## Fields on uniform grids
 
-`patchwork.fields` holds `Field`: the values on the nodes of a uniform 1D, 2D or 3D grid
-(one or more components per node) as an `mpiarray` distributed array with halo nodes. It
-interpolates the field at marker positions (`Field.gather`) and deposits marker values onto
-the nodes (`Field.scatter`) with linear (cloud-in-cell), quadratic or cubic B-spline weights,
-or a weighting of your own, through kernels compiled with Pyccel (CPU, OpenMP), CUDA (CuPy
-arrays) or Metal (Apple-silicon GPUs), with NumPy versions as the fallback. `Weighting` holds
-a pair of deposit and gather kernels; `splines(p)` returns the matching node and edge
-weightings for any degree, `edge_weighting` (`WHITNEY`) handles edge fields and current
-paths, `LineGrid` lines of graded nodes, and `FaceField` a divergence-free magnetic field on
-faces from its vector potential. Fields support arithmetic and ufuncs, gradients, smoothing,
-reductions, `deposit_density` with `node_volumes`, evaluation to xarray, plotting through
-plasma-plots and NetCDF export/load:
+`patchwork.fields` holds `Field`: the values on the nodes of a uniform
+1D, 2D or 3D grid (one or more components per node) as an `mpiarray`
+distributed array with halo nodes. It interpolates the field at marker
+positions (`Field.gather`) and deposits marker values onto the nodes
+(`Field.scatter`) with linear (cloud-in-cell), quadratic or cubic
+B-spline weights, or a weighting of your own, through kernels compiled
+with Pyccel (CPU, OpenMP), CUDA (CuPy arrays) or Metal (Apple-silicon
+GPUs), with NumPy versions as the fallback. `Weighting` holds a pair of
+deposit and gather kernels; `splines(p)` returns the matching node and
+edge weightings for any degree, `edge_weighting` (`WHITNEY`) handles
+edge fields and current paths, `LineGrid` lines of graded nodes, and
+`FaceField` a divergence-free magnetic field on faces from its vector
+potential. Fields support arithmetic and ufuncs, gradients, smoothing,
+reductions, `deposit_density` with `node_volumes`, evaluation to xarray,
+plotting through plasma-plots and NetCDF export/load:
 
-```python
+``` python
 import numpy as np
 
 from patchwork import QUADRATIC, Field
@@ -118,9 +122,10 @@ density = Field(
 density.scatter(positions, np.ones((1, 10_000)), QUADRATIC)
 ```
 
-The fields and their kernels have a [Fields](https://max-models.github.io/patchwork/fields/)
-section and examples in the docs, and `patchwork.kernels` holds the compiled gather, scatter,
-spline, edge and path kernels behind them.
+The fields and their kernels have a
+[Fields](https://max-models.github.io/patchwork/fields/) section and
+examples in the docs, and `patchwork.kernels` holds the compiled gather,
+scatter, spline, edge and path kernels behind them.
 
 ## Quick example
 
@@ -328,9 +333,9 @@ The `plot` extra installs Matplotlib and plasma-plots, `mpi` mpi4py for
 runs under `mpiexec`, `gpu` CuPy for the CUDA kernels, `metal` MLX for
 the Apple-silicon kernels, and `hdf5` h5py for
 `AMRHierarchy.save`/`load`. The `test`, `docs` and `dev` extras install
-the test runner, documentation tooling and linters. Pyccel and xarray are
-core requirements; the CPU kernels compile on first use and cache under
-`~/.cache/patchwork/kernels` (`PATCHWORK_KERNEL_CACHE`);
+the test runner, documentation tooling and linters. Pyccel and xarray
+are core requirements; the CPU kernels compile on first use and cache
+under `~/.cache/patchwork/kernels` (`PATCHWORK_KERNEL_CACHE`);
 `PATCHWORK_OPENMP=0` builds them serial, and
 `cunumpy.kernels.set_host_kernel_implementation("numpy")` runs the NumPy
 versions without a compiler:
