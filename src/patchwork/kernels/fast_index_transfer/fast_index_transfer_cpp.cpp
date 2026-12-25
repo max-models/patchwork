@@ -17,6 +17,18 @@ inline void copy_run(double* __restrict dst, const double* __restrict src,
                      i64 length) {
     i64 i = 0;
 #if defined(__AVX2__)
+    if (length == 8) {
+        _mm256_storeu_pd(dst, _mm256_loadu_pd(src));
+        _mm256_storeu_pd(dst + 4, _mm256_loadu_pd(src + 4));
+        return;
+    }
+    if (length == 16) {
+        _mm256_storeu_pd(dst, _mm256_loadu_pd(src));
+        _mm256_storeu_pd(dst + 4, _mm256_loadu_pd(src + 4));
+        _mm256_storeu_pd(dst + 8, _mm256_loadu_pd(src + 8));
+        _mm256_storeu_pd(dst + 12, _mm256_loadu_pd(src + 12));
+        return;
+    }
     for (; i + 8 <= length; i += 8) {
         _mm256_storeu_pd(dst + i, _mm256_loadu_pd(src + i));
         _mm256_storeu_pd(dst + i + 4, _mm256_loadu_pd(src + i + 4));
@@ -44,7 +56,7 @@ extern "C" void fast_index_transfer(
                 const i64 at = 2 * (r + ahead);
                 const i64 next = indices[at];
                 __builtin_prefetch(data + next, 0, 1);
-                if (indices[at + 1] > 8)
+                if (indices[at + 1] > 1)
                     __builtin_prefetch(data + next + indices[at + 1] - 1, 0, 1);
             }
             const i64 src = indices[2 * r];
@@ -63,7 +75,7 @@ extern "C" void fast_index_transfer(
                 const i64 at = 2 * (r + ahead);
                 const i64 next = indices[at];
                 __builtin_prefetch(data + next, 1, 1);
-                if (indices[at + 1] > 8)
+                if (indices[at + 1] > 1)
                     __builtin_prefetch(data + next + indices[at + 1] - 1, 1, 1);
             }
             const i64 dst = indices[2 * r];
