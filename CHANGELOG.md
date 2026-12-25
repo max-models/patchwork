@@ -7,6 +7,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `exchange_halos` and `restrict` scale across MPI ranks with sparse, plan-cached
+  communication: the halo exchange packs only the rows this rank reads or writes and
+  overlaps the local structured halo copy with a nonblocking `Alltoallv`; restrictions
+  compute local means in a structured kernel (or a uniform row kernel for general
+  schedules) and gather means to each coarse owner with one collective, with per-rank
+  schedules and plans reused until a patch changes. The compiled fast paths fall back to
+  the existing row kernels when unavailable or for other centerings and dtypes.
 - `exchange_halos` and `restrict` use one compiled flat-buffer kernel per call on a rank
   (`fast_halo_apply`, `fast_restrict`, with `fast_schedules`/`fast_schedule_sizes` for the
   geometry rows and capacities) for whole-domain schedules, including a direct restriction

@@ -40,9 +40,14 @@ import mpiarray as mpa
 import numpy as np
 from methodcard import ConvergenceProblem, method
 
+from patchwork.kernels.fast_fraction_apply import kernel as _fast_fraction_apply_kernel
 from patchwork.kernels.fast_halo_apply import kernel as _fast_halo_apply_kernel
+from patchwork.kernels.fast_index_transfer import kernel as _fast_index_transfer_kernel
+from patchwork.kernels.fast_local_halo import kernel as _fast_local_halo_kernel
 from patchwork.kernels.fast_restrict import kernel as _fast_restrict_kernel
+from patchwork.kernels.fast_restrict_means import kernel as _fast_restrict_means_kernel
 from patchwork.kernels.row_sum import kernel as _row_sum_kernel
+from patchwork.kernels.uniform_row_sum import kernel as _uniform_row_sum_kernel
 from patchwork.mesh.hierarchy import staggering
 from patchwork.mesh.schedules import (
     _padded,
@@ -65,6 +70,71 @@ try:
         _warm,
     )
 except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy/Python fallback runs
+    pass
+
+# Load and warm the structured local-halo kernel once, with the module.
+try:
+    _fast_local_halo_kernel.selected()
+    _fast_local_halo_kernel(
+        1,
+        np.zeros(1, dtype=np.int64),
+        np.array([0, 1, 0, 1, 0, 1], dtype=np.int64),
+        1,
+        np.array([-1], dtype=np.int64),
+        np.zeros(1, dtype=np.float64),
+    )
+except Exception:  # noqa: BLE001 -- no compiled kernel: the flat apply path runs
+    pass
+
+# Load and warm the structured mean kernel once, with the module.
+try:
+    _fast_restrict_means_kernel.selected()
+    _fast_restrict_means_kernel(
+        3,
+        np.array([0], dtype=np.int64),
+        np.array([0, 1, 0, 1, 0, 1], dtype=np.int64),
+        2,
+        1,
+        np.array([-1], dtype=np.int64),
+        np.zeros(1, dtype=np.float64),
+        np.zeros(1, dtype=np.float64),
+    )
+except Exception:  # noqa: BLE001 -- no compiled kernel: the uniform row path runs
+    pass
+
+# Load and warm the compact fractional interpolation kernel once, with the module.
+try:
+    _fast_fraction_apply_kernel.selected()
+    _fast_fraction_apply_kernel(
+        1,
+        np.zeros(1, dtype=np.float64),
+        np.empty(0, dtype=np.int32),
+        np.empty(0, dtype=np.int32),
+        np.empty(0, dtype=np.int32),
+        np.zeros(1, dtype=np.float64),
+    )
+except Exception:  # noqa: BLE001 -- no compiled kernel: the flat apply path runs
+    pass
+
+# Load and warm the flat-index transfer and uniform mean kernels once, with the module.
+try:
+    _fast_index_transfer_kernel.selected()
+    _fast_index_transfer_kernel(
+        0,
+        np.zeros(1, dtype=np.float64),
+        np.array([0], dtype=np.int32),
+        np.zeros(1, dtype=np.float64),
+    )
+except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy path runs
+    pass
+try:
+    _uniform_row_sum_kernel.selected()
+    _uniform_row_sum_kernel(
+        np.zeros(2, dtype=np.float64),
+        np.array([[0]], dtype=np.int32),
+        np.zeros(1, dtype=np.float64),
+    )
+except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy path runs
     pass
 
 # Load and warm the compact interpolation applier once, with the module.
@@ -391,6 +461,44 @@ def _weighted_rows(source: Any, samples: Any, weights: Any) -> Any:
     return _weighted_sum(source[samples], weights)
 
 
+def _uniform_rows(source: Any, samples: Any) -> Any:
+    """The mean of each row of ``source[samples]`` with uniform weights."""
+    if source.dtype == np.float64 and not xp.is_gpu(source) and not xp.is_gpu(samples):
+        try:
+            result = np.empty(samples.shape[0], dtype=np.float64)
+            if samples.shape[0]:
+                if samples.dtype != np.int32:
+                    samples = samples.astype(np.int32)
+                _uniform_row_sum_kernel(source, samples, result)
+            return result
+        except Exception:  # noqa: BLE001 -- no compiled kernel: fall back
+            pass
+    weights = xp.full(samples.shape, 1.0 / max(samples.shape[1], 1))
+    return _weighted_rows(source, samples.astype(np.intp), weights)
+
+
+def _uniform_rows_into(target: Any, source: Any, samples: Any) -> bool:
+    """Write the uniform row means directly into ``target``; False if not possible."""
+    if (
+        isinstance(target, np.ndarray)
+        and target.dtype == np.float64
+        and target.flags.c_contiguous
+        and source.dtype == np.float64
+        and samples.dtype == np.int32
+        and samples.flags.c_contiguous
+        and target.shape == (samples.shape[0],)
+        and not xp.is_gpu(source)
+        and not xp.is_gpu(samples)
+    ):
+        try:
+            if samples.shape[0]:
+                _uniform_row_sum_kernel(source, samples, target)
+            return True
+        except Exception:  # noqa: BLE001 -- no compiled kernel: fall back
+            pass
+    return False
+
+
 INTERPOLATIONS = ("bilinear", "quadratic")
 
 
@@ -452,20 +560,32 @@ class _FastIndexPlan:
     """
 
     @staticmethod
-    def _groups(
-        arrays: np.ndarray, indices: np.ndarray, places: np.ndarray
-    ) -> list[tuple[int, Any, Any]]:
-        groups = []
-        for number in np.unique(arrays).tolist():
-            chosen = np.flatnonzero(arrays == number)
-            groups.append(
-                (
-                    int(number),
-                    xp.asarray(indices[chosen].astype(np.intp)),
-                    xp.asarray(places[chosen].astype(np.intp)),
-                )
+    def _parts(
+        order: np.ndarray, arrays: np.ndarray, indices: np.ndarray
+    ) -> list[tuple[int, int, int, Any]]:
+        """The contiguous runs of one source or target array in partner order."""
+        if order.size == 0:
+            return []
+        sorted_arrays = arrays[order]
+        sorted_indices = indices[order].astype(np.int64)
+        if sorted_indices.size and (
+            int(sorted_indices.min()) < 0 or int(sorted_indices.max()) > 2**31 - 1
+        ):
+            kept = sorted_indices
+        else:
+            kept = sorted_indices.astype(np.int32)
+        changes = np.flatnonzero(sorted_arrays[1:] != sorted_arrays[:-1]) + 1
+        starts = np.concatenate(([0], changes))
+        ends = np.concatenate((changes, [order.size]))
+        return [
+            (
+                int(sorted_arrays[start]),
+                int(start),
+                int(end),
+                xp.asarray(kept[start:end]),
             )
-        return groups
+            for start, end in zip(starts, ends, strict=True)
+        ]
 
     @classmethod
     def _side(
@@ -474,15 +594,13 @@ class _FastIndexPlan:
         arrays: np.ndarray,
         indices: np.ndarray,
         size: int,
-    ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, Any, Any]]]:
+    ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int, int, Any]]]:
         counts = np.bincount(partner, minlength=size).astype(np.int64)
         offsets = np.concatenate(([0], np.cumsum(counts)[:-1])).astype(np.int64)
         if partner.size == 0:
             return counts, offsets, []
         order = np.argsort(partner, kind="stable")
-        places = np.empty(partner.size, dtype=np.int64)
-        places[order] = np.arange(partner.size, dtype=np.int64)
-        return counts, offsets, cls._groups(arrays, indices, places)
+        return counts, offsets, cls._parts(order, arrays, indices)
 
     @classmethod
     def _pairs(
@@ -520,10 +638,15 @@ class _FastIndexPlan:
         target_index: Any,
         *,
         comm: Any,
+        gather_root: int | None = None,
     ) -> None:
         self._comm = comm
         self._size = comm.Get_size()
-        me = comm.Get_rank()
+        self._me = comm.Get_rank()
+        self._gather_root: int | None = None
+        self._gather_counts: Any = None
+        self._gather_offsets: Any = None
+        me = self._me
         sr, sa, si, tr, ta, ti = (
             np.asarray(column).astype(np.int64, copy=False).reshape(-1)
             for column in (
@@ -538,13 +661,45 @@ class _FastIndexPlan:
         local = (sr == me) & (tr == me)
         self._local = self._pairs(sa[local], si[local], ta[local], ti[local])
         send = (sr == me) & (tr != me)
-        self._send_counts, self._send_offsets, self._send_groups = self._side(
+        self._send_counts, self._send_offsets, self._send_parts = self._side(
             tr[send], sa[send], si[send], self._size
         )
+        self._send_size = int(self._send_counts.sum())
         receive = (tr == me) & (sr != me)
-        self._receive_counts, self._receive_offsets, self._receive_groups = self._side(
+        self._receive_counts, self._receive_offsets, self._receive_parts = self._side(
             sr[receive], ta[receive], ti[receive], self._size
         )
+        self._receive_size = int(self._receive_counts.sum())
+        if (
+            gather_root is not None
+            and self._size > 1
+            and max(self._receive_size, self._send_size) <= 2**31 - 1
+        ):
+            self._gather_root = int(gather_root)
+            self._gather_counts = self._receive_counts.astype(np.int32)
+            self._gather_offsets = self._receive_offsets.astype(np.int32)
+        self._send_buffer: Any = None
+        self._receive_buffer: Any = None
+        self._transfer_kernel: Any = None
+        self._send_mpi = (self._send_counts, self._send_offsets)
+        self._receive_mpi = (self._receive_counts, self._receive_offsets)
+        self._cache_key: Any = None
+        self._cache_value: Any = None
+        self._parts_int32 = all(
+            getattr(index, "dtype", None) == np.int32
+            for _, _, _, index in (*self._send_parts, *self._receive_parts)
+        )
+        self._send_direct: tuple[int, int, int] | None = None
+        if len(self._send_parts) == 1:
+            number, start, end, index = self._send_parts[0]
+            if (
+                start == 0
+                and end == self._send_size
+                and index.dtype == np.int32
+                and index.size == self._send_size
+                and np.array_equal(index, np.arange(self._send_size, dtype=index.dtype))
+            ):
+                self._send_direct = (int(number), int(start), int(end))
 
     @staticmethod
     def _flat(array: Any, kind: str, number: int) -> Any:
@@ -552,42 +707,134 @@ class _FastIndexPlan:
             raise ValueError(f"{kind} array {number} is not C-contiguous")
         return array.reshape(-1)
 
-    def execute(self, sources: Sequence[Any], targets: Sequence[Any]) -> None:
-        """Move the elements from ``sources`` into ``targets``."""
-        flat_sources = [
-            self._flat(array, "source", number) for number, array in enumerate(sources)
-        ]
-        flat_targets = [
-            self._flat(array, "target", number) for number, array in enumerate(targets)
-        ]
-        local = [
-            (
-                target,
-                target_index,
-                flat_sources[source][source_index],
-            )
-            for source, target, source_index, target_index in self._local
-        ]
+    def execute(
+        self,
+        sources: Sequence[Any],
+        targets: Sequence[Any],
+        *,
+        overlap: Any = None,
+    ) -> None:
+        """Move the elements from ``sources`` into ``targets``.
+
+        ``overlap``, if given, runs after a nonblocking ``Alltoallv`` starts
+        and before it is waited on.
+        """
+        key = tuple(map(id, (*sources, *targets)))
+        cached = self._cache_value
+        if self._cache_key == key and cached is not None:
+            flat_sources, flat_targets, transfer = cached
+        else:
+            flat_sources = [
+                self._flat(array, "source", number)
+                for number, array in enumerate(sources)
+            ]
+            flat_targets = [
+                self._flat(array, "target", number)
+                for number, array in enumerate(targets)
+            ]
+            if self._size > 1 and self._transfer_kernel is None:
+                self._transfer_kernel = False
+                try:
+                    if _fast_index_transfer_kernel.selected() == "cpp":
+                        self._transfer_kernel = _fast_index_transfer_kernel.resolve()
+                except Exception:  # noqa: BLE001 -- NumPy indexing fallback
+                    self._transfer_kernel = False
+            transfer: Any = False
+            if (
+                self._size > 1
+                and self._transfer_kernel
+                and self._parts_int32
+                and all(
+                    isinstance(array, np.ndarray) and array.dtype == np.float64
+                    for array in (*flat_sources, *flat_targets)
+                )
+            ):
+                transfer = self._transfer_kernel
+            self._cache_key = key
+            self._cache_value = (flat_sources, flat_targets, transfer)
+            if self._size > 1 and self._send_buffer is None:
+                dtype = (flat_sources or flat_targets)[0].dtype
+                self._send_buffer = xp.empty(max(self._send_size, 1), dtype=dtype)
+                self._receive_buffer = xp.empty(max(self._receive_size, 1), dtype=dtype)
+        if self._local:
+            local = [
+                (
+                    target,
+                    target_index,
+                    flat_sources[source][source_index],
+                )
+                for source, target, source_index, target_index in self._local
+            ]
+            for target, target_index, values in local:
+                flat_targets[target][target_index] = values
         receive = None
         if self._size > 1:
-            dtype = (flat_sources or flat_targets)[0].dtype
-            send = xp.empty(int(self._send_counts.sum()), dtype=dtype)
-            for number, index, place in self._send_groups:
-                send[place] = flat_sources[number][index]
-            receive = xp.empty(int(self._receive_counts.sum()), dtype=dtype)
-            if xp.mpi.get_mpi_cuda_aware() is None:
-                xp.mpi.set_mpi_cuda_aware(False)
-            receiving = xp.mpi.mpi_buffer(receive, send=False, recv=True)
-            with xp.mpi.mpi_buffer(send) as sendbuf, receiving as recvbuf:
-                self._comm.Alltoallv(
-                    [sendbuf, (self._send_counts, self._send_offsets)],
-                    [recvbuf, (self._receive_counts, self._receive_offsets)],
+            send = self._send_buffer
+            receive = self._receive_buffer
+            direct_send = None
+            if (
+                self._gather_root is not None
+                and self._me != self._gather_root
+                and self._send_direct is not None
+            ):
+                number, start, end = self._send_direct
+                source_array = flat_sources[number]
+                if (
+                    isinstance(source_array, np.ndarray)
+                    and source_array.dtype == np.float64
+                ):
+                    direct_send = source_array[start:end]
+            if direct_send is None:
+                if transfer:
+                    for number, start, end, index in self._send_parts:
+                        transfer(0, flat_sources[number], index, send[start:end])
+                else:
+                    for number, start, end, index in self._send_parts:
+                        send[start:end] = flat_sources[number][index]
+            if isinstance(send, np.ndarray) and self._gather_root is not None:
+                root = self._gather_root
+                if self._me == root:
+                    self._comm.Gatherv(
+                        send[:0],
+                        [receive, (self._gather_counts, self._gather_offsets)],
+                        root=root,
+                    )
+                else:
+                    self._comm.Gatherv(
+                        direct_send
+                        if direct_send is not None
+                        else send[: self._send_size],
+                        None,
+                        root=root,
+                    )
+            elif isinstance(send, np.ndarray) and overlap is not None:
+                request = self._comm.Ialltoallv(
+                    [send, self._send_mpi],
+                    [receive, self._receive_mpi],
                 )
-        for target, target_index, values in local:
-            flat_targets[target][target_index] = values
+                overlap()
+                request.Wait()
+            elif isinstance(send, np.ndarray):
+                self._comm.Alltoallv(
+                    [send, self._send_mpi],
+                    [receive, self._receive_mpi],
+                )
+            else:
+                if xp.mpi.get_mpi_cuda_aware() is None:
+                    xp.mpi.set_mpi_cuda_aware(False)
+                receiving = xp.mpi.mpi_buffer(receive, send=False, recv=True)
+                with xp.mpi.mpi_buffer(send) as sendbuf, receiving as recvbuf:
+                    self._comm.Alltoallv(
+                        [sendbuf, self._send_mpi],
+                        [recvbuf, self._receive_mpi],
+                    )
         if receive is not None:
-            for number, index, place in self._receive_groups:
-                flat_targets[number][index] = receive[place]
+            if transfer:
+                for number, start, end, index in self._receive_parts:
+                    transfer(1, flat_targets[number], index, receive[start:end])
+            else:
+                for number, start, end, index in self._receive_parts:
+                    flat_targets[number][index] = receive[start:end]
 
 
 class HaloExchange:
@@ -654,6 +901,22 @@ class HaloExchange:
         self._scratch: Any = None
         self._local_same: tuple[np.ndarray, np.ndarray] | None = None
         self._local_slots: tuple[np.ndarray, np.ndarray] | None = None
+        self._fast_mpi = False
+        self._fast_geometry = False
+        self._compact_fractions = False
+        self._cell_centered = spec["centering"] == "cell"
+        self._local_copy_count = 0
+        self._local_slots_full = False
+        self._local_slots_from32: np.ndarray | None = None
+        self._local_transfer: Any = None
+        self._local_kernel: Any = None
+        self._local_kernel_checked = False
+        self._fraction_apply: Any = None
+        self._fraction_checked = False
+        self._fraction_args: Any = None
+        self._local_boxes: Any = None
+        self._local_offsets: dict[str, np.ndarray] = {}
+        self._mpi_fill: Any = None
         self._shared: list[Any] = []
         if not self._width:
             return
@@ -666,6 +929,7 @@ class HaloExchange:
             except Exception:  # noqa: BLE001 -- no compiled fast kernel: general path
                 rows = None
         if rows is not None:
+            self._fast_geometry = True
             same = rows.get("same")
             stencil = rows["interp_slots"]
             weights = rows["interp_weights"]
@@ -679,6 +943,7 @@ class HaloExchange:
                     else (xp.asarray(same_source), xp.asarray(same_target))
                 )
                 self._copy_count = int(same_target.size)
+                self._local_copy_count = self._copy_count
                 target = rows["interp_target"]
                 if rows.get("compact"):
                     self._compact = (
@@ -711,6 +976,8 @@ class HaloExchange:
                 self._host_execution = host
                 return
             assert same is not None
+            self._fast_mpi = True
+            self._compact_fractions = bool(hierarchy.max_level == 1)
             target = rows["interp_target"]
             flat = target[:, 1]
             slots = rows["slots"]
@@ -745,10 +1012,21 @@ class HaloExchange:
                 slot_source_rank = slot_rank[needed_slot]
                 slot_local = (slot_source_rank == me) & (needed_rank == me)
                 if slot_local.any():
-                    self._local_slots = (
-                        place[slot_local].copy(),
-                        slot_flat[needed_slot][slot_local].copy(),
+                    local_to = place[slot_local].copy()
+                    local_from = slot_flat[needed_slot][slot_local].copy()
+                    self._local_slots = (local_to, local_from)
+                    self._local_slots_full = bool(
+                        self._scratch.size == local_to.size
+                        and np.array_equal(
+                            local_to, np.arange(local_to.size, dtype=local_to.dtype)
+                        )
                     )
+                    if (
+                        self._local_slots_full
+                        and local_from.size
+                        and int(local_from.max()) <= 2**31 - 1
+                    ):
+                        self._local_slots_from32 = local_from.astype(np.int32)
                 slot_rows = ~slot_local & (
                     (slot_source_rank == me) | (needed_rank == me)
                 )
@@ -781,6 +1059,9 @@ class HaloExchange:
                     target_index,
                     comm=comm,
                 )
+            self._local_copy_count = (
+                0 if self._local_same is None else int(self._local_same[0].size)
+            )
             if mine.any():
                 self._interpolated = (
                     xp.asarray(flat[mine].astype(np.intp)),
@@ -866,6 +1147,51 @@ class HaloExchange:
             if len(patch.ranks) > 1 and (level is None or patch.level == level)
         ]
 
+    def _apply_local_halo(self, data: Any, field_name: str) -> bool:
+        """Copy the same-level local halos with the structured kernel, if it applies."""
+        if (
+            not self._fast_geometry
+            or not self._cell_centered
+            or not self._local_copy_count
+            or xp.get_backend() != "numpy"
+            or not isinstance(data, np.ndarray)
+            or data.dtype != np.float64
+        ):
+            return False
+        if not self._local_kernel_checked:
+            self._local_kernel_checked = True
+            try:
+                if _fast_local_halo_kernel.selected() == "cpp":
+                    self._local_kernel = _fast_local_halo_kernel.resolve()
+            except Exception:  # noqa: BLE001 -- Python/flat apply fallback
+                self._local_kernel = None
+        if self._local_kernel is None:
+            return False
+        if self._local_boxes is None:
+            patches, boxes, levels, _, _, _ = _patch_meta(self._hierarchy)
+            if len(patches) > 512:
+                self._local_kernel = None
+                return False
+            self._local_boxes = (
+                int(self._hierarchy.ndim),
+                np.ascontiguousarray(levels, dtype=np.int64),
+                np.ascontiguousarray(boxes.reshape(-1), dtype=np.int64),
+                int(self._width),
+            )
+        offsets = self._local_offsets.get(field_name)
+        if offsets is None:
+            offsets = np.ascontiguousarray(
+                flat_field(self._hierarchy, field_name).offsets, dtype=np.int64
+            )
+            self._local_offsets[field_name] = offsets
+        ndim, levels, boxes_flat, width = self._local_boxes
+        try:
+            self._local_kernel(ndim, levels, boxes_flat, width, offsets, data)
+        except Exception:  # noqa: BLE001 -- flat apply fallback
+            self._local_kernel = None
+            return False
+        return True
+
     def _prepare_fill(self) -> None:
         """Resolve the compile halo kernel and flatten its schedule arrays once."""
         self._apply_kernel = _fast_halo_apply_kernel.resolve()
@@ -886,6 +1212,107 @@ class HaloExchange:
             self._fill_slots = stencil.reshape(-1)
             self._fill_weights = weights.reshape(-1)
             self._fill_columns = int(stencil.shape[1])
+
+    def _prepare_mpi_fill(self) -> None:
+        """Flatten the local copies and interpolation rows for the compiled kernel."""
+        self._apply_kernel = _fast_halo_apply_kernel.resolve()
+        if self._local_same is not None and self._local_same[0].size:
+            copy_to = np.ascontiguousarray(self._local_same[0], dtype=np.int64)
+            copy_from = np.ascontiguousarray(self._local_same[1], dtype=np.int64)
+            copy_count = int(copy_to.size)
+            copy_scratch = _halo_scratch(copy_count)
+        else:
+            copy_to = np.empty(0, dtype=np.int64)
+            copy_from = np.empty(0, dtype=np.int64)
+            copy_count = 0
+            copy_scratch = _NO_SCRATCH
+        ndim = self._hierarchy.ndim
+        compact_fraction = False
+        if self._interpolated is not None:
+            target, slots, weights = self._interpolated
+            target = np.ascontiguousarray(target, dtype=np.int64)
+            slots = np.ascontiguousarray(slots, dtype=np.int64)
+            columns = int(slots.shape[1])
+            weights = np.ascontiguousarray(weights, dtype=np.float64)
+            if self._compact_fractions and columns == 1 << ndim and weights.ndim == 2:
+                # The bilinear weights sum along each face to the axis fraction.
+                if ndim == 1:
+                    fractions = weights[:, 1:2]
+                elif ndim == 2:
+                    fractions = np.stack(
+                        [weights[:, 2:4].sum(axis=1), weights[:, 1::2].sum(axis=1)],
+                        axis=1,
+                    )
+                else:
+                    fractions = np.stack(
+                        [
+                            weights[:, 4:8].sum(axis=1),
+                            weights[:, 2:4].sum(axis=1) + weights[:, 6:8].sum(axis=1),
+                            weights[:, 1::2].sum(axis=1),
+                        ],
+                        axis=1,
+                    )
+                weights = np.ascontiguousarray(fractions, dtype=np.float64)
+                compact_fraction = True
+            slots_flat = slots.reshape(-1)
+            weights_flat = weights.reshape(-1)
+        else:
+            target = np.empty(0, dtype=np.int64)
+            slots_flat = np.empty(0, dtype=np.int64)
+            weights_flat = np.empty(0, dtype=np.float64)
+            weights = np.empty(0, dtype=np.float64)
+            columns = 0
+        self._mpi_fill = (
+            copy_to,
+            copy_from,
+            copy_count,
+            target,
+            slots_flat,
+            weights_flat,
+            columns,
+            copy_scratch,
+            (2 if compact_fraction else 0) | (4 if self._cell_centered else 0),
+            ndim if compact_fraction else 0,
+        )
+        if (
+            compact_fraction
+            and self._cell_centered
+            and self._interpolated is not None
+            and isinstance(target, np.ndarray)
+            and isinstance(weights_flat, np.ndarray)
+        ):
+            if not self._fraction_checked:
+                self._fraction_checked = True
+                try:
+                    if _fast_fraction_apply_kernel.selected() == "cpp":
+                        self._fraction_apply = _fast_fraction_apply_kernel.resolve()
+                except Exception:  # noqa: BLE001 -- flat apply fallback
+                    self._fraction_apply = None
+            if (
+                self._fraction_apply is not None
+                and slots_flat.size
+                and int(slots_flat.min()) >= 0
+                and int(slots_flat.max()) <= 2**31 - 1
+                and target.size
+                and int(target.max()) <= 2**31 - 1
+                and self._hierarchy.refinement_ratio == 2
+                and weights.ndim == 2
+                and weights.size == target.size * ndim
+            ):
+                weights = weights.reshape(target.size, ndim)
+                quarters = np.rint(weights * 4.0).astype(np.int32)
+                if np.array_equal(quarters, weights * 4.0) and np.all(
+                    (quarters >= -127) & (quarters <= 127)
+                ):
+                    packed = np.zeros(target.size, dtype=np.int32)
+                    for axis in range(ndim):
+                        packed |= (quarters[:, axis] + 128) << (8 * axis)
+                    self._fraction_args = (
+                        ndim,
+                        target.astype(np.int32),
+                        np.ascontiguousarray(slots_flat.astype(np.int32)),
+                        packed,
+                    )
 
     def execute(self, name: str | None = None, below: str | None = None) -> None:
         """Fill the halos. Collective over the hierarchy's communicator."""
@@ -917,9 +1344,12 @@ class HaloExchange:
             if self._apply_kernel is None:
                 self._prepare_fill()
             assert self._apply_kernel is not None
+            local_done = self._local_copy_count > 0 and self._apply_local_halo(
+                data, field_name
+            )
             copy_to = copy_from = _NO_INDEX
             copy_count = 0
-            if self._serial_copy is not None:
+            if self._serial_copy is not None and not local_done:
                 from_index, to_index = self._serial_copy
                 copy_from, copy_to = from_index, to_index
                 copy_count = self._copy_count
@@ -941,7 +1371,7 @@ class HaloExchange:
                         copy_to,
                         copy_from,
                         copy_count,
-                        1,
+                        1 | (4 if self._cell_centered else 0),
                         scratch,
                         data,
                     )
@@ -959,7 +1389,7 @@ class HaloExchange:
                         copy_to,
                         copy_from,
                         copy_count,
-                        0,
+                        4 if self._cell_centered else 0,
                         scratch,
                         data,
                     )
@@ -976,17 +1406,137 @@ class HaloExchange:
             if from_index.size:
                 data[to_index] = data[from_index]
         elif self._plan is not None:
-            if self._local_same is not None:
-                to_index, from_index = self._local_same
-                data[to_index] = data[from_index]
+            mpi_kernel = False
+            if (
+                self._fast_mpi
+                and xp.get_backend() == "numpy"
+                and isinstance(data, np.ndarray)
+                and isinstance(self._scratch, np.ndarray)
+                and data.dtype == np.float64
+                and self._scratch.dtype == np.float64
+            ):
+                if self._mpi_fill is None:
+                    try:
+                        self._prepare_mpi_fill()
+                    except Exception:  # noqa: BLE001 -- Python fallback path
+                        self._mpi_fill = False
+                mpi_kernel = self._mpi_fill
+            if mpi_kernel is False:
+                if self._local_same is not None:
+                    to_index, from_index = self._local_same
+                    data[to_index] = data[from_index]
             if self._local_slots is not None:
                 to_index, from_index = self._local_slots
-                self._scratch[to_index] = source[from_index]
-            if self._scratch is None:
-                self._plan.execute([data, source], [data])
+                copied = False
+                if (
+                    self._local_slots_full
+                    and xp.get_backend() == "numpy"
+                    and isinstance(source, np.ndarray)
+                    and isinstance(self._scratch, np.ndarray)
+                    and source.dtype == np.float64
+                    and self._scratch.dtype == np.float64
+                ):
+                    if self._local_transfer is None:
+                        self._local_transfer = False
+                        try:
+                            if _fast_index_transfer_kernel.selected() == "cpp":
+                                self._local_transfer = (
+                                    _fast_index_transfer_kernel.resolve()
+                                )
+                        except Exception:  # noqa: BLE001 -- NumPy fallback
+                            self._local_transfer = False
+                    if self._local_transfer and self._local_slots_from32 is not None:
+                        try:
+                            self._local_transfer(
+                                0,
+                                source,
+                                self._local_slots_from32,
+                                self._scratch[: from_index.size],
+                            )
+                            copied = True
+                        except Exception:  # noqa: BLE001 -- NumPy fallback
+                            self._local_transfer = False
+                if not copied:
+                    self._scratch[to_index] = source[from_index]
+            local_done = self._local_copy_count == 0
+            overlap_cb: Any = None
+            if (
+                mpi_kernel
+                and xp.get_backend() == "numpy"
+                and isinstance(data, np.ndarray)
+                and data.dtype == np.float64
+            ):
+
+                def run_overlap() -> None:
+                    nonlocal local_done
+                    if self._local_copy_count > 0:
+                        local_done = self._apply_local_halo(data, field_name)
+
+                overlap_cb = run_overlap
+
+            target_buffers = [data] if self._scratch is None else [data, self._scratch]
+            if overlap_cb is not None:
+                self._plan.execute([data, source], target_buffers, overlap=overlap_cb)
             else:
-                self._plan.execute([data, source], [data, self._scratch])
+                self._plan.execute([data, source], target_buffers)
+            if self._scratch is not None:
                 source = self._scratch
+            if mpi_kernel:
+                (
+                    copy_to,
+                    copy_from,
+                    copy_count,
+                    target,
+                    slots,
+                    weights,
+                    columns,
+                    temp,
+                    mode,
+                    fill_ndim,
+                ) = mpi_kernel
+                if self._local_copy_count > 0 and not local_done:
+                    local_done = self._apply_local_halo(data, field_name)
+                if local_done:
+                    copy_to = copy_from = _NO_INDEX
+                    copy_count = 0
+                if (
+                    local_done
+                    and self._fraction_args is not None
+                    and isinstance(data, np.ndarray)
+                    and data.dtype == np.float64
+                    and isinstance(self._scratch, np.ndarray)
+                    and self._scratch.dtype == np.float64
+                ):
+                    ndim_frac, frac_target, frac_slots, fractions = self._fraction_args
+                    if frac_target.size:
+                        self._fraction_apply(
+                            ndim_frac,
+                            self._scratch,
+                            frac_target,
+                            frac_slots,
+                            fractions,
+                            data,
+                        )
+                    applied_fill = True
+                else:
+                    self._apply_kernel(
+                        fill_ndim,
+                        self._scratch,
+                        target,
+                        _NO_INDEX,
+                        _NO_FLOAT,
+                        _NO_INDEX,
+                        slots,
+                        weights,
+                        columns,
+                        copy_to,
+                        copy_from,
+                        copy_count,
+                        mode,
+                        temp,
+                        data,
+                    )
+                    applied_fill = True
         elif self._compact is None and self._interpolated is None:
             return
         if not applied_fill and self._interpolated is not None:
@@ -1033,16 +1583,24 @@ def _numbered(ranks: np.ndarray) -> np.ndarray:
 
 
 def _gathered(
-    target: np.ndarray, samples: np.ndarray, weights: np.ndarray
-) -> tuple | None:
+    target: np.ndarray,
+    samples: np.ndarray,
+    weights: np.ndarray,
+    *,
+    narrow: bool = False,
+) -> list[Any] | None:
     """The targets, sample indices and weights of a weighted gather, on the device; None if empty."""
     if not target.size:
         return None
     target = target if target.dtype == np.intp else target.astype(np.intp)
-    samples = samples if samples.dtype == np.intp else samples.astype(np.intp)
+    samples = (
+        samples.astype(np.int32)
+        if narrow
+        else (samples if samples.dtype == np.intp else samples.astype(np.intp))
+    )
     if xp.get_backend() == "numpy":
-        return target, samples, weights
-    return xp.asarray(target), xp.asarray(samples), xp.asarray(weights)
+        return [target, samples, weights, None]
+    return [xp.asarray(target), xp.asarray(samples), xp.asarray(weights), False]
 
 
 @method(
@@ -1081,6 +1639,19 @@ class Restriction:
         self._steps: list[tuple] = []
         self._direct: tuple | None = None
         self._restrict_apply: Any = None
+        self._uniform = not (hierarchy.cylindrical or hierarchy.mapped)
+        self._structured_ok = bool(
+            self._uniform
+            and spec["centering"] == "cell"
+            and hierarchy.ndim == 3
+            and hierarchy.refinement_ratio == 2
+            and hierarchy.max_level == 1
+        )
+        self._structured_kernel: Any = None
+        self._structured_checked = False
+        self._structured_boxes: Any = None
+        self._structured_offsets: dict[str, np.ndarray] = {}
+        self._structured_counts: dict[str, tuple[int, bool]] = {}
         if hierarchy.max_level == 0:
             return  # no finer patch to restrict from
         comm = hierarchy.comm
@@ -1138,11 +1709,15 @@ class Restriction:
                 else:
                     chosen = np.flatnonzero(level_column == level)
                 local = _gathered(
-                    targets[chosen, 0], sample_flat[chosen], weights[chosen]
+                    targets[chosen, 0],
+                    sample_flat[chosen],
+                    weights[chosen],
+                    narrow=self._uniform,
                 )
                 self._steps.append((level, None, (None, None), local, (None, None)))
             return
         use_fast = rows is not None
+        self._structured_ok = self._structured_ok and use_fast
         samples = np.empty((0, 0), dtype=np.int64)
         sample_flat = np.empty((0, 0), dtype=np.int64)
         sample_rank = np.empty((0, 0), dtype=np.int64)
@@ -1225,6 +1800,7 @@ class Restriction:
                         flat,
                         sample_flat[chosen],
                         weights[chosen],
+                        narrow=self._uniform,
                     )
                     self._steps.append((level, None, (None, None), local, (None, None)))
                     continue
@@ -1263,8 +1839,12 @@ class Restriction:
                     [rank[sent], np.repeat(scratch_rank, width)]
                 )
                 mine_rows = (read_rank == me) | (write_rank == me)
-                plan_class = _FastIndexPlan if fast else mpa.IndexPlan
-                plan = plan_class(
+                gather_root = None
+                if fast and rank.size:
+                    owners = np.unique(rank)
+                    if owners.size == 1:
+                        gather_root = int(owners[0])
+                plan_args = (
                     read_rank[mine_rows],
                     np.concatenate([np.ones_like(mean_rank), np.zeros_like(place)])[
                         mine_rows
@@ -1275,12 +1855,20 @@ class Restriction:
                         mine_rows
                     ],
                     np.concatenate([flat[sent], place])[mine_rows],
-                    comm=comm,
                 )
+                if fast:
+                    plan = _FastIndexPlan(
+                        *plan_args, comm=comm, gather_root=gather_root
+                    )
+                else:
+                    plan = mpa.IndexPlan(*plan_args, comm=comm)
                 averaged = mean_rank == me
                 means = xp.zeros(max(int(averaged.sum()), 1), dtype=spec["dtype"])
                 mean = _gathered(
-                    mean_place[averaged], flats[sent][averaged], weight[sent][averaged]
+                    mean_place[averaged],
+                    flats[sent][averaged],
+                    weight[sent][averaged],
+                    narrow=self._uniform,
                 )
                 ours = scratch_rank == me
                 scratch = xp.zeros(max(int(ours.sum()) * width, 1), dtype=spec["dtype"])
@@ -1288,6 +1876,7 @@ class Restriction:
                     flat[split][ours],
                     place.reshape(-1, width)[ours],
                     weight[split][ours],
+                    narrow=self._uniform,
                 )
             local &= mine
             self._steps.append(
@@ -1295,10 +1884,119 @@ class Restriction:
                     level,
                     plan,
                     (means, mean),
-                    _gathered(flat[local], flats[local], weight[local]),
+                    _gathered(
+                        flat[local],
+                        flats[local],
+                        weight[local],
+                        narrow=self._uniform,
+                    ),
                     (scratch, remote),
                 )
             )
+
+    def _apply_structured(self, data: Any, means: Any, field_name: str) -> bool:
+        """Average local fine patches with the structured kernel."""
+        if (
+            xp.get_backend() != "numpy"
+            or not isinstance(data, np.ndarray)
+            or data.dtype != np.float64
+        ):
+            return False
+        if not self._structured_checked:
+            self._structured_checked = True
+            try:
+                if _fast_restrict_means_kernel.selected() == "cpp":
+                    self._structured_kernel = _fast_restrict_means_kernel.resolve()
+            except Exception:  # noqa: BLE001 -- uniform row fallback
+                self._structured_kernel = None
+        if self._structured_kernel is None:
+            return False
+        if self._structured_boxes is None:
+            _, boxes, levels, _, _, _ = _patch_meta(self._hierarchy)
+            self._structured_boxes = (
+                np.ascontiguousarray(levels, dtype=np.int64),
+                np.ascontiguousarray(boxes.reshape(-1), dtype=np.int64),
+            )
+        levels, boxes_flat = self._structured_boxes
+        offsets = self._structured_offsets.get(field_name)
+        if offsets is None:
+            offsets = np.ascontiguousarray(
+                flat_field(self._hierarchy, field_name).offsets, dtype=np.int64
+            )
+            self._structured_offsets[field_name] = offsets
+        valid = self._structured_counts.get(field_name)
+        if valid is None:
+            expected_remote = 0
+            valid_flag = True
+            boxes = boxes_flat.reshape(-1, 6)
+            for f in range(len(levels) - 1, -1, -1):
+                if levels[f] == 0 or offsets[f] < 0:
+                    continue
+                lo0, hi0, lo1, hi1, lo2, hi2 = (int(v) for v in boxes[f])
+                if (
+                    (lo0 % 2)
+                    or (hi0 % 2)
+                    or (lo1 % 2)
+                    or (hi1 % 2)
+                    or (lo2 % 2)
+                    or (hi2 % 2)
+                ):
+                    valid_flag = False
+                    break
+                u0, u1, u2 = lo0 // 2, lo1 // 2, lo2 // 2
+                v0, v1, v2 = hi0 // 2, hi1 // 2, hi2 // 2
+                c = -1
+                for k in range(len(levels)):
+                    if levels[k] != 0:
+                        continue
+                    cl0, ch0, cl1, ch1, cl2, ch2 = (int(v) for v in boxes[k])
+                    if (
+                        cl0 <= u0
+                        and v0 <= ch0
+                        and cl1 <= u1
+                        and v1 <= ch1
+                        and cl2 <= u2
+                        and v2 <= ch2
+                    ):
+                        c = k
+                        break
+                if c < 0:
+                    valid_flag = False
+                    break
+                rows = (v0 - u0) * (v1 - u1) * (v2 - u2)
+                if offsets[c] < 0:
+                    expected_remote += rows
+            valid = (expected_remote, valid_flag)
+            self._structured_counts[field_name] = valid
+        expected_remote, valid_flag = valid
+        if not valid_flag:
+            return False
+        if means is None:
+            if expected_remote:
+                return False
+            means_array = np.zeros(1, dtype=np.float64)
+        else:
+            if not isinstance(means, np.ndarray) or means.dtype != np.float64:
+                return False
+            if expected_remote and means.size != expected_remote:
+                return False
+            means_array = means
+        spec = self._hierarchy._field_specs[field_name]
+        try:
+            self._structured_kernel(
+                self._hierarchy.ndim,
+                levels,
+                boxes_flat,
+                self._hierarchy.refinement_ratio,
+                int(spec["halo"]),
+                offsets,
+                data,
+                means_array,
+            )
+        except Exception:  # noqa: BLE001 -- uniform row fallback
+            self._structured_kernel = None
+            return False
+        return True
 
     def execute(self, level: int | None = None, name: str | None = None) -> None:
         """Restrict onto every level, or onto ``level`` only from the next finer one.
@@ -1359,12 +2057,46 @@ class Restriction:
         for fine_level, plan, (means, mean), local, (scratch, remote) in self._steps:
             if level is not None and fine_level != level + 1:
                 continue
-            for target, source, gathered in ((means, data, mean), (data, data, local)):
-                if gathered is not None:
-                    places, samples, weights = gathered
-                    target[places] = _weighted_rows(source, samples, weights)
+            structured = False
+            if self._structured_ok and remote is None:
+                structured = self._apply_structured(data, means, field_name)
+            if not structured:
+                for target, source, gathered in (
+                    (means, data, mean),
+                    (data, data, local),
+                ):
+                    if gathered is not None:
+                        places, samples, weights, full = gathered
+                        if self._uniform and full is None:
+                            full = bool(
+                                places.size
+                                and places[0] == 0
+                                and places[-1] == places.size - 1
+                                and np.array_equal(
+                                    places, np.arange(places.size, dtype=places.dtype)
+                                )
+                            )
+                            gathered[3] = full
+                        if (
+                            self._uniform
+                            and full
+                            and target.size == places.size
+                            and _uniform_rows_into(target, source, samples)
+                        ):
+                            continue
+                        values = (
+                            _uniform_rows(source, samples)
+                            if self._uniform
+                            else _weighted_rows(source, samples, weights)
+                        )
+                        target[places] = values
             if plan is not None:
                 plan.execute([data, means], [data, scratch])
             if remote is not None:
-                places, samples, weights = remote
-                data[places] = _weighted_rows(scratch, samples, weights)
+                places, samples, weights, _ = remote
+                values = (
+                    _uniform_rows(scratch, samples)
+                    if self._uniform
+                    else _weighted_rows(scratch, samples, weights)
+                )
+                data[places] = values

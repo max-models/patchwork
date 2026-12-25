@@ -1,0 +1,15 @@
+"""Reference signature of ``fast_restrict_means``; the C++ path is used when available."""
+
+
+def fast_restrict_means(
+    ndim: int,
+    levels: "int[:]",
+    boxes: "int[:]",
+    ratio: int,
+    width: int,
+    offsets: "int[:]",
+    data: "float[:]",
+    means: "float[:]",
+) -> None:
+    """Average local fine patches into local coarse cells or into ``means``."""
+    raise NotImplementedError("the compiled fast_restrict_means kernel is unavailable")

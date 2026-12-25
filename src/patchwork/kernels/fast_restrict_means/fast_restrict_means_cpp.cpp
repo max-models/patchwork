@@ -1,0 +1,137 @@
+// Average cell-centred fine patches into local coarse cells or a send buffer.
+#include <cstdint>
+
+namespace {
+
+using i64 = int64_t;
+
+inline bool inside(const i64* inner, const i64* outer) {
+    for (int k = 0; k < 3; ++k)
+        if (inner[2 * k] < outer[2 * k] || inner[2 * k + 1] > outer[2 * k + 1])
+            return false;
+    return true;
+}
+
+void restrict_ratio2_3d(i64 count, const i64* levels, const i64* boxes,
+                        i64 width, const i64* offsets, const double* data,
+                        double* means) {
+    constexpr double scale = 0.125;
+    i64 remote_row = 0;
+    for (i64 f = count - 1; f >= 0; --f) {
+        if (levels[f] == 0 || offsets[f] < 0) continue;
+        const i64* b = boxes + f * 6;
+        const i64 lo0 = b[0], hi0 = b[1];
+        const i64 lo1 = b[2], hi1 = b[3];
+        const i64 lo2 = b[4], hi2 = b[5];
+        const i64 ey = hi1 - lo1 + 2 * width;
+        const i64 ez = hi2 - lo2 + 2 * width;
+        const i64 slo0 = lo0 - width, slo1 = lo1 - width, slo2 = lo2 - width;
+        const double* fine = data + offsets[f];
+        const i64 u0 = lo0 / 2, u1 = lo1 / 2, u2 = lo2 / 2;
+        const i64 v0 = hi0 / 2, v1 = hi1 / 2, v2 = hi2 / 2;
+        const i64 sy = ez;
+        const i64 sx = ey * ez;
+        i64 coarse = -1;
+        for (i64 c = 0; c < count; ++c) {
+            if (levels[c] != 0) continue;
+            const i64* cb = boxes + c * 6;
+            if (u0 >= cb[0] && v0 <= cb[1] && u1 >= cb[2] && v1 <= cb[3] &&
+                u2 >= cb[4] && v2 <= cb[5]) {
+                coarse = c;
+                break;
+            }
+        }
+        if (coarse < 0) continue;
+        const i64* cb = boxes + coarse * 6;
+        const i64 c_lo0 = cb[0] - width, c_lo1 = cb[2] - width,
+                  c_lo2 = cb[4] - width;
+        const i64 c_ey = cb[3] - cb[2] + 2 * width;
+        const i64 c_ez = cb[5] - cb[4] + 2 * width;
+        const bool local = offsets[coarse] >= 0;
+        double* result = local ? const_cast<double*>(data) : means;
+        const i64 off = local ? offsets[coarse] : 0;
+        for (i64 y0 = u0; y0 < v0; ++y0) {
+            const i64 x0 = 2 * y0 - slo0;
+            for (i64 y1 = u1; y1 < v1; ++y1) {
+                const i64 x1 = 2 * y1 - slo1;
+                const double* p00 = fine + x0 * sx + x1 * sy;
+                const double* p01 = p00 + sy;
+                const double* p10 = p00 + sx;
+                const double* p11 = p10 + sy;
+                const i64 zbase = 2 * u2 - slo2;
+                i64 y2 = u2;
+                for (; y2 + 4 <= v2; y2 += 4) {
+                    const i64 z = zbase + 2 * (y2 - u2);
+                    double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+                    t0 += p00[z]; t0 += p00[z + 1];
+                    t1 += p00[z + 2]; t1 += p00[z + 3];
+                    t2 += p00[z + 4]; t2 += p00[z + 5];
+                    t3 += p00[z + 6]; t3 += p00[z + 7];
+                    t0 += p01[z]; t0 += p01[z + 1];
+                    t1 += p01[z + 2]; t1 += p01[z + 3];
+                    t2 += p01[z + 4]; t2 += p01[z + 5];
+                    t3 += p01[z + 6]; t3 += p01[z + 7];
+                    t0 += p10[z]; t0 += p10[z + 1];
+                    t1 += p10[z + 2]; t1 += p10[z + 3];
+                    t2 += p10[z + 4]; t2 += p10[z + 5];
+                    t3 += p10[z + 6]; t3 += p10[z + 7];
+                    t0 += p11[z]; t0 += p11[z + 1];
+                    t1 += p11[z + 2]; t1 += p11[z + 3];
+                    t2 += p11[z + 4]; t2 += p11[z + 5];
+                    t3 += p11[z + 6]; t3 += p11[z + 7];
+                    if (local) {
+                        const i64 base =
+                            off + ((y0 - c_lo0) * c_ey + (y1 - c_lo1)) * c_ez +
+                            (y2 - c_lo2);
+                        result[base] = t0 * scale;
+                        result[base + 1] = t1 * scale;
+                        result[base + 2] = t2 * scale;
+                        result[base + 3] = t3 * scale;
+                    } else {
+                        means[remote_row] = t0 * scale;
+                        means[remote_row + 1] = t1 * scale;
+                        means[remote_row + 2] = t2 * scale;
+                        means[remote_row + 3] = t3 * scale;
+                        remote_row += 4;
+                    }
+                }
+                for (; y2 < v2; ++y2) {
+                    const i64 z0 = zbase + 2 * (y2 - u2);
+                    double total = 0.0;
+                    total += p00[z0];
+                    total += p00[z0 + 1];
+                    total += p01[z0];
+                    total += p01[z0 + 1];
+                    total += p10[z0];
+                    total += p10[z0 + 1];
+                    total += p11[z0];
+                    total += p11[z0 + 1];
+                    if (local) {
+                        const i64 base =
+                            off + ((y0 - c_lo0) * c_ey + (y1 - c_lo1)) * c_ez +
+                            (y2 - c_lo2);
+                        result[base] = total * scale;
+                    } else {
+                        means[remote_row++] = total * scale;
+                    }
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" void fast_restrict_means(
+    int64_t ndim, int64_t* levels, const int64_t* levels_shape, int64_t* boxes,
+    const int64_t* boxes_shape, int64_t ratio, int64_t width, int64_t* offsets,
+    const int64_t* offsets_shape, double* data, const int64_t* data_shape,
+    double* means, const int64_t* means_shape) {
+    (void)boxes_shape;
+    (void)offsets_shape;
+    (void)data_shape;
+    (void)means_shape;
+    if (ndim == 3 && ratio == 2)
+        restrict_ratio2_3d(levels_shape[0], levels, boxes, width, offsets, data,
+                           means);
+}

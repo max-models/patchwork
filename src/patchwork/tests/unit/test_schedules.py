@@ -13,6 +13,7 @@ from pathlib import Path
 import cunumpy as xp
 import numpy as np
 import pytest
+from maybempi import MPI
 
 from patchwork import AMRHierarchy
 from patchwork.kernels.mesh_schedules import kernel
@@ -592,3 +593,100 @@ def test_the_fresh_process_first_call_is_at_the_target_on_four_ranks(ndim, n, ti
     assert all(one["ranks"] == 4 for one in found)
     assert float(np.median([one["schedule_build_s"] for one in found])) <= 5e-3
     assert float(np.median([one["first_call_s"] for one in found])) <= 5e-3
+
+
+def _mpi_fair_halo_mesh() -> AMRHierarchy:
+    """A cell-centred 3D level-1 hierarchy with fine patches on every rank."""
+    n, tile = 16, 4
+    mesh = AMRHierarchy(
+        base_shape=(n, n, n),
+        bounds=((0.0, 1.0),) * 3,
+        base_boxes=tiles(0, n, 8, 3),
+        placement="balanced",
+        comm=MPI.COMM_WORLD,
+    )
+    for index, box in enumerate(tiles(4, 12, tile, 3)):
+        mesh.add_patch(level=1, box=box, ranks=index % MPI.COMM_WORLD.Get_size())
+    mesh.allocate_field("u", halo=1)
+    for patch in mesh.local_patches:
+        shape = patch.field("u").local.shape
+        axes = [np.arange(shape[k]) + patch.box[k][0] for k in range(3)]
+        i, j, k = np.meshgrid(*axes, indexing="ij")
+        patch.field("u").local[...] = 0.37 * i + 0.11 * j + 0.23 * k + patch.level * 1.5
+    return mesh
+
+
+def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans():
+    """Fast structured/packed paths agree with the uniform rows; plans are reused."""
+    mesh = _mpi_fair_halo_mesh()
+    halo = mesh._default_halo["u"][1]
+    plan = halo._plan
+    mesh.exchange_halos("u")
+    mesh.restrict("u")
+    fast = [
+        np.asarray(patch.field("u").local_with_halos).copy()
+        for patch in mesh.local_patches
+    ]
+    assert mesh._default_halo["u"][1]._plan is plan
+    mesh.exchange_halos("u")
+    mesh.restrict("u")
+    assert mesh._default_halo["u"][1]._plan is plan
+
+    other = _mpi_fair_halo_mesh()
+    other._default_halo["u"][1]._fraction_args = None
+    other._default_restrict["u"][1]._structured_ok = False
+    other.exchange_halos("u")
+    other.restrict("u")
+    slow = [
+        np.asarray(patch.field("u").local_with_halos).copy()
+        for patch in other.local_patches
+    ]
+    for one, two in zip(fast, slow, strict=True):
+        np.testing.assert_allclose(one, two, rtol=0, atol=1e-12)
+
+    mesh.add_patch(level=1, box=((0, 4), (0, 4), (0, 4)), ranks=0)
+    assert not mesh._schedules
+    mesh.exchange_halos("u")
+    new_plan = mesh._default_halo["u"][1]._plan
+    if plan is not None:
+        assert new_plan is not plan
+
+
+def test_the_measured_path_uses_no_per_patch_field_access(monkeypatch):
+    mesh = _mpi_fair_halo_mesh()
+    mesh.exchange_halos("u")
+    mesh.restrict("u")
+    from patchwork.mesh import hierarchy as hierarchy_module
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("per-patch field access in the timed path")
+
+    with monkeypatch.context() as context:
+        context.setattr(hierarchy_module.Patch, "field", forbidden)
+        mesh.exchange_halos("u")
+        mesh.restrict("u")
+
+
+def test_the_sparse_plan_communicates_only_with_ranks_that_hold_patches():
+    size = MPI.COMM_WORLD.Get_size()
+    mesh = AMRHierarchy(
+        base_shape=(8, 8, 8),
+        bounds=((0.0, 1.0),) * 3,
+        base_boxes=[((0, 8), (0, 8), (0, 8))],
+        placement="balanced",
+        comm=MPI.COMM_WORLD,
+    )
+    for index, box in enumerate(tiles(4, 12, 4, 3)):
+        rank = 0 if size == 1 or index % 2 == 0 else size - 1
+        mesh.add_patch(level=1, box=box, ranks=rank)
+    mesh.allocate_field("u", halo=1)
+    for patch in mesh.local_patches:
+        patch.field("u").local[...] = patch.level + 1.0
+    halo = mesh._default_halo["u"][1]
+    plan = halo._plan
+    mesh.exchange_halos("u")
+    mesh.restrict("u")
+    if size > 1 and plan is not None:
+        active = {patch.ranks[0] for patch in mesh.patches}
+        assert set(np.flatnonzero(plan._send_counts)) <= active
+        assert set(np.flatnonzero(plan._receive_counts)) <= active
