@@ -4,8 +4,8 @@ Run by ``test_threads.py`` at several thread and rank counts; the values must no
 the threads. Under MPI every rank also builds the meshes on its own and compares.
 
 With ``started`` as its argument the job prints instead ``STARTED <kernel> ...``: the kernels
-that ran on all of ``OMP_NUM_THREADS`` threads. It fails where a small case starts threads, or
-where a forked child does not finish.
+that ran on all of ``OMP_NUM_THREADS`` threads. It fails where a small case starts threads.
+With ``forked`` it prints ``FORKED <exit code>`` of a child forked after threaded calls.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import os
 import sys
 
 import numpy as np
+from cunumpy.threads import openmp_threads
 from maybempi import MPI
 
 from patchwork import AMRHierarchy
@@ -95,6 +96,9 @@ def values(mesh: AMRHierarchy) -> dict[int, np.ndarray]:
     }
 
 
+NO_FORK_RULE = 77  # exit code: this cunumpy leaves a forked child on all threads
+
+
 class CountedKernel:
     """A kernel of `halos` that notes how many threads its calls start (Linux only)."""
 
@@ -110,13 +114,12 @@ class CountedKernel:
         return self
 
     def __call__(self, *args):
-        if multiprocessing.parent_process() is not None:
-            return self.kernel.resolve()(*args)
-        # ends the threads of earlier calls (2: omp_pause_hard)
+        # Tells the threads of earlier calls to end (2: omp_pause_hard). They may still be
+        # listed for a moment: compare the ids, not the counts.
         ctypes.CDLL("libgomp.so.1").omp_pause_resource_all(2)
-        before = len(os.listdir("/proc/self/task"))
+        before = set(os.listdir("/proc/self/task"))
         result = self.kernel.resolve()(*args)
-        started = len(os.listdir("/proc/self/task")) - before
+        started = len(set(os.listdir("/proc/self/task")) - before)
         self.found[self.name] = max(started, self.found.get(self.name, 0))
         return result
 
@@ -144,17 +147,29 @@ def started() -> None:
         for name, count in found.items()
         if count == others
     }
-    if comm.Get_size() == 1:
-        child = multiprocessing.get_context("fork").Process(
-            target=fill_and_restrict, args=(LARGE[:1], comm)
-        )
-        child.start()
-        child.join(60)
-        exitcode = child.exitcode
-        child.kill()
-        assert exitcode == 0, "a forked child does not finish"
     if comm.Get_rank() == 0:
         print("STARTED", *sorted(name[6:-7] for name in every), flush=True)
+
+
+def in_the_child(comm) -> None:
+    if openmp_threads() != 1:
+        os._exit(NO_FORK_RULE)  # a threaded kernel would wait forever
+    fill_and_restrict((*LARGE[:1], TWO_LEVELS[0]), comm)
+
+
+def forked() -> None:
+    comm = MPI.COMM_WORLD
+    fill_and_restrict(
+        LARGE[:1], comm
+    )  # the child loads the kernels of two levels itself
+    child = multiprocessing.get_context("fork").Process(
+        target=in_the_child, args=(comm,)
+    )
+    child.start()
+    child.join(60)
+    exitcode = child.exitcode
+    child.kill()
+    print("FORKED", exitcode, flush=True)
 
 
 def main() -> None:
@@ -188,4 +203,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    started() if "started" in sys.argv[1:] else main()
+    {"started": started, "forked": forked}.get(sys.argv[-1], main)()

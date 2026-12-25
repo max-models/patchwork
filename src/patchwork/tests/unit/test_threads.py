@@ -43,7 +43,7 @@ def _job(threads: int, ranks: int = 0, *arguments: str) -> str:
     result = subprocess.run(
         command, capture_output=True, text=True, timeout=300, check=False, env=env
     )
-    word = "STARTED" if arguments else "DIGEST"
+    word = arguments[0].upper() if arguments else "DIGEST"
     lines = [line for line in result.stdout.splitlines() if line.startswith(word)]
     assert result.returncode == 0 and len(lines) == 1, (
         result.stdout[-2000:] + result.stderr[-2000:]
@@ -59,10 +59,16 @@ def test_halos_and_restriction_do_not_depend_on_the_threads() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="counts threads in /proc")
-def test_large_cases_start_the_threads_and_small_ones_and_forked_children_do_not() -> (
-    None
-):
+def test_large_cases_start_the_threads_and_small_ones_do_not() -> None:
     assert _job(3, 0, "started") == "STARTED halo_apply local_halo restrict"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks")
+def test_a_forked_child_finishes() -> None:
+    found = _job(3, 0, "forked")
+    if found == "FORKED 77":
+        pytest.skip("this cunumpy does not set one thread in forked processes")
+    assert found == "FORKED 0"
 
 
 needs_mpi = pytest.mark.skipif(
