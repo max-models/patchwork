@@ -74,6 +74,7 @@ static void deposit(int64_t first, int64_t last, const double *restrict px,
             cell_x = (int64_t)position_x;
         }
         if (cell_x > num_x - 1) cell_x = num_x - 1;
+        if (cell_x < 0) cell_x = 0;
         if (periodic_y) {
             if (!(position_y >= 0.0 && position_y < ny))
                 local_y = position_y - ny * floor(position_y / ny);
@@ -83,6 +84,7 @@ static void deposit(int64_t first, int64_t last, const double *restrict px,
             cell_y = (int64_t)position_y;
         }
         if (cell_y > num_y - 1) cell_y = num_y - 1;
+        if (cell_y < 0) cell_y = 0;
         int64_t leaf = leaf_map[cell_x * num_y + cell_y];
         if (leaf >= 0) {
             found[p] = cell_patch[leaf];

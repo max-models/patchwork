@@ -39,6 +39,7 @@ and the "Time per unit of work" chart of a run page):
 | `patchwork.exchange_halos`, `patchwork.restrict`, `patchwork.accumulate_halos`, `patchwork.mesh.regrid` | the cells of this rank (of the level, with `level=`), in `cell` |
 | `patchwork.migrate`, `patchwork.deposit`, `patchwork.interpolate` | the markers passed in on this rank, in `marker` |
 | `patchwork.locate` | the points located, in `point` |
+| `patchwork.cell_key` | the points keyed, in `point` |
 
 Runs of different sizes, rank counts and patch layouts then compare per cell or per marker: a
 quadtree mesh and a clustered one cover different numbers of cells, and a weak-scaling series

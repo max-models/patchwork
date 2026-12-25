@@ -142,7 +142,7 @@ Against `devel` (with `regrid(fields=[])` on both sides): mpiarray's `CopyPlan` 
 unpacks with one gather and one scatter per array (flat storage indices found when the plan
 is built) and lays out its pieces with array operations; the cloud-in-cell deposit and
 gather add the markers of all patches in one pass (`bincount` into a buffer of the blocks,
-equal to mpifield's kernels to 1e-12); a marker's owner rank comes from a table where its
+equal to patchwork's kernels to 1e-12); a marker's owner rank comes from a table where its
 patch is on one rank; and the halo signatures test all patches of a level against each
 other at once. Serial, median of 3 runs, ms per step:
 
@@ -195,7 +195,7 @@ nodes of all local patches at once (times in ms per step):
   schedule from 68 to 11 ms when built alone). The other differences are noise: the solver
   setup, which neither branch touches, differs by up to 8% between the runs.
 - With the quadratic and cubic B-splines (one rank, the 386 blocks of 8, 200 000 markers),
-  one compiled call over all patches against mpifield's kernels patch by patch: deposit
+  one compiled call over all patches against patchwork's kernels patch by patch: deposit
   58 → 50 ms (degree 2) and 60 → 61 ms (degree 3), gather 74 → 49 and 57 → 51 ms. For
   cloud-in-cell the compiled call lost to the `bincount` (gather 24 → 38 ms), so it is
   used for degrees 2 and 3 only.
