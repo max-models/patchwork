@@ -136,6 +136,11 @@ def test_halos_and_regridding_under_mpi(tests: str, ranks: int) -> None:
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
 
 
+def test_halos_with_more_ranks_than_fine_patches() -> None:
+    """The halo tests on 8 ranks: in 2D only 4 of them hold patches."""
+    test_halos_and_regridding_under_mpi("test_mpi_halos.py", 8)
+
+
 @pytest.mark.parametrize("placement", ["all", "balanced", "hilbert"])
 @pytest.mark.parametrize(("saved", "loaded"), [(1, 2), (2, 1), (2, 3), (3, 2)])
 def test_a_restart_on_another_number_of_ranks(

@@ -93,7 +93,8 @@ Mesh (`src/patchwork/mesh/`):
 - `HaloExchange`, `Restriction` (`mesh/halos.py`): schedules built once per field from the
   rows of the C++ kernel `kernels/mesh_schedules` (`mesh/schedules.py`: `geometry`,
   `Placement`), executed as gathers and scatters on the field's flat array per rank
-  (`flat_field`; the patch arrays live in it) with one Alltoallv (`mpiarray.IndexPlan`).
+  (`flat_field`; the patch arrays live in it) with one sparse exchange: `_FastIndexPlan` on
+  whole-domain non-periodic hierarchies (`fast_capable`), else `mpiarray.IndexPlan`.
   Used by `exchange_halos` and `restrict`.
 - `gradient_tags`, `function_tags`, `marker_tags`, `marker_counts`, `cluster`,
   `quadtree_boxes`, `curve_ranks`, `knapsack_ranks`, `box_costs` (`mesh/regrid.py`);
