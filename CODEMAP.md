@@ -50,6 +50,7 @@ src/patchwork/
     cut_cell_operator.py CutCellOperator: conservative cut-cell diffusion, floating conductors, LU/GMRES/PETSc/AMG/distributed, small-cell redistribution
     curl_curl.py         CurlCurl on the edges (LU or hypre AMS via PETSc)
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
+    reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG
     poisson.py           solve_poisson: the older cell-centred 2D solve
@@ -164,7 +165,9 @@ Solvers (`src/patchwork/solvers/`):
   (default; LU up to `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid`
   (`CellMultigrid`), `amg` or `petsc`. Methods `solve`, `apply`, `set_diffusion`,
   `set_reaction`, `set_conditions`, `floating_values`, `face_gradients`,
-  `gradient`, `curl`.
+  `gradient`, `curl`, `close`, `rebuild`; reuse counters `solver_setups`,
+  `solver_updates`, `condition_updates`. The layout signature and invalidation
+  helpers are in `solvers/reuse.py`.
 - `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
   fluid leaf cells of a Cartesian hierarchy with `CutCellGeometry`, Dirichlet/Neumann
   domain and embedded conditions (`EmbeddedFloating` adds one conductor unknown whose
