@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `Line.graded_toward(lower, upper, cells, wall=...)`: the line of `cells` cells whose sizes
+  grow from `wall` at one or both walls, geometrically or along a tanh, with no two neighbours
+  further apart than `max_ratio`; `Line.from_tags(line, tags)` splits the tagged cells of a
+  line and grades around them within the same bound.
 - Fields and their compiled kernels moved into patchwork from the former mpifield package:
   `patchwork.fields` holds `Field`, `Weighting` (`LINEAR`, `QUADRATIC`, `CUBIC`), `EdgeWeighting`
   (`WHITNEY`, `QUADRATIC_EDGES`, `CUBIC_EDGES`), `Splines`/`splines(p)`, `bsplines`, `BlockGrid`,
