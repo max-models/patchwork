@@ -5,6 +5,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The CUDA `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a
+  position just below a periodic seam at 0, whose quotient by the length underflows (e.g.
+  `-5e-324`), into the domain, as the CPU versions do; it counted as outside before.
+
 ### Added
 
 - Fields and their compiled kernels moved into patchwork from the former mpifield package:

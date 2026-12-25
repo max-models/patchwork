@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
+from typing import Any
+
 import cunumpy as xp
 import numpy as np
 import pytest
@@ -921,3 +924,52 @@ def test_a_subnormal_position_below_a_periodic_seam_deposits_on_it(
         # to round-off: the neighbour may keep a weight of -5e-324
         np.testing.assert_allclose(charge, expected, rtol=0, atol=1e-15)
         assert patches[0] == 0
+
+
+@pytest.mark.parametrize("value", [float(np.nextafter(0.0, -1.0)), -1e-310])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_cuda_kernels_wrap_a_subnormal_position_as_the_host_ones_do(
+    ndim: int, value: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``floor(x / length)`` is -0 when the quotient underflows: without a correction
+    the position stayed below the seam, outside the domain."""
+    if kernel_testing.emulation_compiler() is None:
+        pytest.skip("needs a C++ compiler")
+    shape = (8, 6, 4)[:ndim]
+    bounds = tuple((0.0, float(n)) for n in shape)
+    mesh = AMRHierarchy(base_shape=shape, bounds=bounds, periodic=(True,) * ndim)
+    mesh.allocate_field("rho", centering="node")
+    point = [np.array([value])] * ndim
+
+    def results() -> list[np.ndarray]:
+        found, cell, _ = mesh._cells(point)
+        return [
+            found,
+            *cell,
+            mesh.cell_key(*point).copy(),
+            mesh.owner(*point, name="rho").copy(),
+            mesh.owner_mask(*point, name="rho").copy(),
+        ]
+
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        expected = results()
+
+    launched = []
+    for name in ("locate_points", "cell_keys", "owner_points", "owner_masks"):
+        module = importlib.import_module(f"patchwork.kernels.{name}")
+
+        def emulated(*args: Any, _cuda: Any = module.kernel.cuda_kernel, _name=name):
+            launched.append(_name)
+            kernel_testing.emulate_cuda_kernel(_cuda, *args, n_threads=1)
+
+        monkeypatch.setattr(module, "kernel", emulated)
+
+    for got, wanted in zip(results(), expected, strict=True):
+        assert np.array_equal(got, wanted)
+    assert set(launched) == {
+        "locate_points",
+        "cell_keys",
+        "owner_points",
+        "owner_masks",
+    }
+    assert expected[0][0] == 0  # inside the domain, on the only patch
