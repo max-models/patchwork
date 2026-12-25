@@ -78,13 +78,25 @@ def check_pair(what: str, split: NodalPoisson, serial: NodalPoisson) -> None:
     )
 
 
-def compare(what: str, build, *, gathered: int = 60, steps: int = 1, **kwargs):
+def compare(
+    what: str,
+    build,
+    *,
+    gathered: int = 60,
+    steps: int = 1,
+    smoother: str = "gauss-seidel",
+    **kwargs,
+):
     """The cycles and the solutions of the split and the serial multigrid."""
     options = {"smoothing_steps": steps, "coarsest_unknowns": 30, "rtol": 1e-12}
     split = NodalPoisson(
         build(WORLD),
         backend=DistributedMultigridBackend(
-            gathered_unknowns=gathered, num_threads=1, **options
+            gathered_unknowns=gathered,
+            num_threads=1,
+            smoother=smoother,
+            initial_guess="zero",
+            **options,
         ),
         **kwargs,
     )
@@ -95,6 +107,40 @@ def compare(what: str, build, *, gathered: int = 60, steps: int = 1, **kwargs):
     )
     check_pair(what, split, serial)
     return split, serial
+
+
+def check_default_smoother(what: str, build, *, gathered: int = 60, **kwargs) -> None:
+    """The default (Chebyshev, FMG) split solve agrees with the serial one."""
+    split = NodalPoisson(
+        build(WORLD),
+        backend=DistributedMultigridBackend(
+            gathered_unknowns=gathered, num_threads=1, rtol=1e-10
+        ),
+        **kwargs,
+    )
+    serial = NodalPoisson(
+        build(MPI.COMM_SELF),
+        backend=MultigridBackend(smoother="gauss-seidel", num_threads=1, rtol=1e-12),
+        **kwargs,
+    )
+    mine = split.solver
+    check(mine.smoother == "chebyshev", f"{what}: default smoother")
+    check(mine.initial_guess == "fmg", f"{what}: default initial guess")
+    points = serial.nodes.coordinates.T
+    source = np.exp(-sum((c - 0.45) ** 2 for c in points) / 0.05)
+    potential, expected = split.solve(source), serial.solve(source)
+    scale = max(float(np.abs(expected).max()), 1.0)
+    error = np.abs(potential - expected).max() / scale
+    check(error < 1e-8, f"{what}: default solve differs by {error:.2e}")
+    # the residual of the default solve is at the request tolerance
+    rhs = split.load @ source + split.constant
+    own = mine._own(rhs)
+    if mine.singular:
+        own = own - mine._sum([own.sum()])[0] / mine._free.size
+    residual = own - mine._product(mine._solve(rhs, None))
+    reference = float(np.sqrt(mine._sum([own @ own])[0]))
+    relative = float(np.sqrt(mine._sum([residual @ residual])[0])) / reference
+    check(relative < 2e-10, f"{what}: relative residual {relative:.2e}")
 
 
 def rectangle(comm, base=(32, 24), patches=(), **kwargs) -> AMRHierarchy:
@@ -240,6 +286,27 @@ def main() -> None:
     compare("gathered", rectangle, faces=faces, gathered=10**6)
     # more ranks than fit: some hold no unknowns
     compare("tiny", lambda c: rectangle(c, base=(4, 2)), gathered=1)
+    # the default smoother (Chebyshev in single precision, FMG initial guess)
+    check_default_smoother("default rectangle", rectangle, faces=faces)
+    check_default_smoother(
+        "default periodic",
+        lambda c: rectangle(c, patches=NESTED, periodic=(False, True)),
+        faces=faces | {"x_lower": Dirichlet(0.0)},
+    )
+    check_default_smoother(
+        "default singular",
+        rectangle,
+        faces={f: Neumann(0.0) for f in ("x_lower", "x_upper", "y_lower", "y_upper")},
+    )
+    check_default_smoother(
+        "default body",
+        lambda c: rectangle(c, patches=NESTED),
+        embedded=[body],
+        faces=faces,
+    )
+    check_default_smoother(
+        "default 3D", box, faces={"z_lower": Neumann(0.3)}, gathered=200
+    )
 
     solver = NodalPoisson(
         rectangle(WORLD), backend=DistributedMultigridBackend(max_iterations=1)

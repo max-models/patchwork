@@ -211,6 +211,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `benchmarks/scaling/bench_multigrid.py` times it.
 - `coarser_hierarchies` halves a base level whose boxes fill the rectangle also when their bounds
   are odd (a grid split over ranks), so its multigrid coarsens as that of one box does.
+- The split geometric multigrid scales further in 3D: its default smoother is Chebyshev in single
+  precision (one ghost exchange per step instead of after every colour; `smoother="gauss-seidel"`
+  keeps the serial V-cycle to round-off) with an FMG starting guess (`initial_guess="zero"` to
+  disable), its rows are extracted without copying the sparse patterns, and its setup skips graph
+  colouring for Chebyshev. `AutoBackend` (`backend="auto"`) now resolves by mesh size and rank count:
+  direct FFT/LU on one rank, the split multigrid on refined meshes and on several ranks, with PETSc
+  or pyamg only where geometric multigrid cannot go and a `reason` saying so; on CuPy arrays it
+  solves on the host with a warning. `solve_owned` detects the solver's `solve_local` itself, so an
+  `auto` backend resolved to LU/FFT works with it.
+- `PetscBackend` / `DistributedMultigridBackend` solve only the owned rows prepared by
+  `NodalPoisson`'s distributed numbering (`CompositeNodes.node_ranks`), and a rank with no unknowns
+  still joins every collective.
 - Kernels `csr_apply` and `csr_relax` (products with, and Gauss-Seidel over, some rows of a matrix).
 - `FFTBackend` takes embedded bodies (Dirichlet or Neumann, 2D and 3D, one rank, a Dirichlet axis):
   `CapacitanceSolver` solves the box by FFT and corrects the rows next to the bodies by Woodbury's

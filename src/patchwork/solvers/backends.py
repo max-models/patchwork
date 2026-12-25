@@ -22,7 +22,9 @@ give the same answer to round-off (or to the tolerance of an iterative one).
   them (`CapacitanceSolver`): two transforms and a small dense solve.
 - ``"auto"`` (`AutoBackend`): the tridiagonal LU on a line, the FFT
   where it applies (with bodies on boxes of at least `CAPACITANCE_MIN_UNKNOWNS`
-  unknowns), the LU elsewhere.
+  unknowns), the LU on a refined mesh up to `AUTO_LU_UNKNOWNS` unknowns, else
+  ``"distributed-multigrid"`` (PETSc only for mapped patches, where geometric
+  multigrid cannot go).
 - ``"amg"`` (`AMGBackend`): algebraic multigrid (pyamg's classical Ruge--Stueben
   hierarchy) preconditioning CG for a symmetric operator and GMRES otherwise, on every
   rank; the preconditioner can be kept and reused for nearby operators (`AMGSolver`).
@@ -1250,35 +1252,100 @@ class FFTBackend(Backend):
         return f"FFTBackend(spectral={self.spectral!r}, workers={self.workers!r})"
 
 
-class AutoBackend(Backend):
-    """The fastest exact backend: the LU on a line, else the FFT where it applies, else the LU.
+#: The most unknowns for which ``"auto"`` keeps the direct LU on a refined mesh.
+AUTO_LU_UNKNOWNS = 2000
 
-    On a line (a tridiagonal operator) the LU's solve costs a few operations
-    per node, less than the transforms; on a uniform mesh in more dimensions,
-    the transforms cost less than the triangular solves of the sparse LU.
+
+class AutoBackend(Backend):
+    """The fastest exact backend by size and rank count.
+
+    On one rank: the tridiagonal LU on a line, the FFT where it applies (with
+    its body correction on large boxes), the LU on a refined mesh up to
+    `AUTO_LU_UNKNOWNS` unknowns, else the geometric multigrid with its rows
+    split over the ranks (`"distributed-multigrid"`). On several ranks the
+    operator is assembled in the distributed numbering, so it only takes a
+    distributed backend: `"distributed-multigrid"` for every system the
+    geometric multigrid supports, else PETSc (mapped patches). When PETSc or
+    pyamg is missing, `resolve` falls back to the available distributed path
+    and its reason says so.
     """
 
     name = "auto"
+    distributed = True
 
     def __init__(self) -> None:
-        """The two candidates; with bodies the FFT only on large boxes, where it is faster."""
+        """The direct candidates; with bodies the FFT only on large boxes."""
         self.fft = FFTBackend()
         self.lu = LUBackend()
+        #: Why `resolve` chose the backend of the last system; for messages and tests.
+        self.reason = ""
+
+    def _direct(self, system: LinearSystem) -> tuple[Backend, str] | None:
+        """The direct backend on one rank, or ``None`` to go iterative."""
+        if self.lu.unsupported(system) is None and _tridiagonal(system.matrix):
+            return self.lu, "tridiagonal LU on a line"
+        if self.fft.unsupported(system) is None:
+            if not system.bodies:
+                return self.fft, "FFT on a uniform box"
+            if system.unknowns.size >= CAPACITANCE_MIN_UNKNOWNS:
+                parts = self.fft.capacitance_parts(system)
+                if isinstance(parts, str) or parts["rows"].size > CAPACITANCE_MAX_ROWS:
+                    if system.unknowns.size <= AUTO_LU_UNKNOWNS:
+                        return self.lu, "LU (FFT body correction too large)"
+                    return None
+                return self.fft, "FFT with its body correction"
+            if system.unknowns.size <= AUTO_LU_UNKNOWNS:
+                return self.lu, "LU (small box with bodies)"
+            return None
+        if system.nodes.ndim == 1:
+            return self.lu, "LU on a line"
+        if (
+            system.unknowns.size <= AUTO_LU_UNKNOWNS
+            and self.lu.unsupported(system) is None
+        ):
+            return self.lu, "LU (small operator)"
+        return None
+
+    def resolve(self, system: LinearSystem) -> tuple[Backend, str]:
+        """The backend ``system`` gets and why it was chosen."""
+        comm = system.comm
+        size = 1 if comm is None else int(comm.Get_size())
+        if size == 1:
+            direct = self._direct(system)
+            if direct is not None:
+                return direct
+        from patchwork.solvers.distributed_multigrid import (  # noqa: PLC0415
+            DistributedMultigridBackend,
+        )
+
+        multigrid = DistributedMultigridBackend()
+        reason = multigrid.unsupported(system)
+        if reason is None:
+            if size == 1:
+                return multigrid, "distributed-multigrid on one rank (large mesh)"
+            return multigrid, f"distributed-multigrid on {size} ranks"
+        # geometric multigrid refuses it (mapped patches): PETSc on several ranks
+        from patchwork.solvers.distributed import has_petsc  # noqa: PLC0415
+
+        if has_petsc():
+            return PetscBackend(), f"{reason}; auto falls back to PETSc"
+        if size == 1:
+            try:
+                import pyamg  # noqa: F401, PLC0415
+            except ImportError:
+                pass
+            else:
+                return AMGBackend(), f"{reason}; auto falls back to AMG (pyamg)"
+        raise ValueError(
+            f"{reason}; auto falls back to PETSc, which is not available "
+            "(install petsc4py for backend='petsc' or 'auto' on mapped patches)"
+        )
 
     def choose(self, system: LinearSystem) -> Backend:
         """The backend ``system`` gets."""
-        if self.lu.unsupported(system) is None and _tridiagonal(system.matrix):
-            return self.lu
-        if self.fft.unsupported(system) is not None:
-            return self.lu
-        if system.bodies:
-            # the FFT and its correction where they beat the LU's triangular solves
-            if system.unknowns.size < CAPACITANCE_MIN_UNKNOWNS:
-                return self.lu
-            parts = self.fft.capacitance_parts(system)
-            if isinstance(parts, str) or parts["rows"].size > CAPACITANCE_MAX_ROWS:
-                return self.lu
-        return self.fft
+        backend, reason = self.resolve(system)
+        self.reason = reason
+        return backend
 
     def unsupported(self, system: LinearSystem) -> str | None:
         """What the chosen backend cannot solve."""

@@ -186,12 +186,14 @@ Solvers (`src/patchwork/solvers/`):
   `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
   (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.
 - `Backend` subclasses (`solvers/backends.py`): `LUBackend`, `PetscBackend`,
-  `FFTBackend`, `AMGBackend` (`AMGSolver`), `AutoBackend`; each has
+  `FFTBackend`, `AMGBackend` (`AMGSolver`), `AutoBackend` (resolves by size and
+  rank count, `resolve`/`reason` saying which path and why); each has
   `unsupported(system)` and `setup(system)` returning an object with `solve(rhs)`.
   `backend_of` maps a name to a backend. `MultigridBackend` / `CompositeMultigrid`
   live in `solvers/multigrid.py`, `DistributedMultigridBackend` /
-  `DistributedMultigrid` (the same V-cycle, its rows split over the ranks) in
-  `solvers/distributed_multigrid.py`.
+  `DistributedMultigrid` (the same V-cycle, its rows split over the ranks;
+  Chebyshev in single precision with FMG by default, `gauss-seidel` and `zero`
+  optional) in `solvers/distributed_multigrid.py`.
 - `PetscSystem` (`solvers/distributed.py`): row-distributed PETSc matrix and KSP.
 - `solve_poisson` (`solvers/poisson.py`): cell-centred, 2D, uniform axes, one constant
   Dirichlet value; kept for the early examples and tutorials.
@@ -242,8 +244,9 @@ are Galerkin products; Chebyshev or Gauss-Seidel smoothing, LU on the coarsest l
 the V-cycle preconditions CG (GMRES with embedded bodies). The cycle itself can run as
 the `multigrid_vcycle` kernel. `solvers/distributed_multigrid.py` splits the levels above
 `GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, `_Level` per level, ghosts by
-persistent messages in `_Halo`, kernels `csr_relax` and `csr_apply`) and runs the levels
-below on every rank (`VCycle`).
+persistent messages in `_Halo`, `scipy.sparse` single-precision Chebyshev by default or kernels
+`csr_relax` and `csr_apply` for Gauss--Seidel) and runs the levels below on every rank
+(`VCycle`).
 
 Kernels (`src/patchwork/kernels/`): each folder has `__init__.py` defining
 `kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=...)`, plus
