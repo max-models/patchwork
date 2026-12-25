@@ -72,6 +72,7 @@ __global__ void deposit_nodes(
             local_x = position_x - num_x * floor(position_x / num_x);
             cell_x = (long long)floor(local_x);
             if (cell_x > num_x - 1) cell_x = num_x - 1;
+            if (cell_x < 0) cell_x = 0;
         }
     } else {
         if (position_x < 0.0 || position_x > num_x) return;
@@ -82,6 +83,7 @@ __global__ void deposit_nodes(
             local_y = position_y - num_y * floor(position_y / num_y);
             cell_y = (long long)floor(local_y);
             if (cell_y > num_y - 1) cell_y = num_y - 1;
+            if (cell_y < 0) cell_y = 0;
         }
     } else {
         if (position_y < 0.0 || position_y > num_y) return;

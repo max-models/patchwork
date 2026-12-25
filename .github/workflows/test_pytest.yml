@@ -84,6 +84,52 @@ jobs:
           python -c "from petsc4py import PETSc; print(PETSc.Sys.getVersion())"
           python -m pytest -ra src/patchwork/tests/unit/test_distributed.py src/patchwork/tests/unit/test_distributed_multigrid.py src/patchwork/tests/unit/test_block_poisson.py src/patchwork/tests/unit/test_mpi.py src/patchwork/tests/unit/test_curl_curl.py
 
+
+  # The same fields and kernel tests under mpiexec: the parallel ones check that fields and
+  # deposits do not depend on the number of ranks.
+  mpi:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ranks: [2, 4]
+
+    # a rank that waits for another forever would hold the runner for six hours
+    timeout-minutes: 30
+    env:
+      # Open MPI 5.0.10's shared-memory BTL can hang in Waitall (open-mpi/ompi#12979)
+      OMPI_MCA_pml: ob1
+      OMPI_MCA_btl: self,tcp
+      OMPI_MCA_btl_tcp_if_include: lo
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Open MPI
+        uses: mpi4py/setup-mpi@v1
+        with:
+          mpi: openmpi
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install project with mpi4py built against Open MPI
+        run: |
+          uv sync --extra test
+          uv pip install --no-binary mpi4py mpi4py
+
+      - name: Run the fields and kernel tests under mpiexec -n ${{ matrix.ranks }}
+        run: |
+          mpiexec -n ${{ matrix.ranks }} --oversubscribe .venv/bin/python -m pytest -q \
+            -p no:cacheprovider --with-mpi -o faulthandler_timeout=600 \
+            src/patchwork/tests/fields src/patchwork/tests/kernels
+
+      - name: Run the MPI example
+        run: mpiexec -n ${{ matrix.ranks }} --oversubscribe .venv/bin/python examples/mpi/deposit_on_ranks.py
+
   # PyPI rejects a release whose metadata has a direct reference (name @ git+...), so a pull
   # request to main fails here instead of the release after the merge.
   no-direct-references:
