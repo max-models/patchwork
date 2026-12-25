@@ -147,12 +147,11 @@ def cell_source(x: np.ndarray, c: float = 0.5) -> np.ndarray:
     return cell_source_into(x, c, out, np.empty_like(out), np.empty_like(out))
 
 
-def gaussian_error(
-    points: np.ndarray, result: np.ndarray, scratch: np.ndarray
-) -> float:
+def gaussian_error(points: np.ndarray, result: np.ndarray) -> float:
     """Maximum error against the Gaussian without allocating a full field."""
     count = int(points.shape[1])
-    chunk = 1 << 15
+    chunk = min(1 << 15, max(count, 1))
+    scratch = np.empty(2 * chunk)
     best = 0.0
     real = np.real(result)
     for start in range(0, count, chunk):
@@ -257,7 +256,7 @@ def run(args: argparse.Namespace, comm) -> dict:
                 comm.Barrier()
             times.append(time.perf_counter() - start)
         data += source_time
-        error = gaussian_error(points, result, source)
+        error = gaussian_error(points, result)
     else:
         start = time.perf_counter()
         with profiled.region("b2.setup", work, "cell"):
