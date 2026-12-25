@@ -5,6 +5,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The compiled cell solver behind `CellOperator(backend="multigrid")` and its kernels run on all
+  OpenMP threads (`OMP_NUM_THREADS`) on levels of at least 16384 cells. The iteration counts and
+  the tolerance hold at every thread count; the solution differs by round-off between them.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

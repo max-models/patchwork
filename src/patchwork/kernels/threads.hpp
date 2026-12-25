@@ -8,29 +8,17 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#if defined(__unix__) || defined(__APPLE__)
-#include <unistd.h>
-#endif
 
 namespace patchwork_threads {
 
 using i64 = std::int64_t;
 
-// Whether this process was forked after the kernel was loaded. The threads of libgomp do
-// not survive a fork, and a parallel region in the child would wait for them forever.
-#if defined(__unix__) || defined(__APPLE__)
-static const pid_t loaded_by = getpid();
-inline bool forked() { return getpid() != loaded_by; }
-#else
-inline bool forked() { return false; }
-#endif
-
-// The threads for `work` elements: one below `least` and in a forked child, else
-// OMP_NUM_THREADS. There is no size in between, because libgomp ends the threads that a smaller team leaves out and the
-// next larger one has to start them again.
+// The threads for `work` elements: one below `least`, else OMP_NUM_THREADS. There is no size
+// in between: libgomp ends the threads that a smaller team leaves out, and the next larger
+// one has to start them again. In a process forked from Python cunumpy sets one thread.
 inline int team(i64 work, i64 least) {
 #ifdef _OPENMP
-    return work < least || forked() ? 1 : omp_get_max_threads();
+    return work < least ? 1 : omp_get_max_threads();
 #else
     (void)work;
     (void)least;

@@ -14,7 +14,6 @@ JOB = r"""
 import ctypes
 import hashlib
 import json
-import multiprocessing
 import os
 import sys
 
@@ -99,23 +98,36 @@ for n in (16, 160):
         )
 
 
-# The threads that a call starts, after the earlier ones have ended (Linux).
+# The threads that a call starts (Linux). The earlier ones are told to end first, but may
+# still be listed for a moment: compare the ids, not the counts.
 def started(call):
     ctypes.CDLL("libgomp.so.1").omp_pause_resource_all(2)  # omp_pause_hard
-    before = len(os.listdir("/proc/self/task"))
+    before = set(os.listdir("/proc/self/task"))
     call()
-    return len(os.listdir("/proc/self/task")) - before
+    return len(set(os.listdir("/proc/self/task")) - before)
 
 
 def kernels(n):
-    p, dense, coarse = 3, 3 * n * n, 2 * n * n
+    p, dense = 3, 3 * n * n
     a, b, c, d, e, f, g = np.ones((7, dense))
     out, cf = np.zeros(dense), np.ones(2 * n * 8)
-    return {
-        "apply": lambda: apply_kernel(cf, a, b, c, d, e, f, out, n, p, 0, 1, 0, 0.8),
-        "transfer": lambda: transfer_kernel(a[:coarse], out, n, p, 0),
-        "vector": lambda: vector_kernel(a, b, c, out, 1.0, 1.0, 0.0, dense, 0),
+    calls = {
+        f"apply {mode}": lambda mode=mode: apply_kernel(
+            cf, a, b, c, d, e, f, out, n, p, 0, 1, mode, 0.8
+        )
+        for mode in range(4)
     }
+    calls |= {
+        f"transfer {mode}": lambda mode=mode: transfer_kernel(a, out, n, p, mode)
+        for mode in range(6)
+    }
+    calls |= {
+        f"vector {mode}": lambda mode=mode: vector_kernel(
+            a, b, c, out, 1.0, 1.0, 0.0, dense, mode
+        )
+        for mode in (0, 1)
+    }
+    return calls
 
 
 threads = {}
@@ -125,22 +137,49 @@ if sys.platform == "linux" and os.environ["PATCHWORK_OPENMP"] == "1":
     threads["large"] = {
         name: started(call) for name, call in (kernels(256) | solver_calls).items()
     }
-    child = multiprocessing.get_context("fork").Process(target=solver_calls["solve"])
-    child.start()
-    child.join(60)
-    exitcode = child.exitcode
-    child.kill()
-    assert exitcode == 0, "a forked child does not finish"
 print(json.dumps({"digest": digest.hexdigest(), "solves": solves, "threads": threads}))
 """
 
 
-def _run(threads: str) -> dict:
+FORK = r"""
+import multiprocessing
+import os
+
+import numpy as np
+from cunumpy.threads import openmp_threads
+
+from patchwork import AMRHierarchy, CellOperator, CompositeCells
+
+
+def solve(n, child=False):
+    if child and openmp_threads() != 1:
+        os._exit(77)  # a threaded kernel would wait forever
+    mesh = AMRHierarchy(base_shape=(n, n))
+    mesh.add_patch(level=1, box=((n // 2, 3 * n // 2),) * 2)
+    cells = CompositeCells(mesh)
+    operator = CellOperator(
+        mesh, diffusion=1.0, reaction=1.0, cells=cells, backend="multigrid"
+    )
+    operator.solve(np.ones(len(cells.centers)))
+    assert operator._fast is not None
+
+
+solve(160)
+child = multiprocessing.get_context("fork").Process(target=solve, args=(160, True))
+child.start()
+child.join(60)
+exitcode = child.exitcode
+child.kill()
+print(exitcode)
+"""
+
+
+def _run(threads: str, job: str = JOB):
     env = os.environ | {"PATCHWORK_OPENMP": "1", "OMP_NUM_THREADS": threads}
     if threads == "no OpenMP":
         env |= {"PATCHWORK_OPENMP": "0", "OMP_NUM_THREADS": "4"}
     result = subprocess.run(
-        [sys.executable, "-c", JOB],
+        [sys.executable, "-c", job],
         capture_output=True,
         text=True,
         timeout=300,
@@ -170,3 +209,12 @@ def test_the_cell_kernels_and_the_solver_do_not_depend_on_the_threads() -> None:
             assert one[0] == two[0], threads
             assert one[1] <= one[2], threads
             assert one[3] == pytest.approx(two[3], rel=1e-9, abs=1e-12), threads
+
+
+@pytest.mark.skipif(emulation_compiler() is None, reason="no C++ compiler")
+@pytest.mark.skipif(sys.platform != "linux", reason="forks")
+def test_the_solver_finishes_in_a_forked_child() -> None:
+    exitcode = _run("3", FORK)
+    if exitcode == 77:
+        pytest.skip("this cunumpy does not set one thread in forked processes")
+    assert exitcode == 0
