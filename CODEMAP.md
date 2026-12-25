@@ -55,9 +55,10 @@ src/patchwork/
                          splines.py, bsplines.py, faces.py, line.py, evaluate.py, prescribed.py,
                          _types.py, _method_checks.py
   kernels/               compiled kernels of the fields and of the AMR spaces, one folder each
-    locate_points/  deposit_nodes/  deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/
-    gather_blocks/  multigrid_vcycle/  gather_linear_*  scatter_linear_*  gather_quadratic_* ...
-                         (and catalogue.py for the field kernels)
+    locate_points/  cell_keys/  owner_points/  owner_masks/  deposit_nodes/
+    deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/  gather_blocks/  multigrid_vcycle/
+    gather_linear_*  scatter_linear_*  gather_quadratic_* ...  scatter_patches_*  gather_patches_*
+                         (catalog.py lists the field kernels)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
 examples/                short scripts, each saves a PNG next to itself
 tutorials/               01..23 Jupyter notebooks, published as the docs' examples
@@ -196,8 +197,10 @@ regrid and solve parts):
    mpiarray array per patch, on the patch's ranks, with a halo.
 2. Markers: `locate` (kernel `locate_points`) finds each point's finest patch, `owner`
    and `migrate` move markers to the rank holding their block (`mpiarray.migrate`).
-3. Deposit: `AMRHierarchy.deposit` spreads charge per patch block with patchwork
-   weights (kernel `scatter_blocks`); `accumulate_halos` (`mesh/accumulate.py`) sums
+3. Deposit: `AMRHierarchy.deposit` spreads the linear charge in one fused
+   `patchwork.kernels.scatter_patches_*` call over the flat blocks of all patches (with a
+   patch map of the finest lattice; degrees 2 and 3 use `scatter_blocks`);
+   `accumulate_halos` (`mesh/accumulate.py`) sums
    halos and duplicate node copies into the copy `CompositeNodes.from_patches`
    reads. Alternatively `CompositeNodes.deposit` deposits directly on the composite
    nodes (kernels `deposit_nodes_1d`, `deposit_nodes`, `deposit_nodes_3d`).
@@ -257,10 +260,12 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
   `quadtree_boxes`, `new_boxes`, `AMRHierarchy.regrid`.
 - Load balance across ranks -> `curve_ranks`, `knapsack_ranks`, `box_costs` in
   `mesh/regrid.py`; `AMRHierarchy._new_patch`, `rebalance`.
-- Particle location, migration -> `AMRHierarchy.locate`, `owner`, `migrate`;
-  kernel `kernels/locate_points/`.
+- Particle location, migration -> `AMRHierarchy.locate`, `owner`, `owner_mask`,
+  `migrate`; kernels `kernels/locate_points/`, `owner_points/`, `owner_masks/`. Marker
+  sort keys -> `AMRHierarchy.cell_key`, kernel `kernels/cell_keys/`.
 - Charge deposit / field gather on patches -> `AMRHierarchy.deposit`, `interpolate`,
-  `node_grid`; kernels `scatter_blocks`, `gather_blocks`; `mesh/accumulate.py`.
+  `node_grid`; kernels `scatter_patches_*` (patchwork, linear), `scatter_blocks`,
+  `gather_blocks`; `mesh/accumulate.py`.
 - Composite-node deposit, hanging nodes, node numbering -> `CompositeNodes` in
   `spaces/nodes.py`.
 - Mass or stiffness matrices (lumped vs consistent) -> `spaces/mass.py`.

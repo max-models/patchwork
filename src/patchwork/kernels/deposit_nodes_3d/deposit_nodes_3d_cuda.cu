@@ -57,14 +57,18 @@ __global__ void deposit_nodes_3d(
         // NaN (and infinite) positions deposit nothing
         if (!(position > -1.0e300 && position < 1.0e300)) return;
         long long number = cells(axis);
-        long long index = (long long)floor(position);
+        long long index = 0;
         double wrapped = position;
         if (periodic(axis) == 1) {
-            // Python's modulo: not negative
-            index = ((index % number) + number) % number;
-            wrapped = position - number * floor(position / number);
+            if (!(position >= 0.0 && position < number)) {
+                wrapped = position - number * floor(position / number);
+            }
+            index = (long long)floor(wrapped);
+            if (index > number - 1) index = number - 1;
+            if (index < 0) index = 0;
         } else {
             if (position < 0.0 || position > number) return;
+            index = (long long)floor(position);
             if (index > number - 1) index = number - 1;
         }
         cell[axis] = index;

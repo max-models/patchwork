@@ -60,6 +60,9 @@ Step by step, from a first hierarchy to stencils on patches:
     advected pulse with and without the flux register, and the order of the scheme with it.
 22. [Graded lines](/patchwork/examples/22-graded-lines/): `Line`, a 1D mesh of sorted nodes, for a
     sheath resolved by cells that shrink toward the wall, and the line of a refined hierarchy.
+23. [Fused deposit and gather](/patchwork/examples/23-fused-marker-deposit/): the linear
+    marker deposit and gather of all patches in one compiled call, exact charge across seam
+    and patch faces, and the adjoint identity.
 
 23. [Cut cells on patches](/patchwork/examples/23-cut-cells/): `CutCellGeometry`
     gives leaf-cell fluid fractions, face apertures, centroids and marker membership
