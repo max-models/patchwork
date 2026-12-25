@@ -11,6 +11,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   patches (it was counted twice, which broke the continuity equation), and a path that lies
   beyond the wall of a gap by rounding deposits its current.
 
+### Changed
+
+- On a 1D mesh without gaps `CompositeEdges.deposit_paths` and `gather` run on the line kernels
+  instead of patch by patch: 1e5 paths on a three-level line take 1.5 ms instead of 9.5 ms,
+  the gather 0.6 ms instead of 4.0 ms. `gather` there also checks the number of edge values.
+
 ### Added
 
 - `Line.graded_toward(lower, upper, cells, wall=...)`: the line of `cells` cells whose sizes
