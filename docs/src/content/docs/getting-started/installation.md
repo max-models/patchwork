@@ -55,6 +55,12 @@ disk. Each also has a version for [Pyccel](https://github.com/pyccel/pyccel)
 | `PATCHWORK_OPENMP` | `1` | `0` builds them without OpenMP |
 | `OMP_NUM_THREADS` | all cores | threads per process; under MPI, the cores per rank |
 
+The compiled kernels use all threads of `OMP_NUM_THREADS` where there is enough work: halo
+exchanges and restrictions from about 10,000 values on. Smaller ones run on one thread, since
+waking the threads would take longer. Halo and restriction values are the same to the last bit at
+every thread count. Under MPI, keep ranks × threads at or below the number of cores: with more,
+the results are the same, but the threads wait for each other and every step gets much slower.
+
 Compiling needs a C++ compiler. Without one, run the NumPy versions:
 `cunumpy.kernels.set_host_kernel_implementation("numpy")`. The fields and their kernels are
 documented under [Fields](/patchwork/fields/).

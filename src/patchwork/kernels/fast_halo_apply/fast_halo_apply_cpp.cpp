@@ -1,9 +1,19 @@
 // Apply one halo schedule: same-level copies and interpolation into a flat field.
+//
+// The three stages (gather, scatter, interpolate) each run on all threads once the rows and
+// copies are worth it. No interpolation row reads a point that a copy or another row writes,
+// and each writes a point of its own. The copies of a nodal field write a shared node once
+// per patch that holds it, and the last one counts: their scatter stays on one thread.
 #include <cstdint>
+
+#include "patchwork/kernels/threads.hpp"
 
 namespace {
 
 using i64 = int64_t;
+
+/* Fewest copies and interpolation rows worth waking the threads. */
+constexpr i64 MIN_PARALLEL = 16384;
 
 template <int D>
 void compact_rows(i64 rows, const double* source, const i64* target,
@@ -173,6 +183,19 @@ void fraction_rows(i64 rows, const double* source, const i64* target,
             fractions + row * D, slots + row * C, source);
 }
 
+// result[copy_to[i]] = result[copy_from[i]] for copies that read no point another writes.
+void copy_rows(i64 first, i64 last, double* result, const i64* copy_from,
+               const i64* copy_to) {
+    i64 i = first;
+    for (; i + 4 <= last; i += 4) {
+        result[copy_to[i]] = result[copy_from[i]];
+        result[copy_to[i + 1]] = result[copy_from[i + 1]];
+        result[copy_to[i + 2]] = result[copy_from[i + 2]];
+        result[copy_to[i + 3]] = result[copy_from[i + 3]];
+    }
+    for (; i < last; ++i) result[copy_to[i]] = result[copy_from[i]];
+}
+
 }  // namespace
 
 extern "C" void fast_halo_apply(
@@ -197,52 +220,39 @@ extern "C" void fast_halo_apply(
     (void)copy_from_shape;
     (void)scratch_shape;
     (void)result_shape;
-    i64 i = 0;
-    if (compact & 4) {
-        for (; i + 4 <= copy_count; i += 4) {
-            result[copy_to[i]] = result[copy_from[i]];
-            result[copy_to[i + 1]] = result[copy_from[i + 1]];
-            result[copy_to[i + 2]] = result[copy_from[i + 2]];
-            result[copy_to[i + 3]] = result[copy_from[i + 3]];
-        }
-        for (; i < copy_count; ++i) result[copy_to[i]] = result[copy_from[i]];
-    } else {
-        for (; i + 4 <= copy_count; i += 4) {
-            scratch[i] = result[copy_from[i]];
-            scratch[i + 1] = result[copy_from[i + 1]];
-            scratch[i + 2] = result[copy_from[i + 2]];
-            scratch[i + 3] = result[copy_from[i + 3]];
-        }
-        for (; i < copy_count; ++i) scratch[i] = result[copy_from[i]];
-        i = 0;
-        for (; i + 4 <= copy_count; i += 4) {
-            result[copy_to[i]] = scratch[i];
-            result[copy_to[i + 1]] = scratch[i + 1];
-            result[copy_to[i + 2]] = scratch[i + 2];
-            result[copy_to[i + 3]] = scratch[i + 3];
-        }
-        for (; i < copy_count; ++i) result[copy_to[i]] = scratch[i];
-    }
     const i64 rows = target_shape[0];
+    const int threads = patchwork_threads::team(copy_count + rows, MIN_PARALLEL);
+    const bool cells = compact & 4;
+    if (cells) {
+        patchwork_threads::split(copy_count, threads, [&](i64 first, i64 last) {
+            copy_rows(first, last, result, copy_from, copy_to);
+        });
+    } else {
+        patchwork_threads::split(copy_count, threads, [&](i64 first, i64 last) {
+            for (i64 i = first; i < last; ++i) scratch[i] = result[copy_from[i]];
+        });
+        for (i64 i = 0; i < copy_count; ++i) result[copy_to[i]] = scratch[i];
+    }
     const i64 mode = compact & 3;
-    if (mode == 2) {
-        if (ndim == 1)
-            fraction_rows<1>(rows, source, target, slots, weights, result);
-        else if (ndim == 2)
-            fraction_rows<2>(rows, source, target, slots, weights, result);
-        else
-            fraction_rows<3>(rows, source, target, slots, weights, result);
-        return;
-    }
-    if (mode) {
-        if (ndim == 1)
-            compact_rows<1>(rows, source, target, base, fractions, strides, result);
-        else if (ndim == 2)
-            compact_rows<2>(rows, source, target, base, fractions, strides, result);
-        else
-            compact_rows<3>(rows, source, target, base, fractions, strides, result);
-        return;
-    }
-    if (rows > 0)
-        row_rows(rows, columns, source, target, slots, weights, result);
+    const i64 corners = i64(1) << ndim;
+    patchwork_threads::split(rows, threads, [&](i64 first, i64 last) {
+        const i64 count = last - first;
+        const i64* to = target + first;
+        if (mode == 2) {
+            const i64* from = slots + first * corners;
+            const double* f = weights + first * ndim;
+            if (ndim == 1) fraction_rows<1>(count, source, to, from, f, result);
+            else if (ndim == 2) fraction_rows<2>(count, source, to, from, f, result);
+            else fraction_rows<3>(count, source, to, from, f, result);
+        } else if (mode) {
+            const i64* from = base + first;
+            const double* f = fractions + first * ndim;
+            if (ndim == 1) compact_rows<1>(count, source, to, from, f, strides, result);
+            else if (ndim == 2) compact_rows<2>(count, source, to, from, f, strides, result);
+            else compact_rows<3>(count, source, to, from, f, strides, result);
+        } else {
+            row_rows(count, columns, source, to, slots + first * columns,
+                     weights + first * columns, result);
+        }
+    });
 }

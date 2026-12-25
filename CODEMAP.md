@@ -340,7 +340,7 @@ src/patchwork/fields/
     grid_cells.hpp       C++: cells and weights of an axis (Linear, Spline<DEGREE>, LineAxis)
     grid_markers.hpp     C++: threaded gather and scatter of nodes, forms and edges in 1D to 3D
     grid_paths.hpp       C++: the path deposits (Whitney and spline edges)
-    deposit_nodes.hpp, block_rows.hpp, csr_rows.hpp
+    deposit_nodes.hpp, block_rows.hpp, csr_rows.hpp, threads.hpp
                          C++: the deposit on composite nodes, stencils on blocks, sparse rows
     _metal_grid.py       Metal (MLX) helpers: float32 cell header, scatter with float atomics
   tests/unit/            Field, weightings, edges, splines, clamped, density, evaluate, method cards

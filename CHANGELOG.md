@@ -13,6 +13,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   where a C++ compiler is available. The spline path deposits and the 1D deposit on composite
   nodes now use threads, and a non-finite or far away position no longer indexes outside the field.
 
+### Changed
+
+- The compiled halo exchange and restriction kernels run on all OpenMP threads
+  (`OMP_NUM_THREADS`) from about 10,000 values on, with the same values to the last bit at every
+  thread count. Smaller exchanges and the copies of shared nodes stay on one thread.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
