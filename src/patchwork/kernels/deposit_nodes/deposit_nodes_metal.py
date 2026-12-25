@@ -40,7 +40,7 @@ MAX_GROUPS = 64
 
 #: The most copies of the charge a threadgroup adds into (as many as fit in
 #: `SHARED_NODES`), for points crowded into few cells (2026-12-10: four took a deposit of
-#: 196k markers in 32 cells from 3.0 to 0.61 ms in mpifield's scatter_rows_2d).
+#: 196k markers in 32 cells from 3.0 to 0.61 ms in patchwork's scatter_rows_2d).
 REPLICAS = 4
 
 #: The rule for a point whose lattice cell is in a gap of the domain, in float32.
@@ -100,7 +100,7 @@ _SOURCE = """
         if (periodic[0] == 1) {
             if (!(position_x >= 0.0f && position_x < (float)num_x)) {
                 local_x = position_x - (float)num_x * metal::floor(position_x / (float)num_x);
-                cell_x = metal::min((int)metal::floor(local_x), num_x - 1);
+                cell_x = metal::max(metal::min((int)metal::floor(local_x), num_x - 1), 0);
             }
         } else {
             if (position_x < 0.0f || position_x > (float)num_x) continue;
@@ -109,7 +109,7 @@ _SOURCE = """
         if (periodic[1] == 1) {
             if (!(position_y >= 0.0f && position_y < (float)num_y)) {
                 local_y = position_y - (float)num_y * metal::floor(position_y / (float)num_y);
-                cell_y = metal::min((int)metal::floor(local_y), num_y - 1);
+                cell_y = metal::max(metal::min((int)metal::floor(local_y), num_y - 1), 0);
             }
         } else {
             if (position_y < 0.0f || position_y > (float)num_y) continue;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -82,6 +83,39 @@ def staggering(centering: str, ndim: int) -> tuple[bool, ...]:
     if axis >= ndim and ndim != 2:
         raise ValueError(f"a {ndim}D hierarchy has no {centering}s")
     return tuple(a != axis for a in range(ndim))
+
+
+def _cell_key_capacity(cells: Sequence[int], patches: int) -> int:
+    """Return how many cell keys a hierarchy of `patches` patches can address.
+
+    The largest key `cell_key` gives is one less: a patch index below `patches`
+    times the finest-lattice cell count along each axis.
+    """
+    return int(patches) * math.prod(int(cell) for cell in cells)
+
+
+def _check_cell_key_range(cells: Sequence[int], patches: int) -> None:
+    """Refuse a hierarchy whose packed cell keys do not fit in int64.
+
+    Parameters
+    ----------
+    cells : sequence of int
+        Finest-lattice cell counts along the three axes.
+    patches : int
+        Number of patches.
+
+    Raises:
+    ------
+    OverflowError
+        If the largest key, ``patches * cells[0] * cells[1] * cells[2] - 1``, is
+        above ``2**63 - 1``.
+    """
+    if _cell_key_capacity(cells, patches) > np.iinfo(np.int64).max + 1:
+        raise OverflowError(
+            f"cell_key: {patches} patches on "
+            f"{tuple(int(cell) for cell in cells)} finest cells need keys "
+            "beyond int64"
+        )
 
 
 def _box(value: Sequence[Sequence[int]], ndim: int = 2) -> IndexBox:
@@ -182,6 +216,9 @@ def _grid_meta(hierarchy: AMRHierarchy) -> tuple[np.ndarray, np.ndarray]:
 #: The compiled transfer kernel of the single-rank 2D fast regrid, loaded on first use.
 _FAST_TRANSFER_KERNEL: Any = None
 
+#: The compiled deposit kernels without the found patch output (2D and 3D), loaded on first use.
+_FAST_DEPOSIT_KERNELS: Any = None
+
 #: The placements a hierarchy takes by name (besides a function of the patch).
 _PLACEMENTS = ("all", "balanced", "morton", "hilbert")
 
@@ -193,8 +230,8 @@ _GATHER_TAG = 7311
 
 
 def _built_in(shape: Any) -> bool:
-    """Whether ``shape`` is one of mpifield's built-in splines (degree 1 to 3)."""
-    from mpifield.splines import SPLINES
+    """Whether ``shape`` is one of patchwork's built-in splines (degree 1 to 3)."""
+    from patchwork.fields.splines import SPLINES
 
     return any(shape is built for degree, built in SPLINES.items() if 1 <= degree <= 3)
 
@@ -1647,7 +1684,7 @@ class AMRHierarchy:
 
     def _fast_rebuilt_2d(
         self,
-        boxes: Mapping[int, Sequence[IndexBox]],
+        boxes: Any,
         placement: Any,
         cost: Mapping[Any, Any] | None,
         fill_halos: bool,
@@ -1726,30 +1763,67 @@ class AMRHierarchy:
         new._patches = [patch_type(0, box, (0,), comm) for box in base_boxes]
         # the box index is only needed if patches are added or tested later: lazy
         new._boxes = {0: (base_boxes, None)}
-        box_rows = []
-        level_rows = []
-        shape_rows = []
-        total_cells = 0
-        for box in base_boxes:
-            (x0, x1), (y0, y1) = box
-            box_rows.append((x0, x1, y0, y1))
-            level_rows.append(0)
-            shape_rows.append((x1 - x0, y1 - y0))
-            total_cells += (x1 - x0) * (y1 - y0)
-        for level in sorted(boxes):
-            level_boxes = sorted(boxes[level])
-            for box in level_boxes:
+        if hasattr(boxes, "array"):
+            array = boxes.array
+            counts = boxes.counts.tolist()
+            nrefined = sum(counts[1 : boxes.nlevels + 1])
+            nb = len(base_boxes)
+            boxes_meta = np.empty((nb + nrefined, 4), dtype=np.int64)
+            levels_meta = np.empty(nb + nrefined, dtype=np.int64)
+            shape_rows = []
+            for number, box in enumerate(base_boxes):
                 (x0, x1), (y0, y1) = box
-                new._patches.append(patch_type(level, box, (0,), comm))
+                boxes_meta[number] = (x0, x1, y0, y1)
+                levels_meta[number] = 0
+                shape_rows.append((x1 - x0, y1 - y0))
+            number = nb
+            for level in range(1, boxes.nlevels + 1):
+                count = counts[level]
+                if count <= 0:
+                    continue
+                rows = array[level, :count].tolist()
+                boxes_meta[number : number + count] = array[level, :count]
+                levels_meta[number : number + count] = level
+                level_boxes = []
+                for row in rows:
+                    x0, x1, y0, y1 = row
+                    box = ((x0, x1), (y0, y1))
+                    level_boxes.append(box)
+                    new._patches.append(patch_type(level, box, (0,), comm))
+                    shape_rows.append((x1 - x0, y1 - y0))
+                new._boxes[level] = (level_boxes, None)
+                number += count
+            total_cells = int(
+                (
+                    (boxes_meta[:, 1] - boxes_meta[:, 0])
+                    * (boxes_meta[:, 3] - boxes_meta[:, 2])
+                ).sum()
+            )
+        else:
+            box_rows = []
+            level_rows = []
+            shape_rows = []
+            total_cells = 0
+            for box in base_boxes:
+                (x0, x1), (y0, y1) = box
                 box_rows.append((x0, x1, y0, y1))
-                level_rows.append(level)
+                level_rows.append(0)
                 shape_rows.append((x1 - x0, y1 - y0))
                 total_cells += (x1 - x0) * (y1 - y0)
-            new._boxes[level] = (level_boxes, None)
+            for level in sorted(boxes):
+                level_boxes = sorted(boxes[level])
+                for box in level_boxes:
+                    (x0, x1), (y0, y1) = box
+                    new._patches.append(patch_type(level, box, (0,), comm))
+                    box_rows.append((x0, x1, y0, y1))
+                    level_rows.append(level)
+                    shape_rows.append((x1 - x0, y1 - y0))
+                    total_cells += (x1 - x0) * (y1 - y0)
+                new._boxes[level] = (level_boxes, None)
+            boxes_meta = np.array(box_rows, dtype=np.int64)
+            levels_meta = np.array(level_rows, dtype=np.int64)
         patches = tuple(new._patches)
         new._ordered = patches
-        boxes_meta = np.array(box_rows, dtype=np.int64)
-        levels_meta = np.array(level_rows, dtype=np.int64)
         new._fast_transfer_meta = (boxes_meta, levels_meta, len(patches))
         new._cells_on_rank = [float(total_cells)]
         # one flat array per field, split into each patch's storage without a copy
@@ -1775,9 +1849,7 @@ class AMRHierarchy:
                 cache[spec_key] = shape_cache
             template = cache.get(("template", spec_key))
             halo_xy = None
-            for number, (_patch, shape) in enumerate(
-                zip(patches, shape_rows, strict=True)
-            ):
+            for number, shape in enumerate(shape_rows):
                 found = shape_cache.get(shape)
                 if found is None:
                     if template is None:
@@ -1833,9 +1905,8 @@ class AMRHierarchy:
                 if raw is None:
                     from patchwork.kernels.transfer_cells_2d import kernel
 
-                    _host: Any = kernel.host_kernel.kernel
-
-                    raw = _host.get("cpp")
+                    host: Any = kernel.host_kernel.kernel
+                    raw = host.get("cpp")
                     _FAST_TRANSFER_KERNEL = raw
                 old_boxes, old_levels = _grid_meta(self)
                 ratio = int(new.refinement_ratio)
@@ -1892,6 +1963,10 @@ class AMRHierarchy:
         fast = self._fast_rebuilt_2d(boxes, placement, cost, fill_halos, fields)
         if fast is not None:
             return fast
+        from patchwork.mesh.regrid import _PackedBoxes
+
+        if isinstance(boxes, _PackedBoxes):
+            boxes = boxes.as_dict()
         from patchwork.mesh.transfer import transfer
 
         base = self.patches_at_level(0)
@@ -2077,6 +2152,7 @@ class AMRHierarchy:
                 max_patch_size=max_patch_size,
                 min_patch_size=min_patch_size,
                 forbid=forbid,
+                _packed=True,
             )
         return self._rebuilt(boxes, placement, cost, fill_halos, fields)
 
@@ -2304,6 +2380,109 @@ class AMRHierarchy:
             found[part] = self._cells(self._points([a[part] for a in arrays])[0])[0]
         return found
 
+    def _key_tables(self) -> tuple[Any, ...]:
+        """The tables of `cell_key`: one block map of the finest patch of every cell."""
+        cached = self._marker_cache.get("cell_keys")
+        if cached is not None:
+            return cached
+        finest = self.max_level
+        level_cells = self.level_shape(finest)
+        _check_cell_key_range(
+            [int(level_cells[axis]) if axis < self.ndim else 1 for axis in range(3)],
+            len(self.patches),
+        )
+        lower, upper, periodic, spacing, cells = self._locator()[:5]
+        ratio = self.refinement_ratio
+        edges = [int(cells[axis]) for axis in range(self.ndim)]
+        spans = [ratio ** (finest - patch.level) for patch in self.patches]
+        for patch, span in zip(self.patches, spans, strict=True):
+            for lo, hi in patch.box:
+                edges.extend((int(lo * span), int(hi * span)))
+        common = 0
+        for value in edges:
+            common = math.gcd(common, value)
+        shift = (common & -common).bit_length() - 1 if common > 0 else 0
+        shape = tuple(
+            max(int(cells[axis]) >> shift, 1) if axis < self.ndim else 1
+            for axis in range(3)
+        )
+        key_map = np.full(shape, -1, dtype=np.int32)
+        order = sorted(range(len(self.patches)), key=lambda n: self.patches[n].level)
+        for number in order:
+            patch = self.patches[number]
+            span = ratio ** (finest - patch.level)
+            box = tuple(
+                slice(int(lo * span) >> shift, int(hi * span) >> shift)
+                for lo, hi in patch.box
+            )
+            key_map[box] = number
+        result = (
+            lower,
+            upper,
+            periodic,
+            spacing,
+            cells,
+            int(shift),
+            np.ascontiguousarray(key_map).reshape(-1),
+        )
+        self._marker_cache["cell_keys"] = result
+        return result
+
+    @sp.profile(
+        "patchwork.cell_key", tags=PROFILE_TAGS, work=markers, work_unit="point"
+    )
+    def cell_key(self, *coordinates: Any) -> Any:
+        """The patch-and-cell key of every point, for sorting markers.
+
+        ``cell_key(x)`` in 1D, ``cell_key(x, y)`` in 2D, ``cell_key(x, y, z)`` in 3D:
+        arrays of the same shape (physical coordinates), like `locate`. A point in the
+        domain gets ``(((patch * cells[0] + fine[0]) * cells[1] + fine[1]) * cells[2]
+        + fine[2])`` where ``patch`` is the finest patch that holds it (`locate`) and
+        ``fine`` is its cell on the finest lattice after the periodic wrap; missing axes
+        have one cell and contribute 0. A point outside the domain, in a gap or
+        non-finite gets ``-1``. One compiled ``cell_keys`` kernel over all points (chunks
+        of `LOCATE_CHUNK` if large), local to every rank, no communication.
+
+        Parameters
+        ----------
+        *coordinates : array
+            One array per axis of the hierarchy, all the same shape, in physical
+            coordinates.
+
+        Returns:
+        -------
+        array of int64
+            The key of each point, in the shape of the coordinates.
+
+        Raises:
+        ------
+        ValueError
+            If the number of coordinate arrays is not the dimension of the hierarchy or
+            their shapes differ.
+        OverflowError
+            If ``patches * cells[0] * cells[1] * cells[2]`` is above ``2**63``, so the
+            packed keys would not fit in int64.
+        """
+        flat, shape = self._points(coordinates)
+        module = xp.get_array_module(*flat)
+        size = flat[0].size
+        keys = module.empty(size, dtype=np.int64)
+        from patchwork.kernels.cell_keys import kernel as cell_keys
+
+        tables = self._key_tables()
+        if size:
+            if any(map(xp.is_gpu, flat)):
+                tables = self._device_copies.get("cell_keys", tables)
+            for start in range(0, size, LOCATE_CHUNK):
+                stop = min(start + LOCATE_CHUNK, size)
+                part = slice(start, stop)
+                logical = self.logical_points(tuple(a[part] for a in flat))
+                x = logical[0]
+                y = logical[1] if self.ndim > 1 else x
+                z = logical[2] if self.ndim > 2 else x
+                cell_keys(x, y, z, self.ndim, *tables, keys[part])
+        return keys.reshape(shape)
+
     def wrap(self, points: Any) -> None:
         """Move ``points`` ``(ndim, k)`` beyond a periodic face back into the domain, in place.
 
@@ -2401,6 +2580,84 @@ class AMRHierarchy:
             )
         return arguments[: self.ndim], arguments[self.ndim :], name
 
+    def _owner_tables(self, name: str) -> tuple[Any, ...] | None:
+        """The fast owner-map inputs for field ``name``, or None for the general path.
+
+        Returns ``(lower, upper, periodic, finest_spacing, finest_cells,
+        block_shift, owner_map)``: the finest lattice's geometry and the owner
+        rank of every block of ``2**block_shift`` finest cells (-1 where no
+        patch or no block holds the cell). The blocks are as large as all patch
+        and rank-block boundaries allow; patches of finer levels overwrite the
+        coarser ones. None on mapped, cylindrical or graded hierarchies and when
+        any patch field is replicated (which `owner` refuses).
+        """
+        key = "owner:" + name
+        cached = self._marker_cache.get(key)
+        if cached is not None:
+            return cached if cached != () else None
+        if (
+            self.mapped
+            or self.cylindrical
+            or any(nodes is not None for nodes in self.axis_nodes)
+        ):
+            self._marker_cache[key] = ()
+            return None
+        blocks = self._schedule("blocks", name, _gather_blocks)
+        if any(replicated for _, replicated in blocks.values()):
+            self._marker_cache[key] = ()
+            return None
+        lower, upper, periodic, spacing, cells = self._locator()[:5]
+        finest = self.max_level
+        ratio = self.refinement_ratio
+        spans = [ratio ** (finest - patch.level) for patch in self.patches]
+        edges = [int(cells[axis]) for axis in range(self.ndim)]
+        for number, patch in enumerate(self.patches):
+            span = spans[number]
+            for lo, hi in patch.box:
+                edges.extend((int(lo * span), int(hi * span)))
+            for _, bounds in blocks[number][0]:
+                for axis, (a0, a1) in enumerate(bounds):
+                    lo = patch.box[axis][0]
+                    size = patch.shape[axis]
+                    a0 = max(0, min(size, a0))
+                    a1 = max(0, min(size, a1))
+                    edges.extend((int((lo + a0) * span), int((lo + a1) * span)))
+        common = 0
+        for value in edges:
+            common = math.gcd(common, value)
+        shift = (common & -common).bit_length() - 1 if common > 0 else 0
+        shape = tuple(
+            max(int(cells[axis]) >> shift, 1) if axis < self.ndim else 1
+            for axis in range(3)
+        )
+        owner_map = np.full(shape, -1, dtype=np.int32)
+        order = sorted(range(len(self.patches)), key=lambda n: self.patches[n].level)
+        for number in order:
+            patch = self.patches[number]
+            span = spans[number]
+            for holder, bounds in blocks[number][0]:
+                box = tuple(
+                    slice(
+                        int((lo + max(0, min(size, a0))) * span) >> shift,
+                        int((lo + max(0, min(size, a1))) * span) >> shift,
+                    )
+                    for (lo, _), (a0, a1), size in zip(
+                        patch.box, bounds, patch.shape, strict=True
+                    )
+                )
+                owner_map[box] = holder
+        result = (
+            lower,
+            upper,
+            periodic,
+            spacing,
+            cells,
+            int(shift),
+            np.ascontiguousarray(owner_map).reshape(-1),
+        )
+        self._marker_cache[key] = result
+        return result
+
     def owner(self, *points: Any, name: str | None = None) -> Any:
         """The rank that should hold each marker: -1 outside the domain.
 
@@ -2416,8 +2673,94 @@ class AMRHierarchy:
         """
         coordinates, _, name = self._split(points, name, 0, "owner")
         flat, shape = self._points(coordinates)
+        tables = self._owner_tables(name)
+        if tables is not None:
+            from patchwork.kernels.owner_points import kernel as owner_points
+
+            module = xp.get_array_module(*flat)
+            size = flat[0].size
+            owners = module.empty(size, dtype=np.int32)
+            if size:
+                if any(map(xp.is_gpu, flat)):
+                    tables = self._device_copies.get(("owner", name), tables)
+                for start in range(0, size, LOCATE_CHUNK):
+                    stop = min(start + LOCATE_CHUNK, size)
+                    part = slice(start, stop)
+                    logical = self.logical_points(tuple(a[part] for a in flat))
+                    x = logical[0]
+                    y = logical[1] if self.ndim > 1 else x
+                    z = logical[2] if self.ndim > 2 else x
+                    owner_points(x, y, z, self.ndim, *tables, owners[part])
+            return owners.reshape(shape)
         found, cell, _ = self._cells(flat)
         return self._owners(found, cell, name).reshape(shape)
+
+    def owner_mask(
+        self, *points: Any, name: str | None = None, rank: int | None = None
+    ) -> Any:
+        """Which points have ``rank`` as their owner (see `owner`).
+
+        ``owner_mask(x, y, name=...)`` returns a bool array of the shape of the
+        points: True where ``owner(x, y, name=...) == rank``, False outside the
+        domain or in a gap. ``rank`` defaults to this rank. The first call for a
+        field is collective, as the rank blocks are gathered for `owner`; after
+        that one compiled ``owner_masks`` kernel over all points gives the mask.
+        Mapped, cylindrical and graded hierarchies fall back to `owner`.
+
+        Parameters
+        ----------
+        *points : array
+            One array per axis of the hierarchy, all the same shape, in physical
+            coordinates.
+        name : str, optional
+            Field whose blocks define the owner ranks; by default the last
+            positional argument as in `owner`.
+        rank : int, optional
+            Rank to test for; default this rank.
+
+        Returns:
+        -------
+        array of bool
+            True where the owner of the point is ``rank``.
+
+        Raises:
+        ------
+        TypeError
+            If the number of coordinate arrays is not the dimension of the
+            hierarchy.
+        ValueError
+            If the coordinate arrays do not have the same shape.
+        """
+        coordinates, _, name = self._split(points, name, 0, "owner_mask")
+        wanted = int(self.comm.Get_rank()) if rank is None else int(rank)
+        flat, shape = self._points(coordinates)
+        tables = self._owner_tables(name)
+        if tables is None:
+            found = self.owner(*coordinates, name=name)
+            return (found >= 0) & (found == wanted)
+        from patchwork.kernels.owner_masks import kernel as owner_masks
+
+        module = xp.get_array_module(*flat)
+        size = flat[0].size
+        owned = module.empty(size, dtype=bool)
+        if size:
+            if any(map(xp.is_gpu, flat)):
+                tables = self._device_copies.get(("owner_mask", name), tables)
+            if self.mapped or any(nodes is not None for nodes in self.axis_nodes):
+                for start in range(0, size, LOCATE_CHUNK):
+                    stop = min(start + LOCATE_CHUNK, size)
+                    part = slice(start, stop)
+                    logical = self.logical_points(tuple(a[part] for a in flat))
+                    x = logical[0]
+                    y = logical[1] if self.ndim > 1 else x
+                    z = logical[2] if self.ndim > 2 else x
+                    owner_masks(x, y, z, self.ndim, *tables, wanted, owned[part])
+            else:
+                x = flat[0]
+                y = flat[1] if self.ndim > 1 else x
+                z = flat[2] if self.ndim > 2 else x
+                owner_masks(x, y, z, self.ndim, *tables, wanted, owned)
+        return owned.reshape(shape)
 
     @sp.profile(
         "patchwork.migrate", tags=PROFILE_TAGS, work=markers, work_unit="marker"
@@ -2547,6 +2890,7 @@ class AMRHierarchy:
             cell_span,
             cell_patch,
         ) = nodes._deposit_maps(on_device=False)
+        cell_span = np.ascontiguousarray(cell_span, dtype=np.int64)
         result = (
             origin,
             spacing,
@@ -2555,16 +2899,169 @@ class AMRHierarchy:
             np.ascontiguousarray(leaf_map, dtype=np.int64),
             corners,
             np.ascontiguousarray(cell_lower, dtype=np.int64),
-            np.ascontiguousarray(cell_span, dtype=np.int64),
+            cell_span,
             np.ascontiguousarray(cell_patch, dtype=np.int64),
             flat,
+            1.0 / cell_span,
         )
         self._marker_cache[name] = result
         return result
 
+    def _deposit_tables(self, name: str) -> tuple | None:
+        """The tables of the fused deposit of field ``name`` on many patches.
+
+        Returns ``(origin, spacing, cells, periodic, block_shift, patch_map,
+        patch_base, patch_strides, patch_shift, patch_inv_span, flat)``: the
+        finest lattice's geometry, the local block each of its cells belongs to
+        (``-1`` in a gap, ``-2`` on another rank), and for every local patch
+        the base of its flat block (``patch_base + node * stride`` is the flat
+        index of a node), its storage strides and its level's shift and inverse
+        span. ``patch_map`` covers blocks of ``2**block_shift`` finest cells,
+        as large as all patch and rank-block boundaries allow, so a marker's
+        patch is one lookup; its cell and corner are computed in the kernel.
+        None when the fast path does not apply: a mapped hierarchy, a
+        refinement ratio that is not a power of two, too many local patches,
+        another field dtype, or a replicated field over several ranks. Cached
+        until a patch is added.
+        """
+        key = "deposit:" + name
+        cached = self._marker_cache.get(key)
+        if cached is not None:
+            return cached if cached != () else None
+        ratio = int(self.refinement_ratio)
+        if (
+            self.mapped
+            or ratio < 2
+            or ratio & (ratio - 1)
+            or self.comm.Get_size() > 1
+            and any(
+                replicated
+                for _, replicated in self._schedule(
+                    "blocks", name, _gather_blocks
+                ).values()
+            )
+        ):
+            self._marker_cache[key] = ()
+            return None
+        from patchwork.mesh.schedules import flat_field
+
+        flat = flat_field(self, name)
+        if flat.data.dtype != np.float64:
+            self._marker_cache[key] = ()
+            return None
+        ndim = self.ndim
+        rank = self.comm.Get_rank()
+        blocks = None
+        if self.comm.Get_size() > 1:
+            blocks = self._schedule("blocks", name, _gather_blocks)
+        local = [
+            (number, patch)
+            for number, patch in enumerate(self.patches)
+            if patch.is_local
+        ]
+        if len(local) > np.iinfo(np.int32).max:
+            self._marker_cache[key] = ()
+            return None
+        finest = self.max_level
+        level_shift = ratio.bit_length() - 1
+        cells = np.asarray(self.level_shape(finest), dtype=np.int64)
+        spans = {
+            number: ratio ** (finest - patch.level)
+            for number, patch in enumerate(self.patches)
+        }
+        # the map's blocks are as large as all patch and block boundaries allow
+        edges = [int(n) for n in cells]
+        for number, patch in enumerate(self.patches):
+            span = spans[number]
+            for lo, hi in patch.box:
+                edges.extend((int(lo * span), int(hi * span)))
+            if blocks is not None:
+                for _, bounds in blocks[number][0]:
+                    for axis, (a0, a1) in enumerate(bounds):
+                        c0 = max(0, int(a0))
+                        c1 = min(int(a1), patch.shape[axis])
+                        lo = patch.box[axis][0]
+                        edges.extend((int((lo + c0) * span), int((lo + c1) * span)))
+        common = 0
+        for value in edges:
+            common = math.gcd(common, value)
+        block_shift = (common & -common).bit_length() - 1 if common > 0 else 0
+        map_shape = tuple(int(n) >> block_shift for n in cells)
+        patch_map = np.full(map_shape, -1, dtype=np.int32)
+        local_id = {number: lid for lid, (number, _) in enumerate(local)}
+        patch_base = np.zeros(len(local), dtype=np.int64)
+        patch_strides = np.zeros((len(local), ndim), dtype=np.int64)
+        patch_shift = np.zeros(len(local), dtype=np.int32)
+        patch_inv_span = np.zeros(len(local), dtype=float)
+        for lid, (number, patch) in enumerate(local):
+            array = patch.field(name)
+            shape = array.local_with_halos.shape
+            patch_strides[lid] = [
+                int(np.prod(shape[axis + 1 :])) for axis in range(ndim)
+            ]
+            halo = np.asarray(array.layout.halo, dtype=np.int64)
+            first = np.asarray(
+                [bounds[0] for bounds in array.layout.index_bounds], dtype=np.int64
+            )
+            box_lo = np.asarray([lo for lo, _ in patch.box], dtype=np.int64)
+            origin_node = box_lo + first - halo
+            patch_base[lid] = int(flat.offsets[number]) - int(
+                (origin_node * patch_strides[lid]).sum()
+            )
+            shift = (finest - patch.level) * level_shift
+            patch_shift[lid] = shift
+            patch_inv_span[lid] = 1.0 / float(1 << shift)
+        for number, patch in enumerate(self.patches):
+            span = spans[number]
+            box = tuple(
+                slice(int(lo * span) >> block_shift, int(hi * span) >> block_shift)
+                for lo, hi in patch.box
+            )
+            patch_map[box] = -2
+            if not patch.is_local:
+                continue
+            lid = local_id[number]
+            if blocks is None:
+                patch_map[box] = lid
+                continue
+            for holder, bounds in blocks[number][0]:
+                if holder != rank:
+                    continue
+                inside = []
+                for axis, (a0, a1) in enumerate(bounds):
+                    cells_axis = patch.shape[axis]
+                    c0 = max(0, int(a0))
+                    c1 = min(int(a1), cells_axis)
+                    lo = patch.box[axis][0]
+                    inside.append(
+                        slice(
+                            int((lo + c0) * span) >> block_shift,
+                            int((lo + c1) * span) >> block_shift,
+                        )
+                    )
+                patch_map[tuple(inside)] = lid
+        origin = np.asarray(self.lower_bound, dtype=float)
+        spacing = np.asarray(self.spacing(finest), dtype=float)
+        periodic = np.asarray(self.periodic, dtype=np.int64)
+        result = (
+            origin,
+            spacing,
+            cells,
+            periodic,
+            block_shift,
+            patch_map.reshape(-1),
+            patch_base,
+            patch_strides,
+            patch_shift,
+            patch_inv_span,
+            flat,
+        )
+        self._marker_cache[key] = result
+        return result
+
     def _grid(self, patch: Patch, first: Sequence[int], shape: Sequence[int]) -> Any:
-        """The `mpifield.BlockGrid` of ``shape`` nodes of ``patch`` from node ``first`` on."""
-        from mpifield import BlockGrid
+        """The `patchwork.BlockGrid` of ``shape`` nodes of ``patch`` from node ``first`` on."""
+        from patchwork import BlockGrid
 
         spacing = self.spacing(patch.level)
         lower = tuple(
@@ -2574,7 +3071,7 @@ class AMRHierarchy:
         return BlockGrid.from_geometry(lower, spacing, tuple(shape))
 
     def node_grid(self, patch: Patch) -> Any:
-        """The nodes of ``patch`` as an `mpifield.BlockGrid`: all of them, no halo.
+        """The nodes of ``patch`` as an `patchwork.BlockGrid`: all of them, no halo.
 
         The grid is in logical coordinates (`to_logical`): on a graded axis a kernel
         takes the markers' logical positions, and a gradient it computes is per unit
@@ -2589,8 +3086,8 @@ class AMRHierarchy:
     def _stored_block(self, patch: Patch, name: str) -> tuple[Any, Any]:
         """This rank's block of field ``name`` on ``patch``, halo included, and its grid.
 
-        The grid is an `mpifield.BlockGrid` of the stored nodes (the first one is
-        the first halo node), so mpifield's weightings run on the block as on a field's.
+        The grid is an `patchwork.BlockGrid` of the stored nodes (the first one is
+        the first halo node), so patchwork's weightings run on the block as on a field's.
         """
         array = patch.field(name)
         layout = array.layout
@@ -2637,7 +3134,7 @@ class AMRHierarchy:
         """The cloud-in-cell corners of all markers at once, in one buffer of the blocks.
 
         Every marker in the domain reads or writes the ``2**ndim`` corners of its cell in
-        the stored block of its patch (`_stored_block`), with the weights of mpifield's
+        the stored block of its patch (`_stored_block`), with the weights of patchwork's
         linear kernels: ``(1 - f)`` and ``f`` per axis, ``f`` the marker's place in its
         cell. The blocks of the patches with markers are laid end to end in one flat
         buffer. Returns the markers in the domain, ``(flat index, weight)`` per corner,
@@ -2715,7 +3212,7 @@ class AMRHierarchy:
         The stored blocks (`_stored_block`) of the patches with markers lie end to end
         in one buffer. A marker's stencil is on the block of `_patch_block`: the stored
         block for degree 1, without the halo nodes outside the patch for higher degrees
-        (where mpifield's ``spline_cell`` folds a stencil onto the edge nodes). Returns
+        (where patchwork's ``spline_cell`` folds a stencil onto the edge nodes). Returns
         the markers in the domain; per marker and axis its position in nodes from the
         first node of that block, the block's nodes and the buffer stride; per marker the
         buffer index of the block's first node; ``(patch number, offset, storage)`` per
@@ -2781,8 +3278,8 @@ class AMRHierarchy:
         )
 
     def _shape(self, name: str, splines: Any, what: str) -> Any:
-        """The `mpifield.Splines` of ``splines`` (a degree or one), checked against the halo."""
-        from mpifield import splines as resolve
+        """The `patchwork.Splines` of ``splines`` (a degree or one), checked against the halo."""
+        from patchwork import splines as resolve
 
         shape = resolve(splines)
         halo = self._field_specs[name]["halo"]
@@ -2811,7 +3308,7 @@ class AMRHierarchy:
         ),
         components=(
             "patchwork.mesh.accumulate.Accumulation",
-            "mpifield.splines.Splines",
+            "patchwork.fields.splines.Splines",
         ),
     )
     def deposit(
@@ -2830,12 +3327,13 @@ class AMRHierarchy:
         bilinear (cloud-in-cell) weights: the same weights as
         `CompositeNodes.deposit`,
         whose transposed interpolation the field gather is, and of
-        `interpolate`. With mpifield's built-in splines the markers of all patches are
-        deposited at once into a buffer of the blocks: the cloud-in-cell weights by
-        one ``bincount``, degrees 2 and 3 in one compiled call (``scatter_blocks``,
-        with mpifield's ``spline_cell``); another shape runs its own kernels patch by
-        patch. The values are
-        charges, not a density. The markers must be on the ranks that
+        `interpolate`. With patchwork's built-in splines the markers of all patches are
+        deposited at once into a buffer of the blocks: the cloud-in-cell weights
+        by one ``scatter_patches_*`` compiled call of patchwork (no Python loop
+        over the patches or markers; the exact charge is kept), degrees 2 and 3
+        in one compiled call (``scatter_blocks``, with patchwork's
+        ``spline_cell``); another shape runs its own kernels patch by patch. The
+        values are charges, not a density. The markers must be on the ranks that
         `owner` gives (use `migrate`), so that the corners fall in
         the block or its halo, and the field needs a halo of at least one node.
         The corners in the halo, and the nodes that several patches share, are
@@ -2844,9 +3342,9 @@ class AMRHierarchy:
         halos included. Collective (the check of the owners).
 
         ``splines`` is the B-spline degree of the shape (1, the cloud-in-cell weights
-        above, 2 or 3), or an `mpifield.Splines`: the marker spreads its charge
+        above, 2 or 3), or an `patchwork.Splines`: the marker spreads its charge
         over ``(p + 1)`` nodes per axis, and the field needs a halo of at least
-        ``mpifield.splines(p).halo`` nodes (2 from degree 2 on). Where the
+        ``patchwork.fields.splines(p).halo`` nodes (2 from degree 2 on). Where the
         stencil would reach past the edge of the marker's patch it folds onto the
         patch's edge nodes, so the total is kept; such charge stays on the patch.
 
@@ -2881,16 +3379,20 @@ class AMRHierarchy:
         if (
             times is None
             and not any(map(xp.is_gpu, (*flat, charge)))
-            and self.ndim in (2, 3)
             and _built_in(shape)
             and shape.degree == 1
             and np.dtype(spec["dtype"]) == np.dtype(float)
         ):
-            tables = self._marker_tables(name)
+            tables = self._deposit_tables(name)
             if tables is not None:
-                from patchwork.kernels.deposit_nodes import kernel as deposit_nodes
-                from patchwork.kernels.deposit_nodes_3d import (
-                    kernel as deposit_nodes_3d,
+                from patchwork.kernels.scatter_patches_1d import (
+                    kernel as scatter_patches_1d,
+                )
+                from patchwork.kernels.scatter_patches_2d import (
+                    kernel as scatter_patches_2d,
+                )
+                from patchwork.kernels.scatter_patches_3d import (
+                    kernel as scatter_patches_3d,
                 )
 
                 (
@@ -2898,53 +3400,53 @@ class AMRHierarchy:
                     spacing,
                     cells,
                     periodic,
-                    leaf_map,
-                    corners,
-                    cell_lower,
-                    cell_span,
-                    cell_patch,
+                    block_shift,
+                    patch_map,
+                    patch_base,
+                    patch_strides,
+                    patch_shift,
+                    patch_inv_span,
                     flat_data,
                 ) = tables
-                if flat_data.data.dtype == np.float64:
-                    if reset:
-                        flat_data.data[...] = 0.0
-                    if size:
+                scatter_patches = (
+                    scatter_patches_1d,
+                    scatter_patches_2d,
+                    scatter_patches_3d,
+                )[self.ndim - 1]
+                if reset:
+                    flat_data.data[...] = 0.0
+                status = np.zeros(1, dtype=np.int64)
+                if size:
+                    if self.graded:
+                        points = self._point_matrix(self.logical_points(tuple(flat)))
+                    else:
                         points = self._point_matrix(flat)
-                        found = np.empty(size, dtype=np.int64)
-                        values = np.ascontiguousarray(charge, dtype=float)
-                        if self.ndim == 2:
-                            deposit_nodes(
-                                points,
-                                values,
-                                origin,
-                                spacing,
-                                cells,
-                                periodic,
-                                leaf_map,
-                                corners,
-                                cell_lower,
-                                cell_span,
-                                cell_patch,
-                                found,
-                                flat_data.data,
-                            )
-                        else:
-                            deposit_nodes_3d(
-                                points,
-                                values,
-                                origin,
-                                spacing,
-                                cells,
-                                periodic,
-                                leaf_map,
-                                corners,
-                                cell_lower,
-                                cell_span,
-                                cell_patch,
-                                found,
-                                flat_data.data,
-                            )
-                    return
+                    values = np.ascontiguousarray(charge, dtype=float)
+                    scatter_patches(
+                        points,
+                        values,
+                        origin,
+                        spacing,
+                        cells,
+                        periodic,
+                        block_shift,
+                        patch_map,
+                        patch_base,
+                        patch_strides,
+                        patch_shift,
+                        patch_inv_span,
+                        flat_data.data,
+                        status,
+                    )
+                wrong = int(status[0])
+                if self.comm.Get_size() > 1:
+                    wrong = self.comm.allreduce(wrong, op=MPI.SUM)
+                if wrong:
+                    raise ValueError(
+                        "markers must be on the rank that owns them "
+                        "(see owner and migrate)"
+                    )
+                return
         found, cell, wrapped = self._cells(flat)
         wrong = (found >= 0) & (self._owners(found, cell, name) != self.comm.Get_rank())
         if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):
@@ -3016,14 +3518,18 @@ class AMRHierarchy:
         reads the corners of its cell in the finest patch that holds it, with the
         linear or bilinear weights of `deposit`, of which this is the transpose:
         for a field computed patch by patch, such as an electric field that jumps at a
-        coarse-fine edge, every marker sees the field of its own patch. The markers
+        coarse-fine edge, every marker sees the field of its own patch. With
+        patchwork's linear degree and a float64 field the markers of all patches are
+        gathered at once by one compiled call of the ``gather_patches_*`` kernels
+        (a finest-lattice patch map and the blocks' flat node arrays), with no
+        Python loop over the patches or markers. The markers
         must be on the ranks that `owner` gives (use `migrate`) and the
         halos filled (`exchange_halos`), since a cell's upper corners may be in
         the halo. A marker outside the domain gets zero. Returns an array of the shape
         of ``x``. Collective (the check of the owners).
 
         ``splines`` is the B-spline degree of the weights (1, 2 or 3) or an
-        `mpifield.Splines`, as for `deposit`, whose transpose this is for the same
+        `patchwork.Splines`, as for `deposit`, whose transpose this is for the same
         degree, the fold at the patch edges included.
 
         ``times`` collects the seconds spent per patch, as in `deposit`. Markers on
@@ -3041,62 +3547,76 @@ class AMRHierarchy:
         flat, shape = self._points(coordinates)
         module = xp.get_array_module(*flat)
         if (
-            not any(map(xp.is_gpu, flat))
-            and self.ndim in (2, 3)
+            times is None
+            and not any(map(xp.is_gpu, flat))
             and _built_in(weights)
             and weights.degree == 1
             and np.dtype(self._field_specs[name]["dtype"]) == np.dtype(float)
         ):
-            tables = self._marker_tables(name)
+            tables = self._deposit_tables(name)
             if tables is not None:
-                from patchwork.kernels.gather_nodes import kernel as gather_nodes
-                from patchwork.kernels.gather_nodes_3d import kernel as gather_nodes_3d
+                from patchwork.kernels.gather_patches_1d import (
+                    kernel as gather_patches_1d,
+                )
+                from patchwork.kernels.gather_patches_2d import (
+                    kernel as gather_patches_2d,
+                )
+                from patchwork.kernels.gather_patches_3d import (
+                    kernel as gather_patches_3d,
+                )
 
                 (
                     origin,
                     spacing,
                     cells,
                     periodic,
-                    leaf_map,
-                    corners,
-                    cell_lower,
-                    cell_span,
-                    cell_patch,
+                    block_shift,
+                    patch_map,
+                    patch_base,
+                    patch_strides,
+                    patch_shift,
+                    patch_inv_span,
                     flat_data,
                 ) = tables
-                if flat_data.data.dtype == np.float64:
-                    values = np.zeros(flat[0].size)
-                    if flat[0].size:
+                gather_patches = (
+                    gather_patches_1d,
+                    gather_patches_2d,
+                    gather_patches_3d,
+                )[self.ndim - 1]
+                size = flat[0].size
+                # the kernel writes every entry, zeros included
+                values = np.empty(size)
+                status = np.zeros(1, dtype=np.int64)
+                if size:
+                    if self.graded:
+                        points = self._point_matrix(self.logical_points(tuple(flat)))
+                    else:
                         points = self._point_matrix(flat)
-                        if self.ndim == 2:
-                            gather_nodes(
-                                points,
-                                origin,
-                                spacing,
-                                cells,
-                                periodic,
-                                leaf_map,
-                                corners,
-                                cell_lower,
-                                cell_span,
-                                flat_data.data,
-                                values,
-                            )
-                        else:
-                            gather_nodes_3d(
-                                points,
-                                origin,
-                                spacing,
-                                cells,
-                                periodic,
-                                leaf_map,
-                                corners,
-                                cell_lower,
-                                cell_span,
-                                flat_data.data,
-                                values,
-                            )
-                    return values.reshape(shape)
+                    gather_patches(
+                        points,
+                        origin,
+                        spacing,
+                        cells,
+                        periodic,
+                        block_shift,
+                        patch_map,
+                        patch_base,
+                        patch_strides,
+                        patch_shift,
+                        patch_inv_span,
+                        flat_data.data,
+                        values,
+                        status,
+                    )
+                wrong = int(status[0])
+                if self.comm.Get_size() > 1:
+                    wrong = self.comm.allreduce(wrong, op=MPI.SUM)
+                if wrong:
+                    raise ValueError(
+                        "markers must be on the rank that owns them "
+                        "(see owner and migrate)"
+                    )
+                return values.reshape(shape)
         found, cell, wrapped = self._cells(flat)
         wrong = (found >= 0) & (self._owners(found, cell, name) != self.comm.Get_rank())
         if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):

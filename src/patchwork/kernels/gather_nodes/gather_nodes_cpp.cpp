@@ -69,6 +69,7 @@ extern "C" void gather_nodes(
             cell_x = (i64)position_x;
         }
         if (cell_x > num_x - 1) cell_x = num_x - 1;
+        if (cell_x < 0) cell_x = 0;
         if (periodic_y) {
             if (!(position_y >= 0.0 && position_y < ny))
                 local_y = position_y - ny * std::floor(position_y / ny);
@@ -78,6 +79,7 @@ extern "C" void gather_nodes(
             cell_y = (i64)position_y;
         }
         if (cell_y > num_y - 1) cell_y = num_y - 1;
+        if (cell_y < 0) cell_y = 0;
         i64 leaf = leaf_map[cell_x * num_y + cell_y];
         if (leaf < 0) {
             const i64 ax = across(local_x, cell_x, num_x, periodic_x, origin_x, spacing[0]);

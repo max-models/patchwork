@@ -6,7 +6,7 @@ import { defineDocs } from '@max-models/maxpages';
 export default defineDocs({
 	repo: 'patchwork',
 	title: 'Patchwork',
-	description: 'Block-structured adaptive meshes backed by mpiarray.',
+	description: 'Block-structured adaptive meshes, fields and solvers backed by mpiarray.',
 	pythonPackage: 'patchwork',
 	// the method cards: a Numerics section with the overview (numerics/index.mdx) and one page per
 	// module, from the mesh to the solvers, and a Numerics section on each method's API page
@@ -34,10 +34,22 @@ export default defineDocs({
 			'patchwork.solvers.block_poisson': 'Block-split solve',
 			'patchwork.solvers.block_multigrid': 'Block-split multigrid',
 			'patchwork.solvers.poisson': 'Legacy cell Poisson',
+			'patchwork.kernels.linear_cell': 'Linear weights',
+			'patchwork.kernels.quadratic_cell': 'Quadratic weights',
+			'patchwork.kernels.spline_cell': 'Spline weights',
+			'patchwork.fields.splines': 'Splines by degree',
+			'patchwork.fields.bsplines': 'Clamped splines in 1D',
+			'patchwork.fields.weighting': 'Deposit and gather',
+			'patchwork.fields.field': 'Halos, gradient, smoothing',
+			'patchwork.fields.edges': 'Edge fields and currents',
+			'patchwork.fields.faces': 'Field on faces',
+			'patchwork.fields.prescribed': 'Prescribed fields',
+			'patchwork.fields.evaluate': 'Evaluation',
 		},
 	},
 	nav: [
 		{ label: 'Getting started', link: '/getting-started/installation/' },
+		{ label: 'Fields', link: '/fields/' },
 		{ label: 'Examples', link: '/examples/' },
 		{ label: 'Numerics', link: '/numerics/' },
 		{ label: 'Guides', link: '/guides/mpi-communication/' },
@@ -55,8 +67,19 @@ export default defineDocs({
 			],
 		},
 		{
+			label: 'Fields',
+			items: [
+				{ label: 'Overview', slug: 'fields' },
+				{ label: 'Quickstart', slug: 'fields/quickstart' },
+				{ label: 'Live demo', slug: 'fields/live-demo' },
+			],
+		},
+		{
 			label: 'Examples',
-			items: [{ autogenerate: { directory: 'examples' } }],
+			items: [
+				{ autogenerate: { directory: 'examples' } },
+				{ label: 'Scripts', items: [{ autogenerate: { directory: 'example-scripts' } }] },
+			],
 		},
 		{
 			label: 'Guides',
@@ -73,6 +96,7 @@ export default defineDocs({
 		{
 			label: 'Development',
 			items: [
+				{ label: 'Testing', slug: 'development/testing' },
 				{ label: 'Building the docs', slug: 'development/docs' },
 				{ label: 'Publishing', slug: 'development/publishing' },
 			],

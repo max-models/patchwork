@@ -14,6 +14,8 @@ The site in `docs/` is built with [Astro](https://astro.build/) and
 - **Examples**, converted from the Jupyter notebooks in `tutorials/` by `starlight-notebooks`
   (the `section` setting in `docs/package.json` publishes them under `examples/`). Each
   notebook is executed and its outputs (text, images, tables) are written into an MDX page.
+- **Script pages**, generated from the numbered field scripts in `examples/` by
+  `docs/tools/examples.py` (`make docs-examples`).
 - **API reference**, generated from the docstrings by
   [starlight-pydocs](https://ewels.github.io/starlight-pydocs/), one page per module.
 
@@ -34,6 +36,7 @@ change them there, and update the version in `docs/package.json` and
 make docs-install     # npm packages and the Python docs extra
 make docs-notebooks   # execute tutorials/*.ipynb and convert them to pages
 make docs-figures     # redraw the figures of the MPI communication guide
+make docs-examples    # run the field example scripts and publish their pages
 make docs-dev         # live preview at http://localhost:4321/patchwork/
 make docs-build       # the static site in docs/dist, as in CI
 make docs-preview     # serve docs/dist

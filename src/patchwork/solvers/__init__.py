@@ -1,8 +1,10 @@
 """The solver layer: operators assembled on the spaces and their linear solves.
 
 `nodal_poisson` (`NodalPoisson` on the node space), `cell_operator`
-(`CellOperator` on the cell space), `curl_curl` (`CurlCurl` on the edge space,
-with hypre's AMS), `backends` (the linear solvers behind them:
+(`CellOperator` on the cell space), `cut_cell_operator` (`CutCellOperator`:
+conservative cut-cell diffusion with small-cell redistribution), `curl_curl`
+(`CurlCurl` on the edge space, with hypre's AMS), `backends` (the linear
+solvers behind them:
 LU, PETSc, FFT, AMG), `multigrid` (geometric multigrid over the patches),
 `distributed_multigrid` (the same with its rows split over the ranks),
 `distributed` (the PETSc system distributed by rows) and
@@ -27,6 +29,7 @@ from patchwork.solvers.block_multigrid import BlockMultigrid, BlockMultigridBack
 from patchwork.solvers.block_poisson import BlockPoisson
 from patchwork.solvers.cell_operator import CellOperator
 from patchwork.solvers.curl_curl import CurlCurl
+from patchwork.solvers.cut_cell_operator import CutCellOperator
 from patchwork.solvers.distributed import PetscSystem
 from patchwork.solvers.distributed_multigrid import (
     DistributedMultigrid,
@@ -47,6 +50,7 @@ __all__ = [
     "BlockMultigridBackend",
     "BlockPoisson",
     "CellOperator",
+    "CutCellOperator",
     "CompositeMultigrid",
     "CurlCurl",
     "DistributedMultigrid",

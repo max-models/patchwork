@@ -5,8 +5,172 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a periodic
+  position the same way in C, CUDA, NumPy and Pyccel (an exact `fmod`, nothing multiplied).
+  A position a few periods out, next to a seam, could be located outside the domain, and the
+  versions could put it on opposite sides of the seam.
+- The CUDA `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a
+  position just below a periodic seam at 0, whose quotient by the length underflows (e.g.
+  `-5e-324`), into the domain, as the CPU versions do; it counted as outside before.
+
 ### Added
 
+- Solver setup reuse on the same mesh: `CellOperator.set_diffusion`/`set_reaction` and
+  `NodalPoisson.set_coefficient`/`set_reaction` keep the numbering, sparsity pattern and the
+  geometric multigrid spaces (the multigrid operators are recomputed on those spaces so a
+  high-contrast coefficient change still solves like a fresh solver); LU backends keep their
+  factors (`LaggedLU` while a GMRES solve reaches `LAG_RTOL` within `LAG_MAX_ITERATIONS` = 10
+  iterations and refactorize otherwise; `CellOperator`'s `reuse_factorization` defect
+  correction keeps them while the residual falls tenfold and converges within
+  `MAX_REUSE_ITERATIONS` = 8 iterations, else factorizes again). `set_conditions` updates the
+  right-hand side for value changes; a face condition kind change or new embedded bodies
+  invalidates the pattern/fixed rows and rebuilds the solver.
+  `solver_setups`, `solver_updates`, `condition_updates` and `cache_invalidations` count fresh
+  setups, reused updates, value-only updates and invalidations; `close()` evicts the cached
+  solver state (a later solve sets it up again, host or device) and `rebuild(hierarchy)`
+  builds a solver for a new hierarchy, reusing the whole setup when the patch layout is
+  unchanged (with independent copies of conditions, values and solver containers, so the
+  rebuilt and original solvers do not share mutable state) and keeping the configuration
+  (diffusion, reaction, conditions, bodies, ...) when it changed. One solver is kept per
+  `CellOperator`/`NodalPoisson`; the old solver's state is released on `rebuild` and `close`.
+  Any change of patches, levels, bounds, periodic axes, metric (including map parameters
+  changed in place) or graded axes raises `ValueError` instead of using stale numbering
+  (`solvers/reuse.py`).
+  `stiffness_blocks` uses a fast diagonal path for lumped isotropic coefficients (15x faster on
+  a 40k-cell patch hierarchy); `NodalPoisson.set_coefficient` falls from 0.15-0.22x to
+  0.05-0.08x of a fresh setup with LU, and multigrid updates reuse the V-cycle bounds and are
+  about 2-3x faster. Tutorial 18 shows the reuse.
+- `CellOperator(backend=...)`: `"auto"` (the default) takes the direct LU when the operator
+  has at most `AUTO_LU_UNKNOWNS` unknowns and `CellMultigrid` (bilinear cell-centred
+  coarsening over the hierarchy, Galerkin coarse operators, Chebyshev--Jacobi smoothing, CG
+  or GMRES, no LU factorization) above it; `"lu"` keeps the old path bit for bit,
+  `"multigrid"`, `"amg"` (`AMGBackend`) and `"petsc"` (`PetscBackend`) are the iterative
+  choices. Complex reactions fall back to the LU; mapped hierarchies take the LU and more
+  than one rank refuses the iterative backends. `set_diffusion`, `set_reaction` and
+  `set_conditions` work with the iterative path, and `bench_solve.py` passes `--backend` to
+  `CellOperator`.
+- Fields and their compiled kernels moved into patchwork from the former mpifield package:
+  `patchwork.fields` holds `Field`, `Weighting` (`LINEAR`, `QUADRATIC`, `CUBIC`), `EdgeWeighting`
+  (`WHITNEY`, `QUADRATIC_EDGES`, `CUBIC_EDGES`), `Splines`/`splines(p)`, `bsplines`, `BlockGrid`,
+  `Bounds`, `LineGrid`, `FaceField`, `axial_potential` and `electric_field_from_potential`, and
+  all their public names are exported from `patchwork`; the kernels, shared headers and catalog
+  are in `patchwork.kernels`. Pyccel (not on Pyodide) and xarray are now core dependencies, and
+  the field tests, examples, tutorials and docs pages are part of patchwork; the old `mpifield`
+  package is no longer a dependency.
+- `AMRHierarchy.cell_key`: the patch-and-cell key of every marker in one compiled
+  `cell_keys` call (C, Pyccel, NumPy fallback and CUDA): the finest patch's index and the
+  finest-lattice cell after the periodic wrap, packed into one int64 (`-1` outside the
+  domain, in a gap or non-finite). It matches `locate` and the benchmark's old Python
+  key, and drives sorting markers by cell. A hierarchy whose keys would exceed int64
+  raises `OverflowError` before building its block map.
+
+### Added
+
+- `AMRHierarchy.owner_mask(x, y, name=..., rank=...)`: the bool mask of markers whose
+  `owner` is `rank` (default this rank), in one compiled `owner_masks` call: a map of every
+  field block's owner on the finest lattice and a vectorized int32 C kernel on uniform
+  non-periodic 2D/3D grids, with Pyccel, NumPy and CUDA versions. `owner` itself now runs a
+  compiled `owner_points` kernel from the same block map; both fall back to the general
+  path on mapped, cylindrical, graded and replicated fields. `benchmarks/amrex` uses the
+  mask for the B7 marker migration owner test, where the compiled map replaces the Python
+  `np.where`/comparison scan.
+
+### Changed
+
+- Distributed marker deposit and gather keep one fused `scatter_patches_*` or
+  `gather_patches_*` call per rank, using only the rank's local patch blocks and a single
+  collective check of the owners; no field or marker array is allgathered. `accumulate_halos`
+  now starts the halo exchanges of every local patch together (`wait=False`), moves copies
+  owned by this rank directly in the host flat field, and packs only copies owned by another
+  rank into one `Neighbor_alltoallv` of `(owner patch, node indices..., charge)` over a
+  symmetric neighbour graph (one-time allgather of the ranks' possible destinations; no
+  all-rank all-to-all per step). Charge stays exact on 1-4 ranks with uneven markers, equal or
+  unequal patch placement, periodic seams and notched domains; mpiarray creates its peer graph
+  communicator when its cached neighbour set changes. B7 markers2d deposit medians (1/2/4 ranks,
+  strong 4M / weak 16M markers, shared host) are 21.69/15.52/8.92 ms strong and
+  21.59/23.43/31.88 ms weak versus AMReX 36.56/19.41/13.45 and 40.11/44.72/50.66 ms
+  (0.59/0.80/0.66x and 0.54/0.52/0.63x); gather is 0.37-0.40x AMReX at 1-4 ranks. On 4 ranks
+  the strong/weak transport is at most 12,384/329,088 remote bytes per rank (field
+  107,736/430,944 bytes per rank). There is no fixed marker cap; a rank packs
+  `(remote copies, ndim + 2)` float64 rows and an oversized allocation raises `MemoryError`.
+
+- `AMRHierarchy.deposit` makes one compiled call (`patchwork.kernels.scatter_patches_1d`,
+  `_2d` or `_3d`) over all markers and patches for the linear weights: a finest-lattice
+  patch map, the blocks' flat node arrays and their metadata, in C++ (OpenMP) or the
+  Pyccel/NumPy fallback on the CPU (the kernels also have a CUDA version; patchwork's
+  device fields keep their existing GPU path for 5.2). The exact charge is unchanged and
+  `accumulate_halos` moves the duplicate nodes with flat indices.
+
+### Added
+
+- `AMRHierarchy.interpolate` gathers the linear field at all markers and patches in one
+  compiled call (`patchwork.kernels.gather_patches_1d`, `_2d` or `_3d`), the transpose of
+  the fused deposit: same finest-lattice patch map and flat node blocks, one pass after
+  `exchange_halos`, exact transpose to round-off, with the Pyccel/NumPy fallback and the
+  existing per-patch path for higher splines, device arrays and measured `times`. Every
+  finite position matches the existing per-patch path; non-finite positions gather zero.
+
+- `patchwork.time.TimeStepper` and `patchwork.time.AmrLevel`: an AMR time-stepping driver without
+  physics, matching AMReX's `Amr`/`AmrLevel` loop. A user callback `advance(level, dt)` takes the
+  fields and step on each level; the driver fills each level's halos at its time from the level
+  below interpolated bilinearly in space and linearly in time between old and new coarse states
+  (`fill_patch`), subcycles finer levels with an integer `ratio` (`subcycle=False` advances all
+  levels with the same `dt`), calls `FluxRegister.reflux` after the finer levels catch up, and
+  supports a regrid hook at level-0 steps (and `regrid` between synchronized steps). It works on
+  1D/2D/3D, periodic and notched domains, cylindrical and mapped hierarchies, multiple fields,
+  node- and cell-centered fields, and raises on every rank when a callback fails. Tutorial 23;
+  `benchmarks/time/` compares the driver's final field and step table with an AMReX `AmrLevel`
+  subcycling run and measures its overhead against the hand-written loop (`tests/unit/test_time.py`,
+  also under `mpirun`).
+- `CutCellGeometry` (`spaces/cut_cells.py`) and `EmbeddedBody` (`mesh/embedded.py`):
+  embedded bodies on the leaf cells of a Cartesian hierarchy from simgeometry shapes
+  (`from_simgeometry`), signed level-set callbacks (`implicit_body`) or Boolean membership
+  callbacks (`membership_body`), selected by `embedded_body`. Per leaf cell: fluid volume
+  fraction and volume, fluid centroid, outward body normal on cut cells and fluid/body
+  marker membership; per internal and boundary face: fluid aperture, open area and open-area
+  centroid; `cut_faces` lists the partly covered faces. `measure_boxes` integrates the body
+  over arbitrary axis-aligned boxes by Gauss-Legendre quadrature plus exact line roots, exact
+  for grid-aligned shapes and second-order or better for curved boundaries; works across
+  coarse-fine faces, periodic axes and `base_boxes` domains. `box_surface_measures` and
+  `box_surface_quadrature` give the body-interface area, first moment and surface samples;
+  `CutCellGeometry` exposes them per leaf cell as `interface_area`, `interface_centroid`,
+  `interface_vector` and the `interface_sample_*` arrays. Mapped and cylindrical
+  hierarchies are refused with a message. Tests in `src/patchwork/tests/unit/test_embedded.py`;
+  Tutorial 23.
+- `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
+  fluid leaf cells of a Cartesian hierarchy, built on `CutCellGeometry`. Conservative
+  face fluxes with least-squares gradient corrections give second order on curved cut
+  cells (2D disc L2 order 1.9–2.1, max 1.6–1.8; 3D sphere L2 order 1.81–1.87, max 1.7–2.1)
+  and on coarse-fine cut edges; Dirichlet and Neumann conditions on the embedded boundary
+  and domain faces, including bodies touching the domain boundary and corner, multiple
+  bodies (last listed condition wins on overlap), disconnected fluid regions and periodic
+  seams. Sliver cut cells (volume fraction <= `min_fraction`, including 1e-6..1e-12) are
+  merged conservatively into their best-connected neighbour (`redistribution="merge"`),
+  with bounded condition numbers and round-off conservation; `redistribution="none"` keeps
+  the raw operator. Variable real diffusion (with abrupt-jump resistance/harmonic face
+  means), complex reaction and complex values fall back to complex LU;
+  `coarse_fine="symmetric"` assembles a symmetric matrix for energy checks. 1D/2D/3D
+  supported; mapped/cylindrical hierarchies and disconnected fluid pieces within one cell
+  are refused. Tests in `src/patchwork/tests/unit/test_cut_cell_operator.py`; Tutorial 24.
+- Cut-cell solvers and markers (stream C step 6.3): `CutCellOperator` takes `backend=`
+  (`"lu"`, `"gmres"`/`"iterative"`, `"petsc"`, `"amg"`/`"multigrid"` via PETSc GAMG,
+  `"auto"`, `"distributed"` row-split GMRES), `rtol`, `maxiter`, `solver_info` and
+  `backend_used`; PETSc/pyamg absence and complex matrices fall back to GMRES, and a
+  distributed solve works on 1-4 ranks including a rank with zero rows. `EmbeddedFloating`
+  conductors add one unknown each with the body flux row equal to their `source` (zero for
+  an isolated body); `EmbeddedDirichlet`/`EmbeddedNeumann` are accepted on the cut boundary.
+  `CellOperator(cut_cells=, cut_boundary=, ...)` delegates `solve`/`apply`/`gradient`/
+  `curl`/`set_conditions`/`set_diffusion`/`set_reaction`/`floating_values` to the cut-cell
+  operator; `NodalPoisson(cut_cells=, cut_boundary=)` handles Dirichlet/Neumann embedded
+  bodies on the geometry's body (floating, callable body values and mapped/cylindrical
+  hierarchies are refused). `CutCellGeometry.deposit`/`gather` and
+  `CompositeCells.deposit`/`gather(cut_cells=)` place marker charge only in fluid leaf
+  cells with full Q0 weight, exact charge conservation and collective MPI summation.
+  Mapped/cylindrical hierarchies and non-scalar components are refused. Tests in
+  `src/patchwork/tests/unit/test_cut_cell_solvers.py` and `_mpi_cut_cell_job.py` (1-4
+  ranks); Tutorial 25; AMReX EB comparison in `benchmarks/amrex/eb_cut_cells/RESULTS.md`.
 - `Line`: a 1D mesh of sorted nodes, bounded or periodic (`period`), in any spacing.
   `CompositeNodes`, `CompositeEdges`, `CompositeCells`, `NodalPoisson` and `CellOperator` take it as
   a 1D hierarchy. `AMRHierarchy.line` gives the line of a 1D hierarchy's leaf nodes. Tutorial 22.
