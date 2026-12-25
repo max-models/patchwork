@@ -535,7 +535,7 @@ class CellMultigrid:
             operators.append(coarse)
             self.coarse_rows.append(int(changes[depth + 1].rows.sum()))
         intervals = [
-            _moved_bounds(level, matrix, 1.0 / matrix.diagonal(), change.rows, depth)
+            _moved_bounds(level, matrix, change.rows, depth)
             for depth, (level, matrix, change) in enumerate(
                 zip(cycle.levels, operators, changes, strict=False)
             )

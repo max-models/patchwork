@@ -565,7 +565,6 @@ def _largest_eigenvalue(
 def _moved_bounds(
     level: _Level,
     matrix: sparse.csr_matrix,
-    inverse_diagonal: np.ndarray,
     rows: np.ndarray,
     seed: int,
 ) -> tuple[float, float] | None:
@@ -582,11 +581,15 @@ def _moved_bounds(
         return level.lower, level.upper
     chosen = np.flatnonzero(rows)
     block = matrix[chosen]
+    row = np.repeat(np.arange(chosen.size), np.diff(block.indptr))
+    on = np.flatnonzero(block.indices == chosen[row])
+    inverse_diagonal = np.zeros(chosen.size)
+    inverse_diagonal[row[on]] = 1.0 / block.data[on]
     sums = np.add.reduceat(np.abs(block.data), block.indptr[:-1])
-    if (sums * inverse_diagonal[chosen]).max() <= level.upper:
+    if (sums * inverse_diagonal).max() <= level.upper:
         return level.lower, level.upper  # Gershgorin: no eigenvalue of the block above
     block = block[:, chosen]
-    largest = _largest_eigenvalue(block, inverse_diagonal[chosen], seed)
+    largest = _largest_eigenvalue(block, inverse_diagonal, seed)
     return _interval(max(largest, level.upper / 1.1))
 
 
@@ -1235,7 +1238,7 @@ class CompositeMultigrid(VCycle):
         if self.interpolations:
             self._reference_coarse = operators[1]
         intervals = [
-            _moved_bounds(level, matrix, 1.0 / matrix.diagonal(), change.rows, depth)
+            _moved_bounds(level, matrix, change.rows, depth)
             for depth, (level, matrix, change) in enumerate(
                 zip(old.levels, operators, changes, strict=False)
             )

@@ -17,11 +17,14 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from scipy import sparse
 
-from patchwork.kernels import cells_touching, splice_rows
+from patchwork.kernels import cells_touching, splice_rows, transpose_rows
 from patchwork.kernels.cells_touching import cells_touching_numpy
 from patchwork.kernels.splice_rows import splice_rows_numpy
+from patchwork.kernels.transpose_rows import transpose_rows_numpy
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from patchwork.spaces.cells import CompositeCells
     from patchwork.spaces.nodes import CompositeNodes
 
@@ -54,12 +57,25 @@ class PatchMove:
         self.finest = int(new[-1][-1][0])
         self.lowest = min((level for level, _ in changed), default=self.finest + 1)
         self.same_ranks = same_ranks
-        self.region = np.zeros(self.base_shape, dtype=bool)
-        for level, box in changed:
-            scale = self.ratio**level
-            self.region[
-                tuple(slice(lo // scale, -(-hi // scale)) for lo, hi in box)
-            ] = True
+        # every box adds one between its corners: the sum of steps at the corners
+        ndim = len(self.base_shape)
+        steps = np.zeros(tuple(n + 1 for n in self.base_shape), dtype=np.int64)
+        lower, upper = self._base_bounds(changed)
+        for ends in itertools.product((0, 1), repeat=ndim):
+            corner = np.where(ends, upper, lower)
+            np.add.at(steps, tuple(corner.T), (-1) ** sum(ends))
+        for axis in range(ndim):
+            np.cumsum(steps, axis=axis, out=steps)
+        self.region = steps[(slice(-1),) * ndim] > 0
+
+    def _base_bounds(self, patches: Sequence[tuple]) -> tuple[np.ndarray, np.ndarray]:
+        """The base cells under ``patches`` (their level and box first), as lower and upper corners."""
+        flat = itertools.chain.from_iterable
+        bounds = list(flat(flat([entry[1] for entry in patches])))
+        boxes = np.array(bounds, dtype=np.int64).reshape(-1, len(self.base_shape), 2)
+        levels = np.array([entry[0] for entry in patches], dtype=np.int64)
+        scale = self.ratio ** levels[:, None]
+        return boxes[:, :, 0] // scale, -(-boxes[:, :, 1] // scale)
 
     @classmethod
     def between(cls, old: tuple, new: tuple) -> PatchMove | None:
@@ -84,13 +100,7 @@ class PatchMove:
     def patches_over_region(self) -> list[int]:
         """The numbers of the new patches with a cell in the region."""
         entries = self.layouts[1][-1]
-        ndim = self.region.ndim
-        scale = self.ratio ** np.array([level for level, _, _ in entries])[:, None]
-        flat = itertools.chain.from_iterable
-        bounds = list(flat(flat([box for _, box, _ in entries])))
-        boxes = np.array(bounds, dtype=np.int64).reshape(-1, ndim, 2)
-        lower = boxes[:, :, 0] // scale
-        upper = -(-boxes[:, :, 1] // scale)
+        lower, upper = self._base_bounds(entries)
         # the region's cells in a box, from its summed-area table
         table = np.zeros(tuple(n + 1 for n in self.region.shape), dtype=np.int64)
         table[(slice(1, None),) * self.region.ndim] = self.region
@@ -312,16 +322,25 @@ def transposed_rows(
     matrix: sparse.csr_matrix, columns: np.ndarray
 ) -> sparse.csr_matrix:
     """The ``columns`` (a mask) of ``matrix`` as the rows of a matrix: some rows of ``M^T``."""
-    entries = np.flatnonzero(columns[matrix.indices])
-    place = np.cumsum(columns) - 1
-    rows = np.searchsorted(matrix.indptr, entries, side="right") - 1
-    index = matrix.indices.dtype
+    integer = matrix.indices.dtype
+    chosen, entries = int(np.count_nonzero(columns)), matrix.indices.size
+    indptr = np.empty(chosen + 1, dtype=integer)
+    indices, data = np.empty(entries, dtype=integer), np.empty(entries)
+    run: Any = transpose_rows.kernel
+    if integer != np.int32:  # more entries than the compiled kernel counts
+        run = transpose_rows_numpy.transpose_rows
+    run(
+        matrix.indptr,
+        matrix.indices,
+        matrix.data,
+        np.where(columns, np.cumsum(columns) - 1, -1),
+        indptr,
+        indices,
+        data,
+    )
+    size = int(indptr[-1])
     return sparse.csr_matrix(
-        (
-            matrix.data[entries],
-            (place[matrix.indices[entries]].astype(index), rows.astype(index)),
-        ),
-        shape=(int(np.count_nonzero(columns)), int(np.shape(matrix)[0])),
+        (data[:size], indices[:size], indptr), shape=(chosen, int(np.shape(matrix)[0]))
     )
 
 

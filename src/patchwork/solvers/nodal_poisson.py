@@ -82,6 +82,7 @@ from patchwork.spaces.moves import (
     inverse,
     renumbering,
     spliced,
+    transposed_rows,
 )
 from patchwork.spaces.nodes import CompositeNodes
 
@@ -1066,7 +1067,9 @@ class NodalPoisson:
         fixed = self._fixed_nodes
         reduction = nodes.reduction
         # rows of T^T A T for the unknowns this rank holds
-        pick = sparse.csr_matrix(reduction[:, self.rows].T)
+        mine = np.zeros(nodes.num_nodes, dtype=bool)
+        mine[self.rows] = True
+        pick = transposed_rows(reduction, mine)
         change = None if self._moved is None else self._splice_rows(pick)
         if change is None:
             operator, wall = self._operator(self._cells)
