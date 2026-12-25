@@ -1,7 +1,7 @@
-"""The csr_apply kernel: Pyccel, NumPy and CUDA versions with the same arguments.
+"""The csr_apply kernel: C++, Pyccel, NumPy and CUDA versions with the same arguments.
 
-``kernel(...)`` runs the CUDA version on CuPy arrays (one thread per row), else the
-Pyccel version, or the NumPy version if Pyccel is unavailable (see
+``kernel(...)`` runs the CUDA version on CuPy arrays (one thread per row), else the C++
+version, the Pyccel version, or the NumPy version if the compiler is unavailable (see
 ``cunumpy.kernels.set_host_kernel_implementation`` to choose).
 """
 

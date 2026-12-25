@@ -55,7 +55,7 @@ solver = NodalPoisson(mesh)  # -∇²φ = ρ, grounded faces
 solver.solve("rho", potential="phi")  # the potential, also on every patch as "phi"
 ```
 
-In the browser the kernels run as NumPy instead of the compiled Pyccel loops, and the sparse
+In the browser the kernels run as NumPy instead of the compiled C++ loops, and the sparse
 factorization is SciPy's, so the timings are slower than on your machine. The page installs the
 patchwork wheel built with the site, and its dependencies, the first time it is opened; the
 browser keeps them afterwards.
