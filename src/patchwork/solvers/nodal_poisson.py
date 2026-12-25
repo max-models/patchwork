@@ -1030,8 +1030,12 @@ class NodalPoisson:
             source,
             renumbering(old._fixed_nodes, self._fixed_nodes, to_new),
         )
-        bodies = np.arange(int(np.shape(old._wall)[1]))
-        self._wall = spliced(old._wall, picked @ wall, source, bodies)
+        bodies = int(np.shape(old._wall)[1])
+        self._wall = (
+            spliced(old._wall, picked @ wall, source, np.arange(bodies))
+            if self._embedded
+            else sparse.csr_matrix((source.size, bodies))
+        )
         self.assembled_rows = int(rows.sum())
         return SystemChange(unknowns, before, rows, nodes_change)
 
