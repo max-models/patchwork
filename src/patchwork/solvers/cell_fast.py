@@ -1,0 +1,1100 @@
+"""Compiled structured-cell assembly and matrix-free geometric multigrid.
+
+This is the fast path of `CellOperator` for a single nested central patch per
+level on an isotropic uniform 2D Cartesian hierarchy: the operator is assembled
+on the dense patch grids by `cell_level_setup` and applied matrix-free by
+`cell_level_apply`; `cell_solve` runs a right-preconditioned BiCGStab whose
+preconditioner is a V-cycle of rediscretised nested-patch and coarsened levels.
+A float32 V-cycle is used while the outer Krylov iteration and the fine
+operator stay in float64, so the answer meets the float64 tolerance and the
+memory and solve budgets.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from typing import Any
+
+import numpy as np
+from scipy.linalg import blas
+
+from patchwork.kernels.cell_hierarchy_coeff import kernel as hierarchy_kernel
+from patchwork.kernels.cell_level_apply import kernel as level_apply_kernel
+from patchwork.kernels.cell_level_setup import kernel as level_setup_kernel
+from patchwork.kernels.cell_solve import kernel as solve_kernel
+from patchwork.kernels.cell_transfer import kernel as transfer_kernel
+from patchwork.kernels.cell_vector import kernel as vector_kernel
+from patchwork.spaces.boundaries import Dirichlet, Neumann
+
+_ddot: Any = getattr(blas, "ddot")  # noqa: B009
+_daxpy: Any = getattr(blas, "daxpy")  # noqa: B009
+_dnrm2: Any = getattr(blas, "dnrm2")  # noqa: B009
+
+SIDE_BITS = (("x_lower", 1), ("x_upper", 2), ("y_lower", 4), ("y_upper", 8))
+
+
+def _scalar(value: Any) -> float | None:
+    """A finite real constant value, or None for callables, arrays and complex."""
+    if callable(value):
+        return None
+    try:
+        array = np.asarray(value)
+    except Exception:  # noqa: BLE001
+        return None
+    if array.ndim != 0 or np.iscomplexobj(array):
+        return None
+    result = float(array)
+    if not math.isfinite(result):
+        return None
+    return result
+
+
+def parse_conditions(
+    faces: Mapping[str, Any],
+) -> tuple[int, list[tuple[int, str, float]]] | None:
+    """The Dirichlet bit mask and scalar boundary constants of a CellOperator."""
+    mask = 0
+    specs: list[tuple[int, str, float]] = []
+    for name, bit in SIDE_BITS:
+        condition = faces.get(name)
+        if isinstance(condition, Dirichlet):
+            value = _scalar(condition.value)
+            if value is None:
+                return None
+            mask |= bit
+            specs.append((bit, "D", value))
+        elif isinstance(condition, Neumann):
+            value = _scalar(condition.gradient)
+            if value is None:
+                return None
+            specs.append((bit, "N", value))
+        else:
+            return None
+    return mask, specs
+
+
+def central_nested_eligible(
+    hierarchy: Any,
+    *,
+    embedded: Any,
+    component: str,
+    reaction: np.ndarray | float,
+) -> bool:
+    """Whether the hierarchy is a nested central 2D square-patch hierarchy."""
+    if embedded:
+        return False
+    if component != "scalar" or hierarchy.ndim != 2:
+        return False
+    if hierarchy.mapped or hierarchy.graded or hierarchy.cylindrical:
+        return False
+    if any(bool(flag) for flag in hierarchy.periodic):
+        return False
+    n = int(hierarchy.base_shape[0])
+    if int(hierarchy.base_shape[1]) != n or n % 4 or n < 4:
+        return False
+    bounds = hierarchy.bounds
+    width_x = float(bounds[0][1]) - float(bounds[0][0])
+    width_y = float(bounds[1][1]) - float(bounds[1][0])
+    dx, dy = width_x / n, width_y / n
+    if abs(dx - dy) > 1.0e-13 * max(abs(dx), abs(dy), 1.0):
+        return False
+    max_level = int(hierarchy.max_level)
+    if len(hierarchy.patches) != max_level + 1:
+        return False
+    for level in range(max_level + 1):
+        patches = hierarchy.patches_at_level(level)
+        if len(patches) != 1:
+            return False
+        patch = patches[0]
+        if tuple(int(v) for v in patch.shape) != (n, n):
+            return False
+        size = n * (1 << level)
+        lo = (size - n) // 2
+        expected = ((lo, lo + n), (lo, lo + n))
+        if tuple(tuple(int(v) for v in pair) for pair in patch.box) != expected:
+            return False
+    values = np.asarray(reaction)
+    if np.iscomplexobj(values) or values.size != 1:
+        return False
+    return True
+
+
+class CompiledCellSolver:
+    """Structured cell assembly and compiled multigrid preconditioner.
+
+    The finest level has ``p`` dense patches of ``n x n`` cells (the patch
+    levels ``0..p-1``); dropping the finest patch gives the next composite
+    level, and the base patch is coarsened uniformly by two while its extent
+    is even and larger than eight cells. The coarsest level is inverted densely.
+    """
+
+    # Assembly ------------------------------------------------------------------#
+    def _make_ring(self) -> np.ndarray:
+        n = self.n
+        ring = np.ones((n, n), dtype=bool)
+        lo, hi = n // 4, 3 * n // 4
+        ring[lo:hi, lo:hi] = False
+        return ring
+
+    def _setup_into(
+        self,
+        coeff: np.ndarray,
+        p: int,
+        boundary_mask: int,
+        compute_inv: int,
+        sx: np.ndarray,
+        sy: np.ndarray,
+        diag: np.ndarray,
+        inv: np.ndarray,
+        n: int,
+        vol0: float,
+    ) -> None:
+        level_setup_kernel(
+            coeff,
+            sx,
+            sy,
+            diag,
+            inv,
+            n,
+            p,
+            vol0,
+            self.reaction,
+            self.arithmetic,
+            int(self.symmetric),
+            boundary_mask,
+            int(compute_inv),
+        )
+
+    def _check_rows(self, diag: np.ndarray) -> None:
+        n = self.n
+        nc = n * n
+        zero = 0
+        for layer in range(self.npatches):
+            view = diag[layer * nc : (layer + 1) * nc].reshape((n, n))
+            values = view[self._ring] if layer < self.npatches - 1 else view
+            zero += int(np.count_nonzero(values == 0.0))
+        if zero:
+            raise ValueError(
+                f"the operator is singular: {zero} unknowns have neither diffusion nor reaction"
+            )
+
+    def _compact_cf(self, coeff: np.ndarray, p: int) -> np.ndarray:
+        """The compact fine/coarse coefficient pairs of every coarse-fine face."""
+        n = self.n
+        if p < 2:
+            return np.zeros(0, dtype=coeff.dtype)
+        view = coeff[: p * n * n].reshape((p, n, n))
+        lo, hi = n // 4, 3 * n // 4
+        t = np.arange(n)
+        m = t // 2
+        cj = lo + m
+        ci = lo + m
+        out = np.empty((p - 1, n, 4, 2), dtype=coeff.dtype)
+        for layer in range(p - 1):
+            fine = view[layer + 1]
+            coarse = view[layer]
+            out[layer, :, 0, 0] = fine[0, :]
+            out[layer, :, 0, 1] = coarse[lo - 1, cj]
+            out[layer, :, 1, 0] = fine[n - 1, :]
+            out[layer, :, 1, 1] = coarse[hi, cj]
+            out[layer, :, 2, 0] = fine[:, 0]
+            out[layer, :, 2, 1] = coarse[ci, lo - 1]
+            out[layer, :, 3, 0] = fine[:, n - 1]
+            out[layer, :, 3, 1] = coarse[ci, hi]
+        return np.ascontiguousarray(out).ravel()
+
+    def _side_coeff(self, coeff_d: np.ndarray) -> np.ndarray:
+        """The base-level coefficients on the four sides of the domain."""
+        n = self.n
+        view = coeff_d[: n * n].reshape((n, n))
+        sides = np.empty((4, n), dtype=np.float64)
+        sides[0] = view[0, :]
+        sides[1] = view[n - 1, :]
+        sides[2] = view[:, 0]
+        sides[3] = view[:, n - 1]
+        return sides
+
+    def _build_coarse_inverse(self) -> None:
+        last = self.levels[-1]
+        n = last["n"]
+        m = last["dense"]
+        diag = last["diag"]
+        sx = last["sx"]
+        sy = last["sy"]
+        matrix = np.zeros((m, m), dtype=np.float64)
+        rows = np.arange(m)
+        matrix[rows, rows] = diag.astype(np.float64)
+        for i in range(n):
+            for j in range(n):
+                fid = i * n + j
+                if i + 1 < n:
+                    nid = fid + n
+                    s = float(sx[fid])
+                    matrix[fid, nid] -= s
+                    matrix[nid, fid] -= s
+                if j + 1 < n:
+                    nid = fid + 1
+                    s = float(sy[fid])
+                    matrix[fid, nid] -= s
+                    matrix[nid, fid] -= s
+        if m:
+            last["coarse_inv"][:] = np.linalg.inv(matrix).astype(np.float32).ravel()
+        else:  # pragma: no cover - the hierarchy always has cells
+            last["coarse_inv"][:] = 0.0
+
+    def _update_boundary_rhs(self) -> None:
+        n = self.n
+        ids_parts: list[np.ndarray] = []
+        coeff_parts: list[np.ndarray] = []
+        # ndarray C order: dense id = i*n + j (i=x, j=y)
+        for bit, kind, value in self.condition_specs:
+            if bit == 1:  # x_lower: i = 0
+                idx = np.arange(n, dtype=np.int64)
+                side = 0
+            elif bit == 2:  # x_upper: i = n - 1
+                idx = (n - 1) * n + np.arange(n, dtype=np.int64)
+                side = 1
+            elif bit == 4:  # y_lower: j = 0
+                idx = np.arange(n, dtype=np.int64) * n
+                side = 2
+            else:  # y_upper: j = n - 1
+                idx = np.arange(n, dtype=np.int64) * n + (n - 1)
+                side = 3
+            factor = 2.0 * value if kind == "D" else self.dx * value
+            if factor == 0.0:
+                continue
+            ids_parts.append(idx)
+            coeff_parts.append(self._side_values[side] * factor)
+        if ids_parts:
+            self.boundary_idx = np.concatenate(ids_parts)
+            self.boundary_val = np.concatenate(coeff_parts)
+        else:
+            self.boundary_idx = np.zeros(0, dtype=np.int64)
+            self.boundary_val = np.zeros(0, dtype=np.float64)
+
+    def _build(self, diffusion: np.ndarray) -> None:
+        n, p = self.n, self.npatches
+        nc = n * n
+        counts = [
+            nc - (n // 2) * (n // 2) if layer < p - 1 else nc for layer in range(p)
+        ]
+        offsets = np.zeros(p + 1, dtype=np.int64)
+        offsets[1:] = np.cumsum(counts, dtype=np.int64)
+        if diffusion.shape != (int(offsets[-1]),):
+            raise ValueError(
+                f"expected {int(offsets[-1])} leaf cells, got {diffusion.shape}"
+            )
+        coeff_d = np.empty(p * nc, dtype=np.float64)
+        hierarchy_kernel(diffusion, coeff_d, n, p, offsets)
+        coeff_f = np.empty(p * nc, dtype=np.float32)
+        coeff_f[:] = coeff_d
+        self._leaf_offsets = offsets
+        self._ring = self._make_ring()
+        self.m = int(p * nc)
+        self.n_leaf = int(offsets[-1])
+        self._side_values = self._side_coeff(coeff_d)
+        cf_d = self._compact_cf(coeff_d, p)
+        cf_f = self._compact_cf(coeff_f, p)
+        cf_stride = 8 * n
+        # outer double operator
+        self.outer_cf = cf_d
+        outer_sx = np.empty(p * nc, dtype=np.float64)
+        outer_sy = np.empty(p * nc, dtype=np.float64)
+        self._setup_into(
+            coeff_d[: p * nc],
+            p,
+            self.boundary_mask,
+            2,
+            outer_sx,
+            outer_sy,
+            outer_sx,
+            outer_sx,
+            n,
+            self.vol0,
+        )
+        self.outer_sx, self.outer_sy = outer_sx, outer_sy
+
+        # Work out the packed float32 layout of all preconditioner levels.
+        specs: list[dict[str, Any]] = []
+        uniform_ns: list[int] = []
+        cn = n
+        while cn > 8 and cn % 2 == 0:
+            cn = cn // 2
+            uniform_ns.append(cn)
+        cursor = 0
+
+        def allocate(size: int) -> int:
+            nonlocal cursor
+            off = cursor
+            cursor += int(size)
+            return off
+
+        for level_p in range(p, 0, -1):
+            dense = level_p * nc
+            cf_len = cf_stride * (level_p - 1)
+            entry: dict[str, Any] = {
+                "kind": "composite",
+                "n": n,
+                "P": level_p,
+                "dense": dense,
+                "sx": allocate(dense),
+                "sy": allocate(dense),
+                "diag": allocate(dense),
+                "cf": allocate(cf_len),
+                "buf0": allocate(dense),
+                "buf1": allocate(dense),
+                "rhs": None if not specs else allocate(dense),
+            }
+            specs.append(entry)
+        for un in uniform_ns:
+            dense = un * un
+            entry = {
+                "kind": "uniform",
+                "n": un,
+                "P": 1,
+                "dense": dense,
+                "sx": allocate(dense),
+                "sy": allocate(dense),
+                "diag": allocate(dense),
+                "cf": allocate(0),
+                "buf0": allocate(dense),
+                "buf1": allocate(dense),
+                "rhs": allocate(dense),
+            }
+            specs.append(entry)
+        last_dense = specs[-1]["dense"]
+        last_cinv = allocate(last_dense * last_dense)
+        packed = np.empty(cursor, dtype=np.float32)
+        meta = np.zeros((len(specs), 16), dtype=np.int64)
+
+        def view(off: int, size: int) -> np.ndarray:
+            return packed[off : off + size]
+
+        levels: list[dict[str, Any]] = []
+        for layer, entry in enumerate(specs):
+            dense = entry["dense"]
+            sx = view(entry["sx"], dense)
+            sy = view(entry["sy"], dense)
+            diag = view(entry["diag"], dense)
+            inv = diag
+            cf_len = 0 if entry["kind"] == "uniform" else cf_stride * (entry["P"] - 1)
+            cf = view(entry["cf"], cf_len)
+            if entry["kind"] == "composite":
+                self._setup_into(
+                    coeff_f[:dense],
+                    entry["P"],
+                    self.boundary_mask,
+                    False,
+                    sx,
+                    sy,
+                    diag,
+                    inv,
+                    n,
+                    self.vol0,
+                )
+                cf[:] = cf_f[:cf_len]
+                level_dict: dict[str, Any] = {
+                    "kind": "composite",
+                    "n": n,
+                    "P": entry["P"],
+                    "dense": dense,
+                    "vol0": self.vol0,
+                    "cf": cf,
+                    "sx": sx,
+                    "sy": sy,
+                    "diag": diag,
+                    "inv": inv,
+                    "buf0": view(entry["buf0"], dense),
+                    "buf1": view(entry["buf1"], dense),
+                    "rhs": (
+                        view(entry["rhs"], dense)
+                        if entry["rhs"] is not None
+                        else np.zeros(0, dtype=np.float32)
+                    ),
+                }
+            else:
+                un = entry["n"]
+                level_dict = {
+                    "kind": "uniform",
+                    "n": un,
+                    "P": 1,
+                    "dense": dense,
+                    "vol0": self.vol0 * float(4 ** (layer - (p - 1))),
+                    "cf": cf,
+                    "sx": sx,
+                    "sy": sy,
+                    "diag": diag,
+                    "inv": inv,
+                    "buf0": view(entry["buf0"], dense),
+                    "buf1": view(entry["buf1"], dense),
+                    "rhs": view(entry["rhs"], dense),
+                }
+            if layer == len(specs) - 1:
+                level_dict["coarse_inv"] = view(last_cinv, last_dense * last_dense)
+            levels.append(level_dict)
+            meta[layer] = (
+                0 if entry["kind"] == "composite" else 1,
+                entry["n"],
+                entry["P"],
+                dense,
+                entry["sx"],
+                entry["sy"],
+                entry["diag"],
+                entry["diag"],
+                entry["cf"],
+                entry["buf0"],
+                entry["buf1"],
+                entry["rhs"] if entry["rhs"] is not None else 0,
+                last_cinv if layer == len(specs) - 1 else 0,
+                last_dense if layer == len(specs) - 1 else 0,
+                0,
+                0,
+            )
+        # Set up the uniform coefficients from the base (last composite) patch.
+        prev_coeff = coeff_f[:nc].copy()
+        cur_n = n
+        cur_vol = self.vol0
+        for level in levels:
+            if level["kind"] != "uniform":
+                continue
+            un = level["n"]
+            grid = prev_coeff.reshape((cur_n, cur_n))
+            coarse = (
+                grid[0::2, 0::2]
+                + grid[1::2, 0::2]
+                + grid[0::2, 1::2]
+                + grid[1::2, 1::2]
+            ) * np.float32(0.25)
+            coeff = np.ascontiguousarray(coarse, dtype=np.float32).ravel()
+            cur_vol *= 4.0
+            level["vol0"] = cur_vol
+            self._setup_into(
+                coeff,
+                1,
+                self.boundary_mask,
+                False,
+                level["sx"],
+                level["sy"],
+                level["diag"],
+                level["diag"],
+                un,
+                cur_vol,
+            )
+            prev_coeff = coeff
+            cur_n = un
+        # Zero the inactive holes of every level buffer (active data is filled by
+        # the kernels; the holes stay zero so vector norms and outer products see 0).
+        for layer, level in enumerate(levels):
+            ln = level["n"]
+            if level["kind"] == "composite" and level["P"] > 1:
+                lo, hi = ln // 4, 3 * ln // 4
+                for key in ("buf0", "buf1", "rhs"):
+                    if layer == 0 and key == "rhs":
+                        continue
+                    rr = level[key].reshape((level["P"], ln, ln))
+                    for patch in range(level["P"] - 1):
+                        rr[patch, lo:hi, lo:hi] = 0
+        self._check_rows(levels[0]["diag"])
+        self._packed = packed
+        self._meta = meta.ravel()
+        self._stats = np.zeros(4, dtype=np.float64)
+        self.levels = levels
+        self._update_boundary_rhs()
+        self._build_coarse_inverse()
+
+    def __init__(
+        self,
+        hierarchy: Any,
+        cells: Any,
+        diffusion: np.ndarray,
+        reaction: float,
+        faces: Mapping[str, Any],
+        coarse_fine: str,
+        mean: str,
+        *,
+        rtol: float = 1.0e-10,
+        max_iterations: int = 200,
+        smoothing_steps: int = 1,
+        restart: int = 4,
+        omega: float = 0.82,
+    ) -> None:
+        """Assemble the levels and multigrid buffers."""
+        parsed = parse_conditions(faces)
+        if parsed is None:
+            raise ValueError(
+                "the compiled cell solver needs constant boundary conditions"
+            )
+        self.hierarchy = hierarchy
+        self.cells = cells
+        self.n = int(hierarchy.base_shape[0])
+        self.max_level = int(hierarchy.max_level)
+        self.npatches = self.max_level + 1
+        self.reaction = float(reaction)
+        self.arithmetic = 1 if mean == "arithmetic" else 0
+        self.symmetric = bool(coarse_fine == "symmetric" or self.npatches <= 1)
+        self.rtol = float(rtol)
+        self.max_iterations = int(max_iterations)
+        self.smoothing_steps = int(smoothing_steps)
+        self.extra_smoothing = 0
+        self.restart = max(1, int(restart))
+        self.omega = float(omega)
+        bounds = hierarchy.bounds
+        self.dx = (float(bounds[0][1]) - float(bounds[0][0])) / self.n
+        self.vol0 = self.dx * self.dx
+        self.boundary_mask, self.condition_specs = parsed
+        self.iterations = 0
+        self.residuals: list[float] = []
+        self.last_residual = 0.0
+        self.updates = 0
+        self._workspace_ready = False
+        self._build(diffusion)
+        # Small mutable handle kept for reuse-copy semantics.
+        self.vcycle = self
+
+    def _active_mask(self) -> np.ndarray:
+        """A temporary dense boolean mask of the active cells."""
+        n, p = self.n, self.npatches
+        nc = n * n
+        mask = np.empty(p * nc, dtype=bool)
+        for layer in range(p):
+            view = mask[layer * nc : (layer + 1) * nc].reshape((n, n))
+            view[:] = self._ring if layer < p - 1 else True
+        return mask
+
+    def update(
+        self,
+        *,
+        diffusion: np.ndarray | None = None,
+        reaction: float | None = None,
+        boundary_mask: int | None = None,
+        condition_specs: list[tuple[int, str, float]] | None = None,
+    ) -> None:
+        """Reassemble on the same layout after a coefficient or condition change."""
+        if diffusion is None:
+            raise ValueError(
+                "the compiled cell solver needs the leaf diffusion to reassemble"
+            )
+        if reaction is not None:
+            self.reaction = float(reaction)
+        if condition_specs is not None:
+            self.condition_specs = condition_specs
+        if boundary_mask is not None:
+            self.boundary_mask = int(boundary_mask)
+        self._build(diffusion)
+        self.updates += 1
+
+    def set_conditions(
+        self,
+        condition_specs: list[tuple[int, str, float]],
+        boundary_mask: int,
+    ) -> None:
+        """Refresh the boundary constants without reassembling the matrix."""
+        self.condition_specs = condition_specs
+        self.boundary_mask = boundary_mask
+        self._update_boundary_rhs()
+
+    # Kernels -------------------------------------------------------------------#
+    def _apply_level(
+        self,
+        level: dict[str, Any],
+        x: np.ndarray,
+        b: np.ndarray,
+        out: np.ndarray,
+        mode: int,
+        omega: float = 0.0,
+    ) -> None:
+        level_apply_kernel(
+            level["cf"],
+            level["sx"],
+            level["sy"],
+            level["diag"],
+            level["inv"],
+            x,
+            b,
+            out,
+            level["n"],
+            level["P"],
+            self.arithmetic,
+            int(self.symmetric),
+            mode,
+            omega,
+        )
+
+    def _outer_diag_full(self) -> np.ndarray:
+        """Reconstruct the outer diagonal (with its coarse-fine terms) on demand."""
+        n, p = self.n, self.npatches
+        diag = np.ones((p, n, n), dtype=np.float64)
+        sxv = self.outer_sx.reshape((p, n, n))
+        syv = self.outer_sy.reshape((p, n, n))
+        for layer in range(p):
+            vol = self.vol0 * (0.25**layer)
+            d = np.full((n, n), self.reaction * vol, dtype=np.float64)
+            d += sxv[layer]
+            d += syv[layer]
+            if n > 1:
+                d[1:, :] += sxv[layer, :-1, :]
+                d[:, 1:] += syv[layer, :, :-1]
+            if layer == 0:
+                if self.boundary_mask & 1:
+                    d[0, :] += 2.0 * self._side_values[0]
+                if self.boundary_mask & 2:
+                    d[-1, :] += 2.0 * self._side_values[1]
+                if self.boundary_mask & 4:
+                    d[:, 0] += 2.0 * self._side_values[2]
+                if self.boundary_mask & 8:
+                    d[:, -1] += 2.0 * self._side_values[3]
+            diag[layer] = d
+        if p < 2:
+            return diag.ravel()
+        lo, hi = n // 4, 3 * n // 4
+        t = np.arange(n)
+        m = t // 2
+        cj = lo + m
+        ci = lo + m
+        lower = (t & 1) == 0
+        cf = self.outer_cf.reshape((p - 1, n, 4, 2))
+        for layer in range(p - 1):
+            fine = diag[layer + 1]
+            coarse = diag[layer]
+            for side in range(4):
+                af = cf[layer, :, side, 0]
+                ac = cf[layer, :, side, 1]
+                total = af + ac
+                if self.arithmetic:
+                    S = 0.5 * (af + ac)
+                else:
+                    safe = np.where(total > 0, total, 1.0)
+                    S = np.where(total > 0, 2.0 * af * ac / safe, 0.0)
+                if side == 0:
+                    fi, fj = np.zeros(n, int), t
+                    ci_, cj_ = np.full(n, lo - 1), cj
+                    bi, bj = np.full(n, lo - 1), cj - 1
+                    ai, aj = np.full(n, lo - 1), cj + 1
+                elif side == 1:
+                    fi, fj = np.full(n, n - 1), t
+                    ci_, cj_ = np.full(n, hi), cj
+                    bi, bj = np.full(n, hi), cj - 1
+                    ai, aj = np.full(n, hi), cj + 1
+                elif side == 2:
+                    fi, fj = t, np.zeros(n, int)
+                    ci_, cj_ = ci, np.full(n, lo - 1)
+                    bi, bj = ci - 1, np.full(n, lo - 1)
+                    ai, aj = ci + 1, np.full(n, lo - 1)
+                else:
+                    fi, fj = t, np.full(n, n - 1)
+                    ci_, cj_ = ci, np.full(n, hi)
+                    bi, bj = ci - 1, np.full(n, hi)
+                    ai, aj = ci + 1, np.full(n, hi)
+                if self.symmetric:
+                    Ssym = (2.0 / 3.0) * S
+                    wc = 15.0 / 16.0
+                    wb = np.where(lower, 5.0 / 32.0, -3.0 / 32.0)
+                    wa = np.where(lower, -3.0 / 32.0, 5.0 / 32.0)
+                    np.add.at(fine, (fi, fj), Ssym)
+                    np.add.at(coarse, (ci_, cj_), Ssym * wc * wc)
+                    np.add.at(coarse, (bi, bj), Ssym * wb * wb)
+                    np.add.at(coarse, (ai, aj), Ssym * wa * wa)
+                else:
+                    np.add.at(fine, (fi, fj), (1.0 / 3.0) * S)
+                    np.add.at(coarse, (ci_, cj_), 0.5 * S)
+        return diag.ravel()
+
+    def _apply_outer(self, x: np.ndarray, out: np.ndarray) -> None:
+        diag = self._outer_diag_full()
+        level_apply_kernel(
+            self.outer_cf,
+            self.outer_sx,
+            self.outer_sy,
+            diag,
+            diag,
+            x,
+            x,
+            out,
+            self.n,
+            self.npatches,
+            self.arithmetic,
+            int(self.symmetric),
+            0,
+            0.0,
+        )
+
+    def _vcycle(self, idx: int, b: np.ndarray) -> np.ndarray:
+        level = self.levels[idx]
+        if idx + 1 == len(self.levels):
+            out = level["buf0"]
+            out[:] = level["coarse_inv"].reshape((level["dense"], level["dense"])) @ b
+            return out
+        x = level["buf0"]
+        work = level["buf1"]
+        extra = 1 if idx >= 2 and self.smoothing_steps > 0 else 0
+        nu = self.smoothing_steps + extra
+        if nu >= 1:
+            self._apply_level(level, b, b, x, 3, self.omega)
+            for _ in range(1, nu):
+                self._apply_level(level, x, b, work, 2, self.omega)
+                x, work = work, x
+        self._apply_level(level, x, b, work, 1)
+        child = self.levels[idx + 1]
+        child_b = child["rhs"]
+        if child["kind"] == "composite":
+            transfer_kernel(work, child_b, level["n"], level["P"], 1)
+        else:
+            transfer_kernel(work, child_b, level["n"], 1, 3)
+        child_x = self._vcycle(idx + 1, child_b)
+        if child["kind"] == "composite":
+            transfer_kernel(child_x, x, level["n"], level["P"], 4)
+        else:
+            transfer_kernel(child_x, x, level["n"], 1, 5)
+        self._apply_level(level, x, b, work, 2, self.omega)
+        for _ in range(extra):
+            self._apply_level(level, work, b, x, 2, self.omega)
+            x, work = work, x
+        return work
+
+    def _ensure_workspace(self) -> None:
+        if self._workspace_ready:
+            return
+        m = self.m
+        self._x = np.empty(m, dtype=np.float64)
+        self._r = np.empty(m, dtype=np.float64)
+        self._p = np.empty(m, dtype=np.float64)
+        self._v = np.empty(m, dtype=np.float64)
+        self._z = np.empty(m, dtype=np.float64)
+        self._t = np.empty(m, dtype=np.float64)
+        self._b = np.empty(m, dtype=np.float64)
+        n = self.n
+        if self.npatches > 1:
+            lo, hi = n // 4, 3 * n // 4
+            for vector in (self._r, self._p, self._v, self._z, self._t):
+                view = vector.reshape((self.npatches, n, n))
+                for layer in range(self.npatches - 1):
+                    view[layer, lo:hi, lo:hi] = 0.0
+        self._workspace_ready = True
+
+    def _precondition(self, source: np.ndarray, target: np.ndarray) -> None:
+        if getattr(self, "_b_f", None) is None:
+            self._b_f = np.empty(self.m, dtype=np.float32)
+        self._b_f[:] = source
+        result = self._vcycle(0, self._b_f)
+        target[:] = result
+
+    # Solve ---------------------------------------------------------------------#
+    def scale_leaf(self, values: np.ndarray) -> np.ndarray:
+        """Multiply leaf source values by their cell volumes in place."""
+        for level in range(self.npatches):
+            start = int(self._leaf_offsets[level])
+            stop = int(self._leaf_offsets[level + 1])
+            values[start:stop] *= self.vol0 * (0.25**level)
+        return values
+
+    def _leaf_to_dense(self, values: np.ndarray, dense: np.ndarray) -> None:
+        n = self.n
+        nc = n * n
+        source = np.asarray(values, dtype=np.float64)
+        for layer in range(self.npatches):
+            start = int(self._leaf_offsets[layer])
+            stop = int(self._leaf_offsets[layer + 1])
+            view = dense[layer * nc : (layer + 1) * nc].reshape((n, n))
+            if layer < self.npatches - 1:
+                view[self._ring] = source[start:stop]
+            else:
+                view[:] = source[start:stop].reshape((n, n))
+
+    def _dense_to_leaf(self, dense: np.ndarray) -> np.ndarray:
+        n = self.n
+        nc = n * n
+        out = np.empty(self.n_leaf, dtype=np.float64)
+        for layer in range(self.npatches):
+            start = int(self._leaf_offsets[layer])
+            stop = int(self._leaf_offsets[layer + 1])
+            view = dense[layer * nc : (layer + 1) * nc].reshape((n, n))
+            if layer < self.npatches - 1:
+                out[start:stop] = view[self._ring]
+            else:
+                out[start:stop] = view.ravel()
+        return out
+
+    def prepare_rhs(self, load: np.ndarray) -> np.ndarray:
+        """Fill the dense right-hand side workspace from a leaf load ``V f``."""
+        self._ensure_workspace()
+        rhs = self._b
+        rhs.fill(0.0)
+        self._leaf_to_dense(load, rhs)
+        if self.boundary_idx.size:
+            np.add.at(rhs, self.boundary_idx, self.boundary_val)
+        return rhs
+
+    def prepare_leaf_rhs(self, source: np.ndarray) -> np.ndarray:
+        """Fill the right-hand side directly from a leaf cell field ``f``."""
+        self._ensure_workspace()
+        rhs = self._b
+        rhs.fill(0.0)
+        n = self.n
+        nc = n * n
+        for level in range(self.npatches):
+            start = int(self._leaf_offsets[level])
+            stop = int(self._leaf_offsets[level + 1])
+            dense_off = level * nc
+            view = rhs[dense_off : dense_off + nc].reshape((n, n))
+            scaled = np.asarray(source[start:stop], dtype=np.float64) * (
+                self.vol0 * (0.25**level)
+            )
+            if level < self.npatches - 1:
+                view[self._ring] = scaled
+            else:
+                view[:] = scaled.reshape((n, n))
+        if self.boundary_idx.size:
+            np.add.at(rhs, self.boundary_idx, self.boundary_val)
+        return rhs
+
+    def _gmres_right(self, b: np.ndarray, budget: int) -> np.ndarray:
+        """Right-preconditioned restarted GMRES, the breakdown fallback."""
+        m = self.m
+        restart = 4
+        V = [np.zeros(m, dtype=np.float64) for _ in range(restart + 1)]
+        x = self._x
+        r = self._r
+        z = self._z
+        bnorm = float(_dnrm2(b))
+        self._apply_outer(x, r)
+        np.subtract(b, r, out=r)
+        done = 0
+        while done < budget:
+            beta = float(_dnrm2(r))
+            relative = beta / bnorm if bnorm else 0.0
+            self.last_residual = relative
+            if relative <= self.rtol:
+                return x
+            V[0][:] = r
+            V[0] *= 1.0 / beta
+            g = [0.0] * (restart + 1)
+            g[0] = beta
+            H = [[0.0] * restart for _ in range(restart + 1)]
+            cs = [0.0] * restart
+            sn = [0.0] * restart
+            k = 0
+            while k < restart and done < budget:
+                self._precondition(V[k], z)
+                self._apply_outer(z, V[k + 1])
+                for i in range(k + 1):
+                    h = float(_ddot(V[i], V[k + 1]))
+                    H[i][k] = h
+                    if h != 0.0:
+                        _daxpy(V[i], V[k + 1], a=-h)
+                hnext = float(_dnrm2(V[k + 1]))
+                H[k + 1][k] = hnext
+                if hnext > 1.0e-300:
+                    V[k + 1] *= 1.0 / hnext
+                for i in range(k):
+                    temp = cs[i] * H[i][k] + sn[i] * H[i + 1][k]
+                    H[i + 1][k] = -sn[i] * H[i][k] + cs[i] * H[i + 1][k]
+                    H[i][k] = temp
+                denom = math.hypot(H[k][k], H[k + 1][k])
+                if denom < 1.0e-300:
+                    denom = 1.0e-300
+                cs[k] = H[k][k] / denom
+                sn[k] = H[k + 1][k] / denom
+                H[k][k] = denom
+                H[k + 1][k] = 0.0
+                g_next = -sn[k] * g[k]
+                g[k] = cs[k] * g[k]
+                g[k + 1] = g_next
+                done += 1
+                self.iterations += 1
+                k += 1
+                if abs(g[k]) <= self.rtol * bnorm:
+                    break
+            y = [0.0] * k
+            for i in range(k - 1, -1, -1):
+                value = g[i]
+                for q in range(i + 1, k):
+                    value -= H[i][q] * y[q]
+                diag = H[i][i]
+                y[i] = value / diag if diag != 0.0 else 0.0
+            corr = self._p
+            corr.fill(0.0)
+            for i in range(k):
+                if y[i] != 0.0:
+                    _daxpy(V[i], corr, a=y[i])
+            self._precondition(corr, z)
+            _daxpy(z, x, a=1.0)
+            self._apply_outer(x, r)
+            np.subtract(b, r, out=r)
+            self.last_residual = float(_dnrm2(r)) / bnorm if bnorm else 0.0
+            self.residuals.append(self.last_residual)
+            if self.last_residual <= self.rtol:
+                return x
+        raise RuntimeError(
+            f"the multigrid solve did not converge in {self.max_iterations} "
+            f"iterations (relative residual {self.last_residual:.2e})"
+        )
+
+    def solve_prepared(self) -> np.ndarray:
+        """Solve the right-hand side in `prepare_rhs`; return the leaf solution."""
+        self._ensure_workspace()
+        solve_kernel(
+            self._packed,
+            self._meta,
+            self.outer_sx,
+            self.outer_sy,
+            self.outer_cf,
+            self._side_values.ravel(),
+            self._b,
+            self._x,
+            self._r,
+            self._p,
+            self._v,
+            self._z,
+            self._t,
+            self._stats,
+            self.m,
+            self.n,
+            self.npatches,
+            len(self.levels),
+            self.arithmetic,
+            int(self.symmetric),
+            self.max_iterations,
+            self.rtol,
+            self.omega,
+            self.smoothing_steps,
+            self.extra_smoothing,
+            self.reaction,
+            self.vol0,
+            self.boundary_mask,
+        )
+        self.iterations = int(round(float(self._stats[0])))
+        self.last_residual = float(self._stats[1])
+        self.residuals = [self.last_residual]
+        if self._stats[2] < 0.5:
+            if self._stats[3] >= 0.5 and self.iterations < self.max_iterations:
+                self._gmres_right(self._b, self.max_iterations - self.iterations)
+            else:
+                raise RuntimeError(
+                    f"the multigrid solve did not converge in {self.max_iterations} "
+                    f"iterations (relative residual {self.last_residual:.2e})"
+                )
+        return self._dense_to_leaf(self._x)
+
+    def solve_leaf(self, load: np.ndarray) -> np.ndarray:
+        """Solve for a leaf-cell integrated load ``V f``; the leaf solution."""
+        self.prepare_rhs(load)
+        return self.solve_prepared()
+
+    def _true_residual(self, b: np.ndarray, x: np.ndarray) -> float:
+        """The norm of ``b - A x`` over the whole dense layout."""
+        self._apply_outer(x, self._t)
+        np.subtract(b, self._t, out=self._t)
+        return float(np.linalg.norm(self._t))
+
+    def _bicgstab(self, b: np.ndarray) -> np.ndarray:
+        """Right-preconditioned BiCGStab from zero, in double precision."""
+        m = self.m
+        x = self._x
+        r = self._r
+        p = self._p
+        v = self._v
+        z = self._z
+        t = self._t
+        x.fill(0.0)
+        self.iterations = 0
+        self.residuals = []
+        self.last_residual = 1.0
+        bnorm = float(np.linalg.norm(b))
+        if bnorm == 0.0:
+            self.last_residual = 0.0
+            return x
+        r[:] = b
+        rho = 1.0
+        alpha = 1.0
+        omega = 1.0
+        failed = False
+        while self.iterations < self.max_iterations:
+            self.iterations += 1
+            rho_new = float(_ddot(b, r))
+            if not np.isfinite(rho_new) or rho_new == 0.0:
+                failed = True
+                break
+            if self.iterations == 1:
+                p[:] = r
+            else:
+                if omega == 0.0 or not np.isfinite(omega):
+                    failed = True
+                    break
+                beta = (rho_new / rho) * (alpha / omega)
+                if not np.isfinite(beta):
+                    failed = True
+                    break
+                vector_kernel(r, p, v, p, beta, -beta * omega, 0.0, m, 0)
+            self._precondition(p, z)
+            self._apply_outer(z, v)
+            denom = float(_ddot(b, v))
+            if denom == 0.0 or not np.isfinite(denom):
+                failed = True
+                break
+            alpha = rho_new / denom
+            # x += alpha z; r becomes the intermediate residual s.
+            if alpha != 0.0:
+                _daxpy(z, x, a=alpha)
+            vector_kernel(r, v, t, r, -alpha, 0.0, 0.0, m, 1)
+            # q = M^{-1} s in z, t = A q.
+            self._precondition(r, z)
+            self._apply_outer(z, t)
+            tt = float(_ddot(t, t))
+            if tt == 0.0 or not np.isfinite(tt):
+                failed = True
+                break
+            ts = float(_ddot(t, r))
+            omega = ts / tt
+            if not np.isfinite(omega):
+                failed = True
+                break
+            if omega != 0.0:
+                _daxpy(z, x, a=omega)
+            vector_kernel(r, t, t, r, -omega, 0.0, 0.0, m, 1)
+            rho = rho_new
+            if omega == 0.0:
+                failed = True
+                break
+            rnorm = float(np.linalg.norm(r))
+            if rnorm <= self.rtol * bnorm:
+                t_norm = self._true_residual(b, x)
+                self.residuals.append(t_norm / bnorm)
+                self.last_residual = t_norm / bnorm
+                if t_norm <= self.rtol * bnorm:
+                    return x
+                # Drop the accumulated residual and restart from the true one.
+                r[:] = t
+                p.fill(0.0)
+                v.fill(0.0)
+                rho = alpha = omega = 1.0
+        if self.last_residual > self.rtol:
+            if failed and self.iterations < self.max_iterations:
+                return self._gmres_right(b, self.max_iterations - self.iterations)
+            t_norm = self._true_residual(b, x)
+            self.last_residual = t_norm / bnorm
+            self.residuals.append(self.last_residual)
+            raise RuntimeError(
+                f"the multigrid solve did not converge in {self.max_iterations} "
+                f"iterations (relative residual {self.last_residual:.2e})"
+            )
+        return x
+
+    def apply_leaf(self, u: np.ndarray) -> np.ndarray:
+        """The assembled operator applied to a leaf-cell vector."""
+        self._ensure_workspace()
+        dense = np.zeros(self.m, dtype=np.float64)
+        self._leaf_to_dense(u, dense)
+        out = np.empty(self.m, dtype=np.float64)
+        self._apply_outer(dense, out)
+        return self._dense_to_leaf(out)
+
+    def constant_leaf(self) -> np.ndarray:
+        """The boundary constant on the leaf cells."""
+        result = np.zeros(self.n_leaf, dtype=np.float64)
+        if not self.boundary_idx.size:
+            return result
+        active_indices = np.flatnonzero(self._active_mask())
+        positions = np.searchsorted(active_indices, self.boundary_idx)
+        np.add.at(result, positions, self.boundary_val)
+        return result

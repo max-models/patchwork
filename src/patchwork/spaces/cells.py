@@ -63,18 +63,28 @@ class CompositeCells:
     """
 
     def __init__(self, hierarchy: AMRHierarchy) -> None:
-        """Number the leaf cells and paint the finest lattice with them."""
+        """Keep the hierarchy; the leaf-cell arrays are built on first use."""
         self.hierarchy = hierarchy
+        finest = hierarchy.max_level
+        self.mapped = bool(hierarchy.mapped)
+        self._spacing = np.asarray(hierarchy.spacing(finest), dtype=float)
+        self._positions = tuple(
+            np.asarray(hierarchy.node_positions(finest, axis))
+            for axis in range(hierarchy.ndim)
+        )
+        self._cache: dict[str, Any] = {}
+
+    def _leaf_patches(self) -> list[dict[str, Any]]:
+        """The leaf mask, box and lattice span of every patch (found once)."""
+        cache = self._cache.get("leaf_patches")
+        if cache is not None:
+            return cache
+        hierarchy = self.hierarchy
         ratio = hierarchy.refinement_ratio
         finest = hierarchy.max_level
-        patches = hierarchy.patches
-        patch_numbers, indices, spans = [], [], []
-        # 32-bit cell numbers where they fit: the map covers the finest lattice
-        shape = hierarchy.level_shape(finest)
-        small = int(np.prod(shape)) < np.iinfo(np.int32).max
-        owner = np.full(shape, -1, dtype=np.int32 if small else np.int64)
         count = 0
-        for number, patch in enumerate(patches):
+        result: list[dict[str, Any]] = []
+        for number, patch in enumerate(hierarchy.patches):
             leaf = np.ones(patch.shape, dtype=bool)
             for finer in hierarchy.patches_at_level(patch.level + 1):
                 shared = [
@@ -83,90 +93,261 @@ class CompositeCells:
                 ]
                 if all(a < b for a, b in shared):
                     leaf[tuple(slice(a, b) for a, b in shared)] = False
-            where = np.nonzero(leaf)
-            ids = np.full(patch.shape, -2, dtype=owner.dtype)
-            ids[where] = count + np.arange(where[0].size)
-            count += where[0].size
+            size = int(np.count_nonzero(leaf))
             scale = ratio ** (finest - patch.level)
-            # coarsest first: finer patches paint over the cells they cover
-            for axis in range(ids.ndim):
-                ids = np.repeat(ids, scale, axis=axis)
-            owner[tuple(slice(lo * scale, hi * scale) for lo, hi in patch.box)] = ids
-            patch_numbers.append(np.full(where[0].size, number))
-            indices.append(
-                np.stack(
-                    [
-                        values + lo
-                        for values, (lo, _) in zip(where, patch.box, strict=True)
-                    ],
-                    axis=1,
-                )
+            result.append(
+                {
+                    "number": number,
+                    "patch": patch,
+                    "leaf": leaf,
+                    "offset": count,
+                    "count": size,
+                    "scale": scale,
+                }
             )
-            spans.append(np.full(where[0].size, scale))
-        self.owner = owner
-        self.patch = np.concatenate(patch_numbers)
-        self.index = np.concatenate(indices)
-        self.span = np.concatenate(spans).astype(np.int64)
-        self.lattice = self.index * self.span[:, None]
-        self._spacing = np.asarray(hierarchy.spacing(finest), dtype=float)
-        self.mapped = bool(hierarchy.mapped)
-        #: The logical lower corners and spans of the leaf cells, ``(m, ndim)``.
-        self.logical_lower = np.asarray(hierarchy.lower_bound, dtype=float) + (
-            self.lattice * self._spacing
-        )
-        self.logical_span = self.span[:, None] * self._spacing
-        if self.mapped:
-            from patchwork.spaces.mapped import cell_volumes as mapped_volumes
-
-            center = self.logical_lower + 0.5 * self.logical_span
-            coordinates = tuple(center[:, axis] for axis in range(hierarchy.ndim))
-            self.centers = np.column_stack(hierarchy.physical_points(coordinates))
-            jacobian = hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
-            self.sizes = self.logical_span * np.sqrt(np.sum(jacobian**2, axis=0)).T
-            mapping = hierarchy.map
-            assert mapping is not None
-            self.volumes = mapped_volumes(
-                mapping, self.logical_lower, self.logical_span
-            )
-        # physical node positions of the finest lattice, per axis (graded or not)
-        self._positions = tuple(
-            np.asarray(hierarchy.node_positions(finest, axis))
-            for axis in range(hierarchy.ndim)
-        )
-        if self.mapped:
-            return
-        low = np.column_stack(
-            [self._positions[a][self.lattice[:, a]] for a in range(hierarchy.ndim)]
-        )
-        high = np.column_stack(
-            [
-                self._positions[a][self.lattice[:, a] + self.span]
-                for a in range(hierarchy.ndim)
-            ]
-        )
-        self.sizes = high - low
-        # the map is linear in every base cell: a leaf cell is a physical box
-        self.centers = 0.5 * (low + high)
-        # the uniform axes exactly as before: no round-off of a difference
-        lower = np.asarray(hierarchy.lower_bound, dtype=float)
-        for axis in range(hierarchy.ndim):
-            if hierarchy.axis_nodes[axis] is None:
-                h = self._spacing[axis]
-                self.sizes[:, axis] = self.span * h
-                self.centers[:, axis] = (
-                    lower[axis] + (self.lattice[:, axis] + 0.5 * self.span) * h
-                )
-        if hierarchy.cylindrical:
-            self.volumes = (
-                2.0 * np.pi * self.centers[:, 0] * np.prod(self.sizes, axis=1)
-            )
-        else:
-            self.volumes = np.prod(self.sizes, axis=1)
+            count += size
+        self._cache["leaf_patches"] = result
+        self._cache["count"] = count
+        return result
 
     @property
     def num_cells(self) -> int:
         """Number of leaf cells."""
-        return int(self.span.size)
+        self._leaf_patches()
+        return int(self._cache["count"])
+
+    @property
+    def patch(self) -> np.ndarray:
+        """Patch number of every leaf cell, ``(n,)``."""
+        if "patch" not in self._cache:
+            parts = [
+                np.full(info["count"], info["number"]) for info in self._leaf_patches()
+            ]
+            self._cache["patch"] = (
+                np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
+            )
+        return self._cache["patch"]
+
+    @property
+    def index(self) -> np.ndarray:
+        """Level indices of every leaf cell, ``(n, ndim)``."""
+        if "index" not in self._cache:
+            parts = []
+            for info in self._leaf_patches():
+                where = np.nonzero(info["leaf"])
+                box = info["patch"].box
+                parts.append(
+                    np.stack(
+                        [
+                            values + lo
+                            for values, (lo, _) in zip(where, box, strict=True)
+                        ],
+                        axis=1,
+                    )
+                )
+            ndim = self.hierarchy.ndim
+            self._cache["index"] = (
+                np.concatenate(parts) if parts else np.zeros((0, ndim), dtype=np.int64)
+            )
+        return self._cache["index"]
+
+    @property
+    def span(self) -> np.ndarray:
+        """Edge length of every leaf cell on the finest lattice, ``(n,)``."""
+        if "span" not in self._cache:
+            parts = [
+                np.full(info["count"], info["scale"]) for info in self._leaf_patches()
+            ]
+            self._cache["span"] = (
+                np.concatenate(parts).astype(np.int64)
+                if parts
+                else np.zeros(0, dtype=np.int64)
+            )
+        return self._cache["span"]
+
+    @property
+    def lattice(self) -> np.ndarray:
+        """Finest-lattice lower corner of every leaf cell, ``(n, ndim)``."""
+        if "lattice" not in self._cache:
+            self._cache["lattice"] = self.index * self.span[:, None]
+        return self._cache["lattice"]
+
+    @property
+    def owner(self) -> np.ndarray:
+        """The leaf cell over every finest-lattice cell, -1 outside the domain."""
+        if "owner" not in self._cache:
+            hierarchy = self.hierarchy
+            finest = hierarchy.max_level
+            shape = hierarchy.level_shape(finest)
+            small = int(np.prod(shape)) < np.iinfo(np.int32).max
+            owner = np.full(shape, -1, dtype=np.int32 if small else np.int64)
+            for info in self._leaf_patches():
+                patch = info["patch"]
+                where = np.nonzero(info["leaf"])
+                ids = np.full(patch.shape, -2, dtype=owner.dtype)
+                ids[where] = info["offset"] + np.arange(where[0].size)
+                scale = info["scale"]
+                for axis in range(ids.ndim):
+                    ids = np.repeat(ids, scale, axis=axis)
+                owner[tuple(slice(lo * scale, hi * scale) for lo, hi in patch.box)] = (
+                    ids
+                )
+            self._cache["owner"] = owner
+        return self._cache["owner"]
+
+    @property
+    def logical_lower(self) -> np.ndarray:
+        """Logical lower corners of the leaf cells, ``(m, ndim)``."""
+        if "logical_lower" not in self._cache:
+            self._cache["logical_lower"] = (
+                np.asarray(self.hierarchy.lower_bound, dtype=float)
+                + self.lattice * self._spacing
+            )
+        return self._cache["logical_lower"]
+
+    @property
+    def logical_span(self) -> np.ndarray:
+        """Logical spans of the leaf cells, ``(m, ndim)``."""
+        if "logical_span" not in self._cache:
+            self._cache["logical_span"] = self.span[:, None] * self._spacing
+        return self._cache["logical_span"]
+
+    @property
+    def centers(self) -> np.ndarray:
+        """Physical cell centres, ``(n, ndim)``."""
+        if "centers" not in self._cache:
+            hierarchy = self.hierarchy
+            ndim = hierarchy.ndim
+            if self.mapped:
+                center = self.logical_lower + 0.5 * self.logical_span
+                coordinates = tuple(center[:, axis] for axis in range(ndim))
+                self._cache["centers"] = np.column_stack(
+                    hierarchy.physical_points(coordinates)
+                )
+            else:
+                lower = np.asarray(hierarchy.lower_bound, dtype=float)
+                parts = []
+                for info in self._leaf_patches():
+                    where = np.nonzero(info["leaf"])
+                    box = info["patch"].box
+                    scale = info["scale"]
+                    columns = []
+                    for axis in range(ndim):
+                        values = (where[axis] + box[axis][0]) * scale
+                        if hierarchy.axis_nodes[axis] is None:
+                            h = self._spacing[axis]
+                            columns.append(lower[axis] + (values + 0.5 * scale) * h)
+                        else:
+                            positions = self._positions[axis]
+                            columns.append(
+                                0.5 * (positions[values] + positions[values + scale])
+                            )
+                    parts.append(np.column_stack(columns))
+                self._cache["centers"] = (
+                    np.concatenate(parts) if parts else np.zeros((0, ndim))
+                )
+        return self._cache["centers"]
+
+    @property
+    def sizes(self) -> np.ndarray:
+        """Physical edge lengths, ``(n, ndim)``."""
+        if "sizes" not in self._cache:
+            hierarchy = self.hierarchy
+            ndim = hierarchy.ndim
+            if self.mapped:
+                center = self.logical_lower + 0.5 * self.logical_span
+                coordinates = tuple(center[:, axis] for axis in range(ndim))
+                jacobian = hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
+                self._cache["sizes"] = (
+                    self.logical_span * np.sqrt(np.sum(jacobian**2, axis=0)).T
+                )
+            else:
+                parts = []
+                for info in self._leaf_patches():
+                    where = np.nonzero(info["leaf"])
+                    box = info["patch"].box
+                    scale = info["scale"]
+                    count = info["count"]
+                    columns = []
+                    for axis in range(ndim):
+                        values = (where[axis] + box[axis][0]) * scale
+                        if hierarchy.axis_nodes[axis] is None:
+                            columns.append(
+                                np.full(
+                                    count,
+                                    scale * self._spacing[axis],
+                                    dtype=float,
+                                )
+                            )
+                        else:
+                            positions = self._positions[axis]
+                            columns.append(
+                                positions[values + scale] - positions[values]
+                            )
+                    parts.append(np.column_stack(columns))
+                self._cache["sizes"] = (
+                    np.concatenate(parts) if parts else np.zeros((0, ndim))
+                )
+        return self._cache["sizes"]
+
+    @property
+    def volumes(self) -> np.ndarray:
+        """Cell volumes, ``(n,)``."""
+        if "volumes" not in self._cache:
+            hierarchy = self.hierarchy
+            ndim = hierarchy.ndim
+            if self.mapped:
+                from patchwork.spaces.mapped import cell_volumes as mapped_volumes
+
+                mapping = hierarchy.map
+                assert mapping is not None
+                self._cache["volumes"] = mapped_volumes(
+                    mapping, self.logical_lower, self.logical_span
+                )
+            else:
+                lower = np.asarray(hierarchy.lower_bound, dtype=float)
+                parts = []
+                for info in self._leaf_patches():
+                    scale = info["scale"]
+                    count = info["count"]
+                    where = np.nonzero(info["leaf"])
+                    box = info["patch"].box
+                    if all(nodes is None for nodes in hierarchy.axis_nodes):
+                        measure = float(np.prod(scale * self._spacing)) * np.ones(count)
+                    else:
+                        columns = []
+                        for axis in range(ndim):
+                            values = (where[axis] + box[axis][0]) * scale
+                            if hierarchy.axis_nodes[axis] is None:
+                                columns.append(
+                                    np.full(
+                                        count,
+                                        scale * self._spacing[axis],
+                                        dtype=float,
+                                    )
+                                )
+                            else:
+                                positions = self._positions[axis]
+                                columns.append(
+                                    positions[values + scale] - positions[values]
+                                )
+                        measure = np.prod(np.column_stack(columns), axis=1)
+                    if hierarchy.cylindrical:
+                        values = (where[0] + box[0][0]) * scale
+                        if hierarchy.axis_nodes[0] is None:
+                            centers = (
+                                lower[0] + (values + 0.5 * scale) * self._spacing[0]
+                            )
+                        else:
+                            positions = self._positions[0]
+                            centers = 0.5 * (
+                                positions[values] + positions[values + scale]
+                            )
+                        parts.append(2.0 * np.pi * centers * measure)
+                    else:
+                        parts.append(measure)
+                self._cache["volumes"] = np.concatenate(parts) if parts else np.zeros(0)
+        return self._cache["volumes"]
 
     def locate(self, points: np.ndarray) -> np.ndarray:
         """The leaf cell of every point ``(ndim, k)``; -1 outside the domain.

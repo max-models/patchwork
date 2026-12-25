@@ -91,6 +91,11 @@ from patchwork.solvers.backends import (
     PetscBackend,
     one_blas_thread,
 )
+from patchwork.solvers.cell_fast import (
+    CompiledCellSolver,
+    central_nested_eligible,
+    parse_conditions,
+)
 from patchwork.solvers.reuse import (
     copy_solver,
     hierarchy_layout,
@@ -163,6 +168,10 @@ def _solve(
 #: solve wins once there are enough cells, and its setup is far cheaper than
 #: factorizing a large cell operator.
 AUTO_LU_UNKNOWNS = 4096
+
+#: Below this many leaf cells the compiled structured-cell solver is not used:
+#: the compact Python multigrid has less setup and is the reference on small meshes.
+FAST_MULTIGRID_MIN_CELLS = 4096
 
 
 @dataclass(frozen=True)
@@ -1661,6 +1670,122 @@ class CellOperator:
         )
         self._floating_self = sparse.diags(own) if count else sparse.csr_matrix((0, 0))
 
+    def _fast_backend(self) -> Any | None:
+        """The multigrid options of the selected backend, or None for LU/AMG."""
+        backend = self.backend
+        comm = getattr(self.cells.hierarchy, "comm", None)
+        if comm is not None and comm.Get_size() > 1:
+            if isinstance(backend, CellMultigridBackend):
+                raise ValueError(
+                    "the cell multigrid runs on one rank; on several ranks use "
+                    "backend='lu'"
+                )
+            return None
+        if isinstance(backend, CellMultigridBackend):
+            if self.cells.num_cells <= FAST_MULTIGRID_MIN_CELLS:
+                return None
+            if (
+                backend.smoother != "chebyshev"
+                or backend.coarsest_unknowns != 65536
+                or backend.num_threads is not None
+            ):
+                return None
+            return backend
+        if isinstance(backend, CellAutoBackend):
+            count = self.cells.num_cells
+            if count > FAST_MULTIGRID_MIN_CELLS and count > AUTO_LU_UNKNOWNS:
+                return backend.multigrid
+        return None
+
+    @staticmethod
+    def _fast_reaction_scalar(reaction: CellValue) -> float | None:
+        if callable(reaction):
+            return None
+        values = np.asarray(reaction)
+        if values.ndim != 0 or np.iscomplexobj(values):
+            return None
+        value = float(values)
+        if not np.isfinite(value):
+            return None
+        return value
+
+    def _try_fast_setup(self, reaction: CellValue) -> bool:
+        """Use the compiled structured-cell solver when its conditions hold."""
+        if not self._factorize or self._embedded:
+            return False
+        options = self._fast_backend()
+        if options is None:
+            return False
+        reaction_scalar = self._fast_reaction_scalar(reaction)
+        if reaction_scalar is None:
+            return False
+        if not central_nested_eligible(
+            self.cells.hierarchy,
+            embedded=self._embedded,
+            component=self.component,
+            reaction=reaction_scalar,
+        ):
+            return False
+        parsed = parse_conditions(self._faces)
+        if parsed is None:
+            return False
+        mask, specs = parsed
+        if self.cells.num_cells and not (mask or reaction_scalar != 0.0):
+            raise ValueError(
+                "the operator is singular: without a Dirichlet face, a body or a "
+                "reaction the solution is only known up to a constant"
+            )
+        solver = CompiledCellSolver(
+            self.cells.hierarchy,
+            self.cells,
+            self.diffusion,
+            reaction_scalar,
+            self._faces,
+            self.coarse_fine,
+            self._mean,
+            rtol=getattr(options, "rtol", 1.0e-10),
+            max_iterations=getattr(options, "max_iterations", 200),
+            smoothing_steps=getattr(options, "smoothing_steps", 1),
+        )
+        n = self.cells.num_cells
+        self._fast_mode = True
+        self._fast = solver
+        self.solver = solver
+        self._chosen_backend = options
+        self._fast_options = {
+            "rtol": float(getattr(options, "rtol", 1.0e-10)),
+            "max_iterations": int(getattr(options, "max_iterations", 200)),
+            "smoothing_steps": int(getattr(options, "smoothing_steps", 1)),
+        }
+        self.solver_setups = 1
+        self._pattern = None
+        self._stiffness = None
+        self._geometry = {}
+        self._factorization = None
+        self._preconditioner = None
+        self._system = None
+        self._owner = np.zeros(0, dtype=np.int64)
+        self._float_column = np.zeros(0, dtype=np.int64)
+        self._floating = ()
+        self.solid = np.zeros(n, dtype=bool)
+        self.free = np.arange(n, dtype=np.int64)
+        self._values = np.zeros(0, dtype=complex)
+        self._constant = np.zeros(0, dtype=complex)
+        self._wall_cells = []
+        self._wall_strength = []
+        self._wall_weight = []
+        self._wall_value = []
+        self._flux_cells = []
+        self._flux = []
+        self._float_cells = []
+        self._float_cross = []
+        self._float_self = []
+        self._float_body = []
+        self._unsymmetric = []
+        self._reaction_arg = reaction_scalar
+        self.reaction = np.asarray(reaction_scalar, dtype=float)
+        return True
+
     @sp.profile("patchwork.cell_operator_setup", tags=PROFILE_TAGS)
     def __init__(
         self,
@@ -1823,6 +1948,9 @@ class CellOperator:
         self._solver_backend_name: str | None = None
         self._chosen_backend: Any = None
         self._system: CellSystem | None = None
+        self._fast_mode = False
+        self._fast: CompiledCellSolver | None = None
+        self._fast_options: dict[str, Any] | None = None
         #: How the last `solve` went: ``"direct"`` (LU), an integer (the
         #: corrections with a previous LU factorization) or ``"iterative"``.
         self.last_solve: str | int = "direct"
@@ -1835,9 +1963,89 @@ class CellOperator:
         self.diffusion = self.cells.evaluate(diffusion)
         if np.any(self.diffusion < 0.0):
             raise ValueError("the diffusion coefficient must not be negative")
+        if self._try_fast_setup(reaction):
+            return
         self._classify_bodies()
         self._assemble()
         self.set_reaction(reaction)
+
+    def _ensure_fast_solver(self) -> CompiledCellSolver:
+        """The compiled solver, rebuilt after close if it was released."""
+        if self._fast is None:
+            assert self._fast_options is not None
+            mask, specs = parse_conditions(self._faces) or (0, [])
+            if self.cells.num_cells and not (mask or float(self.reaction) != 0.0):
+                raise ValueError(
+                    "the operator is singular: without a Dirichlet face, a body or a "
+                    "reaction the solution is only known up to a constant"
+                )
+            solver = CompiledCellSolver(
+                self.cells.hierarchy,
+                self.cells,
+                self.diffusion,
+                float(self.reaction),
+                self._faces,
+                self.coarse_fine,
+                self._mean,
+                **self._fast_options,
+            )
+            self._fast = solver
+            self.solver = solver
+            self.solver_setups += 1
+        return self._fast
+
+    def _check_layout(self) -> None:
+        """Raise if the hierarchy changed since the operator was assembled."""
+        require_layout(self.cells.hierarchy, self._layout, "CellOperator")
+
+    def _fast_solve(
+        self,
+        source: CellValue | str | None,
+        potential: str | None,
+        integrated: np.ndarray | None,
+        charge: np.ndarray | None,
+    ) -> np.ndarray:
+        if charge is not None:
+            raise ValueError("charge needs cut_cells")
+        cells = self.cells
+        self._check_layout()
+        if (source is None) == (integrated is None):
+            raise ValueError("give either a source or an integrated source")
+        solver = self._ensure_fast_solver()
+        if integrated is not None:
+            load = np.asarray(integrated)
+            if load.shape != (cells.num_cells,):
+                raise ValueError(
+                    f"expected values on the {cells.num_cells} cells, got {load.shape}"
+                )
+            solver.prepare_rhs(load)
+        else:
+            assert source is not None
+            if (
+                isinstance(source, np.ndarray)
+                and source.shape == (cells.num_cells,)
+                and not np.iscomplexobj(source)
+            ):
+                solver.prepare_leaf_rhs(source)
+            else:
+                if isinstance(source, str):
+                    values = cells.from_patches(source)
+                else:
+                    values = cells.evaluate(source)
+                solver.scale_leaf(values)
+                solver.prepare_rhs(values)
+                del values
+        try:
+            result = solver.solve_prepared()
+        finally:
+            self.iterations = int(solver.iterations)
+            self.last_solve = "iterative"
+        if potential is not None:
+            hierarchy = cells.hierarchy
+            if potential not in hierarchy.field_names:
+                hierarchy.allocate_field(potential, dtype=result.dtype)
+            cells.to_patches(result, potential)
+        return result
 
     @property
     def stiffness(self) -> sparse.csr_matrix:
@@ -1904,10 +2112,6 @@ class CellOperator:
             dtype=complex,
         )
 
-    def _check_layout(self) -> None:
-        """Raise if the hierarchy changed since the operator was assembled."""
-        require_layout(self.cells.hierarchy, self._layout, "CellOperator")
-
     def set_conditions(
         self,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
@@ -1954,6 +2158,34 @@ class CellOperator:
             return
         if boundary is not None:
             raise ValueError("boundary needs cut_cells")
+        if self._fast_mode:
+            self._check_layout()
+            if embedded is not None or body_values is not None:
+                raise ValueError("the compiled cell solver takes no embedded bodies")
+            kind_changed = False
+            for face, condition in (faces or {}).items():
+                if face not in self._faces:
+                    raise ValueError(f"{face} takes no condition")
+                kind_changed |= type(condition) is not type(self._faces[face])
+                self._faces[face] = condition
+            parsed = parse_conditions(self._faces)
+            if parsed is None:
+                raise ValueError(
+                    "the compiled cell solver needs real constant boundary conditions"
+                )
+            mask, specs = parsed
+            solver = self._ensure_fast_solver()
+            if kind_changed:
+                self.solver_updates += 1
+                solver.update(
+                    diffusion=self.diffusion,
+                    boundary_mask=mask,
+                    condition_specs=specs,
+                )
+            else:
+                solver.set_conditions(specs, mask)
+            self.condition_updates += 1
+            return
 
         self._check_layout()
         kind_changed = False
@@ -2144,6 +2376,10 @@ class CellOperator:
         iterative solver is evicted, which is what bounds the memory kept by a
         solver that is no longer needed.
         """
+        if self._fast_mode:
+            self._fast = None
+            self.solver = None
+            return
         self._factorization = None
         self._preconditioner = None
         self.solver = None
@@ -2164,6 +2400,26 @@ class CellOperator:
             from copy import copy  # noqa: PLC0415
 
             new = copy(self)
+            if self._fast_mode:
+                cells = copy(self.cells)
+                cells.hierarchy = hierarchy
+                new.cells = cells
+                new._faces = dict(self._faces)
+                new._embedded = tuple(self._embedded)
+                assert self._fast_options is not None
+                new._fast = CompiledCellSolver(
+                    hierarchy,
+                    cells,
+                    self.diffusion,
+                    float(self.reaction),
+                    new._faces,
+                    self.coarse_fine,
+                    self._mean,
+                    **self._fast_options,
+                )
+                new.solver = new._fast
+                new._fast_options = dict(self._fast_options)
+                return new
             cells = copy(self.cells)
             cells.hierarchy = hierarchy
             new.cells = cells
@@ -2203,6 +2459,27 @@ class CellOperator:
         if hasattr(self, "_cut_cell"):
             self._cut_cell.set_reaction(reaction)
             self._sync_cut()
+            return
+        if self._fast_mode:
+            self._check_layout()
+            if self._fast_reaction_scalar(reaction) is None:
+                raise ValueError(
+                    "the compiled cell solver needs a real constant reaction; "
+                    "complex or varying reactions take the general path"
+                )
+            value = float(np.asarray(reaction))
+            parsed = parse_conditions(self._faces)
+            mask = parsed[0] if parsed is not None else 0
+            if self.cells.num_cells and not (mask or value != 0.0):
+                raise ValueError(
+                    "the operator is singular: without a Dirichlet face, a body or a "
+                    "reaction the solution is only known up to a constant"
+                )
+            solver = self._ensure_fast_solver()
+            solver.update(diffusion=self.diffusion, reaction=value)
+            self.reaction = np.asarray(value, dtype=float)
+            self._reaction_arg = value
+            self.solver_updates += 1
             return
 
         self._check_layout()
@@ -2247,6 +2524,17 @@ class CellOperator:
             self._cut_cell.set_diffusion(diffusion)
             self._sync_cut()
             return
+        if self._fast_mode:
+            self._check_layout()
+            self._diffusion_arg = diffusion
+            values = self.cells.evaluate(diffusion)
+            if np.any(values < 0.0):
+                raise ValueError("the diffusion coefficient must not be negative")
+            self.diffusion = values
+            solver = self._ensure_fast_solver()
+            solver.update(diffusion=values)
+            self.solver_updates += 1
+            return
 
         self._check_layout()
         self._diffusion_arg = diffusion
@@ -2263,6 +2551,8 @@ class CellOperator:
         """The share of the right-hand side of the unknowns that prescribed values give."""
         if hasattr(self, "_cut_cell"):
             return self._cut_cell.constant
+        if self._fast_mode:
+            return self._ensure_fast_solver().constant_leaf()
         return self._constant
 
     def _preconditioned(self, right_hand_side: np.ndarray) -> np.ndarray | None:
@@ -2336,6 +2626,8 @@ class CellOperator:
             return result
         if charge is not None:
             raise ValueError("charge needs cut_cells")
+        if self._fast_mode:
+            return self._fast_solve(source, potential, integrated, charge)
         cells = self.cells
         self._check_layout()
         if (source is None) == (integrated is None):
@@ -2405,6 +2697,9 @@ class CellOperator:
         """
         if hasattr(self, "_cut_cell"):
             return self._cut_cell.apply(u)
+        if self._fast_mode:
+            self._check_layout()
+            return self._ensure_fast_solver().apply_leaf(u)
 
         self._check_layout()
         u = np.asarray(u)
