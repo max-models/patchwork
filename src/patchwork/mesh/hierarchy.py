@@ -2406,6 +2406,7 @@ class AMRHierarchy:
         new._full_domain_2d = getattr(self, "_full_domain_2d", None)
         new._fast_dist_meta = {}
         new._fast_single_patches = True
+        new._fast_base_single_ok = True
         new._fast_tag_prepare = True
         new._fast_rebuilt_geometry_ok = True
         layout_cache = getattr(self, "_layout_cache", None)
