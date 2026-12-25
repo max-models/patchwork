@@ -22,12 +22,15 @@ Both are schedules, built once (collectively) for a field and executed as often
 as needed. Their geometry comes from the compiled ``mesh_schedules`` kernel (C++)
 as rows of points, and they run on the field's flat array on each rank
 (`patchwork.mesh.schedules`): a few gathers and scatters over all patches at once.
-All transport is one ``Alltoallv`` per execution (`mpiarray.IndexPlan`) over the
-hierarchy's communicator. On one rank, whole-domain non-periodic hierarchies run
-the compiled flat-buffer path (`fast_schedules`/`fast_halo_apply`/`fast_halo_grouped`/
-`fast_local_halo`/`fast_restrict`) with one kernel call for the halo fill and one for the
-restriction; the row-based Python/NumPy path remains the fallback when the compiled
-kernels are unavailable.
+Between ranks every execution is one sparse exchange over the hierarchy's
+communicator. Whole-domain non-periodic hierarchies with one rank per patch
+(`schedules.fast_capable`; cell, node, face and edge fields, the halo only for all
+levels with bilinear interpolation) take the fast path: compiled rows
+(`fast_schedules`), a rank-local `_FastIndexPlan` built without collectives, and on
+one rank no plan but the flat-buffer kernels (`fast_halo_apply`/`fast_halo_grouped`/
+`fast_local_halo`/`fast_restrict`). Every other case, and every case without the
+compiled kernels, takes the general path: rows from ``mesh_schedules`` and
+`mpiarray.IndexPlan`.
 """
 
 from __future__ import annotations
@@ -1017,8 +1020,9 @@ class HaloExchange:
     the field on each rank (`patchwork.mesh.schedules.flat_field`): the copies
     within a level are one gather and one scatter, the values of the level below
     one more gather, the interpolation one weighted sum. Between ranks the values
-    travel in one ``Alltoallv`` (`mpiarray.IndexPlan`). Collective over the
-    hierarchy's communicator, as is `execute`.
+    travel in one sparse exchange: `_FastIndexPlan` on the fast path,
+    `mpiarray.IndexPlan` on the general one (see the module docstring). Collective
+    over the hierarchy's communicator, as is `execute`.
     """
 
     def __init__(
@@ -1893,7 +1897,8 @@ class Restriction:
     The geometry comes from the ``mesh_schedules`` kernel; each fine level is one
     weighted gather over the field's flat array. Under MPI a coarse point whose fine
     values are on one rank is averaged there and the mean sent to the point's rank;
-    the fine values of the others travel to it (one `mpiarray.IndexPlan` for both).
+    the fine values of the others travel to it (one plan for both: `_FastIndexPlan`
+    on the fast path, else `mpiarray.IndexPlan`).
     Collective over the hierarchy's communicator, as is `execute`.
     """
 

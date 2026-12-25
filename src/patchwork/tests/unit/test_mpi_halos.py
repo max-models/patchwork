@@ -33,20 +33,31 @@ def _fill_halo_field(mesh: AMRHierarchy, centering: str) -> None:
 
 
 def _mpi_fair_halo_mesh(
-    *, centering: str = "cell", ndim: int = 3, allocate: bool = True
+    *, centering: str = "cell", ndim: int = 3, allocate: bool = True, idle: int = 0
 ) -> AMRHierarchy:
-    """A level-1 hierarchy with fine patches on every rank and a nonlinear field."""
+    """A level-1 hierarchy with a nonlinear field; the last ``idle`` ranks hold nothing.
+
+    At least one rank holds patches. Without ``idle`` the patches are spread over
+    all ranks, which still leaves some empty when there are fewer patches than ranks.
+    """
     n, tile = 16, 4
     shape = (n,) * ndim
+    holders = max(MPI.COMM_WORLD.Get_size() - idle, 1)
+    placement = "balanced"
+    if idle:
+
+        def placement(level, box):
+            return (sum(lo // tile for lo, _ in box) % holders,)
+
     mesh = AMRHierarchy(
         base_shape=shape,
         bounds=((0.0, 1.0),) * ndim,
         base_boxes=tiles(0, n, 8, ndim),
-        placement="balanced",
+        placement=placement,
         comm=MPI.COMM_WORLD,
     )
     for index, box in enumerate(tiles(4, 12, tile, ndim)):
-        mesh.add_patch(level=1, box=box, ranks=index % MPI.COMM_WORLD.Get_size())
+        mesh.add_patch(level=1, box=box, ranks=index % holders)
     if allocate:
         _fill_halo_field(mesh, centering)
     return mesh
@@ -66,10 +77,11 @@ def _halo_values(mesh: AMRHierarchy) -> list[np.ndarray]:
     ]
 
 
+@pytest.mark.parametrize("idle", [0, 1])
 @pytest.mark.parametrize("ndim", [2, 3])
 @pytest.mark.parametrize("centering", ["cell", "node"])
 def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
-    centering, ndim, monkeypatch
+    centering, ndim, idle, monkeypatch
 ):
     """Fast structured/packed/grouped paths agree with the general rows; plans build once."""
     schedule_builds: list[str] = []
@@ -94,7 +106,7 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
     monkeypatch.setattr(halos.HaloExchange, "__init__", counted_halo_init)
     monkeypatch.setattr(halos.Restriction, "__init__", counted_restrict_init)
     monkeypatch.setattr(halos._FastIndexPlan, "__init__", counted_plan_init)
-    mesh = _mpi_fair_halo_mesh(centering=centering, ndim=ndim)
+    mesh = _mpi_fair_halo_mesh(centering=centering, ndim=ndim, idle=idle)
     halo = mesh._default_halo["u"][1]
     restrict = mesh._default_restrict["u"][1]
     plan = halo._plan
@@ -109,9 +121,15 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
     grouped = halo._grouped_fill
     local_plans = dict(halo._local_plans)
     if plan is not None:
+        # collective, so before any assertion that only some ranks could fail
+        grouped_somewhere = any(MPI.COMM_WORLD.allgather(grouped is not None))
+        assert grouped_somewhere == (centering == "cell")
         assert initial_plans >= 1
+        if idle and MPI.COMM_WORLD.Get_rank() >= MPI.COMM_WORLD.Get_size() - idle:
+            assert not mesh.local_patches
         if centering == "cell":
-            assert grouped is not None
+            # only a rank with points to interpolate has grouped rows
+            assert (grouped is not None) == (halo._interpolated is not None)
             if halo._local_copy_count:
                 assert local_plans
         else:
@@ -158,7 +176,9 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
     assert again._local_plans is halo._local_plans
 
     # an independent general-geometry path with mpiarray.IndexPlan agrees
-    slow = _mpi_fair_halo_mesh(centering=centering, ndim=ndim, allocate=False)
+    slow = _mpi_fair_halo_mesh(
+        centering=centering, ndim=ndim, allocate=False, idle=idle
+    )
     with monkeypatch.context() as context:
         context.setattr(halos, "fast_capable", lambda hierarchy: False)
         _fill_halo_field(slow, centering)
@@ -169,7 +189,9 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
 
     # disabling the grouped and local compiled kernels falls back to the row path
     if plan is not None:
-        fallback = _mpi_fair_halo_mesh(centering=centering, ndim=ndim, allocate=False)
+        fallback = _mpi_fair_halo_mesh(
+            centering=centering, ndim=ndim, allocate=False, idle=idle
+        )
         with monkeypatch.context() as context:
             context.setattr(halos, "_fast_halo_grouped_kernel", _UnavailableKernel())
             context.setattr(halos, "_fast_local_halo_kernel", _UnavailableKernel())
@@ -193,8 +215,23 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
         if grouped is not None:
             assert new_halo._grouped_fill is not grouped
         assert new_halo._local_plans is not local_plans
-    if restrict_plans:
+    # no plan where every restricted value stays on its rank, or on one rank
+    if any(step is not None for step in restrict_plans):
         assert [step[1] for step in new_restrict._steps] != restrict_plans
+
+
+@pytest.mark.parametrize(
+    "centering", ["x-face", "y-face", "z-face", "x-edge", "y-edge", "z-edge"]
+)
+def test_face_and_edge_fields_take_the_fast_plan(centering):
+    """Whole non-periodic domains build no general index plan for any centering."""
+    mesh = _mpi_fair_halo_mesh(centering=centering)
+    halo = mesh._default_halo["u"][1]
+    restrict = mesh._default_restrict["u"][1]
+    assert halo._fast_geometry
+    if MPI.COMM_WORLD.Get_size() > 1:
+        plans = [halo._plan] + [step[1] for step in restrict._steps]
+        assert all(isinstance(plan, halos._FastIndexPlan) for plan in plans)
 
 
 def test_the_mpi_fast_restriction_conserves_the_sum_across_ranks():

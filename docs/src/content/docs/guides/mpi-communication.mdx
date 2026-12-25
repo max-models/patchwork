@@ -15,16 +15,20 @@ messages. Under MPI, three ideas organise all of the communication:
    array split over them.
 2. **Schedules, built once and executed sparsely.** Every exchange between patches (halos,
    restriction, the transfer of a regrid) is a list of values, each with the place it is read
-   from and the place it is written to. The whole-domain halo and restriction fast path groups
-   the schedule rows that share a coarse stencil, caches a rank-local sparse plan of only the
-   rows this rank reads or writes (built from the shared schedule rows without a consistency
-   collective), copies same-level halos with a cached local plan, and sends only the rows between
-   a rank and the neighbours it actually shares points with: one blocking `Alltoallv`, or one
-   `Gatherv` when a restriction has a single coarse owner. Large partner counts are split into
-   chunked `Alltoallv` calls. The general path,
-   periodic/notched/other centering and split patches use mpiarray's index plan (one `alltoall`
-   and an `allgather` when the plan is built, then one `Alltoallv`). patchwork keeps the plans
-   of the halos and the restriction per field until the patches change.
+   from and the place it is written to. Halos and restriction have a **fast path** for cell,
+   node, face and edge fields when the hierarchy is not periodic, cylindrical, mapped or
+   graded, its base patches cover the whole domain, each patch is on one rank and the compiled
+   kernels are there; the halo also has to fill all levels with the default (bi)linear
+   interpolation. The fast path groups the schedule rows that share a coarse stencil, caches a
+   rank-local sparse plan of only the rows this rank reads or writes (built from the shared
+   schedule rows without a consistency collective), copies same-level halos with a cached local
+   plan, and sends only the rows between a rank and the neighbours it actually shares points
+   with: one blocking `Alltoallv`, or one `Gatherv` when a restriction has a single coarse
+   owner. Large partner counts are split into chunked `Alltoallv` calls. Everything else
+   (a periodic axis, a notched base, a split patch, quadratic interpolation, one level only)
+   takes the general path with mpiarray's index plan (one `alltoall` and an `allgather` when
+   the plan is built, then one `Alltoallv`). patchwork keeps the plans of the halos and the
+   restriction per field until the patches change.
 3. **Two kinds of halo.** The halo at the *walls* of a patch is filled from the rest of the
    hierarchy by patchwork; the halo *between the blocks* of one patch is mpiarray's business,
    with point-to-point messages inside the patch's own communicator.
