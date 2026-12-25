@@ -120,6 +120,16 @@ def central_nested_eligible(
     return True
 
 
+#: The iterations after which `CompiledCellSolver` gives up and `CellOperator` goes on
+#: with the general multigrid: it needs about 20 where a jump of the coefficient
+#: brings the compiled one to this.
+MAX_COMPILED_ITERATIONS = 60
+
+
+class NotConvergedError(RuntimeError):
+    """The compiled solver did not reach its tolerance."""
+
+
 class CompiledCellSolver:
     """Structured cell assembly and compiled multigrid preconditioner.
 
@@ -534,7 +544,7 @@ class CompiledCellSolver:
         self.arithmetic = 1 if mean == "arithmetic" else 0
         self.symmetric = bool(coarse_fine == "symmetric" or self.npatches <= 1)
         self.rtol = float(rtol)
-        self.max_iterations = int(max_iterations)
+        self.max_iterations = min(int(max_iterations), MAX_COMPILED_ITERATIONS)
         self.smoothing_steps = int(smoothing_steps)
         self.extra_smoothing = 0
         self.restart = max(1, int(restart))
@@ -925,7 +935,7 @@ class CompiledCellSolver:
             self.residuals.append(self.last_residual)
             if self.last_residual <= self.rtol:
                 return x
-        raise RuntimeError(
+        raise NotConvergedError(
             f"the multigrid solve did not converge in {self.max_iterations} "
             f"iterations (relative residual {self.last_residual:.2e})"
         )
@@ -970,7 +980,7 @@ class CompiledCellSolver:
             if self._stats[3] >= 0.5 and self.iterations < self.max_iterations:
                 self._gmres_right(self._b, self.max_iterations - self.iterations)
             else:
-                raise RuntimeError(
+                raise NotConvergedError(
                     f"the multigrid solve did not converge in {self.max_iterations} "
                     f"iterations (relative residual {self.last_residual:.2e})"
                 )
@@ -1074,7 +1084,7 @@ class CompiledCellSolver:
             t_norm = self._true_residual(b, x)
             self.last_residual = t_norm / bnorm
             self.residuals.append(self.last_residual)
-            raise RuntimeError(
+            raise NotConvergedError(
                 f"the multigrid solve did not converge in {self.max_iterations} "
                 f"iterations (relative residual {self.last_residual:.2e})"
             )

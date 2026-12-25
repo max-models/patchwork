@@ -45,8 +45,9 @@ run.
 
 ## The compiled kernels
 
-The CPU kernels are Python files compiled with [Pyccel](https://github.com/pyccel/pyccel) the
-first time they run, with OpenMP, and cached on disk:
+The CPU kernels are C++ files compiled the first time they run, with OpenMP, and cached on
+disk. Each also has a version for [Pyccel](https://github.com/pyccel/pyccel)
+(`cunumpy.kernels.set_host_kernel_implementation("pyccel")`):
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -56,13 +57,14 @@ first time they run, with OpenMP, and cached on disk:
 
 The cell solver of `CellOperator(backend="multigrid")` uses all threads of `OMP_NUM_THREADS` on
 levels of at least 16384 cells. Smaller levels run on one thread, since waking the threads would
-take longer; the assembly of the operator does too. The sums of the solver are added per thread: the result repeats bit by bit at one thread count and
-differs by round-off, within the solver's tolerance, between counts. A process forked from Python
-runs on one thread, because OpenMP threads do not survive a fork; use the `spawn` start method for
-children with threads. Under MPI, keep ranks × threads at or below the number of cores: with more,
-the results are as good, but the threads wait for each other and every solve gets much slower.
+take longer; the assembly of the operator does too. The sums of the solver are added per thread:
+the result repeats bit by bit at one thread count and differs by round-off, within the solver's
+tolerance, between counts. A process forked from Python runs on one thread, because OpenMP threads
+do not survive a fork; use the `spawn` start method for children with threads. Under MPI, keep
+ranks × threads at or below the number of cores: with more, the results are as good, but the
+threads wait for each other and every solve gets much slower.
 
-Compiling needs a C compiler. Without one, run the NumPy versions:
+Compiling needs a C++ compiler. Without one, run the NumPy versions:
 `cunumpy.kernels.set_host_kernel_implementation("numpy")`. The fields and their kernels are
 documented under [Fields](/patchwork/fields/).
 

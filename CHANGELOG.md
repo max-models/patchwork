@@ -5,11 +5,28 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
+  scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
+  nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
+  where a C++ compiler is available. The spline path deposits and the 1D deposit on composite
+  nodes now use threads, and a non-finite or far away position no longer indexes outside the field.
+
 ### Changed
 
+- The compiled cell solver's assembly and V-cycle loops vectorise: the build of a 2D
+  `CellOperator` with 655 360 cells takes about 27 % less time.
 - The compiled cell solver behind `CellOperator(backend="multigrid")` and its kernels run on all
   OpenMP threads (`OMP_NUM_THREADS`) on levels of at least 16384 cells. The iteration counts and
   the tolerance hold at every thread count; the solution differs by round-off between them.
+
+### Fixed
+
+- `CellOperator` with the multigrid or `"auto"` backend solves large jumps of the diffusion
+  (about 1000 and more), a partly zero diffusion and very small or large sources and
+  coefficients again on nested 2D meshes: where the compiled solver does not converge in 60
+  iterations, the general multigrid takes over.
 
 ## [0.3.0] - 2026-12-25
 
