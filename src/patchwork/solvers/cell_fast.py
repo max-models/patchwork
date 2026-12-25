@@ -126,7 +126,7 @@ class CompiledCellSolver:
     The finest level has ``p`` dense patches of ``n x n`` cells (the patch
     levels ``0..p-1``); dropping the finest patch gives the next composite
     level, and the base patch is coarsened uniformly by two while its extent
-    is even and larger than eight cells. The coarsest level is inverted densely.
+    is even and larger than four cells. The coarsest level is inverted densely.
     """
 
     # Assembly ------------------------------------------------------------------#
@@ -319,7 +319,7 @@ class CompiledCellSolver:
         specs: list[dict[str, Any]] = []
         uniform_ns: list[int] = []
         cn = n
-        while cn > 8 and cn % 2 == 0:
+        while cn > 4 and cn % 2 == 0:
             cn = cn // 2
             uniform_ns.append(cn)
         cursor = 0

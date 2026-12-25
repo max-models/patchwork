@@ -46,6 +46,7 @@ inline void apply_top_mixed(
     const int n = lv.n;
     const int lo = n / 4;
     const int hi = 3 * n / 4;
+    const F omf = F(omega);
     const F* dgl_all = lv.diag;
     const F* sxl_all = lv.sx;
     const F* syl_all = lv.sy;
@@ -54,20 +55,25 @@ inline void apply_top_mixed(
     if constexpr (MODE == 3) {
         for (int l = 0; l < lv.P; ++l) {
             const int64_t off = int64_t(l) * n * n;
-            const F* dl = dgl_all + off;
-            const D* bl = b + off;
-            F* ol = out + off;
+            const F* __restrict__ dl = dgl_all + off;
+            const D* __restrict__ bl = b + off;
+            F* __restrict__ ol = out + off;
             const bool ring = (l + 1 < lv.P);
+            if (!ring) {
+                for (int64_t k = 0; k < int64_t(n) * n; ++k)
+                    ol[k] = omf * F(bl[k]) / dl[k];
+                continue;
+            }
             for (int i = 0; i < n; ++i) {
                 const int64_t row = int64_t(i) * n;
-                if (ring && i >= lo && i < hi) {
+                if (i >= lo && i < hi) {
                     for (int j = 0; j < lo; ++j)
-                        ol[row + j] = F(omega * bl[row + j] / double(dl[row + j]));
+                        ol[row + j] = omf * F(bl[row + j]) / dl[row + j];
                     for (int j = hi; j < n; ++j)
-                        ol[row + j] = F(omega * bl[row + j] / double(dl[row + j]));
+                        ol[row + j] = omf * F(bl[row + j]) / dl[row + j];
                 } else {
                     for (int j = 0; j < n; ++j)
-                        ol[row + j] = F(omega * bl[row + j] / double(dl[row + j]));
+                        ol[row + j] = omf * F(bl[row + j]) / dl[row + j];
                 }
             }
         }
@@ -75,31 +81,42 @@ inline void apply_top_mixed(
     }
     for (int l = 0; l < lv.P; ++l) {
         const int64_t off = int64_t(l) * n * n;
-        const F* dl = dgl_all + off;
-        const F* sxl = sxl_all + off;
-        const F* syl = syl_all + off;
-        const F* xl = xl_all + off;
-        const D* bl = b + off;
-        F* ol = out + off;
+        const F* __restrict__ dl = dgl_all + off;
+        const F* __restrict__ sxl = sxl_all + off;
+        const F* __restrict__ syl = syl_all + off;
+        const F* __restrict__ xl = xl_all + off;
+        const D* __restrict__ bl = b + off;
+        F* __restrict__ ol = out + off;
         const bool ring = (l + 1 < lv.P);
         if (n >= 2) {
-            auto cell = [&](int i, int j) {
-                const int64_t id = int64_t(i) * n + j;
-                const F base = dl[id] * xl[id]
-                    - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
-                    - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
-                if constexpr (MODE == 1) {
-                    ol[id] = F(bl[id] - D(base));
-                } else {
-                    ol[id] = F(D(xl[id]) + omega * (bl[id] - D(base)) / D(dl[id]));
-                }
-            };
             for (int i = 1; i + 1 < n; ++i) {
+                const int64_t row = int64_t(i) * n;
                 if (ring && i >= lo && i < hi) {
-                    for (int j = 1; j < lo; ++j) cell(i, j);
-                    for (int j = hi; j + 1 < n; ++j) cell(i, j);
+                    for (int j = 1; j < lo; ++j) {
+                        const int64_t id = row + j;
+                        const F base = dl[id] * xl[id]
+                            - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
+                            - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
+                        if constexpr (MODE == 1) ol[id] = F(bl[id]) - base;
+                        else ol[id] = xl[id] + omf * (F(bl[id]) - base) / dl[id];
+                    }
+                    for (int j = hi; j + 1 < n; ++j) {
+                        const int64_t id = row + j;
+                        const F base = dl[id] * xl[id]
+                            - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
+                            - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
+                        if constexpr (MODE == 1) ol[id] = F(bl[id]) - base;
+                        else ol[id] = xl[id] + omf * (F(bl[id]) - base) / dl[id];
+                    }
                 } else {
-                    for (int j = 1; j + 1 < n; ++j) cell(i, j);
+                    for (int j = 1; j + 1 < n; ++j) {
+                        const int64_t id = row + j;
+                        const F base = dl[id] * xl[id]
+                            - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
+                            - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
+                        if constexpr (MODE == 1) ol[id] = F(bl[id]) - base;
+                        else ol[id] = xl[id] + omf * (F(bl[id]) - base) / dl[id];
+                    }
                 }
             }
             for (int k = 0; k < 2; ++k) {
@@ -112,8 +129,8 @@ inline void apply_top_mixed(
                     if (i + 1 < n) v -= sxl[id] * xl[id + n];
                     if (j > 0) v -= syl[id - 1] * xl[id - 1];
                     if (j + 1 < n) v -= syl[id] * xl[id + 1];
-                    if constexpr (MODE == 1) ol[id] = F(bl[id] - D(v));
-                    else ol[id] = F(D(xl[id]) + omega * (bl[id] - D(v)) / D(dl[id]));
+                    if constexpr (MODE == 1) ol[id] = F(bl[id]) - v;
+                    else ol[id] = xl[id] + omf * (F(bl[id]) - v) / dl[id];
                 }
             }
             for (int k = 0; k < 2; ++k) {
@@ -124,21 +141,20 @@ inline void apply_top_mixed(
                         - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n];
                     if (j > 0) v -= syl[id - 1] * xl[id - 1];
                     if (j + 1 < n) v -= syl[id] * xl[id + 1];
-                    if constexpr (MODE == 1) ol[id] = F(bl[id] - D(v));
-                    else ol[id] = F(D(xl[id]) + omega * (bl[id] - D(v)) / D(dl[id]));
+                    if constexpr (MODE == 1) ol[id] = F(bl[id]) - v;
+                    else ol[id] = xl[id] + omf * (F(bl[id]) - v) / dl[id];
                 }
             }
         } else {
             for (int64_t k = 0; k < int64_t(n) * n; ++k) {
-                if constexpr (MODE == 1) ol[k] = F(bl[k] - D(xl[k]));
-                else ol[k] = F(D(xl[k]) + omega * (bl[k] - D(xl[k])) / D(dl[k]));
+                if constexpr (MODE == 1) ol[k] = F(bl[k]) - xl[k];
+                else ol[k] = xl[k] + omf * (F(bl[k]) - xl[k]) / dl[k];
             }
         }
     }
     for_each_cf_face_compact<F>(n, lv.P, lv.cf, arithmetic,
         [&](int64_t f, int64_t iid, int64_t c, int64_t b_, int64_t a,
             F S, int64_t lower) {
-            // CF off-diagonal contributions in level precision.
             if (symmetric != 0) {
                 const F Ssym = F(2.0 / 3.0) * S;
                 const F wc = F(15.0 / 16.0);
@@ -155,7 +171,7 @@ inline void apply_top_mixed(
                 const int64_t rows[4] = {f, c, b_, a};
                 for (int q = 0; q < 4; ++q) {
                     if constexpr (MODE == 1) out[rows[q]] -= vals[q];
-                    else out[rows[q]] -= F(omega * double(vals[q]) / double(inv_all[rows[q]]));
+                    else out[rows[q]] -= omf * vals[q] / inv_all[rows[q]];
                 }
             } else {
                 const F wb = lower ? F(1.0 / 12.0) : F(-1.0 / 20.0);
@@ -168,8 +184,8 @@ inline void apply_top_mixed(
                     out[f] -= vf;
                     out[c] -= vc;
                 } else {
-                    out[f] -= F(omega * double(vf) / double(inv_all[f]));
-                    out[c] -= F(omega * double(vc) / double(inv_all[c]));
+                    out[f] -= omf * vf / inv_all[f];
+                    out[c] -= omf * vc / inv_all[c];
                 }
             }
         });
