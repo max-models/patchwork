@@ -5,6 +5,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `CompositeEdges.deposit_paths` deposits a path once when it runs along a face shared by two
+  patches (it was counted twice, which broke the continuity equation), and a path that lies
+  beyond the wall of a gap by rounding deposits its current.
+
 ### Added
 
 - `Line.graded_toward(lower, upper, cells, wall=...)`: the line of `cells` cells whose sizes

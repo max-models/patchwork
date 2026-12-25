@@ -359,3 +359,148 @@ def test_the_compiled_gather_in_3d() -> None:
     points = rng.random((3, 800)) * np.array([[1.0], [1.0], [1.5]])
     expected = np.array([matrix @ values for matrix in edges.evaluation(points)])
     np.testing.assert_allclose(edges.gather(points, values), expected, atol=1e-11)
+
+
+#: The nodes of a graded axis of the meshes below.
+GRADED = tuple(np.linspace(0.0, 1.0, 9) ** 1.3)
+
+
+def _faces_mesh(
+    ndim: int, periodic: bool = False, graded: bool = False
+) -> CompositeEdges:
+    """Patches that share faces: base and base, parent and child, child and child.
+
+    The right half of the second base patch ends halfway along the face of the first.
+    With the gap above it, that leaves walls and a re-entrant corner at the middle.
+    """
+    wide, half = (0, 8), (0, 4)
+    mesh = AMRHierarchy(
+        base_shape=(8,) * ndim,
+        bounds=None if graded else ((0.0, 1.0),) * ndim,
+        axis_nodes=(GRADED,) * ndim if graded else None,
+        periodic=(periodic,) * ndim,
+        base_boxes=[
+            (half, *(wide,) * (ndim - 1)),
+            ((4, 8), half, *(wide,) * (ndim - 2)),
+        ],
+    )
+    rest = ((2, 6),) * (ndim - 2)
+    mesh.add_patch(level=1, box=((2, 6), (2, 6), *rest))
+    mesh.add_patch(level=1, box=((6, 8), (2, 6), *rest))
+    return CompositeEdges(CompositeNodes(mesh))
+
+
+def _plane_paths(
+    ndim: int, towards: float | None, graded: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Paths along every axis, in planes through faces, walls and patch edges.
+
+    The other coordinates are those of base planes, moved by one rounding error
+    ``towards`` a value (``None``: exact), except on the outer faces.
+    """
+    planes = np.array(GRADED) if graded else np.linspace(0.0, 1.0, 9)
+    rng = np.random.default_rng(31)
+    count = 300 * ndim
+    start = rng.choice(planes, size=(ndim, count))
+    if towards is not None:
+        outer = (start == 0.0) | (start == 1.0)
+        start = np.where(outer, start, np.nextafter(start, towards))
+    end = start.copy()
+    for axis in range(ndim):
+        mine = np.arange(count) % ndim == axis
+        start[axis, mine] = rng.random(mine.sum())
+        end[axis, mine] = rng.random(mine.sum())
+    return start, end, rng.normal(size=count)
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize(
+    ("periodic", "graded"), [(False, False), (True, False), (False, True)]
+)
+@pytest.mark.parametrize("towards", [None, np.inf, -np.inf])
+def test_a_path_along_a_face_or_wall_is_deposited_once(
+    ndim, periodic, graded, towards
+) -> None:
+    edges = _faces_mesh(ndim, periodic, graded)
+    start, end, charges = _plane_paths(ndim, towards, graded)
+    np.testing.assert_allclose(
+        edges.deposit_paths(start, end, charges),
+        edges._deposit_pieces(start, end, charges),
+        rtol=0.0,
+        atol=1e-12,
+    )
+    # continuity for the paths that stay in the domain
+    nodes = edges.nodes
+    path, a, b = edges._pieces(start, end)
+    outside = np.zeros(charges.size, dtype=bool)
+    np.logical_or.at(outside, path, ~nodes.point_cells(0.5 * (a + b))[2])
+    assert (~outside).sum() > 100
+    args = start[:, ~outside], end[:, ~outside], charges[~outside]
+    assert _continuity_error(edges, *args) < 1e-12
+
+
+def test_a_unit_charge_along_a_shared_face() -> None:
+    mesh = AMRHierarchy(
+        base_shape=(8, 8),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        base_boxes=[((0, 4), (0, 8)), ((4, 8), (0, 4))],
+    )
+    edges = CompositeEdges(CompositeNodes(mesh))
+    # past the end of the right patch, where only the left one has the face
+    start, end = np.array([[0.5], [0.1]]), np.array([[0.5], [0.9]])
+    current = edges.deposit_paths(start, end, np.ones(1))
+    assert current.sum() * 0.125 == pytest.approx(0.8, abs=1e-12)
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("x", [0.5 + 1e-6, 0.875])
+def test_a_path_beyond_a_wall_has_no_current(ndim, x) -> None:
+    """In the gap, a millionth of a cell beyond its wall at x = 0.5, and far inside."""
+    edges = _faces_mesh(ndim)
+    start = np.full((ndim, 1), 0.25)
+    start[0], start[1] = 0.5 + 1e-6 * 0.125 if x < 0.6 else x, 0.6
+    end = start.copy()
+    end[1] = 0.9
+    np.testing.assert_array_equal(edges.deposit_paths(start, end, np.ones(1)), 0.0)
+
+
+def test_a_path_in_an_edge_of_four_patches_is_deposited_once() -> None:
+    halves = ((0, 4), (4, 8))
+    mesh = AMRHierarchy(
+        base_shape=(8, 8, 8),
+        bounds=((0.0, 1.0),) * 3,
+        base_boxes=[(x, y, (0, 8)) for x in halves for y in halves],
+    )
+    edges = CompositeEdges(CompositeNodes(mesh))
+    start, end = np.array([[0.5], [0.5], [0.1]]), np.array([[0.5], [0.5], [0.9]])
+    current = edges.deposit_paths(start, end, np.ones(1))
+    assert current.sum() * 0.125 == pytest.approx(0.8, abs=1e-12)
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_only_paths_in_the_plane_of_a_patch_face_are_split(periodic: bool) -> None:
+    """Patch faces at x = 0, 1/8, 3/8, 1/2 and 1 (again a period further); x = 1/4 is a plane within patches."""
+    edges = _faces_mesh(2, periodic)
+    x0 = np.array([0.5, 0.25, 0.5, 0.5, 0.5 + 1e-15, 0.0, 1.0, 1.5])
+    x1 = np.array([0.5, 0.25, 0.9, 0.3, 0.5 - 1e-15, 0.0, 1.0, 1.5])
+    start = np.vstack((x0, np.full(8, 0.2)))
+    end = np.vstack((x1, np.full(8, 0.3)))
+    np.testing.assert_array_equal(
+        edges._on_patch_faces(start, end),
+        [True, False, False, False, True, True, True, periodic],
+    )
+
+
+def test_a_path_on_a_wall_at_a_periodic_seam() -> None:
+    """The gap starts at x = 0, so its wall there is the upper face of the last patch."""
+    mesh = AMRHierarchy(
+        base_shape=(8, 8),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        periodic=(True, False),
+        base_boxes=[((2, 8), (0, 8))],
+    )
+    edges = CompositeEdges(CompositeNodes(mesh))
+    start, end = np.array([[0.0], [0.1]]), np.array([[0.0], [0.9]])
+    assert edges._on_patch_faces(start, end).all()
+    current = edges.deposit_paths(start, end, np.ones(1))
+    assert current.sum() * 0.125 == pytest.approx(0.8, abs=1e-12)
