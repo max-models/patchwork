@@ -32,9 +32,9 @@ def locate_points(
         low, high = lower[axis], upper[axis]
         if periodic[axis]:
             out = ~((values >= low) & (values < high))
-            shifted = values[out] - low
-            length = high - low
-            values[out] = low + (shifted - length * (shifted // length))
+            with np.errstate(invalid="ignore"):
+                rest = np.remainder(values[out] - low, high - low)
+            values[out] = np.minimum(low + rest, high)  # keeps NaN
         wrapped[axis] = values
         inside &= (values >= low) & (values <= high)  # False for NaN
     for axis in range(3):

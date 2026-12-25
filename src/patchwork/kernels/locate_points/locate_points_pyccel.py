@@ -26,8 +26,6 @@ domain on periodic axes).
 With OpenMP the points are split over the threads (every point is independent).
 """
 
-import numpy as np
-
 
 def locate_points(
     points: "float[:,:]",
@@ -58,33 +56,24 @@ def locate_points(
     length_y = high_y - low_y
     length_z = high_z - low_z
     # fmt: off
-    #$ omp parallel for private(x, y, z, shifted, quotient, whole, fine_x, fine_y, fine_z, level, index_x, index_y, index_z, offset_x, offset_y, offset_z, owner)
+    #$ omp parallel for private(x, y, z, fine_x, fine_y, fine_z, level, index_x, index_y, index_z, offset_x, offset_y, offset_z, owner)
     # fmt: on
     for point in range(count):
         x = points[0, point]
         y = points[1, point]
         z = points[2, point]
         if periodic[0] == 1 and not (x >= low_x and x < high_x):
-            shifted = x - low_x
-            quotient = shifted / length_x
-            whole = np.floor(quotient)
-            if whole * length_x > shifted:
-                whole = whole - 1.0
-            x = low_x + (shifted - length_x * whole)
+            x = low_x + (x - low_x) % length_x
+            if x > high_x:
+                x = high_x
         if periodic[1] == 1 and not (y >= low_y and y < high_y):
-            shifted = y - low_y
-            quotient = shifted / length_y
-            whole = np.floor(quotient)
-            if whole * length_y > shifted:
-                whole = whole - 1.0
-            y = low_y + (shifted - length_y * whole)
+            y = low_y + (y - low_y) % length_y
+            if y > high_y:
+                y = high_y
         if periodic[2] == 1 and not (z >= low_z and z < high_z):
-            shifted = z - low_z
-            quotient = shifted / length_z
-            whole = np.floor(quotient)
-            if whole * length_z > shifted:
-                whole = whole - 1.0
-            z = low_z + (shifted - length_z * whole)
+            z = low_z + (z - low_z) % length_z
+            if z > high_z:
+                z = high_z
         wrapped[0, point] = x
         wrapped[1, point] = y
         wrapped[2, point] = z

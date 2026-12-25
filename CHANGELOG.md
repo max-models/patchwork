@@ -5,6 +5,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a periodic
+  position the same way in C, CUDA, NumPy and Pyccel (an exact `fmod`, nothing multiplied).
+  A position a few periods out, next to a seam, could be located outside the domain, and the
+  versions could put it on opposite sides of the seam.
+- The CUDA `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a
+  position just below a periodic seam at 0, whose quotient by the length underflows (e.g.
+  `-5e-324`), into the domain, as the CPU versions do; it counted as outside before.
+
 ### Added
 
 - `Line.graded_toward(lower, upper, cells, wall=...)`: the line of `cells` cells whose sizes
