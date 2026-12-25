@@ -17,7 +17,6 @@ from patchwork import AMRHierarchy
 
 # (dimensions, base cells, base tile, level-1 box, fine tile, halo). The first two are far
 # above the smallest work that is threaded, the others below it.
-# The cases of RATIO_3 refine by 3 instead of 2.
 LARGE = ((3, 48, 16, (16, 80), 16, 2), (2, 256, 16, (64, 448), 16, 2))
 SMALL = (
     (3, 8, 4, (4, 12), 4, 1),
@@ -31,12 +30,18 @@ def tiles(lo: int, hi: int, size: int, ndim: int) -> list[tuple]:
     return [tuple(p) for p in itertools.product(pieces, repeat=ndim)]
 
 
+# Refined by 3 instead of 2.
 RATIO_3 = ((2, 144, 12, (36, 396), 12, 2, 3), (3, 12, 6, (9, 27), 9, 1, 3))
+# Two levels only (the last entry): under MPI they use kernels of their own.
+TWO_LEVELS = (
+    (3, 64, 16, (32, 96), 16, 2, 2, 1),
+    (3, 8, 4, (4, 12), 4, 1, 2, 1),
+    (2, 256, 16, (64, 448), 16, 2, 2, 1),
+)
 
 
 def build(case, centering: str, periodic: bool, comm) -> AMRHierarchy:
-    ndim, n, tile, (lo, hi), fine, halo, *other = case
-    ratio = other[0] if other else 2
+    ndim, n, tile, (lo, hi), fine, halo, ratio, top = (*case, *(2, 2)[len(case) - 6 :])
     mesh = AMRHierarchy(
         base_shape=(n,) * ndim,
         bounds=((0.0, 1.0),) * ndim,
@@ -50,7 +55,8 @@ def build(case, centering: str, periodic: bool, comm) -> AMRHierarchy:
     for index, box in enumerate(tiles(lo, hi, fine, ndim)):
         mesh.add_patch(level=1, box=box, ranks=index % size)
     middle = ratio * (lo + hi) // 2
-    for index, box in enumerate(tiles(middle - fine, middle + fine, fine, ndim)):
+    inner = tiles(middle - fine, middle + fine, fine, ndim) if top == 2 else []
+    for index, box in enumerate(inner):
         mesh.add_patch(level=2, box=box, ranks=index % size)
     mesh.allocate_field("u", halo=halo, centering=centering)
     for index, patch in enumerate(mesh.patches):
@@ -85,7 +91,7 @@ def main() -> None:
     comm = MPI.COMM_WORLD
     digest = hashlib.sha256()
     for case, centering, periodic in itertools.product(
-        LARGE + SMALL + RATIO_3, ("cell", "node"), (False, True)
+        LARGE + SMALL + RATIO_3 + TWO_LEVELS, ("cell", "node"), (False, True)
     ):
         mesh = build(case, centering, periodic, comm)
         alone = build(case, centering, periodic, MPI.COMM_SELF)
