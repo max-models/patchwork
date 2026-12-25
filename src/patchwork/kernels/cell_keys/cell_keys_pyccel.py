@@ -12,8 +12,6 @@ A 1D or 2D hierarchy passes its own axes; the missing axes have one cell.
 With OpenMP the markers are split over the threads (every marker is independent).
 """
 
-import numpy as np
-
 
 def cell_keys(
     x: "float[:]",
@@ -32,7 +30,7 @@ def cell_keys(
     """Write the cell key of every point to ``keys`` (see the module)."""
     count = x.shape[0]
     # fmt: off
-    #$ omp parallel for private(value, low, high, length, shifted, quotient, whole, fine_x, fine_y, fine_z, inside, map_y, map_z, owner)
+    #$ omp parallel for private(value, low, high, length, fine_x, fine_y, fine_z, inside, map_y, map_z, owner)
     # fmt: on
     for point in range(count):
         fine_x = 0
@@ -44,12 +42,9 @@ def cell_keys(
         high = upper[0]
         length = high - low
         if periodic[0] == 1 and not (value >= low and value < high):
-            shifted = value - low
-            quotient = shifted / length
-            whole = np.floor(quotient)
-            if whole * length > shifted:
-                whole = whole - 1.0
-            value = low + (shifted - length * whole)
+            value = low + (value - low) % length
+            if value > high:
+                value = high
         if not (value >= low and value <= high):
             inside = False
         else:
@@ -62,12 +57,9 @@ def cell_keys(
             high = upper[1]
             length = high - low
             if periodic[1] == 1 and not (value >= low and value < high):
-                shifted = value - low
-                quotient = shifted / length
-                whole = np.floor(quotient)
-                if whole * length > shifted:
-                    whole = whole - 1.0
-                value = low + (shifted - length * whole)
+                value = low + (value - low) % length
+                if value > high:
+                    value = high
             if not (value >= low and value <= high):
                 inside = False
             else:
@@ -80,12 +72,9 @@ def cell_keys(
             high = upper[2]
             length = high - low
             if periodic[2] == 1 and not (value >= low and value < high):
-                shifted = value - low
-                quotient = shifted / length
-                whole = np.floor(quotient)
-                if whole * length > shifted:
-                    whole = whole - 1.0
-                value = low + (shifted - length * whole)
+                value = low + (value - low) % length
+                if value > high:
+                    value = high
             if not (value >= low and value <= high):
                 inside = False
             else:
