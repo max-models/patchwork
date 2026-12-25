@@ -1,5 +1,8 @@
 // Average cell-centred fine patches into local coarse cells or a send buffer.
 #include <cstdint>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -62,6 +65,29 @@ void restrict_ratio2_3d(i64 count, const i64* levels, const i64* boxes,
                 i64 y2 = u2;
                 for (; y2 + 4 <= v2; y2 += 4) {
                     const i64 z = zbase + 2 * (y2 - u2);
+                    i64 dest = 0;
+                    if (local) {
+                        dest = off + ((y0 - c_lo0) * c_ey + (y1 - c_lo1)) * c_ez +
+                               (y2 - c_lo2);
+                    } else {
+                        dest = remote_row;
+                    }
+#if defined(__AVX2__)
+                    __m256d s0 = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_loadu_pd(p00 + z),
+                                      _mm256_loadu_pd(p01 + z)),
+                        _mm256_add_pd(_mm256_loadu_pd(p10 + z),
+                                      _mm256_loadu_pd(p11 + z)));
+                    __m256d s1 = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_loadu_pd(p00 + z + 4),
+                                      _mm256_loadu_pd(p01 + z + 4)),
+                        _mm256_add_pd(_mm256_loadu_pd(p10 + z + 4),
+                                      _mm256_loadu_pd(p11 + z + 4)));
+                    __m256d p = _mm256_mul_pd(
+                        _mm256_permute4x64_pd(_mm256_hadd_pd(s0, s1), 0xD8),
+                        _mm256_set1_pd(scale));
+                    _mm256_storeu_pd(result + dest, p);
+#else
                     double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
                     t0 += p00[z]; t0 += p00[z + 1];
                     t1 += p00[z + 2]; t1 += p00[z + 3];
@@ -79,21 +105,12 @@ void restrict_ratio2_3d(i64 count, const i64* levels, const i64* boxes,
                     t1 += p11[z + 2]; t1 += p11[z + 3];
                     t2 += p11[z + 4]; t2 += p11[z + 5];
                     t3 += p11[z + 6]; t3 += p11[z + 7];
-                    if (local) {
-                        const i64 base =
-                            off + ((y0 - c_lo0) * c_ey + (y1 - c_lo1)) * c_ez +
-                            (y2 - c_lo2);
-                        result[base] = t0 * scale;
-                        result[base + 1] = t1 * scale;
-                        result[base + 2] = t2 * scale;
-                        result[base + 3] = t3 * scale;
-                    } else {
-                        means[remote_row] = t0 * scale;
-                        means[remote_row + 1] = t1 * scale;
-                        means[remote_row + 2] = t2 * scale;
-                        means[remote_row + 3] = t3 * scale;
-                        remote_row += 4;
-                    }
+                    result[dest] = t0 * scale;
+                    result[dest + 1] = t1 * scale;
+                    result[dest + 2] = t2 * scale;
+                    result[dest + 3] = t3 * scale;
+#endif
+                    if (!local) remote_row += 4;
                 }
                 for (; y2 < v2; ++y2) {
                     const i64 z0 = zbase + 2 * (y2 - u2);

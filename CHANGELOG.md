@@ -9,13 +9,17 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `exchange_halos` and `restrict` scale across MPI ranks with sparse, plan-cached
   communication: the halo exchange packs only the rows this rank reads or writes, uses a
-  cached local halo-copy plan, groups interpolation rows that share one coarse stencil so
-  each stencil is loaded once, and overlaps the local copy with a nonblocking `Alltoallv`;
-  restrictions compute local means in a structured kernel (or a uniform row kernel for
+  cached local halo-copy plan, copies the local same-level halos before one blocking
+  `Alltoallv`, and groups interpolation rows that share one coarse stencil so each stencil
+  is loaded once; the flat transfer copies index runs with AVX2 and prefetches upcoming
+  destinations. Restrictions compute local means in a structured kernel (or a uniform row kernel for
   general schedules) and gather means to each coarse owner with one collective. Per-rank
-  schedules, plans, grouped rows and local copy plans are reused until a patch changes; the
-  compiled fast paths fall back to the row kernels when unavailable or for other
-  centerings and dtypes.
+  schedules, plans, grouped rows and local copy plans are reused until a patch changes; large
+  partner messages are split into chunked `Alltoallv` calls (including the one-owner `Gatherv`
+  path), every transport execution records sent/received bytes, messages and collective count
+  in the `patchwork.mpi_transport` profile region and on the plan, and the compiled fast paths
+  fall back to the row kernels when unavailable or for other centerings and dtypes. The fast
+  schedule geometry keeps a patch's own shared nodes untouched for node/face/edge centerings.
 - `exchange_halos` and `restrict` use one compiled flat-buffer kernel per call on a rank
   (`fast_halo_apply`, `fast_restrict`, with `fast_schedules`/`fast_schedule_sizes` for the
   geometry rows and capacities) for whole-domain schedules, including a direct restriction

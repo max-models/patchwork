@@ -231,12 +231,48 @@ inline void copy_run(double* __restrict dst, const double* __restrict src,
 
 void apply_plan(double* data, const i64* plan_dst, const i64* plan_src,
                 const i64* plan_geom, i64 nrect) {
+    constexpr i64 ahead = 4;
     for (i64 r = 0; r < nrect; ++r) {
+        if (r + ahead < nrect) {
+            __builtin_prefetch(data + plan_dst[r + ahead], 1, 1);
+            __builtin_prefetch(data + plan_src[r + ahead], 0, 1);
+        }
         const i64* g = plan_geom + r * 7;
         const i64 nx = g[0], ny = g[1], nz = g[2];
         const i64 dys = g[3], dxs = g[4], sys = g[5], sxs = g[6];
         i64 d = plan_dst[r];
         i64 s = plan_src[r];
+        if (nz == 1) {
+            for (i64 x = 0; x < nx; ++x) {
+                i64 dd = d;
+                i64 ss = s;
+                i64 y = 0;
+                for (; y + 4 <= ny; y += 4) {
+                    if (y + 8 < ny) {
+                        __builtin_prefetch(data + ss + 8 * sys, 0, 1);
+                        __builtin_prefetch(data + dd + 8 * dys, 1, 1);
+                    }
+                    data[dd] = data[ss];
+                    data[dd + dys] = data[ss + sys];
+                    data[dd + 2 * dys] = data[ss + 2 * sys];
+                    data[dd + 3 * dys] = data[ss + 3 * sys];
+                    dd += 4 * dys;
+                    ss += 4 * sys;
+                }
+                for (; y < ny; ++y) {
+                    data[dd] = data[ss];
+                    dd += dys;
+                    ss += sys;
+                }
+                if (x + 1 < nx) {
+                    __builtin_prefetch(data + s + sxs, 0, 1);
+                    __builtin_prefetch(data + d + dxs, 1, 1);
+                }
+                d += dxs;
+                s += sxs;
+            }
+            continue;
+        }
         for (i64 x = 0; x < nx; ++x) {
             i64 dd = d;
             i64 ss = s;

@@ -39,10 +39,13 @@ from typing import TYPE_CHECKING, Any
 import cunumpy as xp
 import mpiarray as mpa
 import numpy as np
+import scope_profiler as sp
 from methodcard import ConvergenceProblem, method
 
+from patchwork._profiling import PROFILE_TAGS
 from patchwork.kernels.fast_halo_apply import kernel as _fast_halo_apply_kernel
 from patchwork.kernels.fast_halo_grouped import kernel as _fast_halo_grouped_kernel
+from patchwork.kernels.fast_index_pair import kernel as _fast_index_pair_kernel
 from patchwork.kernels.fast_index_transfer import kernel as _fast_index_transfer_kernel
 from patchwork.kernels.fast_local_halo import kernel as _fast_local_halo_kernel
 from patchwork.kernels.fast_restrict import kernel as _fast_restrict_kernel
@@ -71,6 +74,19 @@ try:
         _warm,
     )
 except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy/Python fallback runs
+    pass
+
+# Load and warm the paired gather/scatter kernel once, with the module.
+try:
+    _fast_index_pair_kernel.selected()
+    _warm = np.zeros(1, dtype=np.float64)
+    _fast_index_pair_kernel(
+        _warm,
+        np.zeros(1, dtype=np.int32),
+        _warm,
+        np.zeros(1, dtype=np.int32),
+    )
+except Exception:  # noqa: BLE001 -- no compiled kernel: NumPy indexing fallback
     pass
 
 # Load and warm the structured local-halo plan and apply kernel once, with the module.
@@ -216,6 +232,10 @@ def _uniform_weights(shape: tuple[int, ...], value: float) -> np.ndarray:
         return result
     return np.full(shape, value)
 
+
+#: Largest per-partner element count sent in one collective call; larger
+#: plans are split into several ``Alltoallv`` chunks.
+_MESSAGE_CHUNK_ELEMENTS = 1 << 22
 
 _NO_INDEX = np.zeros(1, dtype=np.int64)
 _NO_FLOAT = np.zeros(1, dtype=np.float64)
@@ -646,10 +666,12 @@ class _FastIndexPlan:
         *,
         comm: Any,
         gather_root: int | None = None,
+        message_bound: int = 0,
     ) -> None:
         self._comm = comm
         self._size = comm.Get_size()
         self._me = comm.Get_rank()
+        self._message_bound = max(0, int(message_bound))
         self._gather_root: int | None = None
         self._gather_counts: Any = None
         self._gather_offsets: Any = None
@@ -690,6 +712,14 @@ class _FastIndexPlan:
         self._transfer_kernel: Any = None
         self._send_mpi = (self._send_counts, self._send_offsets)
         self._receive_mpi = (self._receive_counts, self._receive_offsets)
+        self._traffic = {
+            "calls": 0,
+            "collectives": 0,
+            "sent_bytes": 0,
+            "received_bytes": 0,
+            "sent_messages": 0,
+            "received_messages": 0,
+        }
         self._cache_key: Any = None
         self._cache_value: Any = None
         self._parts_int32 = all(
@@ -697,6 +727,9 @@ class _FastIndexPlan:
             for _, _, _, index in (*self._send_parts, *self._receive_parts)
         )
         self._send_direct: tuple[int, int, int] | None = None
+        self._send_run_parts: list[tuple[int, int, int, Any, int]] | None = None
+        self._receive_run_parts: list[tuple[int, int, int, Any, int]] | None = None
+        self._runs_failed = False
         if len(self._send_parts) == 1:
             number, start, end, index = self._send_parts[0]
             if (
@@ -709,10 +742,99 @@ class _FastIndexPlan:
                 self._send_direct = (int(number), int(start), int(end))
 
     @staticmethod
+    def _runs(indices: Any) -> Any:
+        """Compress consecutive index runs into int32 ``(start, length)`` pairs."""
+        index = np.asarray(indices, dtype=np.int32).reshape(-1)
+        if index.size == 0:
+            return index
+        if index.size == 1:
+            return np.array([index[0], 1], dtype=np.int32)
+        changes = np.flatnonzero(index[1:] != index[:-1] + 1) + 1
+        starts = np.concatenate((np.zeros(1, dtype=np.intp), changes))
+        lengths = np.diff(np.concatenate((starts, [index.size]))).astype(np.int32)
+        runs = np.empty(starts.size * 2, dtype=np.int32)
+        runs[0::2] = index[starts]
+        runs[1::2] = lengths
+        return runs
+
+    @classmethod
+    def _run_or_index(cls, index: Any, mode: int, flat_mode: int) -> tuple[Any, int]:
+        """The run descriptor when it is smaller than the flat index list."""
+        runs = cls._runs(index)
+        if runs.size < index.size:
+            return runs, mode
+        flat = np.ascontiguousarray(index, dtype=np.int32).reshape(-1)
+        return flat, flat_mode
+
+    def _build_run_parts(self) -> bool:
+        """Precompute compact transfer descriptors once per plan."""
+        try:
+            self._send_run_parts = [
+                (number, start, end, *self._run_or_index(index, 2, 0))
+                for number, start, end, index in self._send_parts
+            ]
+            self._receive_run_parts = [
+                (number, start, end, *self._run_or_index(index, 3, 1))
+                for number, start, end, index in self._receive_parts
+            ]
+        except Exception:  # noqa: BLE001 -- keep the element-wise transfer
+            self._send_run_parts = None
+            self._receive_run_parts = None
+            self._runs_failed = True
+            return False
+        return True
+
+    @staticmethod
     def _flat(array: Any, kind: str, number: int) -> Any:
         if not array.flags.c_contiguous:
             raise ValueError(f"{kind} array {number} is not C-contiguous")
         return array.reshape(-1)
+
+    def _chunks(self) -> int:
+        """How many collectives the largest partner count is split into."""
+        largest = self._message_bound
+        if largest <= 0:
+            if self._send_counts.size:
+                largest = max(largest, int(np.max(self._send_counts)))
+            if self._receive_counts.size:
+                largest = max(largest, int(np.max(self._receive_counts)))
+        step = max(1, int(_MESSAGE_CHUNK_ELEMENTS))
+        return max(1, (largest + step - 1) // step)
+
+    def _chunked_alltoallv(
+        self,
+        send: np.ndarray,
+        receive: np.ndarray,
+        chunks: int,
+        overlap: Any,
+    ) -> tuple[int, int, int]:
+        """Run ``Alltoallv`` in chunks of at most ``_MESSAGE_CHUNK_ELEMENTS`` per partner."""
+        step = max(1, int(_MESSAGE_CHUNK_ELEMENTS))
+        calls = 0
+        sent_messages = 0
+        received_messages = 0
+        for index in range(chunks):
+            start = index * step
+            send_counts = np.clip(self._send_counts - start, 0, step)
+            receive_counts = np.clip(self._receive_counts - start, 0, step)
+            send_offsets = np.where(
+                self._send_counts > start, self._send_offsets + start, 0
+            )
+            receive_offsets = np.where(
+                self._receive_counts > start, self._receive_offsets + start, 0
+            )
+            send_spec = (send, (send_counts, send_offsets))
+            receive_spec = (receive, (receive_counts, receive_offsets))
+            sent_messages += int(np.count_nonzero(send_counts))
+            received_messages += int(np.count_nonzero(receive_counts))
+            if index == 0 and overlap is not None:
+                request = self._comm.Ialltoallv(send_spec, receive_spec)
+                overlap()
+                request.Wait()
+            else:
+                self._comm.Alltoallv(send_spec, receive_spec)
+            calls += 1
+        return calls, sent_messages, received_messages
 
     def execute(
         self,
@@ -778,9 +900,11 @@ class _FastIndexPlan:
         if self._size > 1:
             send = self._send_buffer
             receive = self._receive_buffer
+            chunks = self._chunks()
             direct_send = None
             if (
-                self._gather_root is not None
+                chunks == 1
+                and self._gather_root is not None
                 and self._me != self._gather_root
                 and self._send_direct is not None
             ):
@@ -793,52 +917,93 @@ class _FastIndexPlan:
                     direct_send = source_array[start:end]
             if direct_send is None:
                 if transfer:
-                    for number, start, end, index in self._send_parts:
-                        transfer(0, flat_sources[number], index, send[start:end])
+                    if self._send_run_parts is None and not self._runs_failed:
+                        self._build_run_parts()
+                    if self._send_run_parts is not None:
+                        for number, start, end, index, mode in self._send_run_parts:
+                            transfer(mode, flat_sources[number], index, send[start:end])
+                    else:
+                        for number, start, end, index in self._send_parts:
+                            transfer(0, flat_sources[number], index, send[start:end])
                 else:
                     for number, start, end, index in self._send_parts:
                         send[start:end] = flat_sources[number][index]
-            if isinstance(send, np.ndarray) and self._gather_root is not None:
-                root = self._gather_root
-                if self._me == root:
-                    self._comm.Gatherv(
-                        send[:0],
-                        [receive, (self._gather_counts, self._gather_offsets)],
-                        root=root,
+            itemsize = int(np.asarray(send).dtype.itemsize)
+            sent_bytes = int(self._send_size) * itemsize
+            received_bytes = int(self._receive_size) * itemsize
+            sent_messages = int(np.count_nonzero(self._send_counts))
+            received_messages = int(np.count_nonzero(self._receive_counts))
+            calls = 0
+            collectives = 0
+            with sp.region(
+                "patchwork.mpi_transport",
+                tags=PROFILE_TAGS,
+                work=sent_bytes + received_bytes,
+                work_unit="byte",
+            ):
+                if isinstance(send, np.ndarray) and chunks > 1:
+                    collectives, sent_messages, received_messages = (
+                        self._chunked_alltoallv(send, receive, chunks, overlap)
                     )
-                else:
-                    self._comm.Gatherv(
-                        direct_send
-                        if direct_send is not None
-                        else send[: self._send_size],
-                        None,
-                        root=root,
+                elif isinstance(send, np.ndarray) and self._gather_root is not None:
+                    root = self._gather_root
+                    if self._me == root:
+                        self._comm.Gatherv(
+                            send[:0],
+                            [receive, (self._gather_counts, self._gather_offsets)],
+                            root=root,
+                        )
+                    else:
+                        self._comm.Gatherv(
+                            direct_send
+                            if direct_send is not None
+                            else send[: self._send_size],
+                            None,
+                            root=root,
+                        )
+                    collectives = 1
+                elif isinstance(send, np.ndarray) and overlap is not None:
+                    request = self._comm.Ialltoallv(
+                        [send, self._send_mpi],
+                        [receive, self._receive_mpi],
                     )
-            elif isinstance(send, np.ndarray) and overlap is not None:
-                request = self._comm.Ialltoallv(
-                    [send, self._send_mpi],
-                    [receive, self._receive_mpi],
-                )
-                overlap()
-                request.Wait()
-            elif isinstance(send, np.ndarray):
-                self._comm.Alltoallv(
-                    [send, self._send_mpi],
-                    [receive, self._receive_mpi],
-                )
-            else:
-                if xp.mpi.get_mpi_cuda_aware() is None:
-                    xp.mpi.set_mpi_cuda_aware(False)
-                receiving = xp.mpi.mpi_buffer(receive, send=False, recv=True)
-                with xp.mpi.mpi_buffer(send) as sendbuf, receiving as recvbuf:
+                    overlap()
+                    request.Wait()
+                    collectives = 1
+                elif isinstance(send, np.ndarray):
                     self._comm.Alltoallv(
-                        [sendbuf, self._send_mpi],
-                        [recvbuf, self._receive_mpi],
+                        [send, self._send_mpi],
+                        [receive, self._receive_mpi],
                     )
+                    collectives = 1
+                else:
+                    if xp.mpi.get_mpi_cuda_aware() is None:
+                        xp.mpi.set_mpi_cuda_aware(False)
+                    receiving = xp.mpi.mpi_buffer(receive, send=False, recv=True)
+                    with xp.mpi.mpi_buffer(send) as sendbuf, receiving as recvbuf:
+                        self._comm.Alltoallv(
+                            [sendbuf, self._send_mpi],
+                            [recvbuf, self._receive_mpi],
+                        )
+                    collectives = 1
+            calls = 1
+            traffic = self._traffic
+            traffic["calls"] += calls
+            traffic["collectives"] += collectives
+            traffic["sent_bytes"] += sent_bytes
+            traffic["received_bytes"] += received_bytes
+            traffic["sent_messages"] += sent_messages
+            traffic["received_messages"] += received_messages
         if receive is not None:
             if transfer:
-                for number, start, end, index in self._receive_parts:
-                    transfer(1, flat_targets[number], index, receive[start:end])
+                if self._receive_run_parts is None and not self._runs_failed:
+                    self._build_run_parts()
+                if self._receive_run_parts is not None:
+                    for number, start, end, index, mode in self._receive_run_parts:
+                        transfer(mode, flat_targets[number], index, receive[start:end])
+                else:
+                    for number, start, end, index in self._receive_parts:
+                        transfer(1, flat_targets[number], index, receive[start:end])
             else:
                 for number, start, end, index in self._receive_parts:
                     flat_targets[number][index] = receive[start:end]
@@ -915,6 +1080,9 @@ class HaloExchange:
         self._local_copy_count = 0
         self._local_slots_full = False
         self._local_slots_from32: np.ndarray | None = None
+        self._local_slots_to32: np.ndarray | None = None
+        self._local_pair_kernel: Any = None
+        self._local_pair_checked = False
         self._local_transfer: Any = None
         self._local_kernel: Any = None
         self._local_kernel_checked = False
@@ -996,30 +1164,33 @@ class HaloExchange:
             needed_rank = slot_target[needed_slot]
             first = np.searchsorted(needed_rank, needed_rank, side="left")
             place = np.arange(needed_rank.size) - first
-            ours = needed_rank == me
-            values = place[ours][
-                np.searchsorted(needed_slot[ours], stencil[mine].reshape(-1))
+            target_ours = needed_rank == me
+            own_slots = needed_slot[target_ours]
+            values = place[target_ours][
+                np.searchsorted(own_slots, stencil[mine].reshape(-1))
             ].reshape(stencil[mine].shape)
-            self._scratch = xp.zeros(max(int(ours.sum()), 1), dtype=spec["dtype"])
+            self._scratch = xp.zeros(max(int(own_slots.size), 1), dtype=spec["dtype"])
             if comm.Get_size() != 1:
                 # Local copies are direct index writes; only cross-rank rows go
                 # through the MPI plan, which keeps the plan build small.
                 same_source_rank = same[:, 2]
                 same_target_rank = same[:, 0]
-                same_local = (same_source_rank == me) & (same_target_rank == me)
+                source_mine = same_source_rank == me
+                target_mine = same_target_rank == me
+                same_local = source_mine & target_mine
                 if same_local.any():
                     self._local_same = (
                         same[same_local, 1].copy(),
                         same[same_local, 3].copy(),
                     )
-                same_rows = ~same_local & (
-                    (same_source_rank == me) | (same_target_rank == me)
-                )
-                slot_source_rank = slot_rank[needed_slot]
-                slot_local = (slot_source_rank == me) & (needed_rank == me)
+                same_rows = source_mine != target_mine
+                slot_rank_needed = slot_rank[needed_slot]
+                slot_source_mine = slot_rank_needed == me
+                slot_local = slot_source_mine & target_ours
+                slot_flat_needed = slot_flat[needed_slot]
                 if slot_local.any():
                     local_to = place[slot_local].copy()
-                    local_from = slot_flat[needed_slot][slot_local].copy()
+                    local_from = slot_flat_needed[slot_local].copy()
                     self._local_slots = (local_to, local_from)
                     self._local_slots_full = bool(
                         self._scratch.size == local_to.size
@@ -1027,35 +1198,56 @@ class HaloExchange:
                             local_to, np.arange(local_to.size, dtype=local_to.dtype)
                         )
                     )
-                    if (
-                        self._local_slots_full
-                        and local_from.size
-                        and int(local_from.max()) <= 2**31 - 1
-                    ):
+                    if local_from.size and int(local_from.max()) <= 2**31 - 1:
                         self._local_slots_from32 = local_from.astype(np.int32)
-                slot_rows = ~slot_local & (
-                    (slot_source_rank == me) | (needed_rank == me)
-                )
-                count = int(same_rows.sum() + slot_rows.sum())
+                    if local_to.size and int(local_to.max()) <= 2**31 - 1:
+                        self._local_slots_to32 = local_to.astype(np.int32)
+                slot_rows = slot_source_mine != target_ours
+                nsame = int(np.count_nonzero(same_rows))
+                nslot = int(np.count_nonzero(slot_rows))
+                count = nsame + nslot
                 source_rank = np.empty(count, dtype=np.int64)
                 source_array = np.empty(count, dtype=np.int64)
                 source_index = np.empty(count, dtype=np.int64)
                 target_rank = np.empty(count, dtype=np.int64)
                 target_array = np.empty(count, dtype=np.int64)
                 target_index = np.empty(count, dtype=np.int64)
-                cut = int(same_rows.sum())
+                cut = nsame
                 source_rank[:cut] = same_source_rank[same_rows]
                 source_array[:cut] = 0
                 source_index[:cut] = same[same_rows, 3]
                 target_rank[:cut] = same_target_rank[same_rows]
                 target_array[:cut] = 0
                 target_index[:cut] = same[same_rows, 1]
-                source_rank[cut:] = slot_source_rank[slot_rows]
+                source_rank[cut:] = slot_rank_needed[slot_rows]
                 source_array[cut:] = 1
-                source_index[cut:] = slot_flat[needed_slot][slot_rows]
+                source_index[cut:] = slot_flat_needed[slot_rows]
                 target_rank[cut:] = needed_rank[slot_rows]
                 target_array[cut:] = 1
                 target_index[cut:] = place[slot_rows]
+                pair_size = comm.Get_size()
+                pair_parts = []
+                valid_same = same_source_rank != same_target_rank
+                if valid_same.any():
+                    pair_parts.append(
+                        same_source_rank[valid_same] * pair_size
+                        + same_target_rank[valid_same]
+                    )
+                valid_slot = slot_rank_needed != needed_rank
+                if valid_slot.any():
+                    pair_parts.append(
+                        slot_rank_needed[valid_slot] * pair_size
+                        + needed_rank[valid_slot]
+                    )
+                message_bound = 0
+                if pair_parts:
+                    pair_counts = np.bincount(
+                        np.concatenate(pair_parts)
+                        if len(pair_parts) > 1
+                        else pair_parts[0],
+                        minlength=pair_size * pair_size,
+                    )
+                    message_bound = int(pair_counts.max(initial=0))
                 self._plan = _FastIndexPlan(
                     source_rank,
                     source_array,
@@ -1064,6 +1256,7 @@ class HaloExchange:
                     target_array,
                     target_index,
                     comm=comm,
+                    message_bound=message_bound,
                 )
             self._local_copy_count = (
                 0 if self._local_same is None else int(self._local_same[0].size)
@@ -1502,56 +1695,49 @@ class HaloExchange:
                 to_index, from_index = self._local_slots
                 copied = False
                 if (
-                    self._local_slots_full
-                    and xp.get_backend() == "numpy"
+                    xp.get_backend() == "numpy"
                     and isinstance(source, np.ndarray)
                     and isinstance(self._scratch, np.ndarray)
                     and source.dtype == np.float64
                     and self._scratch.dtype == np.float64
                 ):
-                    if self._local_transfer is None:
-                        self._local_transfer = False
+                    if not self._local_pair_checked:
+                        self._local_pair_checked = True
                         try:
-                            if _fast_index_transfer_kernel.selected() == "cpp":
-                                self._local_transfer = (
-                                    _fast_index_transfer_kernel.resolve()
+                            if _fast_index_pair_kernel.selected() == "cpp":
+                                self._local_pair_kernel = (
+                                    _fast_index_pair_kernel.resolve()
                                 )
                         except Exception:  # noqa: BLE001 -- NumPy fallback
-                            self._local_transfer = False
-                    if self._local_transfer and self._local_slots_from32 is not None:
+                            self._local_pair_kernel = None
+                    if (
+                        self._local_pair_kernel is not None
+                        and self._local_slots_from32 is not None
+                        and self._local_slots_to32 is not None
+                    ):
                         try:
-                            self._local_transfer(
-                                0,
+                            self._local_pair_kernel(
                                 source,
                                 self._local_slots_from32,
-                                self._scratch[: from_index.size],
+                                self._scratch,
+                                self._local_slots_to32,
                             )
                             copied = True
                         except Exception:  # noqa: BLE001 -- NumPy fallback
-                            self._local_transfer = False
+                            self._local_pair_kernel = None
                 if not copied:
                     self._scratch[to_index] = source[from_index]
             local_done = self._local_copy_count == 0
-            overlap_cb: Any = None
             if (
                 mpi_kernel
+                and not local_done
                 and xp.get_backend() == "numpy"
                 and isinstance(data, np.ndarray)
                 and data.dtype == np.float64
             ):
-
-                def run_overlap() -> None:
-                    nonlocal local_done
-                    if self._local_copy_count > 0:
-                        local_done = self._apply_local_halo(data, field_name)
-
-                overlap_cb = run_overlap
-
+                local_done = self._apply_local_halo(data, field_name)
             target_buffers = [data] if self._scratch is None else [data, self._scratch]
-            if overlap_cb is not None:
-                self._plan.execute([data, source], target_buffers, overlap=overlap_cb)
-            else:
-                self._plan.execute([data, source], target_buffers)
+            self._plan.execute([data, source], target_buffers)
             if self._scratch is not None:
                 source = self._scratch
             if mpi_kernel:
@@ -1567,8 +1753,6 @@ class HaloExchange:
                     mode,
                     fill_ndim,
                 ) = mpi_kernel
-                if self._local_copy_count > 0 and not local_done:
-                    local_done = self._apply_local_halo(data, field_name)
                 if local_done:
                     copy_to = copy_from = _NO_INDEX
                     copy_count = 0
@@ -1920,6 +2104,15 @@ class Restriction:
                 write_rank = np.concatenate(
                     [rank[sent], np.repeat(scratch_rank, width)]
                 )
+                cross = read_rank != write_rank
+                message_bound = 0
+                if fast and cross.any():
+                    pair_size = comm.Get_size()
+                    pair_counts = np.bincount(
+                        read_rank[cross] * pair_size + write_rank[cross],
+                        minlength=pair_size * pair_size,
+                    )
+                    message_bound = int(pair_counts.max(initial=0))
                 mine_rows = (read_rank == me) | (write_rank == me)
                 gather_root = None
                 if fast and rank.size:
@@ -1940,7 +2133,10 @@ class Restriction:
                 )
                 if fast:
                     plan = _FastIndexPlan(
-                        *plan_args, comm=comm, gather_root=gather_root
+                        *plan_args,
+                        comm=comm,
+                        gather_root=gather_root,
+                        message_bound=message_bound,
                     )
                 else:
                     plan = mpa.IndexPlan(*plan_args, comm=comm)

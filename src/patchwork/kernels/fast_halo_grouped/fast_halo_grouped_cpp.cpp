@@ -1,5 +1,8 @@
 // Apply cell-centred bilinear interpolation rows that share a coarse stencil.
 #include <cstdint>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -39,10 +42,40 @@ void grouped_rows(const double* source, const int32_t* group_slots,
         const int32_t* idx = group_slots + g * C;
         double v[C];
         for (i64 c = 0; c < C; ++c) v[c] = source[idx[c]];
-        for (int32_t m = group_offsets[g]; m < group_offsets[g + 1]; ++m) {
-            const double* w = D == 2 ? W2[member_mask[m]] : W3[member_mask[m]];
-            double total = 0.0;
-            for (i64 c = 0; c < C; ++c) total += v[c] * w[c];
+        const int32_t first = group_offsets[g];
+        const int32_t last = group_offsets[g + 1];
+        for (int32_t m = first; m < last; ++m) {
+            if (m + 4 < last)
+                __builtin_prefetch(result + member_target[m + 4], 1, 1);
+            const int mask = member_mask[m];
+            double total;
+            if constexpr (D == 2) {
+                const double* w = W2[mask];
+                total = (v[0] * w[0] + v[1] * w[1]) +
+                        (v[2] * w[2] + v[3] * w[3]);
+            } else {
+                const double* w = W3[mask];
+#if defined(__AVX2__)
+                const __m256d va = _mm256_loadu_pd(v);
+                const __m256d vb = _mm256_loadu_pd(v + 4);
+                const __m256d wa = _mm256_loadu_pd(w);
+                const __m256d wb = _mm256_loadu_pd(w + 4);
+                const __m256d sum = _mm256_add_pd(
+                    _mm256_mul_pd(va, wa), _mm256_mul_pd(vb, wb));
+                __m256d high = _mm256_permute2f128_pd(sum, sum, 0x01);
+                __m256d lo = _mm256_add_pd(sum, high);
+                lo = _mm256_hadd_pd(lo, lo);
+                total = _mm256_cvtsd_f64(lo);
+#else
+                const double a =
+                    (v[0] * w[0] + v[1] * w[1]) +
+                    (v[2] * w[2] + v[3] * w[3]);
+                const double b =
+                    (v[4] * w[4] + v[5] * w[5]) +
+                    (v[6] * w[6] + v[7] * w[7]);
+                total = a + b;
+#endif
+            }
             result[member_target[m]] = total;
         }
     }
