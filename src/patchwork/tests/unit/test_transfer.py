@@ -243,6 +243,53 @@ def test_every_point_has_the_value_of_the_composite_field(
     check(old, new, seed)
 
 
+@pytest.mark.parametrize(
+    ("ndim", "centering", "conservative"),
+    [
+        (1, "cell", False),
+        (1, "cell", True),
+        (1, "node", False),
+        (2, "cell", False),
+        (2, "cell", True),
+        (2, "node", False),
+        (2, "x-face", False),
+        (2, "y-edge", False),
+        (3, "cell", False),
+        (3, "cell", True),
+        (3, "node", False),
+        (3, "x-face", False),
+        (3, "y-edge", False),
+    ],
+)
+def test_regrid_moves_every_field_to_the_composite_reference(
+    ndim, centering, conservative
+) -> None:
+    """A regrid with fields moves them exactly as the composite reference says."""
+    base = AMRHierarchy(SHAPES[ndim], base_boxes=HALVES[ndim], placement="balanced")
+    base.allocate_field(
+        "u", centering=centering, conservative=conservative, halo=1, split=None
+    )
+    old = base.regrid(
+        tagged(base, np.random.default_rng([ndim, 17])),
+        max_patch_size=6,
+        buffer=0,
+        nesting=1,
+    )
+    values = randomized(old, "u", [ndim, len(centering), int(conservative)])
+    moved = old.regrid(
+        tagged(old, np.random.default_rng([ndim, 23])),
+        max_patch_size=6,
+        buffer=0,
+        nesting=1,
+    )
+    if conservative:
+        values = {
+            (patch.level, patch.box): old.gather(patch, "u") for patch in old.patches
+        }
+    nodal = staggering(old.centering("u"), old.ndim)
+    compare(moved, "u", reference(old, moved, values, nodal, conservative))
+
+
 @pytest.mark.parametrize("ratio", [3, 4])
 @pytest.mark.parametrize("centering", ["cell", "node"])
 def test_other_refinement_ratios(centering, ratio) -> None:

@@ -1631,6 +1631,7 @@ class AMRHierarchy:
         self._marker_cache.clear()
         self._locators = None
         self._fast_transfer_meta = None
+        self._fast_transfer_owners = None
         self._fast_dist_meta = {}
         self._fast_base_meta = None
         self._fast_base_patches = None
@@ -2671,7 +2672,10 @@ class AMRHierarchy:
             or cost is not None
             or fields is not None
             or (placement is not None and placement != self.placement)
-            or any(spec["conservative"] for spec in self._field_specs.values())
+            or any(
+                spec["conservative"] or spec["centering"] != "cell"
+                for spec in self._field_specs.values()
+            )
         ):
             return False
         wanted: dict[int, list] = {}
