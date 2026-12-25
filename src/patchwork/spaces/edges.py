@@ -45,6 +45,9 @@ import scope_profiler as sp
 from methodcard import Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
+from patchwork.fields.line import LineGrid
+from patchwork.kernels.deposit_paths_line_1d import kernel as deposit_paths_line_1d
+from patchwork.kernels.gather_edges_line_1d import kernel as gather_edges_line_1d
 from patchwork.spaces.mass import (
     corner_bits,
     edge_corners,
@@ -52,6 +55,7 @@ from patchwork.spaces.mass import (
     metric_radius,
     scatter_blocks,
 )
+from patchwork.spaces.nodes import _c_order
 from patchwork.spaces.transfer import StaggeredTransfer
 
 if TYPE_CHECKING:
@@ -85,6 +89,11 @@ def _axis_columns(ndim: int, axis: int) -> list[int]:
     """The columns of `CompositeEdges.cell_edges` that hold the edges along ``axis``."""
     per_axis = 2 ** (ndim - 1)
     return list(range(axis * per_axis, (axis + 1) * per_axis))
+
+
+#: How close to a plane of the finest lattice, in its units, both ends of a path are for
+#: it to run along the plane: above the rounding of a position, far below a cell.
+_ON_PLANE = 1e-9
 
 
 def _clip(
@@ -963,6 +972,95 @@ class CompositeEdges:
             return np.zeros(0, dtype=np.int64), empty, empty
         return np.concatenate(paths), np.hstack(starts), np.hstack(ends)
 
+    def _on_patch_faces(self, start: np.ndarray, end: np.ndarray) -> np.ndarray:
+        """Which paths from ``start`` to ``end`` ``(ndim, k)`` run in the plane of a patch face.
+
+        Both ends on the same plane of the finest lattice, within rounding, and a patch
+        ends at that plane: only such a path can lie in a face shared by two patches,
+        or on a wall of the domain.
+        """
+        nodes = self.nodes
+        blocks, _ = self._patch_blocks()
+        a, b = self._lattice_unwrapped(start), self._lattice_unwrapped(end)
+        plane = np.round(a)
+        close = (np.abs(a - plane) < _ON_PLANE) & (np.abs(b - plane) < _ON_PLANE)
+        for axis, wraps in enumerate(nodes._periodic):
+            faces = np.array(
+                [corner[axis] for x in blocks for corner in (x.lower, x.upper)]
+            )
+            position = plane[axis]
+            if wraps:
+                faces = faces % nodes._cells[axis]
+                position = position % nodes._cells[axis]
+            close[axis] &= np.isin(position, faces)
+        finite = np.isfinite(a).all(axis=0) & np.isfinite(b).all(axis=0)
+        return close.any(axis=0) & finite
+
+    def _block_current(
+        self,
+        block: _PatchBlock,
+        start: np.ndarray,
+        end: np.ndarray,
+        charges: np.ndarray,
+    ) -> np.ndarray:
+        """The current of paths in a patch's leaf cells, on the composite edges."""
+        from patchwork import WHITNEY
+
+        current = np.zeros(block.edge_map.shape)
+        WHITNEY.deposit_paths_block(start, end, charges, current, block.grid)
+        known = block.edge_map >= 0
+        return np.bincount(
+            block.edge_map[known],
+            weights=current[known],
+            minlength=self.num_edges,
+        )
+
+    def _deposit_on_faces(
+        self, start: np.ndarray, end: np.ndarray, charges: np.ndarray
+    ) -> np.ndarray:
+        """The current of paths in the planes of patch faces, each piece deposited once.
+
+        The closed boxes of two patches share their face, so clipping would count such
+        a path twice. Each piece of a finest-lattice cell goes to the one leaf cell of
+        its midpoint instead (`CompositeNodes.point_cells`, as `_deposit_pieces` and
+        the node deposit have it). On the wall of a gap a position can be beyond the
+        cell by rounding; the block ends there, and clamps it.
+        """
+        nodes = self.nodes
+        hierarchy = nodes.hierarchy
+        # without what is far outside a bounded axis: a long path has many pieces
+        bounds = np.array(hierarchy.bounds, dtype=float)
+        margin = np.where(nodes._periodic, np.inf, bounds[:, 1] - bounds[:, 0])
+        step = end - start
+        enter, leave = _clip(start, step, bounds[:, 0] - margin, bounds[:, 1] + margin)
+        kept = leave > enter
+        a = np.where(enter > 0.0, start + enter * step, start)[:, kept]
+        b = np.where(leave < 1.0, start + leave * step, end)[:, kept]
+        charges = charges[kept]
+        path, a, b = self._pieces(a, b)
+        leaf, _, inside = nodes.point_cells(0.5 * (a + b))
+        path, leaf = path[inside], leaf[inside]
+        a = self._lattice_unwrapped(a[:, inside])
+        b = self._lattice_unwrapped(b[:, inside])
+        # into the period of the cell
+        for axis, wraps in enumerate(nodes._periodic):
+            if wraps:
+                period = float(nodes._cells[axis])
+                middle = 0.5 * (a[axis] + b[axis])
+                centre = nodes.cell_lower[leaf, axis] + 0.5 * nodes.cell_span[leaf]
+                offset = np.round((middle - centre) / period) * period
+                a[axis] -= offset
+                b[axis] -= offset
+        blocks, cell_block = self._patch_blocks()
+        owner = cell_block[leaf]
+        current = np.zeros(self.num_edges)
+        for number in np.unique(owner):
+            mine = owner == number
+            current += self._block_current(
+                blocks[number], a[:, mine], b[:, mine], charges[path[mine]]
+            )
+        return current
+
     def _lattice(self, points: np.ndarray) -> np.ndarray:
         """``points`` ``(ndim, k)`` in units of the finest lattice, from the origin (logical)."""
         nodes = self.nodes
@@ -1008,6 +1106,39 @@ class CompositeEdges:
             sizes[axis] = positions[cell + 1] - positions[cell]
         return leaf, lattice, sizes, inside
 
+    # Lines -------------------------------------------------------------------------#
+    def _line_grid(self) -> LineGrid | None:
+        """The leaf cells as the `LineGrid` of the line kernels, built at the first use.
+
+        ``None`` in 2D and 3D, and on a 1D mesh with a gap, between its base boxes or
+        between them and a wall: then the deposit and the gather go patch by patch. Else edge ``i`` is the cell from
+        node ``i`` to the next, the numbering of the line kernels.
+        """
+        if "_line" not in self.__dict__:
+            nodes = self.nodes
+            line = None
+            periodic = bool(nodes._periodic[0])
+            count = nodes.num_nodes - (0 if periodic else 1)
+            index = np.arange(self.num_edges)
+            if (
+                nodes.ndim == 1
+                and self.num_edges == count
+                and np.array_equal(self.ends[:, 0], index)
+                and np.array_equal(self.ends[:, 1], (index + 1) % nodes.num_nodes)
+            ):
+                lower, upper = nodes.hierarchy.bounds[0]
+                points = nodes.coordinates[:, 0].copy()
+                if periodic:
+                    line = LineGrid.from_nodes(points, upper - lower)
+                elif (
+                    nodes.lattice[0, 0] == 0 and nodes.lattice[-1, 0] == nodes._cells[0]
+                ):
+                    # the walls to the last bit: a node position can miss them by rounding
+                    points[[0, -1]] = lower, upper
+                    line = LineGrid.from_nodes(points)
+            self._line = line
+        return self._line
+
     @method(
         equations={
             "pieces": r"j_\mathrm{lower} \mathrel{+}= q\,\frac{\Delta x}{h_x}(1 - \eta_\mathrm{mid}), \qquad j_\mathrm{upper} \mathrel{+}= q\,\frac{\Delta x}{h_x}\,\eta_\mathrm{mid}, \qquad \text{likewise for the } y\text{-edges}",
@@ -1016,7 +1147,7 @@ class CompositeEdges:
             "work": r"j^\top e = \sum_k q_k \int_{\mathbf{x}_0}^{\mathbf{x}_1} \mathbf{E}\cdot d\mathbf{l}",
         },
         assumptions=(
-            "straight paths, clipped to the leaf cells of every patch and integrated on the patch's block by patchwork's compiled path deposit, which cuts them at its cell faces and integrates the edge functions (linear along a piece in 2D, quadratic in 3D) exactly; `_deposit_pieces` (Simpson's rule on the finest-lattice pieces) is the NumPy reference",
+            "on a 1D mesh without gaps the leaf cells are a line of sorted nodes (`patchwork.LineGrid`), and the kernel ``deposit_paths_line_1d`` integrates every path on it; otherwise: straight paths, clipped to the leaf cells of every patch (a path in the plane of a patch face instead goes, piece by piece, to the one leaf cell of each midpoint) and integrated on the patch's block by patchwork's compiled path deposit, which cuts them at its cell faces and integrates the edge functions (linear along a piece in 2D, quadratic in 3D) exactly; `_deposit_pieces` (Simpson's rule on the finest-lattice pieces) is the NumPy reference",
             r"$Q$ the bilinear node deposit (`CompositeNodes.deposit`); conserved across patch edges and periodic seams to round-off",
             "pieces outside the domain deposit nothing",
         ),
@@ -1043,16 +1174,21 @@ class CompositeEdges:
         starts, and ``j @ e`` is the work of the field ``e`` on the charges. A
         mapped hierarchy refuses it until the paths carry the map's Jacobian. The
         current density times the time step, summed over a step's paths, is
-        ``j``. Pieces outside the domain deposit nothing. The paths are clipped to
+        ``j``. Pieces outside the domain deposit nothing. On a 1D mesh without gaps
+        the paths go to the line kernel ``deposit_paths_line_1d``. Else they are clipped to
         the leaf cells of every patch (its box without its children's, shifted by
         whole periods on a periodic axis), and patchwork's compiled path deposit
         (`patchwork.WHITNEY`) integrates each part on the patch's block, whose edges
         are those of its leaf cells; `_deposit_pieces` is the NumPy reference.
+        A path in the plane of a patch face, which two patches may share or which may
+        be a wall of the domain, is deposited piece by piece in the leaf cell of each
+        midpoint. How a path on or near a coarse-fine interface is split between the
+        hanging edges and the coarse ones depends on its side; ``T1^T j``
+        (`CompositeEdges.reduction`) does not.
         """
         from patchwork.spaces.mass import require_unmapped
 
         require_unmapped(self, "the path deposit")
-        from patchwork import WHITNEY
 
         start = np.asarray(start, dtype=float)
         end = np.asarray(end, dtype=float)
@@ -1064,6 +1200,33 @@ class CompositeEdges:
         current = np.zeros(self.num_edges)
         if charges.size == 0:
             return current
+        line = self._line_grid()
+        if line is not None:
+            # one entry per node, the last one unused on a bounded line
+            cells = np.zeros((line.num_nodes, 1))
+            if not line.periodic:
+                # the kernel takes an end of about 1e300 for infinite and drops the
+                # path: cut the finite ends at the walls here
+                walls = line.points[0], line.points[-1]
+                start, end = (
+                    np.where(np.isfinite(x), np.clip(x, *walls), x)
+                    for x in (start, end)
+                )
+            deposit_paths_line_1d(
+                _c_order(start),
+                _c_order(end),
+                _c_order(charges),
+                cells,
+                *line.geometry,
+            )
+            return cells[: self.num_edges, 0]
+        on_face = self._on_patch_faces(start, end)
+        if on_face.any():
+            current += self._deposit_on_faces(
+                start[:, on_face], end[:, on_face], charges[on_face]
+            )
+            start, end = start[:, ~on_face], end[:, ~on_face]
+            charges = charges[~on_face]
         path_of, a, b = self._logical_paths(start, end)
         charges = charges[path_of]
         for axis, wraps in enumerate(self.nodes._periodic):
@@ -1077,16 +1240,7 @@ class CompositeEdges:
             path, part_start, part_end = self._leaf_paths(block, a, b)
             if path.size == 0:
                 continue
-            block_current = np.zeros(block.edge_map.shape)
-            WHITNEY.deposit_paths_block(
-                part_start, part_end, charges[path], block_current, block.grid
-            )
-            known = block.edge_map >= 0
-            current += np.bincount(
-                block.edge_map[known],
-                weights=block_current[known],
-                minlength=self.num_edges,
-            )
+            current += self._block_current(block, part_start, part_end, charges[path])
         return current
 
     def gather(self, points: np.ndarray, values: np.ndarray) -> np.ndarray:
@@ -1095,7 +1249,9 @@ class CompositeEdges:
         `evaluation` applied to ``values``, with patchwork's compiled edge gather
         (`patchwork.WHITNEY`) on the block of each point's patch. Apply it to values
         with their hanging edges filled (``T1 @ e``); a point outside the domain gets
-        zero. A mapped hierarchy refuses it until the gather carries the map's Jacobian.
+        zero. On a 1D mesh without gaps the line kernel ``gather_edges_line_1d`` does it;
+        at a node it takes the cell to the right (the last one at the upper wall). A
+        mapped hierarchy refuses it until the gather carries the map's Jacobian.
         """
         from patchwork import WHITNEY
         from patchwork.spaces.mass import require_unmapped
@@ -1105,6 +1261,29 @@ class CompositeEdges:
         points = np.asarray(points, dtype=float)
         values = np.asarray(values, dtype=float)
         nodes = self.nodes
+        line = self._line_grid()
+        if line is not None:
+            if points.ndim != 2 or points.shape[0] != 1:
+                raise ValueError(f"points of a 1D mesh are (1, k), got {points.shape}")
+            if values.shape != (self.num_edges,):
+                raise ValueError(
+                    f"expected {self.num_edges} edge values, got {values.shape}"
+                )
+            cells = np.zeros((line.num_nodes, 1))
+            cells[: self.num_edges, 0] = values
+            field = np.zeros(points.shape)
+            if not points.size:
+                return field
+            gather_edges_line_1d(_c_order(points), cells, field, *line.geometry)
+            # the kernel takes a point beyond a wall into the cell there
+            if line.periodic:
+                outside = ~np.isfinite(points[0])
+            else:
+                outside = ~(
+                    (points[0] >= line.points[0]) & (points[0] <= line.points[-1])
+                )
+            field[0, outside] = 0.0
+            return field
         blocks, cell_block = self._patch_blocks()
         leaf, lattice, sizes, inside = self._places(points)
         field = np.zeros_like(points)

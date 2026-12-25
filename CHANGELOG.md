@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CompositeEdges.deposit_paths` deposits a path once when it runs along a face shared by two
+  patches (it was counted twice, which broke the continuity equation), and a path that lies
+  beyond the wall of a gap by rounding deposits its current.
 - The `locate_points`, `cell_keys`, `owner_points` and `owner_masks` kernels wrap a periodic
   position the same way in C, CUDA, NumPy and Pyccel (an exact `fmod`, nothing multiplied).
   A position a few periods out, next to a seam, could be located outside the domain, and the
@@ -15,8 +18,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   position just below a periodic seam at 0, whose quotient by the length underflows (e.g.
   `-5e-324`), into the domain, as the CPU versions do; it counted as outside before.
 
+### Changed
+
+- On a 1D mesh without gaps `CompositeEdges.deposit_paths` and `gather` run on the line kernels
+  instead of patch by patch: 1e5 paths on a three-level line take 1.5 ms instead of 9.5 ms,
+  the gather 0.6 ms instead of 4.0 ms. `gather` there also checks the number of edge values.
+
 ### Added
 
+- `Line.graded_toward(lower, upper, cells, wall=...)`: the line of `cells` cells whose sizes
+  grow from `wall` at one or both walls, geometrically or along a tanh, with no two neighbours
+  further apart than `max_ratio`; `Line.from_tags(line, tags)` splits the tagged cells of a
+  line and grades around them within the same bound.
 - `exchange_halos` and `restrict` use one compiled flat-buffer kernel per call on a rank
   (`fast_halo_apply`, `fast_restrict`, with `fast_schedules`/`fast_schedule_sizes` for the
   geometry rows and capacities) for whole-domain schedules, including a direct restriction

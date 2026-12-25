@@ -13,7 +13,7 @@ with the charge of all markers, which every rank computes for itself:
 - the fetched potential of every node, and of a random subset (hanging nodes among
   them, some twice), is SuperLU's to 1e-8;
 - nothing is gathered: no ``Scatter.toAll`` in the solve; a call of a built fetch makes
-  one `mpiarray.IndexPlan` exchange (an ``Allreduce`` of its two flags, then the
+  one `mpiarray.IndexPlan` exchange (an ``Allreduce`` of its four flags, then the
   ``Alltoallv``, over the peers only if they are few) and nothing else, a deposit of
   markers on their own rank's cells that and one ``allreduce`` of a count (a
   communicator that records every call and the entries it carries);
@@ -61,10 +61,10 @@ class Recorder:
 
     #: The calls that move nothing.
     QUIET = ("Get_rank", "Get_size", "Free")
-    #: One execution of an `mpiarray.IndexPlan`: its two flags (in place), the graph of
+    #: One execution of an `mpiarray.IndexPlan`: its four flags (in place), the graph of
     #: the peers if it is not the current one, the move.
     EXCHANGE = re.compile(
-        r"Allreduce:3 (Create_dist_graph_adjacent:\d+ )?(Neighbor_a|A)lltoallv:\d+"
+        r"Allreduce:5 (Create_dist_graph_adjacent:\d+ )?(Neighbor_a|A)lltoallv:\d+"
     )
 
     def __init__(self, comm: Any) -> None:
