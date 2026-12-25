@@ -160,7 +160,7 @@ def test_wrong_shapes_are_refused(space) -> None:
 
 
 def test_the_walls_are_inside_to_the_last_bit() -> None:
-    bounds = (26.625301372155366, 26.625301372155366 + 0.95090362)
+    bounds = (-0.3, 0.4)  # 5 cells of it end one ulp below 0.4
     for cells in range(1, 40):
         mesh = AMRHierarchy((cells,), bounds=(bounds,))
         space = CompositeEdges(CompositeNodes(mesh))
