@@ -1144,7 +1144,9 @@ class CompositeEdges:
         are those of its leaf cells; `_deposit_pieces` is the NumPy reference.
         A path in the plane of a patch face, which two patches may share or which may
         be a wall of the domain, is deposited piece by piece in the leaf cell of each
-        midpoint.
+        midpoint. How a path on or near a coarse-fine interface is split between the
+        hanging edges and the coarse ones depends on its side; ``T1^T j``
+        (`CompositeEdges.reduction`) does not.
         """
         from patchwork.spaces.mass import require_unmapped
 

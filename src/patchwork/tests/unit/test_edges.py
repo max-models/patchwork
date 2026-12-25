@@ -523,3 +523,27 @@ def test_a_path_along_a_face_to_far_outside_is_cut_at_the_domain(far: float) -> 
         # up to the wall at y = 1, or down to y = 0
         length = 0.75 if far > 0 else 0.25
         assert np.abs(current).sum() * 0.125 == pytest.approx(length, abs=1e-3)
+
+
+def test_a_path_a_millionth_of_a_cell_off_a_face_is_not_split() -> None:
+    edges = _faces_mesh(2)
+    x = 0.5 + 1e-6 / 16.0  # the finest cells are 1/16
+    start, end = np.array([[x], [0.1]]), np.array([[x], [0.4]])
+    assert not edges._on_patch_faces(start, end).any()
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("x", [0.125, 0.375, 0.5])
+def test_the_current_of_a_path_on_an_interface_is_continuous(ndim, x) -> None:
+    """Moved by one rounding error to either side, ``T1^T j`` stays."""
+    edges = _faces_mesh(ndim)
+    currents = []
+    for position in (np.nextafter(x, 0.0), x, np.nextafter(x, 1.0)):
+        start = np.full((ndim, 1), 0.2)
+        start[0], start[1] = position, 0.1
+        end = start.copy()
+        end[1] = 0.4
+        current = edges.deposit_paths(start, end, np.ones(1))
+        currents.append(edges.reduction.T @ current)
+    np.testing.assert_allclose(currents[0], currents[1], rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(currents[2], currents[1], rtol=0.0, atol=1e-12)
