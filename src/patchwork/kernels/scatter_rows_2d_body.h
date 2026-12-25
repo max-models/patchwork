@@ -1,0 +1,95 @@
+/* The body of the scatter_rows_2d C kernel for one marker element type, included by
+ * scatter_rows_2d_c.c once per type after it defines SR2_REAL (double or float) and
+ * SR2_SUFFIX (float64 or float32), with its helpers: defines scatter_rows_2d_<suffix>,
+ * the markers' rows and values of type SR2_REAL, the field and the arithmetic double.
+ * Undefines the two at the end.
+ */
+#define SR2_CAT_(a, b) a##_##b
+#define SR2_CAT(a, b) SR2_CAT_(a, b)
+#define SR2_NAME(name) SR2_CAT(name, SR2_SUFFIX)
+
+static void SR2_NAME(deposit)(int64_t first, int64_t last, const SR2_REAL *restrict px,
+                    const SR2_REAL *restrict py, const SR2_REAL *restrict values,
+                    double *restrict field, double lower_x, double lower_y, double ix,
+                    double iy, int64_t num_x, int64_t num_y, int64_t periodic_x,
+                    int64_t periodic_y) {
+    const int64_t last_x = num_x - 2 + periodic_x, last_y = num_y - 2 + periodic_y;
+    for (int64_t m = first; m < last; ++m) {
+        const double v = (double)values[m];
+        if (v == 0.0) continue;
+        const double rx = wrapped(((double)px[m] - lower_x) * ix, num_x, periodic_x);
+        const int64_t il = left_of(rx, last_x);
+        const double fx = fraction(rx, il);
+        const int64_t ir = right_of(il, num_x);
+        const double ry = wrapped(((double)py[m] - lower_y) * iy, num_y, periodic_y);
+        const int64_t jl = left_of(ry, last_y);
+        const double fy = fraction(ry, jl);
+        const int64_t jr = right_of(jl, num_y);
+        const double gx = 1.0 - fx, gy = 1.0 - fy;
+        const int64_t rl = il * num_y, rr = ir * num_y;
+        if (jr == jl + 1) {
+            const pair_t along = {gy * v, fy * v};
+            add_pair(field + rl + jl, gx * along);
+            add_pair(field + rr + jl, fx * along);
+        } else {
+            /* the periodic wrap along y: the upper node is the first one */
+            field[rl + jl] += gx * gy * v;
+            field[rr + jl] += fx * gy * v;
+            field[rl + jr] += gx * fy * v;
+            field[rr + jr] += fx * fy * v;
+        }
+    }
+}
+
+void SR2_NAME(scatter_rows_2d)(
+    SR2_REAL *px, const int64_t *px_shape, SR2_REAL *py, const int64_t *py_shape,
+    SR2_REAL *values, const int64_t *values_shape, double *field,
+    const int64_t *field_shape, double lower_x, double lower_y, double cell_size_x,
+    double cell_size_y, int64_t num_x, int64_t num_y, int64_t periodic_x,
+    int64_t periodic_y) {
+    (void)py_shape; (void)values_shape;
+    const int64_t n = px_shape[0], nodes = field_shape[0];
+    const double ix = 1.0 / cell_size_x, iy = 1.0 / cell_size_y;
+    int threads = 1;
+#ifdef _OPENMP
+    threads = omp_get_max_threads();
+#endif
+    /* a grid per thread pays only with many markers per node */
+    if (threads == 1 || n < 20000 || n < nodes) {
+        SR2_NAME(deposit)(0, n, px, py, values, field, lower_x, lower_y, ix, iy, num_x, num_y,
+                periodic_x, periodic_y);
+        return;
+    }
+    double *grids = calloc((size_t)threads * (size_t)nodes, sizeof(double));
+    if (grids == NULL) {
+        SR2_NAME(deposit)(0, n, px, py, values, field, lower_x, lower_y, ix, iy, num_x, num_y,
+                periodic_x, periodic_y);
+        return;
+    }
+    const int64_t share = (n + threads - 1) / threads;
+    #pragma omp parallel num_threads(threads)
+    {
+        int t = 0;
+#ifdef _OPENMP
+        t = omp_get_thread_num();
+#endif
+        const int64_t first = t * share < n ? t * share : n;
+        const int64_t last = first + share < n ? first + share : n;
+        SR2_NAME(deposit)(first, last, px, py, values, grids + (size_t)t * nodes, lower_x,
+                lower_y, ix, iy, num_x, num_y, periodic_x, periodic_y);
+        #pragma omp barrier
+        #pragma omp for schedule(static)
+        for (int64_t node = 0; node < nodes; ++node) {
+            double total = field[node];
+            for (int k = 0; k < threads; ++k) total += grids[(size_t)k * nodes + node];
+            field[node] = total;
+        }
+    }
+    free(grids);
+}
+
+#undef SR2_NAME
+#undef SR2_CAT
+#undef SR2_CAT_
+#undef SR2_REAL
+#undef SR2_SUFFIX

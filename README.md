@@ -63,7 +63,7 @@ moves the fields over; `marker_tags` tags the cells that hold too many
 markers.
 
 Markers live on the patches too: `locate` finds the finest patch of each
-point (a compiled kernel with the `pyccel` extra), `owner` and `migrate`
+point (a compiled kernel; the NumPy versions run without a compiler), `owner` and `migrate`
 put each marker on the rank that holds its cell, and `deposit` spreads
 the charge of the markers over the nodes (cloud-in-cell) patch by patch.
 `accumulate_halos` then brings it to the composite nodes: the halos of
@@ -72,7 +72,7 @@ copy, the one `CompositeNodes.from_patches` reads, so the charge is that
 of `CompositeNodes.deposit`, to round-off. `interpolate` is the
 transpose: each marker reads a node field in its own patch (after
 `exchange_halos`), so a field computed patch by patch is seen as its
-patch has it. Both run mpifield’s compiled linear weighting on each
+patch has it. Both run patchwork’s compiled linear weighting on each
 patch block. `regrid` can fill the halos afterwards (`fill_halos`), keep
 patches off given cells (`forbid`, for example a periodic seam) and off
 one-cell-wide shapes (`min_patch_size`); a patch can be placed by a
@@ -83,6 +83,44 @@ The composite solve is distributed too: with `backend="petsc"` no rank
 holds the whole matrix, and the ranks solve the refined mesh together,
 in 2D and 3D (see the [distributed
 solve](https://max-models.github.io/patchwork/numerics/solvers-distributed/)).
+
+## Fields on uniform grids
+
+`patchwork.fields` holds `Field`: the values on the nodes of a uniform 1D, 2D or 3D grid
+(one or more components per node) as an `mpiarray` distributed array with halo nodes. It
+interpolates the field at marker positions (`Field.gather`) and deposits marker values onto
+the nodes (`Field.scatter`) with linear (cloud-in-cell), quadratic or cubic B-spline weights,
+or a weighting of your own, through kernels compiled with Pyccel (CPU, OpenMP), CUDA (CuPy
+arrays) or Metal (Apple-silicon GPUs), with NumPy versions as the fallback. `Weighting` holds
+a pair of deposit and gather kernels; `splines(p)` returns the matching node and edge
+weightings for any degree, `edge_weighting` (`WHITNEY`) handles edge fields and current
+paths, `LineGrid` lines of graded nodes, and `FaceField` a divergence-free magnetic field on
+faces from its vector potential. Fields support arithmetic and ufuncs, gradients, smoothing,
+reductions, `deposit_density` with `node_volumes`, evaluation to xarray, plotting through
+plasma-plots and NetCDF export/load:
+
+```python
+import numpy as np
+
+from patchwork import QUADRATIC, Field
+
+phi = Field(
+    ndim=2, lower_bound=(0.0, 0.0), upper_bound=(0.1, 0.05), num_gridpoints=(101, 51)
+)
+x, y = np.meshgrid(*phi.get_grid_points(), indexing="ij")
+phi.set_field_data(1000.0 * np.exp(-((x - 0.05) ** 2 + (y - 0.025) ** 2) / 1e-4))
+E = -phi.gradient()
+positions = np.random.default_rng(0).random((2, 10_000)) * [[0.1], [0.05]]
+E_at_markers = E.gather(positions)
+density = Field(
+    ndim=2, lower_bound=(0.0, 0.0), upper_bound=(0.1, 0.05), num_gridpoints=(101, 51)
+)
+density.scatter(positions, np.ones((1, 10_000)), QUADRATIC)
+```
+
+The fields and their kernels have a [Fields](https://max-models.github.io/patchwork/fields/)
+section and examples in the docs, and `patchwork.kernels` holds the compiled gather, scatter,
+spline, edge and path kernels behind them.
 
 ## Quick example
 
@@ -188,7 +226,7 @@ it](docs/public/figures/regrid_moving_charge.png)
 
 One HDF5 file holds a hierarchy with its fields, and loads on any number
 of ranks (with the `hdf5` extra); a level or a patch is an xarray
-dataset for plots (with the `xarray` extra):
+dataset (`xarray` is a core dependency):
 
 ``` python
 mesh.attrs["time"] = 2.5e-7
@@ -286,8 +324,16 @@ Run the code with:
 python examples/two_level_mesh.py
 ```
 
-The `plot` extra installs Matplotlib. The `test`, `docs` and `dev`
-extras install the test runner, documentation tooling and linters:
+The `plot` extra installs Matplotlib and plasma-plots, `mpi` mpi4py for
+runs under `mpiexec`, `gpu` CuPy for the CUDA kernels, `metal` MLX for
+the Apple-silicon kernels, and `hdf5` h5py for
+`AMRHierarchy.save`/`load`. The `test`, `docs` and `dev` extras install
+the test runner, documentation tooling and linters. Pyccel and xarray are
+core requirements; the CPU kernels compile on first use and cache under
+`~/.cache/patchwork/kernels` (`PATCHWORK_KERNEL_CACHE`);
+`PATCHWORK_OPENMP=0` builds them serial, and
+`cunumpy.kernels.set_host_kernel_implementation("numpy")` runs the NumPy
+versions without a compiler:
 
 ``` bash
 uv sync --extra dev
@@ -302,6 +348,7 @@ checking [pyright](https://microsoft.github.io/pyright/), run by
 ``` bash
 make lint     # the pre-commit hooks on every file, and pyright
 make test     # pytest with coverage
+mpiexec -n 2 .venv/bin/python -m pytest --with-mpi src/patchwork/tests/fields src/patchwork/tests/kernels
 ```
 
 Commit messages follow [Conventional
@@ -319,6 +366,7 @@ Node 22 or newer.
 ``` bash
 make docs-install     # npm packages and the Python docs extra
 make docs-notebooks   # execute tutorials/*.ipynb and convert them to pages
+make docs-examples    # run the field example scripts and publish their plots
 make docs-dev         # live preview at http://localhost:4321/patchwork/
 make docs-build       # the static site in docs/dist
 ```

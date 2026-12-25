@@ -7,6 +7,14 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Fields and their compiled kernels moved into patchwork from the former mpifield package:
+  `patchwork.fields` holds `Field`, `Weighting` (`LINEAR`, `QUADRATIC`, `CUBIC`), `EdgeWeighting`
+  (`WHITNEY`, `QUADRATIC_EDGES`, `CUBIC_EDGES`), `Splines`/`splines(p)`, `bsplines`, `BlockGrid`,
+  `Bounds`, `LineGrid`, `FaceField`, `axial_potential` and `electric_field_from_potential`, and
+  all their public names are exported from `patchwork`; the kernels, shared headers and catalog
+  are in `patchwork.kernels`. Pyccel (not on Pyodide) and xarray are now core dependencies, and
+  the field tests, examples, tutorials and docs pages are part of patchwork; the old `mpifield`
+  package is no longer a dependency.
 - `patchwork.time.TimeStepper` and `patchwork.time.AmrLevel`: an AMR time-stepping driver without
   physics, matching AMReX's `Amr`/`AmrLevel` loop. A user callback `advance(level, dt)` takes the
   fields and step on each level; the driver fills each level's halos at its time from the level

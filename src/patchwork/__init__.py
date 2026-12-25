@@ -1,14 +1,24 @@
-"""Patchwork: block-structured adaptive meshes backed by mpiarray.
+"""Patchwork: adaptive meshes, fields and solvers backed by mpiarray.
 
-Three layers: `patchwork.mesh` (the hierarchy, halos, regridding, refluxing),
-`patchwork.spaces` (the lowest-order de Rham complex on it: nodes, edges, faces, cells)
-and `patchwork.solvers` (operators on the spaces and their backends). The
-public names of all three are also exported here.
+Four parts: `patchwork.mesh` (the hierarchy, halos, regridding, refluxing),
+`patchwork.spaces` (the lowest-order de Rham complex on it: nodes, edges, faces, cells),
+`patchwork.fields` (fields on uniform grids: gather, scatter, weightings and splines)
+and `patchwork.solvers` (operators on the spaces and their backends). Their public
+names are exported here.
 """
 
 import scope_profiler as sp
 
 from patchwork._profiling import PROFILE_TAGS
+from patchwork.fields import bsplines
+from patchwork.fields._types import BlockGrid, Bounds
+from patchwork.fields.edges import CUBIC_EDGES, QUADRATIC_EDGES, WHITNEY, EdgeWeighting
+from patchwork.fields.faces import FaceField
+from patchwork.fields.field import Field
+from patchwork.fields.line import LineGrid
+from patchwork.fields.prescribed import axial_potential, electric_field_from_potential
+from patchwork.fields.splines import CLAMPED_SPLINES, SPLINES, Splines, splines
+from patchwork.fields.weighting import CUBIC, LINEAR, QUADRATIC, Weighting
 from patchwork.mesh import (
     AMRHierarchy,
     AnnulusMap,
@@ -136,6 +146,26 @@ __all__ = [
     "Patch",
     "PetscBackend",
     "PetscSystem",
+    "CLAMPED_SPLINES",
+    "CUBIC",
+    "CUBIC_EDGES",
+    "LINEAR",
+    "QUADRATIC",
+    "QUADRATIC_EDGES",
+    "SPLINES",
+    "WHITNEY",
+    "BlockGrid",
+    "Bounds",
+    "EdgeWeighting",
+    "FaceField",
+    "Field",
+    "LineGrid",
+    "Splines",
+    "Weighting",
+    "axial_potential",
+    "bsplines",
+    "electric_field_from_potential",
+    "splines",
     "__version__",
     "cell_body",
     "box_costs",
