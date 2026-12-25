@@ -7,12 +7,12 @@
 #include <cunumpy/array_view.cuh>
 #include <cunumpy/index.cuh>
 
-__device__ __forceinline__ double patchwork_wrap(double x, double low, double length) {
-    double shifted = x - low;
-    double whole = floor(shifted / length);
-    // also -0 for a negative subnormal, whose quotient underflows
-    if (whole * length > shifted) whole -= 1.0;
-    return low + (shifted - length * whole);
+__device__ __forceinline__ double patchwork_wrap(double x, double low, double high, double length) {
+    // as the C version: fmod is exact and nothing is multiplied
+    double rest = fmod(x - low, length);
+    if (rest < 0.0) rest += length;
+    double wrapped = low + rest;
+    return wrapped > high ? high : wrapped;
 }
 
 extern "C" __global__ void locate_points(
@@ -40,7 +40,7 @@ extern "C" __global__ void locate_points(
         high[axis] = upper(axis);
         x[axis] = points(axis, point);
         if (periodic(axis) == 1 && !(x[axis] >= low[axis] && x[axis] < high[axis])) {
-            x[axis] = patchwork_wrap(x[axis], low[axis], high[axis] - low[axis]);
+            x[axis] = patchwork_wrap(x[axis], low[axis], high[axis], high[axis] - low[axis]);
         }
         wrapped(axis, point) = x[axis];
         cell(axis, point) = 0;

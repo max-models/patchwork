@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 from typing import Any
 
 import cunumpy as xp
@@ -973,3 +974,93 @@ def test_the_cuda_kernels_wrap_a_subnormal_position_as_the_host_ones_do(
         "owner_masks",
     }
     assert expected[0][0] == 0  # inside the domain, on the only patch
+
+
+def _seam_positions(low: float, high: float) -> np.ndarray:
+    """The multiples of the period, up to 20 periods out, with the 3 floats on each
+    side; subnormals, the bounds and non-finite values."""
+    length = high - low
+    values = [0.0, 5e-324, -5e-324, low, high, -1e-18, np.nan, np.inf, -np.inf]
+    for k in range(-20, 21):
+        for seam in (k * length, low + k * length):
+            values.append(seam)
+            below = above = seam
+            for _ in range(3):
+                below = np.nextafter(below, -np.inf)
+                above = np.nextafter(above, np.inf)
+                values += [below, above]
+    return np.array(values)
+
+
+@pytest.mark.parametrize("version", ["pyccel", "c", "cuda", "cuda-contracted"])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize(
+    "low, high",
+    [(0.0, 0.3), (0.0, 0.7), (0.001, 1.001), (0.001, 0.301), (0.3, 0.9), (0.7, 2.9)],
+)
+def test_the_point_kernels_wrap_the_multiples_of_the_period_alike(
+    low: float, high: float, ndim: int, version: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every version finds the NumPy version's wrapped position and cell at and next
+    to each periodic seam, and no finite position is outside."""
+    if version.startswith("cuda") and kernel_testing.emulation_compiler() is None:
+        pytest.skip("needs a C++ compiler")
+    if version == "pyccel" and not _pyccel_available():
+        pytest.skip("needs Pyccel")
+    if version == "c" and not locate_points.host_kernel.kernel.available("c"):
+        pytest.skip("no C compiler")
+    options: tuple[str, ...] = ()
+    if version == "cuda-contracted":
+        cpuinfo = Path("/proc/cpuinfo")
+        if not cpuinfo.exists() or " fma " not in cpuinfo.read_text():
+            pytest.skip("needs a CPU with fused multiply-adds")
+        options = ("-mfma", "-ffp-contract=fast", "-fexpensive-optimizations")
+    shape = (8, 6, 4)[:ndim]
+    mesh = AMRHierarchy(
+        base_shape=shape, bounds=((low, high),) * ndim, periodic=(True,) * ndim
+    )
+    mesh.allocate_field("rho", centering="node")
+    values = _seam_positions(low, high)
+    finite = np.isfinite(values)
+    # each axis in turn takes the values, the others stay inside
+    inside = low + 0.4 * (high - low)
+
+    def results() -> list[np.ndarray]:
+        out = []
+        for axis in range(ndim):
+            points = [np.full(values.size, inside) for _ in range(ndim)]
+            points[axis] = values.copy()
+            found, cell, wrapped = mesh._cells(points)
+            # inside positions keep their coordinate to the last bit
+            kept = (values >= low) & (values < high)
+            assert np.array_equal(wrapped[axis][kept], values[kept])
+            assert np.array_equal(found >= 0, finite)
+            keys = mesh.cell_key(*points).copy()
+            owners = mesh.owner(*points, name="rho").copy()
+            mask = mesh.owner_mask(*points, name="rho").copy()
+            assert np.array_equal(keys >= 0, finite)
+            assert np.array_equal(owners >= 0, finite)
+            assert np.array_equal(mask, finite)
+            out += [found, *cell, *[w[finite] for w in wrapped], keys, owners, mask]
+        return out
+
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        expected = results()
+
+    if version.startswith("cuda"):
+        for name in ("locate_points", "cell_keys", "owner_points", "owner_masks"):
+            module = importlib.import_module(f"patchwork.kernels.{name}")
+
+            def emulated(*args: Any, _cuda: Any = module.kernel.cuda_kernel):
+                kernel_testing.emulate_cuda_kernel(
+                    _cuda, *args, n_threads=values.size, options=options
+                )
+
+            monkeypatch.setattr(module, "kernel", emulated)
+        got = results()
+    else:
+        with xp.kernels.use_host_kernel_implementation(version):
+            got = results()
+
+    for ours, wanted in zip(got, expected, strict=True):
+        assert np.array_equal(ours, wanted)
