@@ -45,10 +45,13 @@ src/patchwork/
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
-    cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells
+    cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells;
+                         CellMultigrid, CellMultigridBackend, CellAutoBackend (backend="auto");
+                         cut_cells=/cut_boundary= delegate to CutCellOperator
     cut_cell_operator.py CutCellOperator: conservative cut-cell diffusion, floating conductors, LU/GMRES/PETSc/AMG/distributed, small-cell redistribution
     curl_curl.py         CurlCurl on the edges (LU or hypre AMS via PETSc)
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
+    reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG
     poisson.py           solve_poisson: the older cell-centred 2D solve
@@ -95,7 +98,11 @@ Mesh (`src/patchwork/mesh/`):
 - `gradient_tags`, `function_tags`, `marker_tags`, `marker_counts`, `cluster`,
   `quadtree_boxes`, `curve_ranks`, `knapsack_ranks`, `box_costs` (`mesh/regrid.py`);
   `transfer` (`mesh/transfer.py`) moves the fields from the old to the new hierarchy.
-- `Accumulation` (`mesh/accumulate.py`): behind `AMRHierarchy.accumulate_halos`.
+- `Accumulation` (`mesh/accumulate.py`): behind `AMRHierarchy.accumulate_halos`. It
+  starts every patch's halo exchange with `wait=False`, moves copies owned by this rank
+  directly in the host flat field, and packs only the copies whose owner is another rank
+  into one `mpiarray.migrate` on a cached symmetric neighbour graph (one-time peer build);
+  serial/GPU paths keep the flat or per-move schedule.
 - `FluxRegister` (`mesh/reflux.py`): `update`, `reflux`, `reset`.
 - `graded_nodes` (`mesh/grading.py`), `plot_patches` (`mesh/plotting.py`).
 - `Line` (`mesh/line.py`): `graded_toward`, `from_tags`.
@@ -156,9 +163,13 @@ Solvers (`src/patchwork/solvers/`):
   cell, real or complex `c`, `component="azimuthal"` for the r-z curl-curl,
   `coarse_fine` `conservative` (default) or `symmetric` (the only one, and the
   default, on a mapped hierarchy). Options `cut_cells=`/`cut_boundary=` (and the
-  cut-cell backend options) delegate to `CutCellOperator`. Methods `solve`, `apply`,
-  `set_diffusion`, `set_reaction`, `set_conditions`, `floating_values`,
-  `face_gradients`, `gradient`, `curl`.
+  cut-cell backend options) delegate to `CutCellOperator`; `backend` is `auto`
+  (default; LU up to `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid`
+  (`CellMultigrid`), `amg` or `petsc`. Methods `solve`, `apply`, `set_diffusion`,
+  `set_reaction`, `set_conditions`, `floating_values`, `face_gradients`,
+  `gradient`, `curl`, `close`, `rebuild`; reuse counters `solver_setups`,
+  `solver_updates`, `condition_updates`. The layout signature and invalidation
+  helpers are in `solvers/reuse.py`.
 - `CutCellOperator` (`solvers/cut_cell_operator.py`): `-div(a grad u) + c u = f` on the
   fluid leaf cells of a Cartesian hierarchy with `CutCellGeometry`, Dirichlet/Neumann
   domain and embedded conditions (`EmbeddedFloating` adds one conductor unknown whose
@@ -204,7 +215,8 @@ regrid and solve parts):
    patch map of the finest lattice; degrees 2 and 3 use `scatter_blocks`);
    `accumulate_halos` (`mesh/accumulate.py`) sums
    halos and duplicate node copies into the copy `CompositeNodes.from_patches`
-   reads. Alternatively `CompositeNodes.deposit` deposits directly on the composite
+   reads, moving local copies in the flat field and only remote copies over the
+   sparse neighbour graph. Alternatively `CompositeNodes.deposit` deposits directly on the composite
    nodes (kernels `deposit_nodes_1d`, `deposit_nodes`, `deposit_nodes_3d`).
 4. Solve: `NodalPoisson(hierarchy, faces=..., backend=...)` builds `CompositeNodes`,
    assembles the operator cell by cell (blocks from `spaces/mass.py`), eliminates

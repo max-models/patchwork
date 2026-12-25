@@ -234,8 +234,13 @@ def test_conditions_change_without_factorizing_again() -> None:
     )
     assert solver.solver is factorization
     assert solver.solve(source) == pytest.approx(fresh.solve(source), abs=1e-12)
-    with pytest.raises(ValueError, match="cannot change its kind"):
-        solver.set_conditions(faces={"x_lower": Neumann(0.0)})
+    solver.set_conditions(faces={"x_lower": Neumann(0.0)})
+    fresh_changed = NodalPoisson(
+        mesh,
+        faces={"x_lower": Neumann(0.0), "y_upper": Neumann(2.0)},
+        embedded=[EmbeddedDirichlet(body.inside, -3.0)],
+    )
+    assert solver.solve(source) == pytest.approx(fresh_changed.solve(source), abs=1e-12)
 
 
 def test_a_surface_through_a_periodic_face_is_found_on_the_short_edge() -> None:
