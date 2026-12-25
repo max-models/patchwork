@@ -76,7 +76,7 @@ not scale (106 to 123 ms). Beyond 4 ranks, and on GPUs, not measured.
   halos, restriction and regridding is 6-40x AMReX's.
 - `coarse_fine="conservative"` as `CellOperator`'s default (it is since): same cost, AMReX's
   accuracy.
-- Markers: the deposit and gather (mpifield's kernels called patch by patch) are the 5-9x.
+- Markers: the deposit and gather (patchwork's kernels called patch by patch) are the 5-9x.
 
 ## B1: 2D node-centered Poisson
 

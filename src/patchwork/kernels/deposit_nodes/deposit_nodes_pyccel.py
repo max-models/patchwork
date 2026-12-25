@@ -28,6 +28,7 @@ deposited serially.
 
 from math import floor
 
+import numpy as np
 from numpy import zeros
 from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
 
@@ -102,10 +103,12 @@ def _deposit_chunk(
         local_y = position_y
         if periodic[0] == 1:
             if not (position_x >= 0.0 and position_x < num_x):
-                local_x = position_x - num_x * floor(position_x / num_x)
-                cell_x = int(floor(local_x))
-                if cell_x > num_x - 1:
-                    cell_x = num_x - 1
+                local_x = position_x - num_x * np.floor(position_x / num_x)
+            cell_x = int(np.floor(local_x))
+            if cell_x > num_x - 1:
+                cell_x = num_x - 1
+            if cell_x < 0:
+                cell_x = 0
         else:
             if position_x < 0.0 or position_x > num_x:
                 continue
@@ -113,10 +116,12 @@ def _deposit_chunk(
                 cell_x = num_x - 1
         if periodic[1] == 1:
             if not (position_y >= 0.0 and position_y < num_y):
-                local_y = position_y - num_y * floor(position_y / num_y)
-                cell_y = int(floor(local_y))
-                if cell_y > num_y - 1:
-                    cell_y = num_y - 1
+                local_y = position_y - num_y * np.floor(position_y / num_y)
+            cell_y = int(np.floor(local_y))
+            if cell_y > num_y - 1:
+                cell_y = num_y - 1
+            if cell_y < 0:
+                cell_y = 0
         else:
             if position_y < 0.0 or position_y > num_y:
                 continue

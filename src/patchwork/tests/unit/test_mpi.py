@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 
 JOB = Path(__file__).with_name("_mpi_placement_job.py")
+DEPOSIT_JOB = Path(__file__).with_name("_mpi_deposit_job.py")
+GPU_DEPOSIT_JOB = Path(__file__).with_name("_mpi_gpu_deposit_job.py")
 MPIRUN = shutil.which("mpirun")
 
 pytestmark = pytest.mark.skipif(
@@ -38,6 +40,50 @@ def test_patches_on_some_ranks_give_what_one_rank_gives(ranks: int) -> None:
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
 
 
+@pytest.mark.parametrize("ranks", [1, 2, 3, 4])
+def test_distributed_deposit_and_gather_traffic(ranks: int) -> None:
+    """One fused call and one sparse neighbour step on 1 to 4 ranks (see the job)."""
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    result = subprocess.run(
+        [MPIRUN, "-n", str(ranks), "--oversubscribe", sys.executable, str(DEPOSIT_JOB)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=env,
+    )
+    assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
+
+
+@pytest.mark.parametrize("ranks", [2, 3])
+def test_distributed_device_deposit_with_empty_ranks(ranks: int) -> None:
+    """Device deposit/gather agrees on 2-3 ranks, including ranks without patches."""
+    env = os.environ.copy()
+    env.update(CUNUMPY_FAKE_CUPY="1", CUNUMPY_BACKEND="cupy")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    result = subprocess.run(
+        [
+            MPIRUN,
+            "-n",
+            str(ranks),
+            "--oversubscribe",
+            sys.executable,
+            str(GPU_DEPOSIT_JOB),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=env,
+    )
+    assert "MPI_GPU_JOB_OK" in result.stdout, (
+        result.stdout[-2000:] + result.stderr[-2000:]
+    )
+
+
 @pytest.mark.parametrize("ranks", [2, 3, 4])
 @pytest.mark.parametrize(
     "tests",
@@ -51,7 +97,9 @@ def test_patches_on_some_ranks_give_what_one_rank_gives(ranks: int) -> None:
         "test_box_index.py",
         "test_quadtree.py",
         "test_markers.py",
+        "test_particles.py",
         "test_reflux.py",
+        "test_time.py",
         "test_line_patches.py",
         "test_line.py",
         "test_3d.py",

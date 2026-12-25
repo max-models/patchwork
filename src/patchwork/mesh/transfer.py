@@ -730,9 +730,8 @@ def transfer_cells_2d(
         if raw is None:
             from patchwork.kernels.transfer_cells_2d import kernel
 
-            _host: Any = kernel.host_kernel.kernel
-
-            raw = _host.get("cpp")
+            host: Any = kernel.host_kernel.kernel
+            raw = host.get("cpp")
             _TRANSFER_KERNEL = raw
         old_boxes, old_levels = _grid_meta(old)
         new_boxes, new_levels = _grid_meta(new)
