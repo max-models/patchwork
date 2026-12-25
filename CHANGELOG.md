@@ -17,6 +17,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `Line.graded_toward(lower, upper, cells, wall=...)`: the line of `cells` cells whose sizes
+  grow from `wall` at one or both walls, geometrically or along a tanh, with no two neighbours
+  further apart than `max_ratio`; `Line.from_tags(line, tags)` splits the tagged cells of a
+  line and grades around them within the same bound.
 - Solver setup reuse on the same mesh: `CellOperator.set_diffusion`/`set_reaction` and
   `NodalPoisson.set_coefficient`/`set_reaction` keep the numbering, sparsity pattern and the
   geometric multigrid spaces (the multigrid operators are recomputed on those spaces so a
