@@ -87,6 +87,11 @@ def _axis_columns(ndim: int, axis: int) -> list[int]:
     return list(range(axis * per_axis, (axis + 1) * per_axis))
 
 
+#: How close to a plane of the finest lattice, in its units, both ends of a path are for
+#: it to run along the plane: above the rounding of a position, far below a cell.
+_ON_PLANE = 1e-9
+
+
 def _clip(
     a: np.ndarray, step: np.ndarray, lower: np.ndarray, upper: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -963,6 +968,95 @@ class CompositeEdges:
             return np.zeros(0, dtype=np.int64), empty, empty
         return np.concatenate(paths), np.hstack(starts), np.hstack(ends)
 
+    def _on_patch_faces(self, start: np.ndarray, end: np.ndarray) -> np.ndarray:
+        """Which paths from ``start`` to ``end`` ``(ndim, k)`` run in the plane of a patch face.
+
+        Both ends on the same plane of the finest lattice, within rounding, and a patch
+        ends at that plane: only such a path can lie in a face shared by two patches,
+        or on a wall of the domain.
+        """
+        nodes = self.nodes
+        blocks, _ = self._patch_blocks()
+        a, b = self._lattice_unwrapped(start), self._lattice_unwrapped(end)
+        plane = np.round(a)
+        close = (np.abs(a - plane) < _ON_PLANE) & (np.abs(b - plane) < _ON_PLANE)
+        for axis, wraps in enumerate(nodes._periodic):
+            faces = np.array(
+                [corner[axis] for x in blocks for corner in (x.lower, x.upper)]
+            )
+            position = plane[axis]
+            if wraps:
+                faces = faces % nodes._cells[axis]
+                position = position % nodes._cells[axis]
+            close[axis] &= np.isin(position, faces)
+        finite = np.isfinite(a).all(axis=0) & np.isfinite(b).all(axis=0)
+        return close.any(axis=0) & finite
+
+    def _block_current(
+        self,
+        block: _PatchBlock,
+        start: np.ndarray,
+        end: np.ndarray,
+        charges: np.ndarray,
+    ) -> np.ndarray:
+        """The current of paths in a patch's leaf cells, on the composite edges."""
+        from patchwork import WHITNEY
+
+        current = np.zeros(block.edge_map.shape)
+        WHITNEY.deposit_paths_block(start, end, charges, current, block.grid)
+        known = block.edge_map >= 0
+        return np.bincount(
+            block.edge_map[known],
+            weights=current[known],
+            minlength=self.num_edges,
+        )
+
+    def _deposit_on_faces(
+        self, start: np.ndarray, end: np.ndarray, charges: np.ndarray
+    ) -> np.ndarray:
+        """The current of paths in the planes of patch faces, each piece deposited once.
+
+        The closed boxes of two patches share their face, so clipping would count such
+        a path twice. Each piece of a finest-lattice cell goes to the one leaf cell of
+        its midpoint instead (`CompositeNodes.point_cells`, as `_deposit_pieces` and
+        the node deposit have it). On the wall of a gap a position can be beyond the
+        cell by rounding; the block ends there, and clamps it.
+        """
+        nodes = self.nodes
+        hierarchy = nodes.hierarchy
+        # without what is far outside a bounded axis: a long path has many pieces
+        bounds = np.array(hierarchy.bounds, dtype=float)
+        margin = np.where(nodes._periodic, np.inf, bounds[:, 1] - bounds[:, 0])
+        step = end - start
+        enter, leave = _clip(start, step, bounds[:, 0] - margin, bounds[:, 1] + margin)
+        kept = leave > enter
+        a = np.where(enter > 0.0, start + enter * step, start)[:, kept]
+        b = np.where(leave < 1.0, start + leave * step, end)[:, kept]
+        charges = charges[kept]
+        path, a, b = self._pieces(a, b)
+        leaf, _, inside = nodes.point_cells(0.5 * (a + b))
+        path, leaf = path[inside], leaf[inside]
+        a = self._lattice_unwrapped(a[:, inside])
+        b = self._lattice_unwrapped(b[:, inside])
+        # into the period of the cell
+        for axis, wraps in enumerate(nodes._periodic):
+            if wraps:
+                period = float(nodes._cells[axis])
+                middle = 0.5 * (a[axis] + b[axis])
+                centre = nodes.cell_lower[leaf, axis] + 0.5 * nodes.cell_span[leaf]
+                offset = np.round((middle - centre) / period) * period
+                a[axis] -= offset
+                b[axis] -= offset
+        blocks, cell_block = self._patch_blocks()
+        owner = cell_block[leaf]
+        current = np.zeros(self.num_edges)
+        for number in np.unique(owner):
+            mine = owner == number
+            current += self._block_current(
+                blocks[number], a[:, mine], b[:, mine], charges[path[mine]]
+            )
+        return current
+
     def _lattice(self, points: np.ndarray) -> np.ndarray:
         """``points`` ``(ndim, k)`` in units of the finest lattice, from the origin (logical)."""
         nodes = self.nodes
@@ -1016,7 +1110,7 @@ class CompositeEdges:
             "work": r"j^\top e = \sum_k q_k \int_{\mathbf{x}_0}^{\mathbf{x}_1} \mathbf{E}\cdot d\mathbf{l}",
         },
         assumptions=(
-            "straight paths, clipped to the leaf cells of every patch and integrated on the patch's block by patchwork's compiled path deposit, which cuts them at its cell faces and integrates the edge functions (linear along a piece in 2D, quadratic in 3D) exactly; `_deposit_pieces` (Simpson's rule on the finest-lattice pieces) is the NumPy reference",
+            "straight paths, clipped to the leaf cells of every patch (a path in the plane of a patch face instead goes, piece by piece, to the one leaf cell of each midpoint) and integrated on the patch's block by patchwork's compiled path deposit, which cuts them at its cell faces and integrates the edge functions (linear along a piece in 2D, quadratic in 3D) exactly; `_deposit_pieces` (Simpson's rule on the finest-lattice pieces) is the NumPy reference",
             r"$Q$ the bilinear node deposit (`CompositeNodes.deposit`); conserved across patch edges and periodic seams to round-off",
             "pieces outside the domain deposit nothing",
         ),
@@ -1048,11 +1142,15 @@ class CompositeEdges:
         whole periods on a periodic axis), and patchwork's compiled path deposit
         (`patchwork.WHITNEY`) integrates each part on the patch's block, whose edges
         are those of its leaf cells; `_deposit_pieces` is the NumPy reference.
+        A path in the plane of a patch face, which two patches may share or which may
+        be a wall of the domain, is deposited piece by piece in the leaf cell of each
+        midpoint. How a path on or near a coarse-fine interface is split between the
+        hanging edges and the coarse ones depends on its side; ``T1^T j``
+        (`CompositeEdges.reduction`) does not.
         """
         from patchwork.spaces.mass import require_unmapped
 
         require_unmapped(self, "the path deposit")
-        from patchwork import WHITNEY
 
         start = np.asarray(start, dtype=float)
         end = np.asarray(end, dtype=float)
@@ -1064,6 +1162,13 @@ class CompositeEdges:
         current = np.zeros(self.num_edges)
         if charges.size == 0:
             return current
+        on_face = self._on_patch_faces(start, end)
+        if on_face.any():
+            current += self._deposit_on_faces(
+                start[:, on_face], end[:, on_face], charges[on_face]
+            )
+            start, end = start[:, ~on_face], end[:, ~on_face]
+            charges = charges[~on_face]
         path_of, a, b = self._logical_paths(start, end)
         charges = charges[path_of]
         for axis, wraps in enumerate(self.nodes._periodic):
@@ -1077,16 +1182,7 @@ class CompositeEdges:
             path, part_start, part_end = self._leaf_paths(block, a, b)
             if path.size == 0:
                 continue
-            block_current = np.zeros(block.edge_map.shape)
-            WHITNEY.deposit_paths_block(
-                part_start, part_end, charges[path], block_current, block.grid
-            )
-            known = block.edge_map >= 0
-            current += np.bincount(
-                block.edge_map[known],
-                weights=block_current[known],
-                minlength=self.num_edges,
-            )
+            current += self._block_current(block, part_start, part_end, charges[path])
         return current
 
     def gather(self, points: np.ndarray, values: np.ndarray) -> np.ndarray:
