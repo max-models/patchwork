@@ -204,6 +204,18 @@ hierarchy alone; the block comes from a table of every rank's `index_bounds` for
 gathered with **one `allgather`** the first time a field is used (kept as a schedule, like
 the others). The same points give the same owners on every rank.
 
+**Cell keys.** `cell_key(x, y)` gives one int64 key per marker: the finest patch that holds
+it (`locate`) and its cell on the finest lattice, from one compiled kernel local to every
+rank. Sorting markers by it puts the markers of every patch and cell together, before a
+deposit or migrate: `mpiparticles.ParticleStore.sort_by_key(keys)` or
+`xp.algorithms.sort_by_key(keys, *columns)`. A point outside the domain, in a gap or
+non-finite gets `-1`.
+
+```python
+keys = mesh.cell_key(x, y)
+order = xp.algorithms.sort_by_key(keys, x, y, charge)[1]
+```
+
 **Migration.** `migrate(x, y, *arrays, name=...)` sends each marker, with any per-marker
 arrays, to its owner, with `mpiarray.migrate`: an `alltoall` of the row counts, then **one
 `Alltoallv` per array**, as raw buffers without pickling. Markers outside the domain are

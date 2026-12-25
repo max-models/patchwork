@@ -10,7 +10,7 @@ mpiparticles `ParticleStore`. Times (median):
 - deposit: `deposit` (cloud-in-cell on each marker's finest patch) and
   `accumulate_halos` (the halos and the shared nodes added to one copy);
 - gather: `exchange_halos`, then `interpolate`;
-- sort: `locate`, a key from the patch and the cell, `ParticleStore.sort_by_key`.
+- sort: `cell_key`, the compiled patch-and-cell key, `ParticleStore.sort_by_key`.
 
 Run under ``mpiexec -n <ranks>`` for several ranks. Prints one JSON line (rank 0).
 ``--profile-out`` and ``--weak``: see ``profiled.py``; the first, untimed repeat is left out
@@ -108,9 +108,6 @@ def run(args: argparse.Namespace, comm) -> dict:
     owners = PatchOwners(mesh, "rho")
     owners.owners(positions)  # collective the first time
     mpiparticles.migrate(store, owners)
-    finest = np.array(mesh.spacing(mesh.max_level))
-    cells = np.round(1 / finest).astype(np.int64)
-
     timings = {key: [] for key in ("migrate", "deposit", "gather", "sort")}
     for repeat in range(args.repeats + 1):
         x = store.active_positions()
@@ -135,13 +132,7 @@ def run(args: argparse.Namespace, comm) -> dict:
             comm.Barrier()
         t3 = time.perf_counter()
         with part("sort", repeat, store):
-            patch = mesh.locate(*x)
-            index = np.minimum(
-                (x / finest[:, None]).astype(np.int64), cells[:, None] - 1
-            )
-            key = patch.astype(np.int64)
-            for axis in range(args.ndim):
-                key = key * cells[axis] + index[axis]
+            key = mesh.cell_key(*x)
             store.sort_by_key(key)
             comm.Barrier()
         t4 = time.perf_counter()

@@ -473,3 +473,221 @@ def test_the_line_kernels_agree_with_numpy(implementation, dtype, rtol) -> None:
     np.testing.assert_allclose(
         values, (data + before * left + after * right).reshape(-1), rtol=rtol
     )
+
+
+def _cell_key_reference(mesh: AMRHierarchy, points: list[np.ndarray]) -> np.ndarray:
+    """The patch-and-cell key from ``mesh.locate`` and the finest cell of each point."""
+    found, _, wrapped = mesh._cells(tuple(points))
+    finest = mesh.level_shape(mesh.max_level)
+    spacing = mesh.spacing(mesh.max_level)
+    cells = [int(finest[axis]) if axis < mesh.ndim else 1 for axis in range(3)]
+    fine = [np.zeros(found.shape, dtype=np.int64) for _ in range(3)]
+    inside = found >= 0
+    for axis in range(mesh.ndim):
+        values = wrapped[axis][inside]
+        index = ((values - mesh.bounds[axis][0]) / spacing[axis]).astype(np.int64)
+        fine[axis][inside] = np.minimum(index, cells[axis] - 1)
+    key = np.full(found.shape, -1, dtype=np.int64)
+    key[inside] = (
+        (found[inside] * cells[0] + fine[0][inside]) * cells[1] + fine[1][inside]
+    ) * cells[2] + fine[2][inside]
+    return key
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["nested", "periodic", "ell", "line", "bounded line", "box", "periodic box"],
+)
+def test_the_compiled_cell_key_matches_locate(name: str) -> None:
+    from patchwork.kernels.cell_keys import kernel as cell_keys
+
+    mesh = _meshes()[name]
+    points = _points(mesh)
+    expected = _cell_key_reference(mesh, points)
+    assert np.array_equal(mesh.cell_key(*points), expected)
+    for implementation in ("numpy", "c", "pyccel"):
+        if implementation == "pyccel" and not _pyccel_available():
+            continue
+        if not cell_keys.host_kernel.kernel.available(implementation):
+            continue
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            assert np.array_equal(mesh.cell_key(*points), expected)
+
+
+def test_cell_key_of_a_periodic_line_handles_wrap_huge_and_nonfinite() -> None:
+    from cunumpy import kernel_testing
+
+    from patchwork.kernels.cell_keys import kernel as cell_keys
+
+    mesh = AMRHierarchy((20,), bounds=((-1.0, 1.0),), periodic=(True,))
+    mesh.add_patch(level=1, box=((0, 12),))
+    points = np.array(
+        [
+            np.nextafter(0.0, 1.0),
+            -1e-323,
+            -1.0,
+            1.0,
+            3.0,
+            -3.0,
+            1e100,
+            1e300,
+            -1e300,
+            np.nan,
+            np.inf,
+        ]
+    )
+    expected = _cell_key_reference(mesh, [points])
+    assert np.array_equal(mesh.cell_key(points), expected)
+    assert mesh.cell_key(points)[9] == -1 and mesh.cell_key(points)[10] == -1
+    for implementation in ("numpy", "c", "pyccel"):
+        if implementation == "pyccel" and not _pyccel_available():
+            continue
+        if not cell_keys.host_kernel.kernel.available(implementation):
+            continue
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            assert np.array_equal(mesh.cell_key(points), expected)
+    if kernel_testing.emulation_compiler() is not None:
+        logical = mesh.logical_points((np.asarray(points, dtype=float),))
+        x = np.ascontiguousarray(logical[0], dtype=float)
+        keys = np.empty(x.size, dtype=np.int64)
+        kernel_testing.emulate_cuda_kernel(
+            cell_keys.cuda_kernel,
+            x,
+            x,
+            x,
+            mesh.ndim,
+            *mesh._key_tables(),
+            keys,
+            n_threads=x.size,
+        )
+        assert np.array_equal(keys, expected)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["nested", "periodic", "ell", "line", "bounded line", "box", "periodic box"],
+)
+def test_cell_key_sort_order_matches_locate_and_key(name: str) -> None:
+    mesh = _meshes()[name]
+    points = _points(mesh)
+    keys = mesh.cell_key(*points)
+    expected = _cell_key_reference(mesh, points)
+    assert np.array_equal(
+        np.argsort(keys, kind="stable"), np.argsort(expected, kind="stable")
+    )
+    # sorting marker columns by the compiled cell key gives the old locate+key order
+    columns = np.arange(keys.size, dtype=np.float64)
+    _, new_order, new_columns = xp.algorithms.sort_by_key(
+        xp.asarray(keys), xp.asarray(columns)
+    )
+    _, old_order, old_columns = xp.algorithms.sort_by_key(
+        xp.asarray(expected), xp.asarray(columns)
+    )
+    assert np.array_equal(new_order, old_order)
+    assert np.array_equal(new_columns, old_columns)
+
+
+def test_cell_key_refuses_keys_beyond_int64_at_the_boundary(monkeypatch) -> None:
+    from patchwork.mesh.hierarchy import _cell_key_capacity, _check_cell_key_range
+
+    limit = np.iinfo(np.int64).max
+    boundary = (2**31, 2**31, 2)
+    assert _cell_key_capacity(boundary, 1) == limit + 1
+    _check_cell_key_range(boundary, 1)  # largest key is int64 max
+    with pytest.raises(OverflowError, match="beyond int64"):
+        _check_cell_key_range(boundary, 2)
+    with pytest.raises(OverflowError, match="beyond int64"):
+        _check_cell_key_range((2**31, 2**31, 3), 1)
+    # cell_key refuses before building the locator or block map, even when empty
+    mesh = _meshes()["nested"]
+    monkeypatch.setattr(mesh, "level_shape", lambda level: boundary)
+    with pytest.raises(OverflowError, match="beyond int64"):
+        mesh.cell_key(np.array([0.5]), np.array([0.5]))
+    with pytest.raises(OverflowError, match="beyond int64"):
+        mesh.cell_key(np.empty(0), np.empty(0))
+
+
+def test_cell_key_uses_the_compiled_kernel_when_pyccel_is_installed() -> None:
+    from patchwork.kernels.cell_keys import kernel as cell_keys
+
+    if not _pyccel_available():
+        pytest.skip("needs Pyccel")
+    mesh = _meshes()["nested"]
+    mesh.cell_key(np.array([0.5]), np.array([0.5]))
+    assert cell_keys.selected() in ("c", "pyccel")
+
+
+@pytest.mark.parametrize("name", ["nested", "periodic", "ell", "line", "box"])
+def test_the_cuda_cell_keys_give_what_the_host_one_gives(name: str) -> None:
+    from cunumpy import kernel_testing
+
+    from patchwork.kernels.cell_keys import kernel as cell_keys
+
+    if kernel_testing.emulation_compiler() is None:
+        pytest.skip("no C++ compiler")
+    mesh = _meshes()[name]
+    coordinates = _points(mesh)
+    expected = mesh.cell_key(*coordinates)
+    logical = mesh.logical_points(tuple(np.asarray(c) for c in coordinates))
+    rows = [
+        np.ascontiguousarray(np.asarray(c, dtype=float).reshape(-1)) for c in logical
+    ]
+    x = rows[0]
+    y = rows[1] if mesh.ndim > 1 else x
+    z = rows[2] if mesh.ndim > 2 else x
+    keys = np.empty(x.size, dtype=np.int64)
+    kernel_testing.emulate_cuda_kernel(
+        cell_keys.cuda_kernel,
+        x,
+        y,
+        z,
+        mesh.ndim,
+        *mesh._key_tables(),
+        keys,
+        n_threads=x.size,
+    )
+    assert np.array_equal(keys, expected)
+
+
+def test_cell_keys_openmp_threads_agree(tmp_path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "keys.py"
+    script.write_text(
+        "import sys\n"
+        "import numpy as np\n"
+        "from patchwork import AMRHierarchy\n"
+        "mesh = AMRHierarchy((64, 32), periodic=(True, False))\n"
+        "mesh.add_patch(level=1, box=((8, 56), (4, 28)))\n"
+        "rng = np.random.default_rng(5)\n"
+        "x = rng.uniform(-2.0, 3.0, 20000)\n"
+        "y = rng.uniform(-0.5, 1.5, 20000)\n"
+        "np.save(sys.argv[1], mesh.cell_key(x, y))\n"
+    )
+    outputs = []
+    for threads in (1, 2, 4):
+        target = tmp_path / f"keys{threads}.npy"
+        env = {**os.environ, "OMP_NUM_THREADS": str(threads)}
+        subprocess.run([sys.executable, str(script), str(target)], check=True, env=env)
+        outputs.append(np.load(target))
+    for other in outputs[1:]:
+        assert np.array_equal(other, outputs[0])
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_cell_key_is_the_old_benchmark_locate_and_key(ndim: int) -> None:
+    mesh = AMRHierarchy(base_shape=(32,) * ndim)
+    mesh.add_patch(level=1, box=tuple((8, 24) for _ in range(ndim)))
+    mesh.add_patch(level=2, box=tuple((16, 28) for _ in range(ndim)))
+    rng = np.random.default_rng(3)
+    points = np.clip(rng.normal(0.5, 0.15, (ndim, 100_000)), 1e-6, 1 - 1e-6)
+    patch = mesh.locate(*points)
+    spacing = np.asarray(mesh.spacing(mesh.max_level))
+    cells = np.round(1 / spacing).astype(np.int64)
+    index = np.minimum((points / spacing[:, None]).astype(np.int64), cells[:, None] - 1)
+    key = patch.astype(np.int64)
+    for axis in range(ndim):
+        key = key * cells[axis] + index[axis]
+    assert np.array_equal(mesh.cell_key(*points), key)

@@ -5,6 +5,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `AMRHierarchy.cell_key`: the patch-and-cell key of every marker in one compiled
+  `cell_keys` call (C, Pyccel, NumPy fallback and CUDA): the finest patch's index and the
+  finest-lattice cell after the periodic wrap, packed into one int64 (`-1` outside the
+  domain, in a gap or non-finite). It matches `locate` and the benchmark's old Python
+  key, and drives sorting markers by cell. A hierarchy whose keys would exceed int64
+  raises `OverflowError` before building its block map.
+
 ### Changed
 
 - `AMRHierarchy.deposit` makes one compiled call (`mpifield.kernels.scatter_patches_1d`,

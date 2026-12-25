@@ -85,6 +85,39 @@ def staggering(centering: str, ndim: int) -> tuple[bool, ...]:
     return tuple(a != axis for a in range(ndim))
 
 
+def _cell_key_capacity(cells: Sequence[int], patches: int) -> int:
+    """Return how many cell keys a hierarchy of `patches` patches can address.
+
+    The largest key `cell_key` gives is one less: a patch index below `patches`
+    times the finest-lattice cell count along each axis.
+    """
+    return int(patches) * math.prod(int(cell) for cell in cells)
+
+
+def _check_cell_key_range(cells: Sequence[int], patches: int) -> None:
+    """Refuse a hierarchy whose packed cell keys do not fit in int64.
+
+    Parameters
+    ----------
+    cells : sequence of int
+        Finest-lattice cell counts along the three axes.
+    patches : int
+        Number of patches.
+
+    Raises:
+    ------
+    OverflowError
+        If the largest key, ``patches * cells[0] * cells[1] * cells[2] - 1``, is
+        above ``2**63 - 1``.
+    """
+    if _cell_key_capacity(cells, patches) > np.iinfo(np.int64).max + 1:
+        raise OverflowError(
+            f"cell_key: {patches} patches on "
+            f"{tuple(int(cell) for cell in cells)} finest cells need keys "
+            "beyond int64"
+        )
+
+
 def _box(value: Sequence[Sequence[int]], ndim: int = 2) -> IndexBox:
     """Normalize and validate a half-open integer box of ``ndim`` axes."""
     if len(value) != ndim or any(len(axis) != 2 for axis in value):
@@ -2239,6 +2272,109 @@ class AMRHierarchy:
             part = slice(start, start + LOCATE_CHUNK)
             found[part] = self._cells(self._points([a[part] for a in arrays])[0])[0]
         return found
+
+    def _key_tables(self) -> tuple[Any, ...]:
+        """The tables of `cell_key`: one block map of the finest patch of every cell."""
+        cached = self._marker_cache.get("cell_keys")
+        if cached is not None:
+            return cached
+        finest = self.max_level
+        level_cells = self.level_shape(finest)
+        _check_cell_key_range(
+            [int(level_cells[axis]) if axis < self.ndim else 1 for axis in range(3)],
+            len(self.patches),
+        )
+        lower, upper, periodic, spacing, cells = self._locator()[:5]
+        ratio = self.refinement_ratio
+        edges = [int(cells[axis]) for axis in range(self.ndim)]
+        spans = [ratio ** (finest - patch.level) for patch in self.patches]
+        for patch, span in zip(self.patches, spans, strict=True):
+            for lo, hi in patch.box:
+                edges.extend((int(lo * span), int(hi * span)))
+        common = 0
+        for value in edges:
+            common = math.gcd(common, value)
+        shift = (common & -common).bit_length() - 1 if common > 0 else 0
+        shape = tuple(
+            max(int(cells[axis]) >> shift, 1) if axis < self.ndim else 1
+            for axis in range(3)
+        )
+        key_map = np.full(shape, -1, dtype=np.int32)
+        order = sorted(range(len(self.patches)), key=lambda n: self.patches[n].level)
+        for number in order:
+            patch = self.patches[number]
+            span = ratio ** (finest - patch.level)
+            box = tuple(
+                slice(int(lo * span) >> shift, int(hi * span) >> shift)
+                for lo, hi in patch.box
+            )
+            key_map[box] = number
+        result = (
+            lower,
+            upper,
+            periodic,
+            spacing,
+            cells,
+            int(shift),
+            np.ascontiguousarray(key_map).reshape(-1),
+        )
+        self._marker_cache["cell_keys"] = result
+        return result
+
+    @sp.profile(
+        "patchwork.cell_key", tags=PROFILE_TAGS, work=markers, work_unit="point"
+    )
+    def cell_key(self, *coordinates: Any) -> Any:
+        """The patch-and-cell key of every point, for sorting markers.
+
+        ``cell_key(x)`` in 1D, ``cell_key(x, y)`` in 2D, ``cell_key(x, y, z)`` in 3D:
+        arrays of the same shape (physical coordinates), like `locate`. A point in the
+        domain gets ``(((patch * cells[0] + fine[0]) * cells[1] + fine[1]) * cells[2]
+        + fine[2])`` where ``patch`` is the finest patch that holds it (`locate`) and
+        ``fine`` is its cell on the finest lattice after the periodic wrap; missing axes
+        have one cell and contribute 0. A point outside the domain, in a gap or
+        non-finite gets ``-1``. One compiled ``cell_keys`` kernel over all points (chunks
+        of `LOCATE_CHUNK` if large), local to every rank, no communication.
+
+        Parameters
+        ----------
+        *coordinates : array
+            One array per axis of the hierarchy, all the same shape, in physical
+            coordinates.
+
+        Returns:
+        -------
+        array of int64
+            The key of each point, in the shape of the coordinates.
+
+        Raises:
+        ------
+        ValueError
+            If the number of coordinate arrays is not the dimension of the hierarchy or
+            their shapes differ.
+        OverflowError
+            If ``patches * cells[0] * cells[1] * cells[2]`` is above ``2**63``, so the
+            packed keys would not fit in int64.
+        """
+        flat, shape = self._points(coordinates)
+        module = xp.get_array_module(*flat)
+        size = flat[0].size
+        keys = module.empty(size, dtype=np.int64)
+        from patchwork.kernels.cell_keys import kernel as cell_keys
+
+        tables = self._key_tables()
+        if size:
+            if any(map(xp.is_gpu, flat)):
+                tables = self._device_copies.get("cell_keys", tables)
+            for start in range(0, size, LOCATE_CHUNK):
+                stop = min(start + LOCATE_CHUNK, size)
+                part = slice(start, stop)
+                logical = self.logical_points(tuple(a[part] for a in flat))
+                x = logical[0]
+                y = logical[1] if self.ndim > 1 else x
+                z = logical[2] if self.ndim > 2 else x
+                cell_keys(x, y, z, self.ndim, *tables, keys[part])
+        return keys.reshape(shape)
 
     def wrap(self, points: Any) -> None:
         """Move ``points`` ``(ndim, k)`` beyond a periodic face back into the domain, in place.
