@@ -12,6 +12,7 @@ import pytest
 from maybempi import MPI
 
 from patchwork import AMRHierarchy
+from patchwork.mesh import schedules
 from patchwork.mesh.hierarchy import staggering
 
 WORLD = MPI.COMM_WORLD
@@ -84,11 +85,11 @@ def coordinates(mesh, level, i, j, nodal):
     return (i + 0.5 * (not nodal[0])) * dx, (j + 0.5 * (not nodal[1])) * dy
 
 
-def fill(mesh, function, nodal, interior_only=True):
+def fill(mesh, function, nodal, interior_only=True, name="u"):
     """``function`` on the patches' own points; the halos hold the sentinel."""
     for patch in mesh.local_patches:
         i, j = storage_points(mesh, patch, nodal)
-        storage = patch.field("u").local_with_halos
+        storage = patch.field(name).local_with_halos
         storage[...] = SENTINEL
         values = function(*coordinates(mesh, patch.level, i, j, nodal))
         storage[HALO:-HALO, HALO:-HALO] = values[HALO:-HALO, HALO:-HALO]
@@ -226,7 +227,7 @@ def test_schedules_are_kept_until_a_patch_is_added() -> None:
     mesh.add_patch(level=1, box=((26, 32), (0, 6)), ranks=0)
     assert not mesh._schedules
     mesh.exchange_halos("u")
-    assert ("halo", "u") in mesh._schedules
+    assert any(key[0] == "halo" for key in mesh._schedules)
     with pytest.raises(KeyError, match="no field 'v'"):
         mesh.exchange_halos("v")
 
@@ -434,3 +435,199 @@ def test_an_unknown_interpolation_is_refused() -> None:
     mesh = hierarchy("node")
     with pytest.raises(ValueError, match="interpolation must be one of"):
         mesh.exchange_halos("u", interpolation="cubic")
+
+
+def test_two_fields_of_one_centering_share_the_build_and_give_the_same_values(
+    monkeypatch,
+):
+    mesh = hierarchy("cell")
+    calls = []
+    original = schedules._mesh_schedules.kernel
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(schedules._mesh_schedules, "kernel", counting)
+    schedules_before = dict(mesh._schedules)
+    mesh.allocate_field("v", halo=HALO)
+    assert not calls  # same geometry and placement as u: no kernel build
+    assert mesh._schedules == schedules_before
+    assert all(mesh._schedules[key] is value for key, value in schedules_before.items())
+    nodal = staggering("cell", 2)
+    for patch in mesh.local_patches:
+        i, j = storage_points(mesh, patch, nodal)
+        values = linear(*coordinates(mesh, patch.level, i, j, nodal))
+        for name in ("u", "v"):
+            storage = patch.field(name).local_with_halos
+            storage[...] = SENTINEL
+            storage[HALO:-HALO, HALO:-HALO] = values[HALO:-HALO, HALO:-HALO]
+    for name in ("u", "v"):
+        mesh.restrict(name)
+        mesh.exchange_halos(name)
+    assert not calls
+    for patch in mesh.local_patches:
+        np.testing.assert_array_equal(
+            np.asarray(patch.field("u").local_with_halos),
+            np.asarray(patch.field("v").local_with_halos),
+        )
+
+
+def test_a_field_added_after_the_first_halo_builds_no_new_geometry(monkeypatch):
+    mesh = hierarchy("cell")
+    fill(mesh, linear, staggering("cell", 2))
+    mesh.exchange_halos("u")
+    mesh.restrict("u")
+    before = {
+        id(patch): np.array(patch.field("u").local_with_halos)
+        for patch in mesh.local_patches
+    }
+    calls = []
+    original = schedules._mesh_schedules.kernel
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(schedules._mesh_schedules, "kernel", counting)
+    mesh.allocate_field("v", halo=HALO)
+    fill(mesh, linear, staggering("cell", 2), name="v")
+    mesh.exchange_halos("v")
+    mesh.restrict("v")
+    assert not calls
+    for patch in mesh.local_patches:
+        np.testing.assert_array_equal(
+            np.asarray(patch.field("v").local_with_halos), before[id(patch)]
+        )
+
+
+def test_the_schedules_are_built_before_the_first_call_on_every_rank(monkeypatch):
+    mesh = hierarchy("node")
+    assert any(key[0] == "halo" for key in mesh._schedules)
+    assert any(key[0] == "restrict" for key in mesh._schedules)
+    calls = []
+    original = schedules._mesh_schedules.kernel
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(schedules._mesh_schedules, "kernel", counting)
+    fill(mesh, linear, staggering("node", 2))
+    mesh.restrict("u")
+    mesh.exchange_halos("u")
+    assert not calls
+
+
+def test_the_cache_is_invalidated_by_adding_a_patch(monkeypatch):
+    mesh = hierarchy("cell")
+    mesh.exchange_halos("u")
+    assert mesh._geometries and mesh._placements
+    patch = mesh.add_patch(level=1, box=((26, 32), (0, 6)), ranks=0)
+    assert not mesh._schedules and not mesh._geometries and not mesh._placements
+    calls = []
+    original = schedules._mesh_schedules.kernel
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(schedules._mesh_schedules, "kernel", counting)
+    fill(mesh, linear, staggering("cell", 2))
+    mesh.exchange_halos("u")
+    assert calls
+    # the new patch's periodic face is filled from its neighbour
+    if patch.is_local:
+        nodal = staggering("cell", 2)
+        i, j = storage_points(mesh, patch, nodal)
+        values = np.asarray(patch.field("u").local_with_halos)
+        expected = linear(*coordinates(mesh, patch.level, i, j, nodal))
+        inner = (slice(HALO, -HALO), slice(HALO, -HALO))
+        np.testing.assert_array_equal(values[inner], expected[inner])
+        # the halo at the periodic y face wraps to the other side of the patch
+        np.testing.assert_allclose(
+            values[HALO:-HALO, -HALO:], expected[HALO:-HALO, :HALO], atol=1e-12
+        )
+
+
+def test_changing_periodicity_rebuilds_the_schedules():
+    mesh = AMRHierarchy(base_shape=(4, 4), periodic=(False, False), comm=WORLD)
+    mesh.allocate_field("u", halo=HALO, split=None)
+    patch = mesh.patches[0]
+    if patch.is_local:
+        field = patch.field("u")
+        field.local[...] = np.arange(1.0, 17.0).reshape(4, 4)
+    mesh.periodic = (True, True)
+    mesh.exchange_halos("u")
+    if patch.is_local:
+        own = np.asarray(field.local)
+        indices = [index % 4 for index in range(-HALO, 4 + HALO)]
+        expected = own[np.ix_(indices, indices)]
+        np.testing.assert_array_equal(np.asarray(field.local_with_halos), expected)
+
+
+def test_one_patch_and_an_empty_fine_level_work():
+    mesh = AMRHierarchy(
+        base_shape=(8, 8),
+        periodic=(True, True),
+        base_ranks=(0,),
+        comm=WORLD,
+    )
+    mesh.allocate_field("u", halo=HALO)
+    if RANK == 0:
+        field = mesh.patches[0].field("u")
+        field.local[...] = np.arange(1.0, 65.0).reshape(8, 8)
+    mesh.restrict("u")  # no fine level
+    mesh.exchange_halos("u")
+    if RANK == 0:
+        own = np.asarray(field.local)
+        # the periodic images fill the halo; use explicit wrapped indices
+        indices = [index % 8 for index in range(-HALO, 8 + HALO)]
+        expected = own[np.ix_(indices, indices)]
+        np.testing.assert_array_equal(np.asarray(field.local_with_halos), expected)
+    else:
+        assert not mesh.local_patches
+
+
+def test_a_rank_without_patches_takes_part_in_the_exchange():
+    mesh = AMRHierarchy(
+        base_shape=(8, 8),
+        periodic=(False, True),
+        base_ranks=(0,),
+        comm=WORLD,
+    )
+    mesh.add_patch(level=1, box=((2, 6), (2, 10)), ranks=0)
+    mesh.allocate_field("u", halo=HALO)
+    nodal = staggering("cell", 2)
+    for patch in mesh.local_patches:
+        i, j = storage_points(mesh, patch, nodal)
+        storage = patch.field("u").local_with_halos
+        storage[...] = SENTINEL
+        values = linear(*coordinates(mesh, patch.level, i, j, nodal))
+        storage[HALO:-HALO, HALO:-HALO] = values[HALO:-HALO, HALO:-HALO]
+    mesh.restrict("u")
+    mesh.exchange_halos("u")
+    reference = AMRHierarchy(
+        base_shape=(8, 8),
+        periodic=(False, True),
+        base_ranks=(0,),
+        comm=MPI.COMM_SELF,
+    )
+    reference.add_patch(level=1, box=((2, 6), (2, 10)), ranks=0)
+    reference.allocate_field("u", halo=HALO)
+    for patch in reference.local_patches:
+        i, j = storage_points(reference, patch, nodal)
+        storage = patch.field("u").local_with_halos
+        storage[...] = SENTINEL
+        values = linear(*coordinates(reference, patch.level, i, j, nodal))
+        storage[HALO:-HALO, HALO:-HALO] = values[HALO:-HALO, HALO:-HALO]
+    reference.restrict("u")
+    reference.exchange_halos("u")
+    if RANK == 0:
+        for patch, other in zip(mesh.patches, reference.patches, strict=True):
+            np.testing.assert_array_equal(
+                np.asarray(patch.field("u").local_with_halos),
+                np.asarray(other.field("u").local_with_halos),
+            )
+    else:
+        assert not mesh.local_patches

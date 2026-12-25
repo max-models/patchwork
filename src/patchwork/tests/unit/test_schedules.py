@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import itertools
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
+import cunumpy as xp
 import numpy as np
 import pytest
 
 from patchwork import AMRHierarchy
 from patchwork.kernels.mesh_schedules import kernel
-from patchwork.mesh import schedules
+from patchwork.mesh import halos, schedules
+
+HERE = Path(__file__).resolve().parent
 
 
 def tiles(lo: int, hi: int, size: int, ndim: int) -> list[tuple]:
@@ -60,6 +69,7 @@ def _same_rows(h, monkeypatch, centering, width, **options) -> dict:
             "patchwork.kernels.mesh_schedules.kernel",
             lambda *args, name=name: host.get(name)(*args),
         )
+        h._geometries.clear()
         found[name] = schedules.geometry(h, centering, width, **options)
     assert "python" in found and len(found) >= 2
     reference = found.pop("python")
@@ -158,6 +168,7 @@ def test_the_outputs_grow_when_an_estimate_is_too_small(monkeypatch) -> None:
         return original(values, *args, **kwargs) // 4
 
     monkeypatch.setattr(schedules.np, "sum", small)
+    h._geometries.clear()
     found = schedules.geometry(h, "node", 1, halos=True, restriction=True)
     assert calls
     for key, values in expected.items():
@@ -190,3 +201,241 @@ def test_a_constant_stays_constant_in_every_filled_halo_point(
         np.testing.assert_allclose(storage[written], 7.0, rtol=1e-14)
         filled += written.size
     assert filled
+
+
+def test_the_geometry_and_placement_are_shared_by_fields_of_one_centering(monkeypatch):
+    h = mesh(2, True, False)
+    original = schedules._mesh_schedules.kernel
+    calls = []
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(schedules._mesh_schedules, "kernel", counting)
+    h.allocate_field("u", halo=1)
+    assert len(calls) == 1  # halo and restriction rows in one combined kernel call
+    geometries, placements = dict(h._geometries), dict(h._placements)
+    h.allocate_field("v", halo=1)
+    assert len(calls) == 1
+    assert h._geometries == geometries
+    assert h._placements == placements
+    h.allocate_field("n", halo=1, centering="node")
+    assert len(calls) == 2
+    h.allocate_field("w", halo=2)
+    assert len(calls) == 3
+    assert len(h._geometries) == 3
+    assert len(h._placements) == 3
+
+
+@pytest.mark.parametrize(
+    ("periodic", "notch"), [(True, False), (False, True), (True, True)]
+)
+def test_the_cached_geometry_equals_a_fresh_one(periodic, notch):
+    h = mesh(2, periodic, notch)
+    h.allocate_field("u", halo=2)
+    cached = schedules.geometry(h, "cell", 2, source_width=2, halos=True)
+    h._geometries.clear()
+    fresh = schedules.geometry(h, "cell", 2, source_width=2, halos=True)
+    for key, values in cached.items():
+        np.testing.assert_array_equal(values, fresh[key], err_msg=key)
+
+
+def test_an_empty_call_needs_no_compiled_kernel(monkeypatch):
+    h = AMRHierarchy(base_shape=(4, 4), periodic=(True, True))
+    h.allocate_field("u", halo=0)
+    called = []
+
+    def fail(*args, **kwargs):
+        called.append(1)
+        raise AssertionError("compiled kernel called for empty work")
+
+    monkeypatch.setattr(schedules._mesh_schedules, "kernel", fail)
+    h.exchange_halos("u")
+    h.restrict("u")  # no fine level
+    assert not called
+
+
+@pytest.mark.parametrize("implementation", ["python"])
+def test_the_uncompiled_fallback_gives_the_same_halos(implementation):
+    def run():
+        h = mesh(2, False, True)
+        h.allocate_field("u", halo=2)
+        for patch in h.local_patches:
+            (i0, i1), (j0, j1) = patch.box
+            i, j = np.meshgrid(
+                np.arange(i0 - 2, i1 + 2), np.arange(j0 - 2, j1 + 2), indexing="ij"
+            )
+            storage = patch.field("u").local_with_halos
+            storage[...] = 0.25 * i + 0.75 * j
+        h.restrict("u")
+        h.exchange_halos("u")
+        return h
+
+    reference = run()
+    with xp.kernels.use_host_kernel_implementation(implementation):
+        found = run()
+    for one, other in zip(reference.patches, found.patches, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(other.field("u").local_with_halos),
+            np.asarray(one.field("u").local_with_halos),
+            rtol=0,
+            atol=1e-12,
+        )
+
+
+@pytest.mark.parametrize(
+    ("ndim", "centering"),
+    [(1, "node"), (2, "cell"), (2, "node"), (3, "cell")],
+)
+def test_the_fast_compact_schedule_matches_the_general_path(
+    ndim, centering, monkeypatch
+):
+    def run():
+        mesh = AMRHierarchy(
+            base_shape=(8,) * ndim,
+            bounds=((0.0, 1.0),) * ndim,
+            base_boxes=[tuple((0, 8) for _ in range(ndim))],
+        )
+        for box in tiles(2, 6, 4, ndim):
+            mesh.add_patch(level=1, box=box)
+        mesh.allocate_field("u", halo=1, centering=centering)
+        for patch in mesh.patches:
+            shape = patch.field("u").local_with_halos.shape
+            axes = [np.arange(shape[k]) + patch.box[k][0] - 1 for k in range(ndim)]
+            grid = np.meshgrid(*axes, indexing="ij")
+            values = np.zeros(shape)
+            for axis, coordinate in enumerate(grid):
+                values += (axis + 2) * 0.37 * coordinate + 0.11 * coordinate**2
+            values += patch.level * 3.1
+            patch.field("u").local_with_halos[...] = values
+        mesh.restrict("u")
+        mesh.exchange_halos("u")
+        return [
+            np.asarray(patch.field("u").local_with_halos).copy()
+            for patch in mesh.patches
+        ]
+
+    fast = run()
+    with monkeypatch.context() as context:
+        context.setattr(halos, "fast_capable", lambda hierarchy: False)
+        general = run()
+    for one, other in zip(fast, general, strict=True):
+        np.testing.assert_allclose(one, other, rtol=0, atol=1e-12)
+
+
+def test_the_fast_compact_path_works_on_a_fake_cupy_device():
+    from cunumpy import kernel_testing
+
+    code = """
+import itertools
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+from patchwork import AMRHierarchy
+
+def tiles(lo, hi, size, ndim):
+    edges = list(range(lo, hi, size)) + [hi]
+    pieces = list(zip(edges[:-1], edges[1:], strict=True))
+    return [tuple(p) for p in itertools.product(pieces, repeat=ndim)]
+
+def run(device):
+    mesh = AMRHierarchy(
+        base_shape=(8, 8),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        base_boxes=[((0, 8), (0, 8))],
+    )
+    for box in tiles(2, 6, 2, 2):
+        mesh.add_patch(level=1, box=box)
+    mesh.allocate_field("u", halo=2, centering="node")
+    for patch in mesh.local_patches:
+        shape = patch.field("u").local.shape
+        vals = np.arange(np.prod(shape), dtype=float).reshape(shape) * 0.5 + patch.level
+        patch.field("u").local[...] = xp.asarray(vals) if device else vals
+    mesh.restrict("u")
+    mesh.exchange_halos("u")
+    return [
+        xp.to_numpy(patch.field("u").local_with_halos)
+        for patch in mesh.local_patches
+    ]
+
+host = run(False)
+with kernel_testing.fake_cupy_session(), xp.kernels.use_device_kernel_implementation("cuda"):
+    device = run(True)
+for one, other in zip(host, device, strict=True):
+    assert np.allclose(one, other, rtol=0, atol=1e-12)
+"""
+    kernel_testing.run_in_fake_cupy_subprocess(code, timeout=120)
+
+
+@pytest.mark.parametrize(("ndim", "n", "tile"), [(2, 128, 4), (3, 32, 4)])
+def test_the_fresh_process_first_call_is_at_the_target(ndim, n, tile):
+    found = []
+    for _ in range(3):
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(HERE / "_halo_schedule_timing.py"),
+                "--ndim",
+                str(ndim),
+                "--n",
+                str(n),
+                "--tile",
+                str(tile),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+        lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
+        found.append(json.loads(lines[-1]))
+    for one in found:
+        print(json.dumps(one))
+    assert all(one["patches"] == (1028 if ndim == 2 else 513) for one in found)
+    assert float(np.median([one["schedule_build_s"] for one in found])) <= 1e-3
+    assert float(np.median([one["first_call_s"] for one in found])) <= 1e-3
+
+
+MPIRUN = shutil.which("mpirun")
+
+
+@pytest.mark.skipif(MPIRUN is None, reason="needs mpirun")
+@pytest.mark.parametrize(("ndim", "n", "tile"), [(2, 128, 4), (3, 32, 4)])
+def test_the_fresh_process_first_call_is_at_the_target_on_four_ranks(ndim, n, tile):
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    env.setdefault("OMPI_MCA_btl", "self,vader")
+    found = []
+    for _ in range(3):
+        result = subprocess.run(
+            [
+                MPIRUN,
+                "-n",
+                "4",
+                "--oversubscribe",
+                sys.executable,
+                str(HERE / "_halo_schedule_timing.py"),
+                "--ndim",
+                str(ndim),
+                "--n",
+                str(n),
+                "--tile",
+                str(tile),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+            env=env,
+        )
+        assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+        lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
+        found.append(json.loads(lines[-1]))
+    for one in found:
+        print(json.dumps(one))
+    assert all(one["ranks"] == 4 for one in found)
+    assert float(np.median([one["schedule_build_s"] for one in found])) <= 5e-3
+    assert float(np.median([one["first_call_s"] for one in found])) <= 5e-3

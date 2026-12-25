@@ -811,8 +811,20 @@ class AMRHierarchy:
         self._cells_on_rank = [0.0] * self.comm.Get_size()
         # halo exchanges and restrictions, by kind and field; rebuilt after add_patch
         self._schedules: dict[tuple[str, str], Any] = {}
+        self._schedule_signatures: dict[tuple[str, str], tuple] = {}
         # each field's storage on this rank in one flat array (schedules.flat_field)
         self._flats: dict[str, Any] = {}
+        # the schedule geometry rows and point placements, by geometry; rebuilt after add_patch
+        self._geometries: dict[Any, Any] = {}
+        self._fast_geometries: dict[Any, Any] = {}
+        self._fast_capable_flag: Any = None
+        self._placements: dict[Any, Any] = {}
+        self._patch_meta: Any = None
+        self._layout_cache: dict[Any, Any] = {}
+        # the fast 2D regrid and marker tables (single rank)
+        self._full_domain_2d: Any = None
+        self._fast_transfer_meta: Any = None
+        self._fast_halos: Any = None
         # the leaf-cell tables of the fast marker deposit and gather (single rank)
         self._marker_nodes: Any = None
         self._marker_cache: dict[str, Any] = {}
@@ -849,11 +861,6 @@ class AMRHierarchy:
         self._boxes: dict[int, tuple[list[IndexBox], BoxIndex | None]] = {
             0: (boxes, index)
         }
-        # cached by the single-rank fast regrid/marker paths
-        self._full_domain_2d: bool | None = None
-        self._fast_transfer_meta: tuple[np.ndarray, np.ndarray, int] | None = None
-        self._fast_halos: dict[str, tuple[int, int]] | None = None
-        self._layout_cache: dict[Any, Any] = {}
         for box, ranks in zip(boxes, base_ranks, strict=True):
             self._patches.append(self._new_patch(0, box, ranks))
 
@@ -1297,7 +1304,13 @@ class AMRHierarchy:
             )
         patch = self._new_patch(level, normalized, ranks)
         self._schedules.clear()
+        self._schedule_signatures.clear()
         self._flats.clear()
+        self._geometries.clear()
+        self._fast_geometries.clear()
+        self._fast_capable_flag = None
+        self._placements.clear()
+        self._patch_meta = None
         self._marker_nodes = None
         self._marker_cache.clear()
         self._locators = None
@@ -1323,6 +1336,44 @@ class AMRHierarchy:
             return self._field_specs[name]["centering"]
         except KeyError as exc:
             raise KeyError(f"hierarchy has no field {name!r}") from exc
+
+    def _schedule(self, kind: str, name: str, build: Any) -> Any:
+        if name not in self._field_specs:
+            raise KeyError(f"hierarchy has no field {name!r}")
+        key = (kind, name)
+        signature = (
+            self.periodic,
+            self.base_shape,
+            self.refinement_ratio,
+            len(self._patches),
+        )
+        if key in self._schedules and self._schedule_signatures.get(key) == signature:
+            return self._schedules[key]
+        with sp.region("patchwork.build_schedule", tags=PROFILE_TAGS):
+            found = build(self, name)
+        self._schedules[key] = found
+        self._schedule_signatures[key] = signature
+        return found
+
+    def _shared_schedule(self, kind: str, key: Any, build: Any) -> Any:
+        """A schedule shared by fields of one geometry, cleared like the rest."""
+        full_key = (kind, key)
+        signature = (
+            self.periodic,
+            self.base_shape,
+            self.refinement_ratio,
+            len(self._patches),
+        )
+        if (
+            full_key in self._schedules
+            and self._schedule_signatures.get(full_key) == signature
+        ):
+            return self._schedules[full_key]
+        with sp.region("patchwork.build_schedule", tags=PROFILE_TAGS):
+            found = build()
+        self._schedules[full_key] = found
+        self._schedule_signatures[full_key] = signature
+        return found
 
     def allocate_field(
         self,
@@ -1389,15 +1440,67 @@ class AMRHierarchy:
         for patch in self._patches:
             if patch.is_local:
                 patch._fields[name] = arrays[id(patch)]
+        if spec["halo"]:
+            # build the flat storage and the default shared schedules now, so the
+            # first exchange/restriction does not pay for loading or geometry
+            from patchwork.mesh.halos import HaloExchange, Restriction
+            from patchwork.mesh.schedules import _patch_meta, field_key, flat_field
 
-    def _schedule(self, kind: str, name: str, build: Any) -> Any:
+            flat_field(self, name)
+            _patch_meta(self)
+            halo_key = (
+                field_key(self, name),
+                field_key(self, name),
+                None,
+                "bilinear",
+            )
+            self._shared_schedule(
+                "halo",
+                halo_key,
+                lambda: HaloExchange(self, name),
+            )
+            self._shared_schedule(
+                "restrict",
+                (field_key(self, name),),
+                lambda: Restriction(self, name),
+            )
+
+    def _halo_schedule(
+        self,
+        name: str,
+        level: int | None,
+        below: str | None,
+        interpolation: str,
+    ) -> Any:
+        from patchwork.mesh.halos import HaloExchange
+        from patchwork.mesh.schedules import field_key
+
         if name not in self._field_specs:
             raise KeyError(f"hierarchy has no field {name!r}")
-        key = (kind, name)
-        if key not in self._schedules:
-            with sp.region("patchwork.build_schedule", tags=PROFILE_TAGS):
-                self._schedules[key] = build(self, name)
-        return self._schedules[key]
+        below_name = name if below is None else below
+        key = (
+            field_key(self, name),
+            field_key(self, below_name),
+            level,
+            interpolation,
+        )
+        return self._shared_schedule(
+            "halo",
+            key,
+            lambda: HaloExchange(
+                self, name, level=level, below=below, interpolation=interpolation
+            ),
+        )
+
+    def _restrict_schedule(self, name: str) -> Any:
+        from patchwork.mesh.halos import Restriction
+        from patchwork.mesh.schedules import field_key
+
+        if name not in self._field_specs:
+            raise KeyError(f"hierarchy has no field {name!r}")
+        return self._shared_schedule(
+            "restrict", (field_key(self, name),), lambda: Restriction(self, name)
+        )
 
     @sp.profile(
         "patchwork.exchange_halos", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"
@@ -1434,23 +1537,19 @@ class AMRHierarchy:
         among them the nodes it shares with the level below, keep their
         values. Each interpolation has its own schedule.
         """
-        from patchwork.mesh.halos import HaloExchange
-
         if level is None and below is None and interpolation == "bilinear":
-            self._schedule("halo", name, HaloExchange).execute()
+            self._halo_schedule(name, None, None, "bilinear").execute(
+                name=name, below=name
+            )
             return
         if below is not None and self.centering(below) != self.centering(name):
             raise ValueError(
                 f"field {below!r} is {self.centering(below)}-centered, "
                 f"{name!r} is {self.centering(name)}-centered"
             )
-
-        def build(hierarchy: AMRHierarchy, field: str) -> HaloExchange:
-            return HaloExchange(
-                hierarchy, field, level=level, below=below, interpolation=interpolation
-            )
-
-        self._schedule(f"halo/{level}/{below}/{interpolation}", name, build).execute()
+        self._halo_schedule(name, level, below, interpolation).execute(
+            name=name, below=name if below is None else below
+        )
 
     @sp.profile(
         "patchwork.restrict", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"
@@ -1465,9 +1564,7 @@ class AMRHierarchy:
         call `exchange_halos` after it for the halos. See
         `Restriction`.
         """
-        from patchwork.mesh.halos import Restriction
-
-        self._schedule("restrict", name, Restriction).execute(level=level)
+        self._restrict_schedule(name).execute(level=level, name=name)
 
     def _add_patches(
         self,
@@ -1639,7 +1736,13 @@ class AMRHierarchy:
         new.max_cells_per_rank = self.max_cells_per_rank
         new._communicators = self._communicators
         new._schedules = {}
+        new._schedule_signatures = {}
         new._flats = {}
+        new._geometries = {}
+        new._fast_geometries = {}
+        new._fast_capable_flag = None
+        new._placements = {}
+        new._patch_meta = None
         new._marker_nodes = None
         new._marker_cache = {}
         new._locators = None
@@ -1647,7 +1750,11 @@ class AMRHierarchy:
         new._field_specs = {}
         new.attrs = dict(self.attrs)
         new._full_domain_2d = getattr(self, "_full_domain_2d", None)
-        new._layout_cache = self._layout_cache
+        layout_cache = getattr(self, "_layout_cache", None)
+        if layout_cache is None:
+            layout_cache = {}
+            self._layout_cache = layout_cache
+        new._layout_cache = layout_cache
         # the base patches and the refined boxes, in the order _add_patches adds them;
         # keeping them sorted by (level, box) avoids a later sort of the patches tuple
         comm = self.comm
