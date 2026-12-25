@@ -58,7 +58,8 @@ disk. Each also has a version for [Pyccel](https://github.com/pyccel/pyccel)
 The compiled kernels use all threads of `OMP_NUM_THREADS` where there is enough work: halo
 exchanges and restrictions from about 10,000 values on. Smaller ones run on one thread, since
 waking the threads would take longer. Halo and restriction values are the same to the last bit at
-every thread count. Under MPI, keep ranks × threads at or below the number of cores: with more,
+every thread count. The first threaded call of a process also starts the threads, about 1 ms for
+20 of them. Under MPI, keep ranks × threads at or below the number of cores: with more,
 the results are the same, but the threads wait for each other and every step gets much slower.
 
 Compiling needs a C++ compiler. Without one, run the NumPy versions:
