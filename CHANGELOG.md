@@ -30,6 +30,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   were ordered by the numbers of their cells within a plane.
 - The compiled cell solver's assembly and V-cycle loops vectorise: the build of a 2D
   `CellOperator` with 655 360 cells takes about 27 % less time.
+- The compiled cell solver behind `CellOperator(backend="multigrid")` and its kernels run on all
+  OpenMP threads (`OMP_NUM_THREADS`) on levels of at least 16384 cells. The iteration counts and
+  the tolerance hold at every thread count; the solution differs by round-off between them.
 - `scatter_rows_3d`, the one-component 3D deposit of `LINEAR` on the host, is C++ instead of C, at
   the same speed; its Pyccel version is gone and the NumPy one runs without a compiler. A marker
   with a value at a NaN position gives NaN on nodes of the grid, as in `scatter_linear_3d`, where it

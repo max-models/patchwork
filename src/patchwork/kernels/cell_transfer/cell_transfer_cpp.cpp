@@ -2,12 +2,15 @@
 #include <cstdint>
 #include <cstring>
 
+#include "../cell_stencil.hpp"
+
 namespace {
 
 template <typename T, bool Add>
 inline void ring_copy(T* __restrict__ dst, const T* __restrict__ src,
-                      int64_t nf, int64_t lo, int64_t hi) {
-    for (int64_t i = 0; i < nf; ++i) {
+                      int64_t nf, int64_t lo, int64_t hi,
+                      int64_t first_row, int64_t last_row) {
+    for (int64_t i = first_row; i < last_row; ++i) {
         const int64_t row = i * nf;
         if (i < lo || i >= hi) {
             if constexpr (Add) {
@@ -33,22 +36,26 @@ inline void ring_copy(T* __restrict__ dst, const T* __restrict__ src,
     }
 }
 
+// The rows [first_row, last_row) of patch l of the finer level.
 template <typename T, bool Add>
-inline void prolong_drop(T* __restrict__ first, T* __restrict__ second,
-                         int64_t nf, int64_t pf) {
+inline void prolong_drop(const T* __restrict__ first, T* __restrict__ second,
+                         int64_t nf, int64_t pf, int64_t l,
+                         int64_t first_row, int64_t last_row) {
     const int64_t nc = nf * nf;
     const int64_t pc = pf - 1;
     const int64_t lo = nf / 4;
-    if constexpr (!Add) {
-        const int64_t total = pf * nc;
-        for (int64_t k = 0; k < total; ++k) second[k] = T(0.0);
+    if constexpr (!Add)
+        std::fill(second + l * nc + first_row * nf, second + l * nc + last_row * nf,
+                  T(0.0));
+    if (l < pc) {
+        ring_copy<T, Add>(second + l * nc, first + l * nc, nf, lo, 3 * nf / 4,
+                          first_row, last_row);
+        return;
     }
-    for (int64_t l = 0; l < pc; ++l)
-        ring_copy<T, Add>(second + l * nc, first + l * nc, nf, lo, 3 * nf / 4);
     const T* parent = first + (pc - 1) * nc;
     T* child = second + (pf - 1) * nc;
     const int64_t half = nf / 2;
-    for (int64_t i = 0; i < nf; ++i) {
+    for (int64_t i = first_row; i < last_row; ++i) {
         const int64_t m = i >> 1;
         const bool even = (i & 1) == 0;
         const int64_t x0 = even ? (lo + m - 1) : (lo + m);
@@ -78,17 +85,19 @@ inline void prolong_drop(T* __restrict__ first, T* __restrict__ second,
     }
 }
 
+// The rows [first_row, last_row) of patch l of the coarser level.
 template <typename T>
 inline void restrict_drop(const T* __restrict__ first, T* __restrict__ second,
-                          int64_t nf, int64_t pf) {
+                          int64_t nf, int64_t pf, int64_t l,
+                          int64_t first_row, int64_t last_row) {
     const int64_t nc = nf * nf;
     const int64_t pc = pf - 1;
     const int64_t lo = nf / 4;
     const int64_t hi = 3 * nf / 4;
-    const int64_t total = pc * nc;
-    for (int64_t k = 0; k < total; ++k) second[k] = T(0.0);
-    for (int64_t l = 0; l < pc; ++l)
-        ring_copy<T, true>(second + l * nc, first + l * nc, nf, lo, hi);
+    std::fill(second + l * nc + first_row * nf, second + l * nc + last_row * nf,
+              T(0.0));
+    ring_copy<T, true>(second + l * nc, first + l * nc, nf, lo, hi, first_row, last_row);
+    if (l + 1 < pc) return;
     const T* __restrict__ child = first + (pf - 1) * nc;
     T* __restrict__ parent = second + (pc - 1) * nc;
     // Gather transpose of the interpolation above. Only parent coordinates in
@@ -96,6 +105,7 @@ inline void restrict_drop(const T* __restrict__ first, T* __restrict__ second,
     // indices per axis.
     const int64_t p0 = lo - 1;
     const int64_t p1 = hi;
+    const int64_t x_first = std::max(p0, first_row), x_last = std::min(p1 + 1, last_row);
     auto index4 = [&](int64_t m, int64_t idx[4], T w[4]) {
         const int64_t cand[4] = {2 * m, 2 * (m + 1), 2 * m + 1, 2 * m - 1};
         const T ww[4] = {T(0.75), T(0.25), T(0.75), T(0.25)};
@@ -104,7 +114,7 @@ inline void restrict_drop(const T* __restrict__ first, T* __restrict__ second,
             else { idx[a] = cand[a]; w[a] = ww[a]; }
         }
     };
-    for (int64_t px = p0; px <= p1; ++px) {
+    for (int64_t px = x_first; px < x_last; ++px) {
         int64_t cx[4]; T wx[4];
         index4(px - lo, cx, wx);
         const T* __restrict__ r0 = child + cx[0] * nf;
@@ -140,18 +150,31 @@ void cell_transfer(
     (void)first_shape; (void)second_shape;
     const int64_t nf = n_fine;
     if (mode == 0 || mode == 4) {
-        if (mode == 0) prolong_drop<T, false>(first, second, nf, n_patches_fine);
-        else prolong_drop<T, true>(first, second, nf, n_patches_fine);
+        for_each_patch_rows(
+            nf, n_patches_fine, [&](int64_t l, int64_t first_row, int64_t last_row) {
+                if (mode == 0)
+                    prolong_drop<T, false>(first, second, nf, n_patches_fine, l,
+                                           first_row, last_row);
+                else
+                    prolong_drop<T, true>(first, second, nf, n_patches_fine, l,
+                                          first_row, last_row);
+            });
         return;
     }
     if (mode == 1) {
-        restrict_drop<T>(first, second, nf, n_patches_fine);
+        // the hole of the last coarse patch is filled here too: about even rows
+        for_each_patch_rows(
+            nf, n_patches_fine - 1, [&](int64_t l, int64_t first_row, int64_t last_row) {
+                restrict_drop<T>(first, second, nf, n_patches_fine, l, first_row,
+                                 last_row);
+            });
         return;
     }
     const int64_t nci = nf / 2;
     if (mode == 2 || mode == 5) {
         const bool add = (mode == 5);
-        for (int64_t i = 0; i < nf; ++i) {
+        for_each_patch_rows(nf, 1, [&](int64_t, int64_t first_row, int64_t last_row) {
+        for (int64_t i = first_row; i < last_row; ++i) {
             const int64_t m = i / 2;
             const bool even = (i % 2) == 0;
             int64_t x0 = even ? (m - 1) : m;
@@ -189,9 +212,8 @@ void cell_transfer(
             if (add) dst[nf - 1] += T(0.5) * rcur;
             else dst[nf - 1] = T(0.5) * rcur;
         }
+        });
     } else {
-        const int64_t nci2 = nci * nci;
-        for (int64_t k = 0; k < nci2; ++k) second[k] = T(0.0);
         auto index4 = [&](int64_t p, int64_t idx[4], T w[4]) {
             int64_t cand[4] = {2 * p, 2 * p + 2, 2 * p + 1, 2 * p - 1};
             T ww[4] = {
@@ -205,7 +227,8 @@ void cell_transfer(
                 else { idx[a] = cand[a]; w[a] = ww[a]; }
             }
         };
-        for (int64_t px = 0; px < nci; ++px) {
+        for_each_patch_rows(nci, 1, [&](int64_t, int64_t first_row, int64_t last_row) {
+        for (int64_t px = first_row; px < last_row; ++px) {
             int64_t cx[4]; T wx[4];
             index4(px, cx, wx);
             const T* __restrict__ r0 = first + cx[0] * nf;
@@ -228,5 +251,6 @@ void cell_transfer(
                         + wx[2] * row2 + wx[3] * row3;
             }
         }
+        });
     }
 }
