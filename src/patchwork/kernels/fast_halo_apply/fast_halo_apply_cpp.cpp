@@ -219,7 +219,6 @@ extern "C" void fast_halo_apply(
     (void)copy_to_shape;
     (void)copy_from_shape;
     (void)scratch_shape;
-    (void)result_shape;
     const i64 rows = target_shape[0];
     const int threads = patchwork_threads::team(copy_count + rows, MIN_PARALLEL);
     const bool cells = compact & 4;
@@ -231,7 +230,19 @@ extern "C" void fast_halo_apply(
         patchwork_threads::split(copy_count, threads, [&](i64 first, i64 last) {
             for (i64 i = first; i < last; ++i) scratch[i] = result[copy_from[i]];
         });
-        for (i64 i = 0; i < copy_count; ++i) result[copy_to[i]] = scratch[i];
+        // Copies may share a target, and the last one counts: each thread writes the
+        // targets in its own part of the result, in their order.
+        const i64 size = result_shape[0];
+        patchwork_threads::split(threads, threads, [&](i64 begin, i64 end) {
+            const i64 low = size * begin / threads, high = size * end / threads;
+            if (begin == 0 && end == threads) {
+                for (i64 i = 0; i < copy_count; ++i) result[copy_to[i]] = scratch[i];
+                return;
+            }
+            for (i64 i = 0; i < copy_count; ++i)
+                if (copy_to[i] >= low && copy_to[i] < high)
+                    result[copy_to[i]] = scratch[i];
+        });
     }
     const i64 mode = compact & 3;
     const i64 corners = i64(1) << ndim;

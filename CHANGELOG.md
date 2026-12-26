@@ -17,8 +17,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The compiled halo exchange and restriction kernels run on all OpenMP threads
   (`OMP_NUM_THREADS`) from about 10,000 values on, with the same values to the last bit at every
-  thread count. Smaller exchanges and the copies of shared nodes stay on one thread.
-  The restriction is also 20 to 45 % faster on one thread.
+  thread count. Smaller ones stay on one thread.
+  On one thread the restriction of large meshes takes 25 to 70 % less time; that of a few small
+  patches is unchanged.
 
 ## [0.3.0] - 2026-12-25
 

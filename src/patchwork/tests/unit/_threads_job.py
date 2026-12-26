@@ -172,6 +172,47 @@ def forked() -> None:
     print("FORKED", exitcode, flush=True)
 
 
+def no_fine_patches() -> list[np.ndarray]:
+    """Halos of a base level alone; there is nothing to restrict."""
+    mesh = AMRHierarchy(
+        base_shape=(256, 256),
+        bounds=((0.0, 1.0),) * 2,
+        base_boxes=tiles(0, 256, 16, 2),
+        comm=MPI.COMM_SELF,
+    )
+    mesh.allocate_field("u", halo=2, centering="cell")
+    for index, patch in enumerate(mesh.patches):
+        patch.field("u").local[...] = np.random.default_rng(index).random((16, 16))
+    mesh.exchange_halos("u")
+    before = values(mesh)
+    mesh.restrict("u")
+    after = values(mesh)
+    assert all((after[index] == value).all() for index, value in before.items())
+    return list(after.values())
+
+
+def not_a_number() -> list[np.ndarray]:
+    """A NaN reaches the values that read it only, and a refused call changes nothing."""
+    mesh = build(LARGE[1], "cell", False, MPI.COMM_SELF)
+    mesh.patches[-1].field("u").local[3, 5] = np.nan
+    before = values(mesh)
+    for call in (mesh.exchange_halos, mesh.restrict):
+        try:
+            call("no such field")
+        except KeyError:
+            continue
+        raise AssertionError("an unknown field was accepted")
+    after = values(mesh)
+    for index, value in before.items():
+        np.testing.assert_array_equal(after[index], value)
+    mesh.exchange_halos("u")
+    mesh.restrict("u")
+    found = values(mesh)
+    assert 1 < sum(np.isnan(value).sum() for value in found.values()) < 100
+    # the sign and payload of a NaN may differ between compiled loops
+    return [np.nan_to_num(value, nan=-7.0) for value in found.values()]
+
+
 def main() -> None:
     comm = MPI.COMM_WORLD
     digest = hashlib.sha256()
@@ -180,6 +221,10 @@ def main() -> None:
     ):
         mesh = build(case, centering, periodic, comm)
         alone = build(case, centering, periodic, MPI.COMM_SELF)
+        for one in (mesh, alone):
+            one.restrict(
+                "u"
+            )  # before an exchange makes the copies of shared nodes equal
         for step in range(3):
             for one in (mesh, alone):
                 one.exchange_halos("u")
@@ -197,6 +242,9 @@ def main() -> None:
             assert len(merged) == len(mesh.patches)
             for index in sorted(merged):
                 digest.update(np.ascontiguousarray(merged[index]).tobytes())
+    for values_of in (no_fine_patches, not_a_number):
+        for value in values_of():
+            digest.update(np.ascontiguousarray(value).tobytes())
     if comm.Get_rank() == 0:
         print("DIGEST", digest.hexdigest())
         sys.stdout.flush()
