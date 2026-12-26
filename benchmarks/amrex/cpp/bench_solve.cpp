@@ -263,6 +263,10 @@ int main(int argc, char* argv[]) {
             unknowns += rhs[lev].boxArray().numPts();
         }
 
+        // the largest peak of one rank
+        double peak = peak_mb();
+        ParallelDescriptor::ReduceRealMax(peak);
+
         amrex::Print() << "{\"code\": \"amrex\", \"mode\": \"" << mode
                        << "\", \"ndim\": " << AMREX_SPACEDIM << ", \"n_cell\": " << n_cell
                        << ", \"nlevels\": " << nlevels << ", \"ranks\": "
@@ -270,7 +274,7 @@ int main(int argc, char* argv[]) {
                        << ", \"data_s\": " << t_data << ", \"build_s\": " << t_build
                        << ", \"first_solve_s\": " << first << ", \"solve_s\": " << median
                        << ", \"iterations\": " << iterations << ", \"error\": " << error
-                       << ", \"peak_mb\": " << peak_mb() << "}\n";
+                       << ", \"peak_mb\": " << peak << "}\n";
     }
     amrex::Finalize();
 }
