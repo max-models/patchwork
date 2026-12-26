@@ -1,6 +1,52 @@
 // Shared helpers for the 2D structured cell multigrid kernels.
 #pragma once
+#include <algorithm>
 #include <cstdint>
+
+#include "patchwork/kernels/threads.hpp"
+
+// Fewest cells worth waking the threads.
+constexpr int64_t CELL_MIN_PARALLEL = 16384;
+
+// Call body(l, first, last) for the rows [first, last) of every patch l of a level of
+// central nested patches (n by n cells, all but the last with a hole in the middle). On
+// several threads each takes contiguous rows, of about as many cells outside the holes.
+template <typename Body>
+inline void for_each_patch_rows(int64_t n, int64_t npatches, Body&& body) {
+    const int64_t lo = n / 4;
+    const int64_t hole = 3 * n / 4 - lo;
+    // the cells outside the holes in the rows before `row`, counted through the patches
+    const auto before = [&](int64_t row) {
+        const int64_t l = row / n, i = row % n;
+        const int64_t holes = std::min(l, npatches - 1) * hole
+            + (l + 1 < npatches ? std::clamp(i - lo, int64_t(0), hole) : 0);
+        return row * n - holes * hole;
+    };
+    const int64_t rows = n * npatches;
+    const int64_t cells = rows > 0 ? before(rows) : 0;
+    const int threads = patchwork_threads::team(cells, CELL_MIN_PARALLEL);
+    if (threads == 1) {
+        for (int64_t l = 0; l < npatches; ++l) body(l, int64_t(0), n);
+        return;
+    }
+    const auto row_of = [&](int64_t cell) {
+        int64_t low = 0, high = rows;
+        while (low < high) {
+            const int64_t middle = (low + high) / 2;
+            if (before(middle) < cell) low = middle + 1;
+            else high = middle;
+        }
+        return low;
+    };
+    patchwork_threads::split(cells, threads, [&](int64_t first, int64_t last) {
+        const int64_t stop = row_of(last);
+        for (int64_t row = row_of(first); row < stop;) {
+            const int64_t l = row / n, end = std::min(stop, (l + 1) * n);
+            body(l, row - l * n, end - l * n);
+            row = end;
+        }
+    });
+}
 
 template <typename T>
 inline T cell_mean(T a, T b, int64_t arithmetic) {
