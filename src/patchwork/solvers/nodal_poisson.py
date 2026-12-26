@@ -1022,8 +1022,11 @@ class NodalPoisson:
         moved = nodes_change.moved_rows.copy()
         moved[to_new[kept]] |= self.fixed[to_new[kept]] != old.fixed[kept]
         if self._owner is not None:
-            # the cells at the surface of a body: its shape is the user's function,
-            # which may have changed since
+            # the shape of a body is the user's function, which may have changed since:
+            # the nodes that went into or out of one (a hanging node is never in
+            # ``fixed``), and the cells at the surfaces
+            assert old._owner is not None
+            moved[to_new[kept]] |= self._owner[to_new[kept]] != old._owner[kept]
             solid = self._owner >= 0
             corners = nodes.cell_corners
             cells |= any_corner(solid, corners) & any_corner(~solid, corners)

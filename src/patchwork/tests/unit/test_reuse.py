@@ -1098,6 +1098,17 @@ class _MovingDisc:
         return (p[0] - self.centre) ** 2 + (p[1] - 0.5) ** 2 < 0.02
 
 
+class _Disc:
+    """A disc that is moved in place."""
+
+    def __init__(self, centre: tuple[float, float], radius: float) -> None:
+        self.centre, self.radius = centre, radius
+
+    def __call__(self, p):
+        x, y = self.centre
+        return (p[0] - x) ** 2 + (p[1] - y) ** 2 < self.radius**2
+
+
 @pytest.mark.parametrize("backend", ["multigrid", "lu"])
 @pytest.mark.parametrize("kind", ["nodal", "cells"])
 @pytest.mark.parametrize(
@@ -1160,6 +1171,31 @@ def test_a_body_changed_in_place_between_two_levels_of_patches(
     rebuilt = solver.rebuild(meshes[1])
     fresh, _ = _solver_of(kind, meshes[1], options, backend)
     _assert_like_fresh(rebuilt, fresh, f"{kind} {fixed} {after}")
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "lu"])
+@pytest.mark.parametrize("kind", ["nodal", "neumann", "cells"])
+@pytest.mark.parametrize("ratio", [2, 4])
+def test_a_body_leaves_or_enters_a_hanging_node(
+    kind: str, ratio: int, backend: str
+) -> None:
+    """A body over a single hanging node: away from the surface it has afterwards."""
+    away, edge = (0.9, 0.1), (6 / 16, 5.5 / 16)
+    disc = _Disc(edge, 0.6 / 16 / ratio)
+    body = (EmbeddedNeumann if kind == "neumann" else EmbeddedDirichlet)(disc, 1.0)
+    kind = "cells" if kind == "cells" else "nodal"
+    options = {"reaction": 1.0, "embedded": [body]}
+    stays = ((2, 6), (4, 8))
+    old = _with_patches(stays, ((12, 14), (4, 6)), base=16, ratio=ratio)
+    new = _with_patches(stays, ((12, 14), (10, 12)), base=16, ratio=ratio)
+    for before, after in ((edge, away), (away, edge)):
+        disc.centre = before
+        solver, _ = _solver_of(kind, old, options, backend)
+        disc.centre = after
+        rebuilt = solver.rebuild(new)
+        fresh, _ = _solver_of(kind, new, options, backend)
+        assert rebuilt.assembled_rows < fresh.assembled_rows
+        _assert_like_fresh(rebuilt, fresh, f"{kind} {before} {after}")
 
 
 @pytest.mark.parametrize("implementation", ["numpy", None])
