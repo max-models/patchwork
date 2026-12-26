@@ -546,6 +546,7 @@ def test_a_block_solve_stays_on_the_device() -> None:
 
 SCHEDULES_CHECK = """
 from contextlib import contextmanager
+from itertools import product
 
 import numpy as np
 import cunumpy as xp
@@ -553,7 +554,7 @@ from cunumpy import kernel_testing
 from cunumpy.profiling import count_transfers
 
 from patchwork import AMRHierarchy
-from patchwork.mesh import halos
+from patchwork.mesh import halos, schedules
 
 calls = []
 
@@ -580,8 +581,8 @@ def counted_calls(device):
             setattr(module, name, function)
 
 
-def run(ndim, levels, dtype, device):
-    mesh = AMRHierarchy(base_shape=(8,) * ndim, periodic=(True,) + (False,) * (ndim - 1))
+def run(ndim, periodic, levels, dtype, device):
+    mesh = AMRHierarchy(base_shape=(8,) * ndim, periodic=(periodic,) + (False,) * (ndim - 1))
     if levels > 1:
         mesh.add_patch(level=1, box=((4, 10),) * ndim)
         mesh.add_patch(level=1, box=((10, 14),) + ((4, 10),) * (ndim - 1))
@@ -589,6 +590,9 @@ def run(ndim, levels, dtype, device):
     with counted_calls(device):
         mesh.allocate_field("u", halo=1, dtype=dtype)
     assert bool(calls) == device  # the schedules are built here
+    if device and levels > 1 and schedules.fast_capable(mesh):
+        assert not periodic
+        assert "_expanded_rows" in calls, ndim  # a corner and fractions per point
     fields = []
     for seed in (1, 2):
         rng = np.random.default_rng(seed)
@@ -606,15 +610,15 @@ def run(ndim, levels, dtype, device):
     return fields
 
 
-for ndim in (1, 2, 3):
-    for levels in (1, 2):
-        for dtype, tolerance in ((np.float64, 1e-12), (np.float32, 1e-6)):
-            host = run(ndim, levels, dtype, False)
-            with kernel_testing.fake_cupy_session(), \\
-                    xp.kernels.use_device_kernel_implementation("cuda"):
-                device = run(ndim, levels, dtype, True)
-            for a, b in zip(host, device, strict=True):
-                assert np.allclose(b, a, rtol=0, atol=tolerance * max(abs(a).max(), 1.0)), (ndim, levels, dtype)
+for ndim, periodic, levels in product((1, 2, 3), (False, True), (1, 2)):
+    for dtype, tolerance in ((np.float64, 1e-12), (np.float32, 1e-6)):
+        host = run(ndim, periodic, levels, dtype, False)
+        with kernel_testing.fake_cupy_session(), \\
+                xp.kernels.use_device_kernel_implementation("cuda"):
+            device = run(ndim, periodic, levels, dtype, True)
+        for a, b in zip(host, device, strict=True):
+            assert np.allclose(b, a, rtol=0, atol=tolerance * max(abs(a).max(), 1.0)), (
+                ndim, periodic, levels, dtype)
 """
 
 

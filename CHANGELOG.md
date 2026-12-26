@@ -51,6 +51,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A refined mesh without periodic axes can be used on a GPU on several ranks: allocating a field
+  raised a `TypeError` when the schedule of its restriction was built.
+- `accumulate_halos` works when the active backend is not the one the fields were made with.
 - The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
   "Factor is exactly singular" or takes hundreds of iterations for some embedded bodies. Coarse
   nodes inside a body could reach the same single free fine node, so the coarse operator was

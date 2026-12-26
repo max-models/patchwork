@@ -221,7 +221,7 @@ class Accumulation:
         self._flat_plan: tuple[Any, Any, Any] | None = None
         self._distributed_plan: tuple[Any, ...] | None = None
         self._device_plan: tuple[Any, Any] | None = None
-        self._distributed_gpu: bool | None = None
+        self._on_gpu: bool | None = None
 
     def _halo_frames(self) -> list[tuple[Any, list[tuple[slice, ...]]]]:
         """The halo of every local patch: its array and the slices of the frame."""
@@ -423,15 +423,12 @@ class Accumulation:
         copies goes straight into the owner copies, along paths found at the first
         call.
         """
-        if self._halos is None:
-            self._halos = self._halo_frames()
-        on_gpu = False
-        for array, _ in self._halos:
-            on_gpu = on_gpu or xp.is_gpu(array.local_with_halos)
-        if on_gpu:
+        if self._on_gpu:
             self._drop_halos_device()
             self._execute_device()
             return
+        if self._halos is None:
+            self._halos = self._halo_frames()
         for array, frame in self._halos:
             storage = array.local_with_halos
             for part in frame:
@@ -576,8 +573,7 @@ class Accumulation:
             )
             np.add.at(storage, where, values[chosen])
 
-    def execute(self) -> None:
-        """Add the halos and move the charge. Collective over the hierarchy's communicator."""
+    def _execute(self) -> None:
         if self._hierarchy.comm.Get_size() == 1:
             self._execute_serial()
             return
@@ -588,15 +584,25 @@ class Accumulation:
         for handle in pending:
             if handle is not None:
                 handle.wait()
-        if self._distributed_gpu is None:
-            local_gpu = xp.get_backend() == "cupy" or any(
-                xp.is_gpu(patch.field(self._name).local_with_halos)
-                for patch in self._hierarchy.local_patches
-            )
-            self._distributed_gpu = bool(
-                self._hierarchy.comm.allreduce(int(local_gpu), op=MPI.MAX)
-            )
-        if self._distributed_gpu:
+        if self._on_gpu:
             self._execute_device()
             return
         self._execute_distributed_host()
+
+    def execute(self) -> None:
+        """Add the halos and move the charge. Collective over the hierarchy's communicator."""
+        if self._on_gpu is None:
+            # where the fields are; a rank without patches does as the others
+            on_gpu = any(
+                xp.is_gpu(patch.field(self._name).local_with_halos)
+                for patch in self._hierarchy.local_patches
+            )
+            if self._hierarchy.comm.Get_size() > 1:
+                on_gpu = self._hierarchy.comm.allreduce(on_gpu, op=MPI.LOR)
+            self._on_gpu = bool(on_gpu)
+        backend = "cupy" if self._on_gpu else "numpy"
+        if xp.get_backend() == backend:
+            self._execute()
+        else:  # mpiarray makes its indices and buffers with the active backend
+            with xp.use_backend(backend, strict=True):
+                self._execute()

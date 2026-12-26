@@ -759,7 +759,8 @@ class _FastIndexPlan:
         if len(self._send_parts) == 1:
             number, start, end, index = self._send_parts[0]
             if (
-                start == 0
+                isinstance(index, np.ndarray)  # sent without packing on the host only
+                and start == 0
                 and end == self._send_size
                 and index.dtype == np.int32
                 and index.size == self._send_size
@@ -954,7 +955,7 @@ class _FastIndexPlan:
                 else:
                     for number, start, end, index in self._send_parts:
                         send[start:end] = flat_sources[number][index]
-            itemsize = int(np.asarray(send).dtype.itemsize)
+            itemsize = int(send.dtype.itemsize)
             sent_bytes = int(self._send_size) * itemsize
             received_bytes = int(self._receive_size) * itemsize
             sent_messages = int(np.count_nonzero(self._send_counts))
