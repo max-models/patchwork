@@ -73,7 +73,8 @@ its two sides. That is exact for linear fields and for the uniform axial field
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -456,10 +457,11 @@ class CellMultigrid:
         counted = [0]
 
         def counter(value: float) -> None:
+            # SciPy's value is relative to the residual at the start of the cycle
             counted[0] += 1
             self.iterations = counted[0]
-            self.residuals.append(float(value))
-            self.last_residual = float(value)
+            self.last_residual = float(value) * size / norm
+            self.residuals.append(self.last_residual)
 
         def product(vector: np.ndarray) -> np.ndarray:
             return self.vcycle.cycle(vector)
@@ -470,7 +472,7 @@ class CellMultigrid:
             dtype=float,
         )
         solution = np.zeros_like(b)
-        residual = b
+        residual, size = b, norm
         for _ in range(cycles):
             y, _ = scipy.sparse.linalg.gmres(
                 preconditioned,
@@ -2028,6 +2030,26 @@ class CellOperator:
         """Raise if the hierarchy changed since the operator was assembled."""
         require_layout(self.cells.hierarchy, self._layout, "CellOperator")
 
+    @contextmanager
+    def _all_or_nothing(self) -> Iterator[None]:
+        """Take the operator back to what it was if a change is refused halfway.
+
+        The arrays of the operator are replaced, never written into, so references to
+        them are enough; the cache of the geometry is filled in place and copied. The
+        solvers are updated in place and may be large: the old one is not kept, and is
+        set up again at the next solve after a refused change.
+        """
+        solvers = ("_fast", "solver", "_solver_matrix", "_solver_backend_name")
+        solvers += ("_factorization", "_preconditioner")
+        before = {k: v for k, v in self.__dict__.items() if k not in solvers}
+        before["_geometry"] = dict(self._geometry)
+        try:
+            yield
+        except BaseException:
+            self.__dict__.clear()
+            self.__dict__.update(before, **dict.fromkeys(solvers))
+            raise
+
     def _fast_solve(
         self,
         source: CellValue | str | None,
@@ -2074,7 +2096,8 @@ class CellOperator:
         except NotConvergedError:
             # large jumps of the coefficient, or values outside the range of its
             # float32 levels: the general multigrid takes them, from here on
-            self._assemble_general()
+            with self._all_or_nothing():
+                self._assemble_general()
             return self.solve(source, potential, integrated=integrated)
         self.iterations = int(solver.iterations)
         self.last_solve = "iterative"
@@ -2256,42 +2279,43 @@ class CellOperator:
                 for body, value in zip(bodies, body_values, strict=True)
             )
         self._refuse_singular(new_faces, bodies, self.reaction)
-        self._faces, self._embedded = new_faces, bodies
-        if self._fast_mode:
-            parsed = parse_conditions(new_faces)
-            if bodies or parsed is None:
-                # bodies, and complex or varying values
-                self._assemble_general()
-            else:
-                mask, specs = parsed
-                solver = self._ensure_fast_solver()
-                if kind_changed:
-                    self.solver_updates += 1
-                    solver.update(
-                        diffusion=self.diffusion,
-                        boundary_mask=mask,
-                        condition_specs=specs,
-                    )
+        with self._all_or_nothing():
+            self._faces, self._embedded = new_faces, bodies
+            if self._fast_mode:
+                parsed = parse_conditions(new_faces)
+                if bodies or parsed is None:
+                    # bodies, and complex or varying values
+                    self._assemble_general()
                 else:
-                    solver.set_conditions(specs, mask)
-            self.condition_updates += 1
-            return
+                    mask, specs = parsed
+                    solver = self._ensure_fast_solver()
+                    if kind_changed:
+                        self.solver_updates += 1
+                        solver.update(
+                            diffusion=self.diffusion,
+                            boundary_mask=mask,
+                            condition_specs=specs,
+                        )
+                    else:
+                        solver.set_conditions(specs, mask)
+                self.condition_updates += 1
+                return
 
-        if kind_changed or embedded_changed:
-            self._pattern = None
-            self._geometry = {}
-            self._factorization = None
-            self._preconditioner = None
-            self.solver = None
-            self._solver_matrix = None
-            self._solver_backend_name = None
-            self._chosen_backend = None
-            self._classify_bodies()
-            self._assemble()
-            self.set_reaction(self._reaction_arg)
-        else:
-            self._update_values()
-        self.condition_updates += 1
+            if kind_changed or embedded_changed:
+                self._pattern = None
+                self._geometry = {}
+                self._factorization = None
+                self._preconditioner = None
+                self.solver = None
+                self._solver_matrix = None
+                self._solver_backend_name = None
+                self._chosen_backend = None
+                self._classify_bodies()
+                self._assemble()
+                self.set_reaction(self._reaction_arg)
+            else:
+                self._update_values()
+            self.condition_updates += 1
 
     def _check_anchored(self, c: np.ndarray) -> None:
         if not self._num_unknowns:
@@ -2530,46 +2554,47 @@ class CellOperator:
         if np.all(np.imag(c) == 0.0):
             c = np.real(c)
         self._refuse_singular(self._faces, self._embedded, c)
-        if self._fast_mode:
-            value = self._fast_reaction_scalar(reaction)
-            if value is None:
-                # complex or varying
-                self._reaction_arg = reaction
-                self._assemble_general()
+        with self._all_or_nothing():
+            if self._fast_mode:
+                value = self._fast_reaction_scalar(reaction)
+                if value is None:
+                    # complex or varying
+                    self._reaction_arg = reaction
+                    self._assemble_general()
+                    return
+                solver = self._ensure_fast_solver()
+                solver.update(diffusion=self.diffusion, reaction=value)
+                self.reaction = np.asarray(value, dtype=float)
+                self._reaction_arg = value
+                self.solver_updates += 1
                 return
-            solver = self._ensure_fast_solver()
-            solver.update(diffusion=self.diffusion, reaction=value)
-            self.reaction = np.asarray(value, dtype=float)
-            self._reaction_arg = value
-            self.solver_updates += 1
-            return
 
-        self._reaction_arg = reaction
-        self.reaction = c
-        pattern = self._pattern
-        if pattern is not None and pattern["whole"]:
-            # no bodies: add the reaction on the diagonal of the kept pattern
-            stiffness = self._stiffness_free
-            data = stiffness.data.astype(np.result_type(stiffness.data, c))
-            data[pattern["csc_diagonal"]] += c * self._volumes_free
-            free_block = sparse.csc_matrix(
-                (data, stiffness.indices, stiffness.indptr), shape=stiffness.shape
-            )
-        else:
-            free_block = self._stiffness_free + sparse.diags(
-                c[self.free] * self._volumes_free
-            )
-        if self._floating:
-            self.matrix = sparse.bmat(
-                [
-                    [free_block, self.floating_coupling],
-                    [self.floating_coupling.T, self._floating_self],
-                ]
-            ).tocsc()
-        else:
-            self.matrix = free_block.tocsc()
-        self._update_values()
-        self._new_matrix()
+            self._reaction_arg = reaction
+            self.reaction = c
+            pattern = self._pattern
+            if pattern is not None and pattern["whole"]:
+                # no bodies: add the reaction on the diagonal of the kept pattern
+                stiffness = self._stiffness_free
+                data = stiffness.data.astype(np.result_type(stiffness.data, c))
+                data[pattern["csc_diagonal"]] += c * self._volumes_free
+                free_block = sparse.csc_matrix(
+                    (data, stiffness.indices, stiffness.indptr), shape=stiffness.shape
+                )
+            else:
+                free_block = self._stiffness_free + sparse.diags(
+                    c[self.free] * self._volumes_free
+                )
+            if self._floating:
+                self.matrix = sparse.bmat(
+                    [
+                        [free_block, self.floating_coupling],
+                        [self.floating_coupling.T, self._floating_self],
+                    ]
+                ).tocsc()
+            else:
+                self.matrix = free_block.tocsc()
+            self._update_values()
+            self._new_matrix()
 
     @sp.profile("patchwork.cell_operator_set_diffusion", tags=PROFILE_TAGS)
     def set_diffusion(self, diffusion: CellValue) -> None:
@@ -2582,26 +2607,19 @@ class CellOperator:
             self._cut_cell.set_diffusion(diffusion)
             self._sync_cut()
             return
-        if self._fast_mode:
-            self._check_layout()
-            values = self.cells.evaluate(diffusion)
-            if np.any(values < 0.0):
-                raise ValueError("the diffusion coefficient must not be negative")
-            self._diffusion_arg = diffusion
-            self.diffusion = values
-            solver = self._ensure_fast_solver()
-            solver.update(diffusion=values)
-            self.solver_updates += 1
-            return
-
         self._check_layout()
         values = self.cells.evaluate(diffusion)
         if np.any(values < 0.0):
             raise ValueError("the diffusion coefficient must not be negative")
-        self._diffusion_arg = diffusion
-        self.diffusion = values
-        self._assemble()
-        self.set_reaction(self.reaction)
+        with self._all_or_nothing():
+            self._diffusion_arg = diffusion
+            self.diffusion = values
+            if self._fast_mode:
+                self._ensure_fast_solver().update(diffusion=values)
+                self.solver_updates += 1
+                return
+            self._assemble()
+            self.set_reaction(self.reaction)
 
     # Solving --------------------------------------------------------------------#
     @property

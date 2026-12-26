@@ -320,6 +320,35 @@ def test_a_solve_that_stops_early_is_no_solution() -> None:
         operator.solve(np.cos(3.0 * x))
 
 
+def test_a_solve_above_the_tolerance_ends_at_the_rounding_of_an_lu() -> None:
+    """However few iterations it gets: it raises, or its residual is a direct solve's."""
+    mesh = _mesh(64)
+    x = CompositeCells(mesh).centers[:, 0]
+    options = {"diffusion": np.where(x < 0.5, 1.0, 1.0e6), "reaction": 1.0}
+    direct = CellOperator(mesh, backend="lu", **options)
+    matrix, load = direct.matrix, np.cos(3.0 * x) * direct.cells.volumes
+
+    def backward_error(u: np.ndarray) -> float:
+        terms = abs(matrix) @ np.abs(u) + np.abs(load)
+        return np.linalg.norm(load - matrix @ u) / np.linalg.norm(terms)
+
+    limit = 20.0 * backward_error(direct.solve(integrated=load))
+    refused = accepted = 0
+    for iterations in range(5, 80, 5):
+        backend = CellMultigridBackend(max_iterations=iterations)
+        operator = CellOperator(mesh, backend=backend, **options)
+        operator._assemble_general()
+        try:
+            found = operator.solve(integrated=load)
+        except RuntimeError:
+            refused += 1
+            continue
+        accepted += 1
+        assert backward_error(found) < limit
+    assert refused >= 3
+    assert accepted >= 3
+
+
 @pytest.mark.parametrize("right", [2.0, 1.0e4])
 @pytest.mark.parametrize("form", ["array", "callable", "integrated", "field"])
 def test_a_complex_source_keeps_its_imaginary_part(form: str, right: float) -> None:
@@ -433,6 +462,70 @@ def test_a_refused_change_leaves_the_operator_as_it_was(
         operator.set_conditions({"x_lower": Neumann(0.0), "x_upper": Neumann(0.0)})
 
 
+def _raising(p):
+    raise ArithmeticError("no value here")
+
+
+def _refused_halfway(operator: CellOperator, name: str) -> None:
+    """A change that is found out only while the new operator is assembled."""
+    off_the_mesh = EmbeddedDirichlet(lambda p: p[0] > 9.0, 1.0)
+    if name == "body off the mesh":
+        with pytest.raises(ValueError, match="singular"):
+            operator.set_conditions({"x_lower": Neumann(0.0)}, embedded=[off_the_mesh])
+    elif name == "wall of a wrong shape":
+        with pytest.raises(ValueError):
+            operator.set_conditions({"x_lower": Dirichlet(lambda x, y: np.ones(3))})
+    elif name == "wall that raises":
+        with pytest.raises(ArithmeticError):
+            operator.set_conditions({"x_lower": Dirichlet(lambda x, y: _raising(x))})
+    else:
+        with pytest.raises(ArithmeticError):
+            operator.set_conditions(
+                {"x_lower": Dirichlet(7.0)}, embedded=[EmbeddedDirichlet(_raising, 1.0)]
+            )
+
+
+@pytest.mark.parametrize("solved", [False, True])
+@pytest.mark.parametrize("backend", ["multigrid", "lu"])
+@pytest.mark.parametrize("right", [2.0, 1.0e4])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "body off the mesh",
+        "wall of a wrong shape",
+        "wall that raises",
+        "body that raises",
+    ],
+)
+def test_a_change_refused_halfway_leaves_the_operator_as_it_was(
+    name: str, right: float, backend: str, solved: bool
+) -> None:
+    """Neither the next solve nor the next change sees any of it."""
+    mesh = _mesh(64)
+    x, y = CompositeCells(mesh).centers.T
+    source = np.cos(3.0 * x) * y
+    faces = {face: Neumann(0.0) for face in ("x_upper", "y_lower", "y_upper")}
+    options = {
+        "diffusion": np.where(x < 0.5, 1.0, right),
+        "faces": {"x_lower": Dirichlet(1.0), **faces},
+    }
+    operator = CellOperator(mesh, backend=backend, **options)
+    if solved:
+        operator.solve(source)
+    _refused_halfway(operator, name)
+    expected = CellOperator(mesh, backend="lu", **options)
+    atol = 1.0e-9
+    np.testing.assert_allclose(
+        operator.solve(source), expected.solve(source), rtol=1.0e-8, atol=atol
+    )
+    _refused_halfway(operator, name)
+    for one in (operator, expected):
+        one.set_reaction(1.0)
+    np.testing.assert_allclose(
+        operator.solve(source), expected.solve(source), rtol=1.0e-8, atol=atol
+    )
+
+
 def test_a_reaction_that_would_leave_the_operator_singular_is_refused() -> None:
     mesh = _mesh(64)
     walls = ("x_lower", "x_upper", "y_lower", "y_upper")
@@ -463,3 +556,67 @@ def test_a_hole_in_the_domain_holds_the_constant() -> None:
     with pytest.raises(ValueError, match="singular"):
         operator.set_conditions({"inner": Neumann(0.0)})
     assert np.isfinite(operator.solve(1.0)).all()
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "lu"])
+def test_unknowns_without_a_coefficient_are_refused_and_forgotten(backend: str) -> None:
+    mesh = _mesh(64)
+    x = CompositeCells(mesh).centers[:, 0]
+    source, part = np.cos(3.0 * x), np.where(x < 0.5, 1.0, 0.0)
+    operator = CellOperator(mesh, diffusion=part, reaction=1.0, backend=backend)
+    expected = operator.solve(source)
+    with pytest.raises(ValueError, match="neither diffusion nor reaction"):
+        operator.set_reaction(0.0)
+    np.testing.assert_allclose(operator.solve(source), expected, rtol=1.0e-8)
+    operator.set_diffusion(1.0)
+    operator.set_reaction(0.0)
+    expected = operator.solve(source)
+    with pytest.raises(ValueError, match="neither diffusion nor reaction"):
+        operator.set_diffusion(part)
+    np.testing.assert_allclose(operator.solve(source), expected, rtol=1.0e-8)
+
+
+@pytest.mark.parametrize("backend", ["multigrid", "lu"])
+def test_a_refused_body_leaves_nothing_for_the_next_one(backend: str) -> None:
+    """The first one is refused after the geometry around it was found."""
+    mesh = _mesh(64)
+    x, y = CompositeCells(mesh).centers.T
+    source = np.cos(3.0 * x) * y
+
+    def disc(centre: float) -> EmbeddedDirichlet:
+        return EmbeddedDirichlet(lambda p: (p[0] - centre) ** 2 + p[1] ** 2 < 0.04, 1.0)
+
+    operator = CellOperator(mesh, reaction=1.0, backend=backend)
+    with pytest.raises(ValueError):
+        operator.set_conditions(
+            {"y_upper": Dirichlet(lambda x, y: np.ones(3))}, embedded=[disc(0.3)]
+        )
+    operator.set_conditions(embedded=[disc(0.7)])
+    expected = CellOperator(mesh, reaction=1.0, embedded=[disc(0.7)], backend="lu")
+    np.testing.assert_allclose(
+        operator.solve(source), expected.solve(source), rtol=1.0e-8, atol=1.0e-12
+    )
+
+
+@pytest.mark.parametrize("right", [2.0, 1.0e4])
+def test_a_solver_whose_update_fails_is_set_up_again(right: float) -> None:
+    """It is updated in place, so it may hold half of the refused change."""
+    mesh = _mesh(64)
+    x = CompositeCells(mesh).centers[:, 0]
+    source, values = np.cos(3.0 * x), np.where(x < 0.5, 1.0, right)
+    operator = CellOperator(
+        mesh, diffusion=values, reaction=1.0, backend="multigrid", rtol=1.0e-12
+    )
+    expected = operator.solve(source)
+    assert operator._fast_mode == (right == 2.0)
+    solver = operator.solver
+    update = solver.update
+
+    def failing(*args, **kwargs):
+        update(*args, **kwargs)
+        raise MemoryError
+
+    solver.update = failing
+    with pytest.raises(MemoryError):
+        operator.set_diffusion(5.0)
+    np.testing.assert_allclose(operator.solve(source), expected, rtol=1.0e-8)
