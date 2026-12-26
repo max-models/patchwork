@@ -1,5 +1,7 @@
 """Save or load a hierarchy: ``mpirun -n N python _mpi_output_job.py save|load FILE [PLACEMENT]``.
 
+``fail FILE PLACE RANK`` saves with an error on one rank (`fail_at`), which ends the job.
+
 A test runs it twice with different numbers of ranks. The values of a field on a patch are
 random numbers seeded by the patch and the field, so the loading run knows them without
 the saving one. Prints ``MPI_JOB_OK`` on rank 0 if every value is the same.
@@ -10,6 +12,7 @@ from __future__ import annotations
 import sys
 import zlib
 
+import h5py
 import numpy as np
 from maybempi import MPI
 
@@ -105,8 +108,58 @@ def differences(mesh: AMRHierarchy) -> list[str]:
     return wrong
 
 
+def fail_at(place: str, rank: int) -> None:
+    """Let this ``rank`` fail in one of the steps of a save by all ranks.
+
+    ``open``, ``mesh``, ``dataset``, ``block`` or ``close``; or a number: the largest file, in
+    bytes, that the system lets the rank write.
+    """
+    if RANK != rank:
+        return
+    if place.isdigit():
+        import resource
+
+        _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (int(place), hard))
+        return
+    owner, method = {
+        "open": (h5py.File, "__init__"),
+        "mesh": (h5py.Group, "create_group"),
+        "dataset": (h5py.Group, "create_dataset"),
+        "block": (h5py.Dataset, "__setitem__"),
+        "close": (h5py.File, "close"),
+    }[place]
+    open_file, real = h5py.File.__init__, getattr(owner, method)
+    # not `File.driver`, which is collective; the check before has a file in memory
+    together = []
+
+    def opening(self, *args, **kwargs):
+        if kwargs.get("driver") == "mpio":
+            together.append(self)
+            if place == "open":
+                raise OSError("No space left on device")
+        open_file(self, *args, **kwargs)
+
+    def failing(self, *args, **kwargs):
+        name = {"dataset": str(args[0]) if args else "", "block": self.name}.get(place)
+        if together and (name is None or name.endswith("/phi")):
+            raise OSError("No space left on device")
+        return real(self, *args, **kwargs)
+
+    if place != "open":
+        setattr(owner, method, failing)
+    h5py.File.__init__ = opening
+
+
 def main() -> None:
     action, path = sys.argv[1:3]
+    if action == "fail":
+        mesh = build(WORLD)
+        mesh.attrs["step"] = 8  # not the file that is there already
+        fail_at(sys.argv[3], int(sys.argv[4]))
+        mesh.save(path)
+        print("SAVED", flush=True)
+        return
     placement = sys.argv[3] if len(sys.argv) > 3 else "all"
     if action == "save":
         build(WORLD, placement).save(path)

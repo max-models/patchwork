@@ -45,6 +45,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `AMRHierarchy.save` with an MPI build of h5py: an error on one rank while the file is written
+  prints its message and ends the job with `comm.Abort`, instead of leaving the ranks waiting for
+  each other in HDF5. An older file of this name stays.
+- `AMRHierarchy.attrs` keeps strings of any length in a file; those above 15,000 characters were
+  refused.
 - The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
   "Factor is exactly singular" or takes hundreds of iterations for some embedded bodies. Coarse
   nodes inside a body could reach the same single free fine node, so the coarse operator was

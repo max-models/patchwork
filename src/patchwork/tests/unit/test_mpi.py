@@ -162,3 +162,44 @@ def test_a_restart_on_another_number_of_ranks(
             env=env,
         )
         assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize(
+    "place", ["open", "mesh", "dataset", "block", "close", "20000"]
+)
+def test_a_save_that_fails_on_one_rank_ends_the_job(
+    tmp_path: Path, place: str, rank: int
+) -> None:
+    """With the message of that rank, and no rank waits; the older file stays."""
+    h5py = pytest.importorskip("h5py")
+    if not h5py.get_config().mpi:
+        pytest.skip("rank 0 writes the file: needs an h5py built for MPI")
+    job = Path(__file__).with_name("_mpi_output_job.py")
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+
+    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+        # `timeout` ends the ranks too, which wait for each other if the test fails
+        return subprocess.run(
+            ["timeout", "-k", "5", "60", MPIRUN, "-n", "2", "--oversubscribe"]
+            + [sys.executable, str(job), *arguments],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            env=env,
+        )
+
+    path = str(tmp_path / "f.h5")
+    assert "MPI_JOB_OK" in run("save", path).stdout
+    failed = run("fail", path, place, str(rank))
+    output = failed.stdout[-2000:] + failed.stderr[-3000:]
+    assert failed.returncode not in (0, 124, 137), output
+    assert f"[rank {rank}] saving the hierarchy to {path}" in failed.stderr, output
+    assert "SAVED" not in failed.stdout
+    if not place.isdigit():
+        assert "OSError: No space left on device" in failed.stderr, output
+    assert [file.name for file in tmp_path.iterdir()] == ["f.h5"]
+    assert "MPI_JOB_OK" in run("load", path).stdout
