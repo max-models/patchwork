@@ -825,13 +825,16 @@ class CompiledCellSolver:
                 out[start:stop] = view.ravel()
         return out
 
-    def prepare_rhs(self, load: np.ndarray) -> np.ndarray:
-        """Fill the dense right-hand side workspace from a leaf load ``V f``."""
+    def prepare_rhs(self, load: np.ndarray, *, boundary: bool = True) -> np.ndarray:
+        """Fill the dense right-hand side workspace from a leaf load ``V f``.
+
+        Without ``boundary`` the prescribed values are left out.
+        """
         self._ensure_workspace()
         rhs = self._b
         rhs.fill(0.0)
         self._leaf_to_dense(load, rhs)
-        if self.boundary_idx.size:
+        if boundary and self.boundary_idx.size:
             np.add.at(rhs, self.boundary_idx, self.boundary_val)
         return rhs
 

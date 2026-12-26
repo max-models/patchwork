@@ -21,9 +21,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `CellOperator` with the multigrid or `"auto"` backend solves large jumps of the diffusion
-  (about 1000 and more), a partly zero diffusion and very small or large sources and
-  coefficients again on nested 2D meshes: where the compiled solver does not converge in 60
-  iterations, the general multigrid takes over.
+  (tested up to 1e8), a partly zero diffusion and sources and coefficients of any size again on
+  nested 2D meshes: where the compiled solver does not converge in 60 iterations, the general
+  multigrid takes over. That one also ends where rounding keeps the residual above the tolerance,
+  as an LU does, instead of raising.
+- `CellOperator.solve` and `apply` on nested 2D meshes no longer drop the imaginary part of a
+  complex source or field.
+- `CellOperator.set_reaction` and `set_conditions` on nested 2D meshes take what the constructor
+  takes (complex or varying values, bodies), and a change that is refused leaves the operator as
+  it was.
 
 ## [0.3.0] - 2026-12-25
 
