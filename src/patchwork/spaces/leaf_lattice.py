@@ -175,8 +175,39 @@ class LeafLattice:
         """Whether each node ``(n, ndim)`` hangs: it is no corner of a leaf cell at it."""
         if self.finest == 0 or not len(points):
             return np.zeros(len(points), dtype=bool)
-        span = self._spans_of(self.around(points)).max(axis=1)
-        return np.any(points % np.maximum(span, 1)[:, None] != 0, axis=1)
+        return np.any(points % self.largest_spans(points)[:, None] != 0, axis=1)
+
+    def largest_spans(self, points: np.ndarray) -> np.ndarray:
+        """The span of the coarsest leaf cell at each node ``(n, ndim)``."""
+        return self._spans_of(self.around(points)).max(axis=1)
+
+    def refined_boundaries(self, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+        """The keys of the nodes on the boundaries of the refined patches near some boxes.
+
+        Every node that hangs in one of the closed boxes ``lower ... upper`` ``(k, ndim)``
+        is among them. A box may reach past a periodic face.
+        """
+        near = np.ones((self.spans.size, len(lower)), dtype=bool)
+        for axis in range(self.ndim):
+            shifts = [0, self.cells[axis], -self.cells[axis]]
+            touch = np.zeros_like(near)
+            for shift in shifts if self.periodic[axis] else shifts[:1]:
+                touch |= (self.lower[:, axis, None] + shift <= upper[:, axis]) & (
+                    self.upper[:, axis, None] + shift >= lower[:, axis]
+                )
+            near &= touch
+        keys = [np.zeros(0, dtype=np.int64)]
+        for number in np.flatnonzero(near.any(axis=1) & (self.levels > 0)):
+            axes = [
+                np.arange(lo, hi + 1, self.spans[number])
+                for lo, hi in zip(self.lower[number], self.upper[number], strict=True)
+            ]
+            for axis in range(self.ndim):
+                face = list(axes)
+                face[axis] = axes[axis][[0, -1]]
+                grid = np.stack(np.meshgrid(*face, indexing="ij"), axis=-1)
+                keys.append(self.keys(self.wrap(grid.reshape(-1, self.ndim))))
+        return sorted_unique(np.concatenate(keys))
 
     def nodes(
         self, low: np.ndarray | None = None, high: np.ndarray | None = None

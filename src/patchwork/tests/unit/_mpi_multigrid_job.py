@@ -39,6 +39,29 @@ def check(condition: bool, message: str) -> None:
         WORLD.Abort(1)
 
 
+def numbers(split: NodalPoisson, serial: NodalPoisson) -> np.ndarray:
+    """The number in ``split`` of every node of ``serial``: the ranks' blocks of nodes."""
+    here, there = (
+        np.ravel_multi_index(
+            tuple(np.asarray(s.nodes.lattice).T), tuple(serial.nodes._cells + 1)
+        )
+        for s in (split, serial)
+    )
+    order = np.argsort(here)
+    check(np.array_equal(here[order], np.sort(there)), "the nodes differ")
+    return order[np.searchsorted(here[order], there)]
+
+
+def cycled(split: NodalPoisson, serial: NodalPoisson, values, solve=None) -> np.ndarray:
+    """A cycle (or ``solve``) of ``split`` for ``values`` on the nodes of ``serial``, there."""
+    place = numbers(split, serial)
+    mine = np.zeros_like(values)
+    mine[place] = values
+    found = np.zeros_like(values)
+    found[split.unknowns] = (solve or split.solver.cycle)(mine[split.rows])
+    return found[place][serial.unknowns]
+
+
 def check_pair(what: str, split: NodalPoisson, serial: NodalPoisson) -> None:
     """One cycle and one solve, the right-hand side the same on every rank."""
     mine, reference = split.solver, serial.solver
@@ -49,9 +72,7 @@ def check_pair(what: str, split: NodalPoisson, serial: NodalPoisson) -> None:
     )
     # the cycle is linear also for a singular operator, up to a constant
     expected = reference.cycle(values[serial.unknowns])
-    found = np.zeros_like(values)
-    found[split.unknowns] = mine.cycle(values[split.rows])
-    found = found[serial.unknowns]
+    found = cycled(split, serial, values)
     error = np.abs(found - expected).max() / np.abs(expected).max()
     check(error < 1e-10, f"{what}: the cycle differs by {error:.2e}")
     check(
@@ -60,15 +81,18 @@ def check_pair(what: str, split: NodalPoisson, serial: NodalPoisson) -> None:
     )
     x = serial.nodes.coordinates.T
     source = np.exp(-sum((c - 0.45) ** 2 for c in x) / 0.05)
-    potential, expected = split.solve(source), serial.solve(source)
-    error = np.abs(potential - expected).max() / max(np.abs(expected).max(), 1e-30)
+    place = numbers(split, serial)
+    right = np.empty_like(source)
+    right[place] = source
+    potential, expected = split.solve(right), serial.solve(source)
+    error = np.abs(potential[place] - expected).max() / max(np.abs(expected).max(), 1e-30)
     check(error < 1e-8, f"{what}: the solution differs by {error:.2e}")
     check(
         abs(mine.iterations - reference.iterations) <= 2,
         f"{what}: {mine.iterations} iterations, serial {reference.iterations}",
     )
     # the rows alone
-    right = split.load @ source + split.constant
+    right = split.load @ right + split.constant
     local = mine.solve_local(right)
     check(
         np.allclose(
@@ -128,12 +152,15 @@ def check_default_smoother(what: str, build, *, gathered: int = 60, **kwargs) ->
     check(mine.initial_guess == "fmg", f"{what}: default initial guess")
     points = serial.nodes.coordinates.T
     source = np.exp(-sum((c - 0.45) ** 2 for c in points) / 0.05)
-    potential, expected = split.solve(source), serial.solve(source)
+    place = numbers(split, serial)
+    right = np.empty_like(source)
+    right[place] = source
+    potential, expected = split.solve(right)[place], serial.solve(source)
     scale = max(float(np.abs(expected).max()), 1.0)
     error = np.abs(potential - expected).max() / scale
     check(error < 1e-8, f"{what}: default solve differs by {error:.2e}")
     # the residual of the default solve is at the request tolerance
-    rhs = split.load @ source + split.constant
+    rhs = split.load @ right + split.constant
     own = mine._own(rhs)
     if mine.singular:
         own = own - mine._sum([own.sum()])[0] / mine._numbering[0].size
@@ -155,25 +182,29 @@ NESTED = ((1, ((16, 40), (12, 36))), (2, ((40, 64), (32, 56))))
 
 def reactions(what: str, split: NodalPoisson, serial: NodalPoisson) -> None:
     """New reactions through the maps, and through a whole new operator."""
+    place = numbers(split, serial)
     for seed in (3, 4):
         reaction = np.random.default_rng(seed).uniform(0, 40, serial.nodes.num_nodes)
-        for solver in (split, serial):
+        mine = np.empty_like(reaction)
+        mine[place] = reaction
+        for solver, given in ((split, mine), (serial, reaction)):
             solver.set_reaction(None)
-            solver.solver.update_reaction(solver.volumes * reaction)
+            solver.solver.update_reaction(solver.volumes * given)
         values = np.random.default_rng(5).standard_normal(serial.nodes.num_nodes)
         expected = serial.solver.cycle(values[serial.unknowns])
-        found = np.zeros(serial.nodes.num_nodes)
-        found[split.unknowns] = split.solver.cycle(values[split.rows])
-        error = np.abs(found[serial.unknowns] - expected).max() / abs(expected).max()
+        found = cycled(split, serial, values)
+        error = np.abs(found - expected).max() / abs(expected).max()
         check(
             error < 1e-10, f"{what}: the cycle with a reaction differs by {error:.2e}"
         )
-        found[split.unknowns] = split.solver.solve(values[split.rows], rtol=1e-3)
+        found = cycled(
+            split, serial, values, lambda b: split.solver.solve(b, rtol=1e-3)
+        )
         expected = serial.solver.solve(values[serial.unknowns])
-        error = np.abs(found[serial.unknowns] - expected).max() / abs(expected).max()
+        error = np.abs(found - expected).max() / abs(expected).max()
         check(1e-12 < error < 1e-2, f"{what}: a loose solve is off by {error:.2e}")
-        for solver in (split, serial):
-            solver.set_reaction(reaction)
+        for solver, given in ((split, mine), (serial, reaction)):
+            solver.set_reaction(given)
         check_pair(f"{what}, set_reaction", split, serial)
 
 
@@ -192,10 +223,13 @@ def owned() -> None:
     summed = xp.to_numpy(serial.nodes.deposit(points, charges))
     mine = slice(RANK, None, SIZE)
     charge = nodes.deposit_owned(points[:, mine], charges[mine])
-    reduced = (nodes.reduction.T @ summed)[nodes.owned]
+    place = numbers(split, serial)
+    ordered = np.empty_like(summed)
+    ordered[place] = summed
+    reduced = (nodes.reduction.T @ ordered)[nodes.owned]
     check(np.allclose(charge, reduced, rtol=0, atol=1e-10), "deposit_owned")
     everywhere = np.arange(nodes.num_nodes)
-    potential = nodes.fetch(everywhere)(split.solve_owned(charge))
+    potential = nodes.fetch(place)(split.solve_owned(charge))
     expected = serial.solve(charge=summed)
     error = np.abs(potential - expected).max() / np.abs(expected).max()
     check(error < 1e-8, f"the owned solve and the fetch differ by {error:.2e}")
@@ -203,7 +237,7 @@ def owned() -> None:
     support = everywhere[::-1]
     total = nodes.node_sum(support)
     check(
-        np.allclose(total(raw[support]), summed[support], rtol=0, atol=1e-10),
+        np.allclose(total(raw[support]), ordered[support], rtol=0, atol=1e-10),
         "node_sum",
     )
     check(
@@ -220,8 +254,8 @@ def main() -> None:
     reactions("a rectangle", *pair)
     # a new coefficient keeps the interpolations
     pair = compare("a nested mesh", lambda c: rectangle(c, patches=NESTED), faces=faces)
-    x, y = pair[0].nodes.cell_centers.T
-    for solver in pair:
+    for solver in pair:  # each on the leaf cells it holds
+        x, y = solver.nodes.cell_centers.T
         solver.set_coefficient(1.0 + x * y)
     check_pair("a nested mesh, a coefficient", *pair)
     for solver in pair:

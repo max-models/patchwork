@@ -12,9 +12,9 @@ needs:
   offsets from a prefix sum (one integer per rank);
 - a rank keeps the leaf cells it owns and the halo cells whose corners touch
   the nodes it needs, with the corners of hanging nodes and their parents;
-- hanging nodes are found at the coarse-fine interfaces next to the rank's
-  patches (and its patches' direct children); their interpolation is composed
-  as in `CompositeNodes`.
+- the leaf cells and hanging nodes next to the rank's patches are found from the
+  patches' boxes (`LeafLattice`), only where the rank needs them; the interpolation of
+  the hanging nodes is that of `CompositeNodes`.
 
 The public attributes `owned`, `num_nodes`, `coordinates`, `lattice`,
 `hanging`, `volumes` ... are the global ones when they do not cost a full node
@@ -24,13 +24,13 @@ full `CompositeNodes` as a fallback).
 
 from __future__ import annotations
 
-import itertools
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import scipy.sparse as sparse
 
 from patchwork.spaces.boundaries import INNER, faces_of
+from patchwork.spaces.leaf_lattice import LeafLattice, lattice_keys, sorted_unique
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
@@ -39,598 +39,96 @@ if TYPE_CHECKING:
 _MAX_RANK = np.iinfo(np.int64).max
 
 
-def _corner_offsets(ndim: int) -> np.ndarray:
-    """The corners of a cell, ``(2**ndim, ndim)``, the first axis varying fastest."""
-    return np.array(
-        [[(k >> axis) & 1 for axis in range(ndim)] for k in range(2**ndim)],
-        dtype=np.int64,
-    )
-
-
-def _keys_of(coords: np.ndarray, cells: np.ndarray) -> np.ndarray:
-    """One int64 key per lattice point, same for periodic images."""
-    key = np.zeros(coords.shape[0], dtype=np.int64)
-    for axis, n in enumerate(cells):
-        key = key * (int(n) + 1) + coords[:, axis]
-    return key
-
-
-def _decode_keys(keys: np.ndarray, cells: np.ndarray) -> np.ndarray:
-    """Lattice coordinates of encoded keys (``_keys_of`` inverse)."""
-    keys = np.asarray(keys, dtype=np.int64)
-    coords = np.empty((keys.size, cells.size), dtype=np.int64)
-    remainder = keys.copy()
-    for axis in range(cells.size - 1, -1, -1):
-        base = int(cells[axis]) + 1
-        coords[:, axis] = remainder % base
-        remainder = remainder // base
-    return coords
-
-
 class DistributedNodes:
     """The local part of the composite nodes of ``hierarchy`` on every rank."""
 
-    # Patch helpers -------------------------------------------------------------#
-    def _is_leaf_indices(self, patch_number: int, idx: np.ndarray) -> np.ndarray:
-        """Whether patch-local cell indices ``idx`` ``(k, ndim)`` are leaf cells."""
-        keep = np.ones(idx.shape[0], dtype=bool)
-        for lo, hi in self._covers[patch_number]:
-            inside = np.all((idx >= lo) & (idx < hi), axis=1)
-            keep &= ~inside
-        return keep
+    # Leaf cells ----------------------------------------------------------------#
+    def _ranks_of_cells(self, patches: np.ndarray, rows: np.ndarray) -> np.ndarray:
+        """The rank of the leaf cells of ``patches`` at the finest-lattice ``rows``."""
+        leaf = self._leaf
+        row = (rows - leaf.lower[patches, 0]) // leaf.spans[patches]
+        return self._row_ranks[self._row_starts[patches] + row]
 
-    def _cell_rank(self, patch_number: int, idx0: np.ndarray) -> np.ndarray:
-        offset = self._patches[patch_number].box[0][0]
-        return self._row_rank[patch_number][idx0 - offset]
-
-    def _cells_from_patch_indices(
-        self, patch_number: int, idx: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Leaf cells of patch ``patch_number`` from local cell indices ``idx``."""
-        if not idx.size:
-            empty = np.zeros(0, dtype=np.int64)
-            return empty, empty, empty, empty
-        span = int(self._spans[patch_number])
-        # within the patch box
-        patch = self._patches[patch_number]
-        inside = np.ones(idx.shape[0], dtype=bool)
-        for axis, (lo, hi) in enumerate(patch.box):
-            inside &= (idx[:, axis] >= lo) & (idx[:, axis] < hi)
-        idx = idx[inside]
-        if not idx.size:
-            empty = np.zeros(0, dtype=np.int64)
-            return empty, empty, empty, empty
-        leaf = self._is_leaf_indices(patch_number, idx)
-        idx = idx[leaf]
-        if not idx.size:
-            empty = np.zeros(0, dtype=np.int64)
-            return empty, empty, empty, empty
-        lower = idx * span
-        span_array = np.full(idx.shape[0], span, dtype=np.int64)
-        patch_array = np.full(idx.shape[0], patch_number, dtype=np.int64)
-        ranks = self._cell_rank(patch_number, idx[:, 0])
-        return lower, span_array, patch_array, ranks
-
-    def _own_leaf_cells(
-        self,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """The leaf cells held by this rank (its patches' exposed cells)."""
-        lowers, spans, patches, ranks = [], [], [], []
+    def _own_leaf_cells(self) -> tuple[np.ndarray, np.ndarray]:
+        """The lower corners and patches of the leaf cells this rank holds."""
+        lowers = [np.zeros((0, self.ndim), dtype=np.int64)]
+        numbers = [np.zeros(0, dtype=np.int64)]
         for number, patch in enumerate(self._patches):
             if self.rank not in patch.ranks:
                 continue
-            chunks = np.array_split(np.arange(patch.shape[0]), len(patch.ranks))
-            position = patch.ranks.index(self.rank)
-            rows = chunks[position] + patch.box[0][0]
-            if not rows.size:
-                continue
+            chunks = np.array_split(np.arange(*patch.box[0]), len(patch.ranks))
             axes = [
-                np.arange(rows[0], rows[-1] + 1, dtype=np.int64),
-                *(
-                    np.arange(patch.box[axis][0], patch.box[axis][1], dtype=np.int64)
-                    for axis in range(1, self.ndim)
-                ),
+                chunks[patch.ranks.index(self.rank)],
+                *(np.arange(lo, hi) for lo, hi in patch.box[1:]),
             ]
-            grids = np.meshgrid(*axes, indexing="ij")
-            idx = np.column_stack([g.reshape(-1) for g in grids])
-            parts = self._cells_from_patch_indices(number, idx)
-            lowers.append(parts[0])
-            spans.append(parts[1])
-            patches.append(parts[2])
-            ranks.append(parts[3])
-        nonempty = [i for i, part in enumerate(lowers) if part.size]
-        if not nonempty:
-            empty = np.zeros((0, self.ndim), dtype=np.int64)
-            zeros = np.zeros(0, dtype=np.int64)
-            return empty, zeros, zeros, zeros
-        return (
-            np.concatenate([lowers[i] for i in nonempty]),
-            np.concatenate([spans[i] for i in nonempty]),
-            np.concatenate([patches[i] for i in nonempty]),
-            np.concatenate([ranks[i] for i in nonempty]),
-        )
+            grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1)
+            lower = grid.reshape(-1, self.ndim) * self._leaf.spans[number]
+            lower = lower[self._leaf.patches_at(lower) == number]
+            lowers.append(lower)
+            numbers.append(np.full(len(lower), number, dtype=np.int64))
+        return np.concatenate(lowers), np.concatenate(numbers)
 
-    # Candidate cells around keys -------------------------------------------------#
-    def _cells_around_keys(
-        self, keys_coords: np.ndarray, *, skip_own_rank: bool = False
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """All leaf cells having any of ``keys_coords`` as a corner.
+    def _cells_at(self, points: np.ndarray) -> tuple[np.ndarray, ...]:
+        """The leaf cells with a corner at each point: point, lower corner, patch and rank."""
+        leaf = self._leaf
+        patches = leaf.around(points)
+        point, corner = np.nonzero(patches >= 0)
+        patch = patches[point, corner].astype(np.int64)
+        span = leaf.spans[patch]
+        at_corner = np.all(points[point] % span[:, None] == 0, axis=1)
+        point, corner, patch = point[at_corner], corner[at_corner], patch[at_corner]
+        span = span[at_corner, None]
+        lower = leaf.wrap(points[point] - 1 + leaf.corners[corner]) // span * span
+        return point, lower, patch, self._ranks_of_cells(patch, lower[:, 0])
 
-        Returns ``(lower, span, patch, rank)``, one per leaf cell (deduplicated).
-        With ``skip_own_rank`` the cells this rank owns are left out (they are
-        already in the rank's own leaf cells).
-        """
-        if not keys_coords.size:
-            empty = np.zeros((0, self.ndim), dtype=np.int64)
-            zeros = np.zeros(0, dtype=np.int64)
-            return empty, zeros, zeros, zeros
-        coords = np.asarray(keys_coords, dtype=np.int64)
-        m = coords.shape[0]
-        lower_parts: list[np.ndarray] = []
-        span_parts: list[np.ndarray] = []
-        patch_parts: list[np.ndarray] = []
-        rank_parts: list[np.ndarray] = []
-        for number, patch in enumerate(self._patches):
-            if skip_own_rank and patch.ranks == (self.rank,):
-                continue
-            span = int(self._spans[number])
-            mask = np.ones(m, dtype=bool)
-            for axis in range(self.ndim):
-                mask &= (coords[:, axis] % span) == 0
-                lo = patch.box[axis][0] * span
-                hi = patch.box[axis][1] * span
-                if self._periodic[axis]:
-                    if not (patch.box[axis][0] == 0 and hi == self._cells[axis]):
-                        mask &= ((coords[:, axis] >= lo) & (coords[:, axis] <= hi)) | (
-                            (hi == self._cells[axis]) & (coords[:, axis] == 0)
-                        )
-                else:
-                    mask &= (coords[:, axis] >= lo) & (coords[:, axis] <= hi)
-            if not mask.any():
-                continue
-            c = coords[mask]
-            options = []
-            for axis in range(self.ndim):
-                n = int(self._cells[axis])
-                first = c[:, axis].copy()
-                valid_first = (first >= 0) & (first <= n - span)
-                second = c[:, axis] - span
-                if self._periodic[axis]:
-                    second = second % n
-                    valid_second = np.ones(c.shape[0], dtype=bool)
-                else:
-                    valid_second = second >= 0
-                options.append(((first, valid_first), (second, valid_second)))
-            for bits in itertools.product((0, 1), repeat=self.ndim):
-                valid = np.ones(c.shape[0], dtype=bool)
-                chosen = []
-                for axis, bit in enumerate(bits):
-                    lower_axis, valid_axis = options[axis][bit]
-                    valid &= valid_axis
-                    chosen.append(lower_axis)
-                if not valid.any():
-                    continue
-                lower = np.column_stack([part[valid] for part in chosen])
-                idx = lower // span
-                parts = self._cells_from_patch_indices(number, idx)
-                if skip_own_rank and parts[0].size:
-                    keep = parts[3] != self.rank
-                    parts = tuple(part[keep] for part in parts)
-                if parts[0].size:
-                    lower_parts.append(parts[0])
-                    span_parts.append(parts[1])
-                    patch_parts.append(parts[2])
-                    rank_parts.append(parts[3])
-        if not lower_parts:
-            empty = np.zeros((0, self.ndim), dtype=np.int64)
-            zeros = np.zeros(0, dtype=np.int64)
-            return empty, zeros, zeros, zeros
-        lower = np.concatenate(lower_parts)
-        span = np.concatenate(span_parts)
-        patch_number = np.concatenate(patch_parts)
-        ranks = np.concatenate(rank_parts)
-        # deduplicate cells by (patch, lower)
-        key = _keys_of(lower, self._cells) * max(len(self._patches), 1) + patch_number
-        _, first = np.unique(key, return_index=True)
-        first = np.sort(first)
-        return lower[first], span[first], patch_number[first], ranks[first]
-
-    def _owner_ranks_of_keys(self, keys_coords: np.ndarray) -> np.ndarray:
-        """The owner rank of every key (``_MAX_RANK`` if it is not a node)."""
-        coords = np.asarray(keys_coords, dtype=np.int64)
-        m = coords.shape[0]
-        owner = np.full(m, _MAX_RANK, dtype=np.int64)
-        if not m:
-            return owner
-        for number, patch in enumerate(self._patches):
-            span = int(self._spans[number])
-            mask = np.ones(m, dtype=bool)
-            for axis in range(self.ndim):
-                mask &= (coords[:, axis] % span) == 0
-                lo = patch.box[axis][0] * span
-                hi = patch.box[axis][1] * span
-                if self._periodic[axis]:
-                    if not (patch.box[axis][0] == 0 and hi == self._cells[axis]):
-                        mask &= ((coords[:, axis] >= lo) & (coords[:, axis] <= hi)) | (
-                            (hi == self._cells[axis]) & (coords[:, axis] == 0)
-                        )
-                else:
-                    mask &= (coords[:, axis] >= lo) & (coords[:, axis] <= hi)
-            if not mask.any():
-                continue
-            found = np.nonzero(mask)[0]
-            c = coords[found]
-            options = []
-            for axis in range(self.ndim):
-                n = int(self._cells[axis])
-                first = c[:, axis].copy()
-                valid_first = (first >= 0) & (first <= n - span)
-                second = c[:, axis] - span
-                if self._periodic[axis]:
-                    second = second % n
-                    valid_second = np.ones(c.shape[0], dtype=bool)
-                else:
-                    valid_second = second >= 0
-                options.append(((first, valid_first), (second, valid_second)))
-            for bits in itertools.product((0, 1), repeat=self.ndim):
-                valid = np.ones(c.shape[0], dtype=bool)
-                chosen = []
-                for axis, bit in enumerate(bits):
-                    lower_axis, valid_axis = options[axis][bit]
-                    valid &= valid_axis
-                    chosen.append(lower_axis)
-                if not valid.any():
-                    continue
-                lower = np.column_stack([part[valid] for part in chosen])
-                idx = lower // span
-                inside = np.ones(idx.shape[0], dtype=bool)
-                for axis, (lo, hi) in enumerate(patch.box):
-                    inside &= (idx[:, axis] >= lo) & (idx[:, axis] < hi)
-                if not inside.any():
-                    continue
-                idx = idx[inside]
-                keys_here = found[valid][inside]
-                leaf = self._is_leaf_indices(number, idx)
-                if not leaf.any():
-                    continue
-                idx = idx[leaf]
-                keys_here = keys_here[leaf]
-                ranks = self._cell_rank(number, idx[:, 0])
-                np.minimum.at(owner, keys_here, ranks)
+    def _owners(self, points: np.ndarray) -> np.ndarray:
+        """The owner rank of every lattice point (``_MAX_RANK`` if it is not a node)."""
+        owner = np.full(len(points), _MAX_RANK, dtype=np.int64)
+        point, _, _, ranks = self._cells_at(points)
+        np.minimum.at(owner, point, ranks)
         return owner
 
-    # Hanging nodes at the coarse-fine interfaces --------------------------------#
-    def _interface_constraints(self) -> None:
-        """Find hanging nodes next to the coarse patches' children and their parents."""
-        ndim = self.ndim
-        cells = self._cells
-        corner = _corner_offsets(ndim)
-        slave_parts, lower_parts, span_parts, weight_parts = [], [], [], []
-        for number, patch in enumerate(self._patches):
-            span = int(self._spans[number])
-            if span <= 1:
-                continue
-            children = [
-                child for child in self._patches if child.level == patch.level + 1
-            ]
-            if not children:
-                continue
-            # coarse leaf cells near the children (one layer around their boxes)
-            level_shape = np.asarray(
-                self.hierarchy.level_shape(patch.level), dtype=np.int64
-            )
-            candidate_idx = []
-            for child in children:
-                ranges = []
-                for axis, box in enumerate(child.box):
-                    values = np.arange(
-                        box[0] // self._ratio - 1,
-                        box[1] // self._ratio + 1,
-                        dtype=np.int64,
-                    )
-                    if self._periodic[axis]:
-                        values = np.unique(values % level_shape[axis])
-                    ranges.append(values)
-                grids = np.meshgrid(*ranges, indexing="ij")
-                candidate_idx.append(np.column_stack([g.reshape(-1) for g in grids]))
-            if not candidate_idx:
-                continue
-            idx = np.concatenate(candidate_idx)
-            inside = np.all((idx >= 0) & (idx < level_shape), axis=1)
-            idx = idx[inside]
-            if not idx.size:
-                continue
-            # unique patch cell indices
-            idx_key = _keys_of(idx, level_shape)
-            _, first = np.unique(idx_key, return_index=True)
-            idx = idx[first]
-            lower, span_array, patch_array, ranks = self._cells_from_patch_indices(
-                number, idx
-            )
-            if not lower.size:
-                continue
-            # finest-lattice closure boxes of the child patches
-            child_boxes = []
-            for child in children:
-                child_span = span // self._ratio
-                lo = np.array(
-                    [box[0] * child_span for box in child.box], dtype=np.int64
-                )
-                hi = np.array(
-                    [box[1] * child_span for box in child.box], dtype=np.int64
-                )
-                child_boxes.append((lo, hi))
-            # boundary points of the coarse cell, corners left out
-            grid = np.stack(
-                np.meshgrid(*([np.arange(span + 1)] * ndim), indexing="ij"), axis=-1
-            ).reshape(-1, ndim)
-            on_boundary = np.any((grid == 0) | (grid == span), axis=1)
-            is_corner = np.all((grid == 0) | (grid == span), axis=1)
-            offsets = grid[on_boundary & ~is_corner]
-            if not offsets.size:
-                continue
-            # process in chunks of coarse cells
-            chunk = max(1, 200_000 // max(offsets.shape[0], 1))
-            for start in range(0, lower.shape[0], chunk):
-                stop = min(start + chunk, lower.shape[0])
-                c_lower = lower[start:stop]
-                c_span = span_array[start:stop]
-                points = c_lower[:, None, :] + offsets[None, :, :]
-                inside_child = np.zeros(points.shape[:2], dtype=bool)
-                for lo, hi in child_boxes:
-                    in_box = np.ones(points.shape[:2], dtype=bool)
-                    for axis in range(self.ndim):
-                        if self._periodic[axis]:
-                            n = int(self._cells[axis])
-                            wrapped = points[:, :, axis] % n
-                            if lo[axis] == 0 and hi[axis] == n:
-                                axis_in = np.ones(wrapped.shape, dtype=bool)
-                            elif hi[axis] == n:
-                                axis_in = (wrapped >= lo[axis]) | (wrapped == 0)
-                            else:
-                                axis_in = (wrapped >= lo[axis]) & (wrapped <= hi[axis])
-                        else:
-                            axis_in = (points[:, :, axis] >= lo[axis]) & (
-                                points[:, :, axis] <= hi[axis]
-                            )
-                        in_box &= axis_in
-                    inside_child |= in_box
-                if not inside_child.any():
-                    continue
-                point_flat = points[inside_child]
-                offset_flat = np.broadcast_to(offsets[None, :, :], points.shape)[
-                    inside_child
-                ]
-                lower_flat = np.broadcast_to(c_lower[:, None, :], points.shape)[
-                    inside_child
-                ]
-                cspan_flat = np.broadcast_to(c_span[:, None], points.shape[:2])[
-                    inside_child
-                ]
-                frac = offset_flat / cspan_flat[:, None]
-                weights = np.prod(
-                    np.where(
-                        corner[None, :, :] == 1,
-                        frac[:, None, :],
-                        1.0 - frac[:, None, :],
-                    ),
-                    axis=2,
-                )
-                slave = point_flat.copy()
-                for axis in range(self.ndim):
-                    if self._periodic[axis]:
-                        slave[:, axis] %= self._cells[axis]
-                slave_parts.append(slave)
-                lower_parts.append(lower_flat)
-                span_parts.append(cspan_flat)
-                weight_parts.append(weights)
-        if not slave_parts:
-            self._constraints: dict[int, int] = {}
-            self._constraint_keys = np.zeros(0, dtype=np.int64)
-            self._constraint_slave = np.zeros((0, self.ndim), dtype=np.int64)
-            self._constraint_lower = np.zeros((0, self.ndim), dtype=np.int64)
-            self._constraint_span = np.zeros(0, dtype=np.int64)
-            self._constraint_weights = np.zeros((0, 2**self.ndim))
-            return
-        slave = np.concatenate(slave_parts)
-        lower = np.concatenate(lower_parts)
-        span = np.concatenate(span_parts)
-        weights = np.concatenate(weight_parts)
-        keys = _keys_of(slave, cells)
-        # coarsest cell wins per hanging node; duplicates keep a stable order
-        order = np.lexsort((-span, keys))
-        keys_sorted = keys[order]
-        first = np.concatenate(([True], keys_sorted[1:] != keys_sorted[:-1]))
-        chosen = order[first]
-        slave = slave[chosen]
-        lower = lower[chosen]
-        span = span[chosen]
-        weights = weights[chosen]
-        keys = keys[chosen]
-        # only points that are actual nodes have a leaf cell around them
-        owners = self._owner_ranks_of_keys(slave)
-        exists = owners != _MAX_RANK
-        slave = slave[exists]
-        lower = lower[exists]
-        span = span[exists]
-        weights = weights[exists]
-        keys = keys[exists]
-        self._constraint_keys = keys
-        self._constraint_slave = slave
-        self._constraint_lower = lower
-        self._constraint_span = span
-        self._constraint_weights = weights
-        self._constraints = {int(k): i for i, k in enumerate(keys)}
+    def _hanging_from(self, keys: np.ndarray) -> np.ndarray:
+        """The keys of the hanging nodes that take a value from one of the nodes ``keys``."""
+        leaf = self._leaf
+        if leaf.finest == 0 or not keys.size:
+            return np.zeros(0, dtype=np.int64)
+        # a hanging node is at a corner of its cell from what it hangs from, and that at
+        # one of a coarser cell: in all less than twice the largest cell at the node
+        points = leaf.points(keys)
+        reach = 2 * leaf.largest_spans(points)[:, None]
+        number = self._leaf_patch_of(points)
+        order = np.argsort(number, kind="stable")
+        starts = np.flatnonzero(np.diff(number[order], prepend=-1))
+        lower = np.minimum.reduceat((points - reach)[order], starts)
+        upper = np.maximum.reduceat((points + reach)[order], starts)
+        found = leaf.refined_boundaries(lower, upper)
+        found = found[leaf.hanging(leaf.points(found))]
+        if not found.size:
+            return found
+        masters, rows = leaf.reduction(found)
+        mine = np.isin(masters, keys, assume_unique=True)
+        return found[np.asarray(rows[:, mine].getnnz(axis=1)) > 0]
 
-    def _prepare_masters(self) -> None:
-        """Master node keys and coordinates of every constraint, once."""
-        if hasattr(self, "_constraint_master_keys"):
-            return
-        if not self._constraint_keys.size:
-            self._constraint_master_keys = np.zeros((0, 2**self.ndim), dtype=np.int64)
-            self._constraint_master_coords = np.zeros(
-                (0, 2**self.ndim, self.ndim), dtype=np.int64
-            )
-            return
-        coords = (
-            self._constraint_lower[:, None, :]
-            + self._corners[None, :, :] * self._constraint_span[:, None, None]
-        )
-        for axis in range(self.ndim):
-            if self._periodic[axis]:
-                coords[:, :, axis] %= self._cells[axis]
-        self._constraint_master_coords = coords
-        master_keys = _keys_of(coords.reshape(-1, self.ndim), self._cells).reshape(
-            coords.shape[:2]
-        )
-        self._constraint_master_keys = master_keys
-        if self._constraint_keys.size:
-            flat = master_keys.reshape(-1)
-            pos = np.minimum(
-                np.searchsorted(self._constraint_keys, flat),
-                self._constraint_keys.size - 1,
-            )
-            self._constraint_master_hanging = (
-                self._constraint_keys[pos] == flat
-            ).reshape(master_keys.shape)
-        else:
-            self._constraint_master_hanging = np.zeros(master_keys.shape, dtype=bool)
-
-    def _immediate_masters(self, key: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Master node keys, weights and lattice coordinates of ``key``'s constraint."""
-        self._prepare_masters()
-        index = self._constraints[int(key)]
-        return (
-            self._constraint_master_keys[index],
-            self._constraint_weights[index],
-            self._constraint_master_coords[index],
-        )
-
-    def _compose(
-        self,
-        key: int,
-        cache: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """The non-hanging masters of a node, composed through hanging masters."""
-        if cache is None:
-            cache = {}
-        cached = cache.get(key)
-        if cached is not None:
-            return cached
-        if key not in self._constraints:
-            result = (np.array([int(key)], dtype=np.int64), np.ones(1))
-            cache[key] = result
-            return result
-        self._prepare_masters()
-        index = self._constraints[key]
-        masters = self._constraint_master_keys[index]
-        weights = self._constraint_weights[index]
-        hanging = self._constraint_master_hanging[index]
-        if not hanging.any():
-            nonzero = weights != 0.0
-            result = (masters[nonzero].astype(np.int64), weights[nonzero].copy())
-            cache[key] = result
-            return result
-        combined: dict[int, float] = {}
-        for mk, weight, is_hanging in zip(masters, weights, hanging, strict=True):
-            if weight == 0.0:
-                continue
-            if is_hanging:
-                sub_keys, sub_weights = self._compose(int(mk), cache)
-                for k, w in zip(sub_keys, sub_weights, strict=True):
-                    combined[int(k)] = combined.get(int(k), 0.0) + float(
-                        weight
-                    ) * float(w)
-            else:
-                combined[int(mk)] = combined.get(int(mk), 0.0) + float(weight)
-        keys = np.array([k for k, v in combined.items() if v != 0.0], dtype=np.int64)
-        values = np.array([combined[int(k)] for k in keys], dtype=float)
-        result = (keys, values)
-        cache[key] = result
-        return result
-
-    def _depends_on(self, key: int, target: set[int], memo: dict[int, bool]) -> bool:
-        """Whether a hanging node's composed row has a nonzero weight on ``target``."""
-        if key in memo:
-            return memo[key]
-        if key not in self._constraints:
-            answer = False
-        else:
-            masters, weights, _ = self._immediate_masters(key)
-            answer = False
-            for mk, weight in zip(masters, weights, strict=True):
-                if weight == 0.0:
-                    continue
-                mk_int = int(mk)
-                if mk_int in target:
-                    # a target is a non-hanging node (owned_nonanh) by construction
-                    answer = True
-                    break
-                if mk_int in self._constraints and self._depends_on(
-                    mk_int, target, memo
-                ):
-                    answer = True
-                    break
-        memo[key] = answer
-        return answer
+    def _leaf_patch_of(self, points: np.ndarray) -> np.ndarray:
+        """A patch next to every node: the last in the list."""
+        return self._leaf.around(points).max(axis=1)
 
     # Numbering and local space --------------------------------------------------#
-    def _unique_corners(
-        self, lower: np.ndarray, span: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Unique corner keys and lattice coordinates of a set of cells."""
-        if not lower.size:
-            return np.zeros(0, dtype=np.int64), np.zeros((0, self.ndim), dtype=np.int64)
-        corner = self._corners
-        key_parts = []
-        for each_span in np.unique(span):
-            selected = lower[span == each_span]
-            coords = selected[:, None, :] + corner[None, :, :] * int(each_span)
-            for axis in range(self.ndim):
-                if self._periodic[axis]:
-                    coords[:, :, axis] %= self._cells[axis]
-            keys = _keys_of(coords.reshape(-1, self.ndim), self._cells)
-            del coords
-            keys.sort()
-            keep = np.empty(keys.size, dtype=bool)
-            keep[0] = True
-            if keys.size > 1:
-                keep[1:] = keys[1:] != keys[:-1]
-            key_parts.append(keys[keep])
-        keys = np.concatenate(key_parts)
-        if len(key_parts) > 1 and keys.size > 1:
-            keys.sort()
-            keep = np.empty(keys.size, dtype=bool)
-            keep[0] = True
-            keep[1:] = keys[1:] != keys[:-1]
-            keys = keys[keep]
-        return keys, _decode_keys(keys, self._cells)
+    def _corner_points(self, lower: np.ndarray, span: np.ndarray) -> np.ndarray:
+        """The corners of cells, wrapped into the domain, ``(m, 2**ndim, ndim)``."""
+        return self._leaf.wrap(
+            lower[:, None, :] + self._corners[None] * span[:, None, None]
+        )
 
-    def _combine_cells(
-        self,
-        parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Concatenate leaf cell parts and drop duplicates (same patch and lower)."""
-        parts = [part for part in parts if part[0].size]
-        if not parts:
-            return (
-                np.zeros((0, self.ndim), dtype=np.int64),
-                np.zeros(0, dtype=np.int64),
-                np.zeros(0, dtype=np.int64),
-                np.zeros(0, dtype=np.int64),
-            )
-        lower = np.concatenate([part[0] for part in parts])
-        span = np.concatenate([part[1] for part in parts])
-        patch = np.concatenate([part[2] for part in parts])
-        rank = np.concatenate([part[3] for part in parts])
-        key = _keys_of(lower, self._cells) * max(len(self._patches), 1) + patch
-        _, first = np.unique(key, return_index=True)
-        first = np.sort(first)
-        return lower[first], span[first], patch[first], rank[first]
+    def _corner_keys(self, lower: np.ndarray, span: np.ndarray) -> np.ndarray:
+        """The distinct keys of the corners of cells, increasing."""
+        points = self._corner_points(lower, span).reshape(-1, self.ndim)
+        return sorted_unique(self._leaf.keys(points))
 
     def _resolve_global_ids(self, coords: np.ndarray, owners: np.ndarray) -> np.ndarray:
         """Global numbers of unique keys with known owner ranks (collective)."""
-        keys = _keys_of(coords, self._cells)
+        keys = lattice_keys(coords, self._cells)
         result = np.empty(keys.size, dtype=np.int64)
         here = owners == self.rank
         if here.any():
@@ -720,114 +218,65 @@ class DistributedNodes:
                 )
 
     def _build(self) -> None:
-        ndim = self.ndim
+        ndim, leaf = self.ndim, self._leaf
         # the cells this rank holds, and its owned nodes from their corners
-        own_cells = self._own_leaf_cells()
-        own_cells = self._combine_cells([own_cells])
-        own_keys, own_coords = self._unique_corners(own_cells[0], own_cells[1])
-        if own_keys.size:
-            own_owner = (
-                np.zeros(own_keys.size, dtype=np.int64)
-                if self.rank == 0
-                else self._owner_ranks_of_keys(own_coords)
-            )
-            mine = own_owner == self.rank
-            owned_keys = own_keys[mine]
-            owned_coords = own_coords[mine]
-        else:
-            own_owner = np.zeros(0, dtype=np.int64)
-            owned_keys = np.zeros(0, dtype=np.int64)
-            owned_coords = np.zeros((0, ndim), dtype=np.int64)
-        # sort by key; the node order within a rank
-        order = np.argsort(owned_keys)
-        owned_keys = owned_keys[order]
-        owned_coords = owned_coords[order]
-        self._owned_keys = owned_keys
+        lower, patch = self._own_leaf_cells()
+        own_keys = self._corner_keys(lower, leaf.spans[patch])
+        own_owner = (
+            np.zeros(own_keys.size, dtype=np.int64)
+            if self.rank == 0
+            else self._owners(leaf.points(own_keys))
+        )
+        # in the order of the keys: the node order within a rank
+        self._owned_keys = owned_keys = own_keys[own_owner == self.rank]
         counts = self.comm.allgather(int(owned_keys.size))
         self._node_offsets = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
         self.total_nodes = int(self._node_offsets[-1])
         self.num_nodes = self.total_nodes
 
-        self._interface_constraints()
-        constraint_keys = self._constraint_keys
-        self._owned_hanging = np.isin(owned_keys, constraint_keys)
-        owned_nonanh = owned_keys[~self._owned_hanging]
-        support_idx = []
-        if owned_nonanh.size:
-            target = {int(k) for k in owned_nonanh}
-            memo: dict[int, bool] = {}
-            for idx, key in enumerate(constraint_keys):
-                if self._depends_on(int(key), target, memo):
-                    support_idx.append(idx)
-        self._support_slave_keys = constraint_keys[support_idx]
-        support_coords = self._constraint_slave[support_idx]
+        # the halo: the other ranks' cells around the owned nodes and around the nodes
+        # that hang from them, whose equations go to the rows of the owned ones
+        free = owned_keys[~leaf.hanging(leaf.points(owned_keys))]
+        reached = np.concatenate((owned_keys, self._hanging_from(free)))
+        _, beside, beside_patch, ranks = self._cells_at(
+            leaf.points(sorted_unique(reached))
+        )
+        others = np.flatnonzero(ranks != self.rank)
+        others = others[
+            np.unique(leaf.keys(beside[others]), return_index=True)[1]
+        ]  # a leaf cell is known by its lower corner
+        lower = np.concatenate((lower, beside[others]))
+        patch = np.concatenate((patch, beside_patch[others]))
+        rank = np.concatenate((np.full(len(patch) - others.size, self.rank), ranks[others]))
+        span = leaf.spans[patch]
 
-        # local cells: own cells plus halo cells around owned and support keys
-        halo_owned = self._cells_around_keys(owned_coords, skip_own_rank=True)
-        halo_support = self._cells_around_keys(support_coords, skip_own_rank=True)
-        halo_cells = self._combine_cells([halo_owned, halo_support])
-        lower, span, patch, rank = self._combine_cells([own_cells, halo_cells])
-
-        # local nodes: corners of the local cells, closed under hanging parents
-        halo_keys, halo_coords = self._unique_corners(halo_cells[0], halo_cells[1])
-        if own_keys.size and halo_keys.size:
-            node_keys = np.concatenate([own_keys, halo_keys])
-            node_coords = np.concatenate([own_coords, halo_coords], axis=0)
-            order_nodes0 = np.argsort(node_keys)
-            node_keys = node_keys[order_nodes0]
-            node_coords = node_coords[order_nodes0]
-            keep_first = np.concatenate(([True], node_keys[1:] != node_keys[:-1]))
-            node_keys = node_keys[keep_first]
-            node_coords = node_coords[keep_first]
-        elif own_keys.size:
-            node_keys, node_coords = own_keys, own_coords
-        else:
-            node_keys, node_coords = halo_keys, halo_coords
-        compose_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        constraint_count = constraint_keys.size
-        if node_keys.size and constraint_count:
-            cpos = np.searchsorted(constraint_keys, node_keys)
-            cpos_clamped = np.minimum(cpos, constraint_count - 1)
-            hanging_mask = (cpos < constraint_count) & (
-                constraint_keys[cpos_clamped] == node_keys
-            )
-        else:
-            hanging_mask = np.zeros(node_keys.size, dtype=bool)
-        composed_for_local: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        if constraint_count and node_keys.size:
-            master_parts = []
-            for idx in np.flatnonzero(hanging_mask):
-                key = int(node_keys[idx])
-                entry = self._compose(key, compose_cache)
-                composed_for_local[key] = entry
-                master_parts.append(entry[0])
-            if master_parts:
-                candidates = np.unique(np.concatenate(master_parts))
-                if candidates.size:
-                    probe = np.searchsorted(node_keys, candidates)
-                    clamped = np.minimum(probe, node_keys.size - 1)
-                    absent = probe >= node_keys.size
-                    present_mask = ~absent & (node_keys[clamped] == candidates)
-                    new_keys = candidates[~present_mask]
-                else:
-                    new_keys = np.zeros(0, dtype=np.int64)
-                if new_keys.size:
-                    new_coords = _decode_keys(new_keys, self._cells)
-                    all_keys = np.concatenate([node_keys, new_keys])
-                    all_coords = np.concatenate([node_coords, new_coords], axis=0)
-                    all_hanging = np.concatenate(
-                        [hanging_mask, np.zeros(new_keys.size, dtype=bool)]
-                    )
-                    order_nodes = np.argsort(all_keys)
-                    node_keys = all_keys[order_nodes]
-                    node_coords = all_coords[order_nodes]
-                    hanging_mask = all_hanging[order_nodes]
-        keys_sorted = node_keys
-        coords_sorted = node_coords
+        # local nodes: the corners of the local cells and what the hanging ones hang from
+        corner_keys = leaf.keys(self._corner_points(lower, span).reshape(-1, ndim))
+        node_keys = sorted_unique(corner_keys)
+        masters, rows = leaf.reduction(node_keys)
+        keys_sorted = np.union1d(node_keys, masters)
+        coords_sorted = leaf.points(keys_sorted)
         self.local_keys = keys_sorted
         self.local_count = L = int(keys_sorted.size)
         self.local_lattice = coords_sorted
-        self.local_hanging = hanging_mask.astype(bool, copy=True)
+        self.local_hanging = ~np.isin(keys_sorted, masters, assume_unique=True)
+        # the interpolation T of the local nodes; what is only hung from does not hang
+        entries = rows.tocoo()
+        added = np.flatnonzero(~np.isin(keys_sorted, node_keys, assume_unique=True))
+        self.local_reduction = sparse.csr_matrix(
+            (
+                np.concatenate((entries.data, np.ones(added.size))),
+                (
+                    np.concatenate(
+                        (np.searchsorted(keys_sorted, node_keys)[entries.row], added)
+                    ),
+                    np.concatenate(
+                        (np.searchsorted(keys_sorted, masters)[entries.col], added)
+                    ),
+                ),
+            ),
+            shape=(L, L),
+        )
         # owner ranks: reuse the owners already found for own-cell corners
         owners = np.full(L, _MAX_RANK, dtype=np.int64)
         if L:
@@ -838,12 +287,11 @@ class DistributedNodes:
                 owners[known] = own_owner[opos_c[known]]
             unknown = np.flatnonzero(owners == _MAX_RANK)
             if unknown.size:
-                owners[unknown] = self._owner_ranks_of_keys(coords_sorted[unknown])
+                owners[unknown] = self._owners(coords_sorted[unknown])
         if L and (owners == _MAX_RANK).any():
             raise RuntimeError("a local node has no leaf cell around it")
         self.owner_ranks = owners
         self.global_ids = self._resolve_global_ids(coords_sorted, owners)
-        self._key_to_local_keys = keys_sorted
         self._owned_local = np.flatnonzero(owners == self.rank)
         self._owned_global = self.global_ids[self._owned_local]
         self._owned_position = np.full(L, -1, dtype=np.int64)
@@ -859,23 +307,9 @@ class DistributedNodes:
         self.cell_patch = patch
         self.cell_ranks = rank
         self._local_cells = lower.shape[0]
-        if L:
-            corner = self._corners
-            corners = lower[:, None, :] + corner[None, :, :] * span[:, None, None]
-            for axis in range(ndim):
-                if self._periodic[axis]:
-                    corners[:, :, axis] %= self._cells[axis]
-            corner_keys = _keys_of(corners.reshape(-1, ndim), self._cells)
-            pos = np.searchsorted(self.local_keys, corner_keys)
-            pos = np.minimum(pos, L - 1)
-            found = np.where(self.local_keys[pos] == corner_keys, pos, -1).reshape(
-                corners.shape[:2]
-            )
-            if (found < 0).any():
-                raise RuntimeError("a local corner is not a local node")
-            self.cell_corners = found
-        else:
-            self.cell_corners = np.zeros((0, 2**ndim), dtype=np.int64)
+        self.cell_corners = np.searchsorted(keys_sorted, corner_keys).reshape(
+            -1, 2**ndim
+        )
         spacing = self._spacing
         cell_size = span[:, None] * spacing[None, :]
         cell_centers = (
@@ -885,8 +319,11 @@ class DistributedNodes:
         self.local_cell_centers = cell_centers
         self.logical_lower = self.cell_lower
         self.logical_span = self.cell_span
-        self.local_coordinates = self._origin[None, :] + (
-            coords_sorted * spacing[None, :]
+        self.local_coordinates = np.column_stack(
+            [
+                self.hierarchy.node_positions(self._finest, axis)[coords_sorted[:, axis]]
+                for axis in range(ndim)
+            ]
         )
         # control volumes from the local cells
         if L:
@@ -899,39 +336,6 @@ class DistributedNodes:
             )
         else:
             self.local_volumes = np.zeros(0)
-        # the local interpolation T (non-hanging rows identity, hanging rows composed)
-        rows_parts, cols_parts, data_parts = [], [], []
-        nonhanging = np.flatnonzero(~self.local_hanging)
-        if nonhanging.size:
-            rows_parts.append(nonhanging)
-            cols_parts.append(nonhanging)
-            data_parts.append(np.ones(nonhanging.size))
-        hanging_indices = np.flatnonzero(self.local_hanging)
-        if hanging_indices.size:
-            hanging_rows, hanging_masters, hanging_weights = [], [], []
-            for i in hanging_indices:
-                key_int = int(keys_sorted[i])
-                entry = composed_for_local.get(key_int)
-                if entry is None:
-                    entry = self._compose(key_int, compose_cache)
-                masters, weights = entry
-                hanging_rows.append(np.full(masters.size, int(i), dtype=np.int64))
-                hanging_masters.append(masters)
-                hanging_weights.append(weights)
-            rows_parts.append(np.concatenate(hanging_rows))
-            master_all = np.concatenate(hanging_masters)
-            cols_parts.append(np.searchsorted(keys_sorted, master_all))
-            data_parts.append(np.concatenate(hanging_weights))
-        if rows_parts:
-            rows_array = np.concatenate(rows_parts)
-            cols_array = np.concatenate(cols_parts)
-            data_array = np.concatenate(data_parts)
-        else:
-            rows_array = cols_array = np.zeros(0, dtype=np.int64)
-            data_array = np.zeros(0)
-        self.local_reduction = sparse.csr_matrix(
-            (data_array, (rows_array, cols_array)), shape=(L, L)
-        )
         self._find_boundary_local()
 
     def __init__(self, hierarchy: AMRHierarchy) -> None:
@@ -946,37 +350,28 @@ class DistributedNodes:
         self._periodic = tuple(bool(p) for p in hierarchy.periodic)
         self._spacing = np.array(hierarchy.spacing(finest), dtype=float)
         self._origin = np.asarray(hierarchy.lower_bound, dtype=float)
-        self._ratio = ratio = int(hierarchy.refinement_ratio)
+        ratio = int(hierarchy.refinement_ratio)
         self.mapped = False
         self.logical_lower: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
         self.logical_span: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
         self._full_to_dist = np.zeros(0, dtype=np.int64)
         self._dist_to_full = np.zeros(0, dtype=np.int64)
         self._patches = list(hierarchy.patches)
-        self._spans = np.array(
-            [ratio ** (finest - p.level) for p in self._patches], dtype=np.int64
-        )
-        self._covers: list[list[tuple[np.ndarray, np.ndarray]]] = []
-        self._row_rank: list[np.ndarray] = []
-        for patch in self._patches:
-            covers = []
-            for child in self._patches:
-                if child.level == patch.level + 1:
-                    lo = np.array(
-                        [box[0] // ratio for box in child.box], dtype=np.int64
-                    )
-                    hi = np.array(
-                        [box[1] // ratio for box in child.box], dtype=np.int64
-                    )
-                    covers.append((lo, hi))
-            self._covers.append(covers)
-            chunks = np.array_split(np.arange(patch.shape[0]), len(patch.ranks))
-            self._row_rank.append(
+        self._leaf = leaf = LeafLattice(hierarchy)
+        self._spans = leaf.spans
+        # the rank of every row of cells of every patch, one patch after the other
+        self._row_ranks = np.concatenate(
+            [
                 np.repeat(
                     np.array(patch.ranks, dtype=np.int64),
-                    np.array([chunk.size for chunk in chunks], dtype=np.int64),
+                    [c.size for c in np.array_split(np.arange(n), len(patch.ranks))],
                 )
-            )
+                for patch in self._patches
+                for n in patch.shape[:1]
+            ]
+        )
+        rows = np.array([patch.shape[0] for patch in self._patches])
+        self._row_starts = np.cumsum(rows) - rows
         self._base_boxes = [
             (
                 np.array([box[0] for box in patch.box], dtype=np.int64),
@@ -986,7 +381,7 @@ class DistributedNodes:
             if patch.level == 0
         ]
         self._base_span = ratio**finest
-        self._corners = _corner_offsets(ndim)
+        self._corners = leaf.corners
         self._build()
 
     def _lookup(self, *index: np.ndarray) -> np.ndarray:
@@ -995,7 +390,7 @@ class DistributedNodes:
         for axis in range(self.ndim):
             if self._periodic[axis]:
                 coords[:, axis] %= self._cells[axis]
-        keys = _keys_of(coords, self._cells)
+        keys = lattice_keys(coords, self._cells)
         if not self.local_count:
             return np.full(keys.size, -1, dtype=np.int64)
         pos = np.searchsorted(self.local_keys, keys)
@@ -1187,10 +582,10 @@ class DistributedNodes:
 
         full = CompositeNodes(self.hierarchy)
         our_lattice = self.lattice
-        our_keys = _keys_of(our_lattice, self._cells)
+        our_keys = lattice_keys(our_lattice, self._cells)
         order = np.argsort(our_keys)
         sorted_our = our_keys[order]
-        full_keys = _keys_of(full.lattice, self._cells)
+        full_keys = lattice_keys(full.lattice, self._cells)
         pos = np.searchsorted(sorted_our, full_keys)
         if np.any(pos >= sorted_our.size) or np.any(
             sorted_our[np.minimum(pos, sorted_our.size - 1)] != full_keys
@@ -1240,7 +635,7 @@ class DistributedNodes:
     def _global_ids_of_coords(self, coords: np.ndarray) -> np.ndarray:
         """Global node numbers of arbitrary lattice points (collective)."""
         coords = np.asarray(coords, dtype=np.int64).reshape(-1, self.ndim)
-        owners = self._owner_ranks_of_keys(coords)
+        owners = self._owners(coords)
         missing = owners == _MAX_RANK
         if self.size > 1:
             any_missing = max(self.comm.allgather(int(missing.any())))
