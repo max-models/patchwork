@@ -245,7 +245,7 @@ def _scatter_linear_3d(
 ) -> None:
     """LINEAR's 3D deposit: the compiled kernel on the grid's rows.
 
-    One component on the host goes to ``scatter_rows_3d`` when its C version is built
+    One component on the host goes to ``scatter_rows_3d`` when its C++ version is built
     (about 2x faster on one core: the markers' rows are contiguous and the cell needs no
     periodic branch); otherwise to ``scatter_linear_3d``. Float32 markers go to both as
     they are (no float64 copy), and on the GPU a float32 grid that fits 48 KiB of shared
@@ -259,7 +259,7 @@ def _scatter_linear_3d(
         and type(positions) is np.ndarray
         and rows.shape[1] == 1
         and values.shape[0] == 1
-        and scatter_rows_3d.selected() == "c"
+        and scatter_rows_3d.selected() == "cpp"
     ):
         scatter_rows_3d(
             *(np.ascontiguousarray(row) for row in positions),

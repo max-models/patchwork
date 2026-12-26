@@ -129,6 +129,13 @@ def test_numpy_cell_of_a_nonfinite_position():
     assert np.isnan(fraction).all()
 
 
+def test_numpy_cell_beyond_a_float32_axis_with_more_cells_than_float32_counts():
+    """2^24 + 3 cells round up to 2^24 + 4 in float32: still the last cell, not the next."""
+    num = 2**24 + 5
+    left, right, fraction = linear_cell(np.array([1e9], np.float32), num, False)
+    assert (left[0], right[0], fraction[0]) == (num - 2, num - 1, 1.0)
+
+
 @pytest.mark.skipif(COMPILER is None, reason="no C++ compiler")
 @pytest.mark.parametrize("version", ["cuda-double", "cuda-float", "metal"])
 def test_gpu_headers_of_a_nonfinite_position(tmp_path, version):
