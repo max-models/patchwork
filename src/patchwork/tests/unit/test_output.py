@@ -22,6 +22,7 @@ from patchwork import (
     AnnulusMap,
     ColellaMap,
     CoreDiscMap,
+    TokamakMap,
 )
 from patchwork.tests.unit._mpi_output_job import build, differences
 
@@ -157,6 +158,10 @@ GEOMETRIES = {
         "map": ColellaMap(3, amplitude=0.1 / 3.0, lengths=(2.0, 0.7)),
     },
     "core disc": {"base_shape": (12, 12), "map": CoreDiscMap(radius=2.0 / 3.0)},
+    "tokamak": {
+        "base_shape": (12, 12),
+        "map": TokamakMap(major_radius=1.7, minor_radius=0.5, triangularity=0.4),
+    },
     "identity": {"base_shape": (8, 8), "map": "identity"},
 }
 

@@ -28,7 +28,7 @@ src/patchwork/
     embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes, box_surface_measures/quadrature
     grading.py           graded_nodes: base nodes of a non-uniform axis
     line.py              Line: a 1D mesh of sorted nodes; graded_toward, from_tags
-    mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap and CoreDiscMap: F, DF, det, metric
+    mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap, CoreDiscMap and TokamakMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
   time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
                          fill_patch, FluxRegister refluxing and a regrid hook

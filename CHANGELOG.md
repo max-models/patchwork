@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `TokamakMap` (`map="tokamak"`): a D-shaped cross-section given by its major and minor radius, elongation
+  and triangularity, on the logical square of `CoreDiscMap`, so without a singular axis; in 3D the full
+  torus with a periodic toroidal angle. The boundary is the D, but the mesh inside does not follow flux surfaces.
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
