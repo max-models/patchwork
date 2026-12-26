@@ -1073,6 +1073,53 @@ def test_coarse_nodes_in_a_body_after_a_move(kind) -> None:
     _assert_like_fresh(rebuilt, fresh, kind.__name__)
 
 
+def _raises(*x):
+    raise ArithmeticError
+
+
+@pytest.mark.parametrize("solved", [True, False])
+@pytest.mark.parametrize("body", [EmbeddedDirichlet, EmbeddedFloating, None])
+@pytest.mark.parametrize("backend", ["multigrid", "lu"])
+def test_a_refused_change_before_and_after_a_move(backend, body, solved) -> None:
+    """A rebuild starts from the operator as it was, and what it gives can be refused too."""
+    faces = {"x_lower": Dirichlet(1.0), "y_upper": Neumann(0.5)}
+    options = {
+        "diffusion": _varying,
+        "reaction": lambda x, y: 1.0 + x,  # varies: not for the compiled solver
+        "faces": faces,
+        "embedded": [] if body is None else [body(_disc, 1.0)],
+    }
+
+    def refuse(operator: CellOperator) -> None:
+        with pytest.raises(ArithmeticError):
+            operator.set_conditions(
+                {"x_lower": Neumann(3.0)}, embedded=[EmbeddedDirichlet(_raises, 1.0)]
+            )
+        with pytest.raises(ArithmeticError):
+            operator.set_conditions({"x_lower": Dirichlet(_raises)})
+        if solved:  # the solver is set up again, and the next rebuild starts from it
+            operator.solve(np.ones(operator.cells.num_cells))
+
+    stays = ((12, 16), (12, 16))
+    meshes = [_with_patches(((a, a + 4), (4, 8)), stays) for a in (4, 8, 12)]
+    operator, _ = _solver_of("cells", meshes[0], options, backend)
+    for mesh in meshes[1:]:
+        refuse(operator)
+        operator = operator.rebuild(mesh)
+        assert operator.assembled_rows < operator.free.size
+        fresh, _ = _solver_of("cells", mesh, options, backend)
+        _assert_like_fresh(operator, fresh, "rebuilt")
+        refuse(operator)
+        _assert_same_matrix(operator.matrix, fresh.matrix, "refused")
+        for name, value in (("diffusion", lambda x, y: 2.0 + x * y), ("reaction", 3.0)):
+            for one in (operator, fresh):
+                getattr(one, f"set_{name}")(value)
+            _assert_like_fresh(operator, fresh, name)
+            refuse(operator)
+        for name in ("diffusion", "reaction"):
+            getattr(operator, f"set_{name}")(options[name])
+
+
 @pytest.mark.parametrize("before", [Neumann(0.0), Dirichlet(0.0)])
 @pytest.mark.parametrize(
     ("ratio", "mass", "backend"),

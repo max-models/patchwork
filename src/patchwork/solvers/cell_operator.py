@@ -73,7 +73,8 @@ its two sides. That is exact for linear fields and for the uniform axial field
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -93,6 +94,7 @@ from patchwork.solvers.backends import (
 )
 from patchwork.solvers.cell_fast import (
     CompiledCellSolver,
+    NotConvergedError,
     central_nested_eligible,
     parse_conditions,
 )
@@ -209,6 +211,10 @@ def _solve(
         return real + 1j * imag
     return factorization.solve(right_hand_side)
 
+
+#: The residual, in units of the rounding error of its terms, at which the multigrid
+#: solve ends although it is above ``rtol``. An LU leaves about 0.3 to 0.5.
+ROUNDING = 4.0
 
 #: Below this many unknowns `CellOperator(backend="auto")` takes the LU, above it
 #: the geometric multigrid. The LU's setup grows with the fill; the multigrid's
@@ -612,6 +618,15 @@ class CellMultigrid:
             f"(relative residual {self.last_residual:.2e})"
         )
 
+    def _attainable(self, solution: np.ndarray, b: np.ndarray) -> float:
+        """The residual that rounding leaves in double precision: a direct solve's.
+
+        With large jumps of the coefficient it can be above ``rtol`` times the norm of
+        ``b``: the terms of ``A x`` are then much larger than ``b``.
+        """
+        terms = abs(self.matrix) @ np.abs(solution) + np.abs(b)
+        return ROUNDING * float(np.finfo(float).eps) * float(np.linalg.norm(terms))
+
     def _gmres(self, b: np.ndarray, norm: float) -> np.ndarray:
         """Right-preconditioned GMRES from zero on the true residual."""
         restart = max(1, min(50, self.max_iterations))
@@ -619,10 +634,11 @@ class CellMultigrid:
         counted = [0]
 
         def counter(value: float) -> None:
+            # SciPy's value is relative to the residual at the start of the cycle
             counted[0] += 1
             self.iterations = counted[0]
-            self.residuals.append(float(value))
-            self.last_residual = float(value)
+            self.last_residual = float(value) * size / norm
+            self.residuals.append(self.last_residual)
 
         def product(vector: np.ndarray) -> np.ndarray:
             return self.vcycle.cycle(vector)
@@ -632,32 +648,37 @@ class CellMultigrid:
             matvec=lambda vector: self.matrix @ product(vector),
             dtype=float,
         )
-        y, info = scipy.sparse.linalg.gmres(
-            preconditioned,
-            b,
-            rtol=self.rtol,
-            atol=0.0,
-            restart=restart,
-            maxiter=cycles,
-            callback=counter,
-            callback_type="pr_norm",
-        )
-        if info != 0:
-            residual = b - self.matrix @ product(y)
-            self.last_residual = float(np.linalg.norm(residual)) / norm
-            raise RuntimeError(
-                "the multigrid solve did not converge in "
-                f"{self.max_iterations} iterations "
-                f"(relative residual {self.last_residual:.2e})"
+        solution = np.zeros_like(b)
+        residual, size = b, norm
+        for _ in range(cycles):
+            y, _ = scipy.sparse.linalg.gmres(
+                preconditioned,
+                residual,
+                rtol=0.0,
+                atol=self.rtol * norm,
+                restart=restart,
+                maxiter=1,
+                callback=counter,
+                callback_type="pr_norm",
             )
-        solution = product(y)
-        residual = b - self.matrix @ solution
-        self.last_residual = float(np.linalg.norm(residual)) / norm
-        return solution
+            solution = solution + product(y)
+            residual = b - self.matrix @ solution
+            size = float(np.linalg.norm(residual))
+            self.last_residual = size / norm
+            if size <= max(self.rtol * norm, self._attainable(solution, b)):
+                return solution
+        raise RuntimeError(
+            "the multigrid solve did not converge in "
+            f"{self.iterations} iterations "
+            f"(relative residual {self.last_residual:.2e})"
+        )
 
     def _solve_real(self, right_hand_side: np.ndarray) -> np.ndarray:
         """Solve a real right-hand side, starting from zero."""
         b = np.ascontiguousarray(right_hand_side, dtype=float)
+        # by a power of two, so that no norm over- or underflows
+        exponent = int(np.frexp(np.abs(b).max(initial=0.0))[1])
+        b = np.ldexp(b, -exponent)
         norm = float(np.linalg.norm(b))
         self.iterations = 0
         self.residuals = []
@@ -666,8 +687,10 @@ class CellMultigrid:
             return np.zeros_like(b)
         with one_blas_thread():
             if self.symmetric:
-                return self._conjugate_gradients(b, norm)
-            return self._gmres(b, norm)
+                solution = self._conjugate_gradients(b, norm)
+            else:
+                solution = self._gmres(b, norm)
+        return np.ldexp(solution, exponent)
 
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
         """The unknowns for the right-hand side, to ``rtol``."""
@@ -2311,6 +2334,17 @@ class CellOperator:
             # nothing of the old operator is kept alive
             self._moved = self._changed_rows = None
 
+    def _assemble_general(self) -> None:
+        """Assemble the matrices and set up the backend, without the compiled solver."""
+        self._fast_mode = False
+        self._fast = None
+        self._fast_options = None
+        self.solver = None
+        self._chosen_backend = None
+        self._classify_bodies()
+        self._assemble()
+        self.set_reaction(self._reaction_arg)
+
     def _ensure_fast_solver(self) -> CompiledCellSolver:
         """The compiled solver, rebuilt after close if it was released."""
         if self._fast is None:
@@ -2340,6 +2374,26 @@ class CellOperator:
         """Raise if the hierarchy changed since the operator was assembled."""
         require_layout(self.cells.hierarchy, self._layout, "CellOperator")
 
+    @contextmanager
+    def _all_or_nothing(self) -> Iterator[None]:
+        """Take the operator back to what it was if a change is refused halfway.
+
+        The arrays of the operator are replaced, never written into, so references to
+        them are enough; the cache of the geometry is filled in place and copied. The
+        solvers are updated in place and may be large: the old one is not kept, and is
+        set up again at the next solve after a refused change.
+        """
+        solvers = ("_fast", "solver", "_solver_matrix", "_solver_backend_name")
+        solvers += ("_factorization", "_preconditioner")
+        before = {k: v for k, v in self.__dict__.items() if k not in solvers}
+        before["_geometry"] = dict(self._geometry)
+        try:
+            yield
+        except BaseException:
+            self.__dict__.clear()
+            self.__dict__.update(before, **dict.fromkeys(solvers))
+            raise
+
     def _fast_solve(
         self,
         source: CellValue | str | None,
@@ -2360,28 +2414,37 @@ class CellOperator:
                 raise ValueError(
                     f"expected values on the {cells.num_cells} cells, got {load.shape}"
                 )
-            solver.prepare_rhs(load)
+        elif isinstance(source, str):
+            load = solver.scale_leaf(cells.from_patches(source))
         else:
-            assert source is not None
-            if (
-                isinstance(source, np.ndarray)
-                and source.shape == (cells.num_cells,)
-                and not np.iscomplexobj(source)
-            ):
-                solver.prepare_leaf_rhs(source)
+            values = np.asarray(
+                source(*cells.centers.T) if callable(source) else source
+            )
+            if values.shape == (cells.num_cells,) and not np.iscomplexobj(values):
+                load = None
+                solver.prepare_leaf_rhs(values)
             else:
-                if isinstance(source, str):
-                    values = cells.from_patches(source)
-                else:
-                    values = cells.evaluate(source)
-                solver.scale_leaf(values)
-                solver.prepare_rhs(values)
-                del values
+                dtype = complex if np.iscomplexobj(values) else float
+                load = solver.scale_leaf(cells.evaluate(values, dtype=dtype))
+            del values
         try:
+            if load is not None:
+                solver.prepare_rhs(np.real(load))
             result = solver.solve_prepared()
-        finally:
-            self.iterations = int(solver.iterations)
-            self.last_solve = "iterative"
+            if not solver.iterations and np.any(solver._b):
+                raise NotConvergedError("the norm of the right-hand side underflows")
+            if load is not None and np.any(np.imag(load)):
+                # the prescribed values are real: they are in the real part only
+                solver.prepare_rhs(np.imag(load), boundary=False)
+                result = result + 1j * solver.solve_prepared()
+        except NotConvergedError:
+            # large jumps of the coefficient, or values outside the range of its
+            # float32 levels: the general multigrid takes them, from here on
+            with self._all_or_nothing():
+                self._assemble_general()
+            return self.solve(source, potential, integrated=integrated)
+        self.iterations = int(solver.iterations)
+        self.last_solve = "iterative"
         if potential is not None:
             hierarchy = cells.hierarchy
             if potential not in hierarchy.field_names:
@@ -2454,6 +2517,43 @@ class CellOperator:
             dtype=complex,
         )
 
+    def _has_inner_walls(self) -> bool:
+        """Whether the domain has faces that are not on the sides of its box."""
+        return any(
+            not self.cells.boundary(axis)["rectangle"].all()
+            for axis in range(self.cells.hierarchy.ndim)
+        )
+
+    @property
+    def _num_unknowns(self) -> int:
+        return int(self.free.size + len(self._floating))
+
+    def _refuse_singular(
+        self,
+        faces: Mapping[str, Dirichlet | Neumann],
+        bodies: Sequence[Body],
+        reaction: np.ndarray,
+    ) -> None:
+        """Raise if nothing would fix the constant of the solution."""
+        if not self._factorize or not self._num_unknowns:
+            return
+        if (
+            any(
+                isinstance(condition, Dirichlet)
+                for face, condition in faces.items()
+                if face != INNER
+            )
+            or any(isinstance(body, EmbeddedDirichlet) for body in bodies)
+            or np.any(reaction != 0.0)
+            or (self._azimuthal and self.cells.hierarchy.on_axis)
+            or (isinstance(faces.get(INNER), Dirichlet) and self._has_inner_walls())
+        ):
+            return
+        raise ValueError(
+            "the operator is singular: without a Dirichlet face, a body or a "
+            "reaction the solution is only known up to a constant"
+        )
+
     def set_conditions(
         self,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
@@ -2500,75 +2600,66 @@ class CellOperator:
             return
         if boundary is not None:
             raise ValueError("boundary needs cut_cells")
-        if self._fast_mode:
-            self._check_layout()
-            if embedded is not None or body_values is not None:
-                raise ValueError("the compiled cell solver takes no embedded bodies")
-            kind_changed = False
-            for face, condition in (faces or {}).items():
-                if face not in self._faces:
-                    raise ValueError(f"{face} takes no condition")
-                kind_changed |= type(condition) is not type(self._faces[face])
-                self._faces[face] = condition
-            parsed = parse_conditions(self._faces)
-            if parsed is None:
-                raise ValueError(
-                    "the compiled cell solver needs real constant boundary conditions"
-                )
-            mask, specs = parsed
-            solver = self._ensure_fast_solver()
-            if kind_changed:
-                self.solver_updates += 1
-                solver.update(
-                    diffusion=self.diffusion,
-                    boundary_mask=mask,
-                    condition_specs=specs,
-                )
-            else:
-                solver.set_conditions(specs, mask)
-            self.condition_updates += 1
-            return
-
         self._check_layout()
+        # everything is checked before anything is stored: a refused call changes nothing
         kind_changed = False
+        new_faces = dict(self._faces)
         for face, condition in (faces or {}).items():
-            if face not in self._faces:
+            if face not in new_faces:
                 raise ValueError(f"{face} takes no condition")
-            kind_changed |= type(condition) is not type(self._faces[face])
-            self._faces[face] = condition
+            kind_changed |= type(condition) is not type(new_faces[face])
+            new_faces[face] = condition
         embedded_changed = embedded is not None
-        if embedded is not None:
-            self._embedded = tuple(embedded)
+        bodies = self._embedded if embedded is None else tuple(embedded)
         if body_values is not None:
-            if len(body_values) != len(self._embedded):
+            if len(body_values) != len(bodies):
                 raise ValueError("one value per embedded body is needed")
-            self._embedded = tuple(
+            bodies = tuple(
                 (
                     EmbeddedFloating(body.inside, value, body.fraction)
                     if isinstance(body, EmbeddedFloating)
                     else EmbeddedDirichlet(body.inside, value, body.fraction)  # type: ignore[arg-type]
                 )
-                for body, value in zip(self._embedded, body_values, strict=True)
+                for body, value in zip(bodies, body_values, strict=True)
             )
-        if kind_changed or embedded_changed:
-            self._pattern = None
-            self._geometry = {}
-            self._factorization = None
-            self._preconditioner = None
-            self.solver = None
-            self._solver_matrix = None
-            self._solver_backend_name = None
-            self._chosen_backend = None
-            self._classify_bodies()
-            self._assemble()
-            self.set_reaction(self._reaction_arg)
-        else:
-            self._update_values()
-        self.condition_updates += 1
+        self._refuse_singular(new_faces, bodies, self.reaction)
+        with self._all_or_nothing():
+            self._faces, self._embedded = new_faces, bodies
+            if self._fast_mode:
+                parsed = parse_conditions(new_faces)
+                if bodies or parsed is None:
+                    # bodies, and complex or varying values
+                    self._assemble_general()
+                else:
+                    mask, specs = parsed
+                    solver = self._ensure_fast_solver()
+                    if kind_changed:
+                        self.solver_updates += 1
+                        solver.update(
+                            diffusion=self.diffusion,
+                            boundary_mask=mask,
+                            condition_specs=specs,
+                        )
+                    else:
+                        solver.set_conditions(specs, mask)
+                self.condition_updates += 1
+                return
 
-    @property
-    def _num_unknowns(self) -> int:
-        return int(self.free.size + len(self._floating))
+            if kind_changed or embedded_changed:
+                self._pattern = None
+                self._geometry = {}
+                self._factorization = None
+                self._preconditioner = None
+                self.solver = None
+                self._solver_matrix = None
+                self._solver_backend_name = None
+                self._chosen_backend = None
+                self._classify_bodies()
+                self._assemble()
+                self.set_reaction(self._reaction_arg)
+            else:
+                self._update_values()
+            self.condition_updates += 1
 
     def _check_anchored(self, c: np.ndarray) -> None:
         if not self._num_unknowns:
@@ -2867,58 +2958,52 @@ class CellOperator:
             self._cut_cell.set_reaction(reaction)
             self._sync_cut()
             return
-        if self._fast_mode:
-            self._check_layout()
-            if self._fast_reaction_scalar(reaction) is None:
-                raise ValueError(
-                    "the compiled cell solver needs a real constant reaction; "
-                    "complex or varying reactions take the general path"
-                )
-            value = float(np.asarray(reaction))
-            parsed = parse_conditions(self._faces)
-            mask = parsed[0] if parsed is not None else 0
-            if self.cells.num_cells and not (mask or value != 0.0):
-                raise ValueError(
-                    "the operator is singular: without a Dirichlet face, a body or a "
-                    "reaction the solution is only known up to a constant"
-                )
-            solver = self._ensure_fast_solver()
-            solver.update(diffusion=self.diffusion, reaction=value)
-            self.reaction = np.asarray(value, dtype=float)
-            self._reaction_arg = value
-            self.solver_updates += 1
-            return
-
         self._check_layout()
-        self._reaction_arg = reaction
         c = self.cells.evaluate(reaction, dtype=complex)
         if np.all(np.imag(c) == 0.0):
             c = np.real(c)
-        self.reaction = c
-        if self.free.size == self.cells.num_cells:
-            # no bodies: every cell has a diagonal entry to add the reaction to
-            stiffness = self._stiffness_free
-            data = stiffness.data.astype(np.result_type(stiffness.data, c))
-            columns = np.repeat(np.arange(c.size), np.diff(stiffness.indptr))
-            data[stiffness.indices == columns] += c * self._volumes_free
-            free_block = sparse.csc_matrix(
-                (data, stiffness.indices, stiffness.indptr), shape=stiffness.shape
-            )
-        else:
-            free_block = self._stiffness_free + sparse.diags(
-                c[self.free] * self._volumes_free
-            )
-        if self._floating:
-            self.matrix = sparse.bmat(
-                [
-                    [free_block, self.floating_coupling],
-                    [self.floating_coupling.T, self._floating_self],
-                ]
-            ).tocsc()
-        else:
-            self.matrix = free_block.tocsc()
-        self._update_values()
-        self._new_matrix()
+        self._refuse_singular(self._faces, self._embedded, c)
+        with self._all_or_nothing():
+            if self._fast_mode:
+                value = self._fast_reaction_scalar(reaction)
+                if value is None:
+                    # complex or varying
+                    self._reaction_arg = reaction
+                    self._assemble_general()
+                    return
+                solver = self._ensure_fast_solver()
+                solver.update(diffusion=self.diffusion, reaction=value)
+                self.reaction = np.asarray(value, dtype=float)
+                self._reaction_arg = value
+                self.solver_updates += 1
+                return
+
+            self._reaction_arg = reaction
+            self.reaction = c
+            if self.free.size == self.cells.num_cells:
+                # no bodies: every cell has a diagonal entry to add the reaction to
+                stiffness = self._stiffness_free
+                data = stiffness.data.astype(np.result_type(stiffness.data, c))
+                columns = np.repeat(np.arange(c.size), np.diff(stiffness.indptr))
+                data[stiffness.indices == columns] += c * self._volumes_free
+                free_block = sparse.csc_matrix(
+                    (data, stiffness.indices, stiffness.indptr), shape=stiffness.shape
+                )
+            else:
+                free_block = self._stiffness_free + sparse.diags(
+                    c[self.free] * self._volumes_free
+                )
+            if self._floating:
+                self.matrix = sparse.bmat(
+                    [
+                        [free_block, self.floating_coupling],
+                        [self.floating_coupling.T, self._floating_self],
+                    ]
+                ).tocsc()
+            else:
+                self.matrix = free_block.tocsc()
+            self._update_values()
+            self._new_matrix()
 
     @sp.profile("patchwork.cell_operator_set_diffusion", tags=PROFILE_TAGS)
     def set_diffusion(self, diffusion: CellValue) -> None:
@@ -2931,28 +3016,21 @@ class CellOperator:
             self._cut_cell.set_diffusion(diffusion)
             self._sync_cut()
             return
-        if self._fast_mode:
-            self._check_layout()
-            self._diffusion_arg = diffusion
-            values = self.cells.evaluate(diffusion)
-            if np.any(values < 0.0):
-                raise ValueError("the diffusion coefficient must not be negative")
-            self.diffusion = values
-            solver = self._ensure_fast_solver()
-            solver.update(diffusion=values)
-            self.solver_updates += 1
-            return
-
         self._check_layout()
-        self._diffusion_arg = diffusion
         values = self.cells.evaluate(diffusion)
         if np.any(values < 0.0):
             raise ValueError("the diffusion coefficient must not be negative")
-        self.diffusion = values
-        self._assemble()
-        reaction = self._reaction_arg
-        self.set_reaction(self.reaction)
-        self._reaction_arg = reaction  # a number or a function, not its values here
+        with self._all_or_nothing():
+            self._diffusion_arg = diffusion
+            self.diffusion = values
+            if self._fast_mode:
+                self._ensure_fast_solver().update(diffusion=values)
+                self.solver_updates += 1
+                return
+            self._assemble()
+            reaction = self._reaction_arg
+            self.set_reaction(self.reaction)
+            self._reaction_arg = reaction  # a number or a function, not its values here
 
     # Solving --------------------------------------------------------------------#
     @property
@@ -3108,7 +3186,12 @@ class CellOperator:
             return self._cut_cell.apply(u)
         if self._fast_mode:
             self._check_layout()
-            return self._ensure_fast_solver().apply_leaf(u)
+            solver = self._ensure_fast_solver()
+            if np.iscomplexobj(u):
+                return solver.apply_leaf(np.real(u)) + 1j * solver.apply_leaf(
+                    np.imag(u)
+                )
+            return solver.apply_leaf(u)
 
         self._check_layout()
         u = np.asarray(u)
