@@ -28,7 +28,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   its patch and node numbers, at each call.
   On one rank it does the same, instead of a loop over the patches.
 - The halo fill and the restriction on the GPU make their stencils and weights once instead of at
-  every call.
+  every call, and sum the samples of a point in one reduction instead of a matrix product.
 - The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
   on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
   against patch.

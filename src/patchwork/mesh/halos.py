@@ -459,12 +459,14 @@ class _Points:
 def _weighted_sum(values: Any, weights: Any) -> Any:
     """The sum along the last axis of ``values * weights``, fast for a few columns.
 
-    A matrix product with a vector of ones beats ``(values * weights).sum(axis=1)``
-    by 3-5x for the four (2D) to eight (3D) stencil columns, in NumPy and CuPy alike.
+    In NumPy a matrix product with a vector of ones beats
+    ``(values * weights).sum(axis=1)`` by 3-5x for the four (2D) to eight (3D) stencil
+    columns. In CuPy the sum is the fast one: one reduction, against a product that takes
+    4-6x its time from 3e4 rows on.
     """
-    module = xp.get_array_module(values, weights)
-    ones = module.ones(values.shape[1], dtype=weights.dtype)
-    return (values * weights) @ ones
+    if xp.is_gpu(values):
+        return (values * weights).sum(axis=1)
+    return (values * weights) @ np.ones(values.shape[1], dtype=weights.dtype)
 
 
 def _weighted_rows(source: Any, samples: Any, weights: Any) -> Any:
