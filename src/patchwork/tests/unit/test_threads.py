@@ -65,10 +65,7 @@ def test_large_cases_start_the_threads_and_small_ones_do_not() -> None:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="forks")
 def test_a_forked_child_finishes() -> None:
-    found = _job(3, 0, "forked")
-    if found == "FORKED 77":
-        pytest.skip("this cunumpy does not set one thread in forked processes")
-    assert found == "FORKED 0"
+    assert _job(3, 0, "forked") == "FORKED 0"
 
 
 needs_mpi = pytest.mark.skipif(

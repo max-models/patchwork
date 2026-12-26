@@ -18,7 +18,6 @@ import os
 import sys
 
 import numpy as np
-from cunumpy.threads import openmp_threads
 from maybempi import MPI
 
 from patchwork import AMRHierarchy
@@ -96,9 +95,6 @@ def values(mesh: AMRHierarchy) -> dict[int, np.ndarray]:
     }
 
 
-NO_FORK_RULE = 77  # exit code: this cunumpy leaves a forked child on all threads
-
-
 class CountedKernel:
     """A kernel of `halos` that notes how many threads its calls start (Linux only)."""
 
@@ -151,19 +147,13 @@ def started() -> None:
         print("STARTED", *sorted(name[6:-7] for name in every), flush=True)
 
 
-def in_the_child(comm) -> None:
-    if openmp_threads() != 1:
-        os._exit(NO_FORK_RULE)  # a threaded kernel would wait forever
-    fill_and_restrict((*LARGE[:1], TWO_LEVELS[0]), comm)
-
-
 def forked() -> None:
     comm = MPI.COMM_WORLD
     fill_and_restrict(
         LARGE[:1], comm
     )  # the child loads the kernels of two levels itself
     child = multiprocessing.get_context("fork").Process(
-        target=in_the_child, args=(comm,)
+        target=fill_and_restrict, args=((*LARGE[:1], TWO_LEVELS[0]), comm)
     )
     child.start()
     child.join(60)
