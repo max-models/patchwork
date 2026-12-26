@@ -166,14 +166,14 @@ def test_a_restart_on_another_number_of_ranks(
 
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize(
-    "place", ["open", "mesh", "dataset", "block", "close", "20000"]
+    "place", ["open", "mesh", "dataset", "block", "close", "20000", "gather"]
 )
 def test_a_save_that_fails_on_one_rank_ends_the_job(
     tmp_path: Path, place: str, rank: int
 ) -> None:
     """With the message of that rank, and no rank waits; the older file stays."""
     h5py = pytest.importorskip("h5py")
-    if not h5py.get_config().mpi:
+    if place != "gather" and not h5py.get_config().mpi:
         pytest.skip("rank 0 writes the file: needs an h5py built for MPI")
     job = Path(__file__).with_name("_mpi_output_job.py")
     env = os.environ.copy()

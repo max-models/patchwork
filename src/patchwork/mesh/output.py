@@ -187,8 +187,8 @@ def _dataset_path(number: int, name: str) -> str:
 def _abort(comm: Any, error: Exception, path: str) -> NoReturn:
     """End the job on all ranks, with the ``error`` of this one.
 
-    HDF5's collective calls, its close too, do not return on the other ranks once one of
-    them has failed, so there is no way to raise the error there.
+    HDF5's collective calls, its close too, and a gather do not return on the other ranks
+    once one of them has failed, so there is no way to raise the error there.
     """
     print(
         f"[rank {comm.Get_rank()}] saving the hierarchy to {path} failed, and the other "
@@ -260,7 +260,10 @@ def _save_parallel(
 def _save_gathered(
     h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
 ) -> None:
-    """Rank 0 writes the file and receives one field of one patch at a time."""
+    """Rank 0 writes the file and receives one field of one patch at a time.
+
+    An error of the file raises on every rank, one inside a gather ends the job.
+    """
     root = hierarchy.comm.Get_rank() == 0
     handle, error = None, None
     try:
@@ -273,7 +276,12 @@ def _save_gathered(
         _raise_together(hierarchy.comm, error, "saving the hierarchy")
         for number, patch in enumerate(hierarchy._patches):
             for name in hierarchy.field_names:
-                data = hierarchy.gather(patch, name, root=0)
+                try:
+                    data = hierarchy.gather(patch, name, root=0)
+                except Exception as problem:  # no memory, say: the others wait in it
+                    if hierarchy.comm.Get_size() > 1:
+                        _abort(hierarchy.comm, problem, path)
+                    raise
                 if handle is not None and error is None:
                     try:
                         handle[_dataset_path(number, name)] = data
@@ -315,8 +323,10 @@ def save(hierarchy: AMRHierarchy, path: str | os.PathLike[str]) -> None:
             os.replace(partial, path)
     except Exception as problem:
         error = problem
-        if root and os.path.exists(partial):
-            os.remove(partial)
+        if root:
+            # it may be gone, or not ours: the ranks wait for the first error, not this one
+            with contextlib.suppress(OSError):
+                os.remove(partial)
     _raise_together(comm, error, "saving the hierarchy")
 
 

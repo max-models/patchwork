@@ -2006,10 +2006,10 @@ class AMRHierarchy:
         without its halos, and ``attrs`` (rank 0's). `load` reads it. Collective: with an
         MPI-enabled build of h5py every rank writes its own blocks; with an ordinary one
         rank 0 writes the file and receives one field of one patch at a time. A file of
-        this name is replaced once the new one is complete. An error raises on every rank;
-        but with an MPI-enabled h5py an error while the ranks write (a full disk) prints its
-        message and ends the job with ``comm.Abort``, since HDF5 leaves the other ranks
-        waiting. Needs h5py (``patchwork-amr[hdf5]``).
+        this name is replaced once the new one is complete. An error raises on every rank,
+        except where the other ranks cannot be reached: when one fails while all write with
+        an MPI-enabled h5py (a full disk), or inside a gather (no memory), it prints its
+        message and ends the job with ``comm.Abort``. Needs h5py (``patchwork-amr[hdf5]``).
         """
         from patchwork.mesh.output import save
 

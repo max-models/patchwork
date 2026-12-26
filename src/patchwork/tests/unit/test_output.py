@@ -324,6 +324,22 @@ def test_a_failed_save_keeps_the_older_file(path, monkeypatch) -> None:
         build(COMM).save(path.parent / "missing" / "mesh.h5")
 
 
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_a_partial_file_that_cannot_be_removed(path, monkeypatch, ordinary) -> None:
+    """Every rank raises, not rank 0 alone at the clean-up."""
+    if ordinary:
+        ordinary_h5py(monkeypatch)
+    if RANK == 0:
+        path.with_name("mesh.h5.partial").mkdir()
+    if SIZE > 1:
+        COMM.Barrier()
+    with pytest.raises((OSError, RuntimeError), match="saving|directory|unable"):
+        build(COMM).save(path)
+    if SIZE > 1:
+        COMM.Barrier()
+    assert not path.exists()
+
+
 def test_rank_zero_writes_the_same_file(path, monkeypatch) -> None:
     """Both ways to write give the same datasets (they differ with an MPI h5py)."""
 

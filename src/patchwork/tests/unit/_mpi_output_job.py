@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sys
 import zlib
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -111,9 +112,12 @@ def differences(mesh: AMRHierarchy) -> list[str]:
 def fail_at(place: str, rank: int) -> None:
     """Let this ``rank`` fail in one of the steps of a save by all ranks.
 
-    ``open``, ``mesh``, ``dataset``, ``block`` or ``close``; or a number: the largest file, in
-    bytes, that the system lets the rank write.
+    ``open``, ``mesh``, ``dataset``, ``block`` or ``close``; ``gather`` for a save by rank 0
+    (an h5py without MPI); or a number: the largest file, in bytes, that the system lets the
+    rank write.
     """
+    if place == "gather":
+        h5py.get_config = lambda: SimpleNamespace(mpi=False)
     if RANK != rank:
         return
     if place.isdigit():
@@ -128,6 +132,7 @@ def fail_at(place: str, rank: int) -> None:
         "dataset": (h5py.Group, "create_dataset"),
         "block": (h5py.Dataset, "__setitem__"),
         "close": (h5py.File, "close"),
+        "gather": (AMRHierarchy, "gather"),
     }[place]
     open_file, real = h5py.File.__init__, getattr(owner, method)
     # not `File.driver`, which is collective; the check before has a file in memory
@@ -141,6 +146,8 @@ def fail_at(place: str, rank: int) -> None:
         open_file(self, *args, **kwargs)
 
     def failing(self, *args, **kwargs):
+        if place == "gather":
+            raise OSError("No space left on device")
         name = {"dataset": str(args[0]) if args else "", "block": self.name}.get(place)
         if together and (name is None or name.endswith("/phi")):
             raise OSError("No space left on device")
