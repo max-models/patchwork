@@ -275,7 +275,8 @@ def run(args: argparse.Namespace, comm) -> dict:
     if args.mode != "cell":
         error = float(np.abs(np.real(result) - gaussian(points)).max())
 
-    peak = comm.allreduce(peak_mb())
+    # as AMReX reports it: the largest peak of one rank, not the sum
+    peaks = comm.allgather(peak_mb())
     return {
         "mode": args.mode,
         "backend": args.backend,
@@ -292,8 +293,9 @@ def run(args: argparse.Namespace, comm) -> dict:
         "first_solve_s": times[0],
         "solve_s": float(np.median(times[1:])),
         "error": error,
-        "peak_mb": peak,
-        "baseline_mb": baseline * comm.size,
+        "peak_mb": max(peaks),
+        "peak_sum_mb": sum(peaks),
+        "baseline_mb": baseline,
     }
 
 

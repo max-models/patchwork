@@ -1047,6 +1047,15 @@ class DistributedNodes:
         owner = np.searchsorted(self._node_offsets, ids, side="right") - 1
         return ids - self._node_offsets[owner]
 
+    @property
+    def owned_numbers(self) -> np.ndarray:
+        """Global numbers of the nodes this rank owns, the hanging ones too."""
+        return self._owned_global
+
+    def local_numbers(self, owned_ids: np.ndarray) -> np.ndarray:
+        """Local numbers of nodes this rank owns, from their global numbers."""
+        return self._owned_local[np.asarray(owned_ids) - self._node_offsets[self.rank]]
+
     def query_owned_field(
         self, global_ids: np.ndarray, values_owned: np.ndarray
     ) -> np.ndarray:

@@ -136,7 +136,7 @@ def check_default_smoother(what: str, build, *, gathered: int = 60, **kwargs) ->
     rhs = split.load @ source + split.constant
     own = mine._own(rhs)
     if mine.singular:
-        own = own - mine._sum([own.sum()])[0] / mine._free.size
+        own = own - mine._sum([own.sum()])[0] / mine._numbering[0].size
     residual = own - mine._product(mine._solve(rhs, None))
     reference = float(np.sqrt(mine._sum([own @ own])[0]))
     relative = float(np.sqrt(mine._sum([residual @ residual])[0])) / reference

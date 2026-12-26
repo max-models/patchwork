@@ -134,7 +134,7 @@ def hierarchy_layout(hierarchy: Any) -> tuple:
     )
 
 
-def _copy_cycle(cycle: Any) -> None:
+def copy_cycle(cycle: Any) -> None:
     """Give a V-cycle its own level list, compiled arguments and device cache."""
     from copy import copy  # noqa: PLC0415
 
@@ -159,12 +159,15 @@ def copy_solver(solver: Any) -> Any:
     """
     from copy import copy  # noqa: PLC0415
 
+    copied = getattr(solver, "copied", None)
+    if callable(copied):
+        return copied()
     new = copy(solver)
     if hasattr(new, "vcycle"):
         new.vcycle = copy(new.vcycle)
-        _copy_cycle(new.vcycle)
+        copy_cycle(new.vcycle)
     else:
-        _copy_cycle(new)
+        copy_cycle(new)
     return new
 
 
