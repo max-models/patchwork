@@ -37,6 +37,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
+  "Factor is exactly singular" or takes hundreds of iterations for some embedded bodies. Coarse
+  nodes inside a body could reach the same single free fine node, so the coarse operator was
+  singular although the operator itself is not (about 4 % of random 16 x 16 meshes with one or
+  two discs).
 - `NodalPoisson.rebuild` and `CellOperator.rebuild` raise when a coefficient, diffusion or
   reaction array of the old layout is not given again on a changed one: an array of the same
   length was applied to the wrong cells.
@@ -57,9 +62,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   lines and composite nodes), which run for strided arrays, had the same fault.
 - The NumPy versions of the linear kernels take an axis of one node, and a position beyond 2^63
   cells or at infinity on a bounded axis is on the face it is beyond.
-
-### Fixed
-
 - `Field.set_field_data` stored data of the whole grid shifted by the halo when a rank's block
   with its halo nodes has the shape of the whole grid (3 nodes and 2 halo nodes on a grid of 5).
 

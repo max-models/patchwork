@@ -249,6 +249,22 @@ def main() -> None:
         "a body", lambda c: rectangle(c, patches=NESTED), embedded=[body], faces=faces
     )
     reactions("a body", *pair)
+    # two coarse nodes in the smaller disc reach the same single free fine node
+    discs = [
+        EmbeddedDirichlet(
+            lambda p, x=x, y=y, r=r: (p[0] - x) ** 2 + (p[1] - y) ** 2 < r * r, 1.0
+        )
+        for x, y, r in ((0.61378, 0.33336, 0.19603), (0.30585, 0.30855, 0.09386))
+    ]
+    corners = ((0, 4), (16, 28)), ((4, 12), (4, 16)), ((16, 24), (0, 4))
+    patches = [(1, box) for box in (*corners, ((16, 28), (16, 28)))]
+
+    def patched(comm) -> AMRHierarchy:
+        return rectangle(comm, (16, 16), patches)
+
+    pair = compare("two discs", patched, embedded=discs)
+    reactions("two discs", *pair)
+    check_default_smoother("default two discs", patched, embedded=discs)
     # an odd number of cells: coarsened on the node lattice
     pair = compare("odd", lambda c: rectangle(c, base=(33, 26)), embedded=[body])
     reactions("odd", *pair)

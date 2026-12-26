@@ -28,9 +28,11 @@ from patchwork import (
 )
 from patchwork.mesh.mapping import AnnulusMap
 from patchwork.solvers.multigrid import (
+    ORPHAN_DIAGONAL,
     MultigridBackend,
     _galerkin,
     _moved_galerkin,
+    _orphans,
 )
 from patchwork.solvers.reuse import LevelChange, hierarchy_layout
 from patchwork.spaces.boundaries import EmbeddedFloating, EmbeddedNeumann
@@ -1045,6 +1047,32 @@ def test_a_regrid_that_only_removes_unknowns(kind: str) -> None:
     _assert_like_fresh(rebuilt, fresh, kind)
 
 
+@pytest.mark.parametrize("kind", [EmbeddedDirichlet, EmbeddedNeumann])
+def test_coarse_nodes_in_a_body_after_a_move(kind) -> None:
+    """Their larger diagonal is added once: to the rows built again, not to those kept."""
+    discs = ((0.34, 0.33, 0.13), (0.72, 0.7, 0.09))
+    options = {
+        "reaction": 1.0,
+        "embedded": [
+            kind(
+                lambda p, x=x, y=y, r=r: (p[0] - x) ** 2 + (p[1] - y) ** 2 < r * r, 1.0
+            )
+            for x, y, r in discs
+        ],
+    }
+    stays = ((6, 10), (6, 10))
+    before = _with_patches(stays, ((20, 24), (18, 22)))
+    solver, _ = _solver_of("nodal", before, options, "multigrid")
+    after = _with_patches(stays, ((20, 24), (20, 24)))
+    fresh, _ = _solver_of("nodal", after, options, "multigrid")
+    rebuilt = solver.rebuild(after)
+    assert rebuilt.assembled_rows < rebuilt.free.size
+    orphans = _orphans(fresh.solver.interpolations[0])
+    built = rebuilt.solver.coarse_rows[0]
+    assert orphans.any() and built < orphans.size
+    _assert_like_fresh(rebuilt, fresh, kind.__name__)
+
+
 def _raises(*x):
     raise ArithmeticError
 
@@ -1409,7 +1437,8 @@ def test_the_kernels_of_a_move_on_random_matrices(implementation: str | None) ->
                 )
 
 
-def test_the_coarse_product_after_a_move_is_the_full_one() -> None:
+@pytest.mark.parametrize("nodal", [True, False])
+def test_the_coarse_product_after_a_move_is_the_full_one(nodal: bool) -> None:
     """On random operators and interpolations, unsymmetric, unknowns coming and going."""
     rng = np.random.default_rng(10)
 
@@ -1444,22 +1473,28 @@ def test_the_coarse_product_after_a_move_is_the_full_one() -> None:
         fine, coarse = renumbered(80, 3, 4), renumbered(30, 1, 2)
         operator = random(80, 80, 2) + np.eye(80)
         interpolation = random(80, 30, 2)
+        interpolation[interpolation > 0.6] = 1.0  # a fine unknown of its own
         points = (fine[1] < 0) | (rng.random(fine[1].size) < 0.02)
         rows = (fine[1] < 0) | (rng.random(fine[1].size) < 0.02)
         new_interpolation = carried(interpolation, fine, coarse, points)
         new_operator = carried(operator, fine, fine, rows)
         before = sparse.csr_matrix(interpolation)
         found, built = _moved_galerkin(
-            (before, _galerkin(before, sparse.csr_matrix(operator))),
+            (before, _galerkin(before, sparse.csr_matrix(operator), nodal)),
             sparse.csr_matrix(new_interpolation),
             points,
             sparse.csr_matrix(new_operator),
             LevelChange(*fine, rows),
             LevelChange(*coarse, np.zeros(0, dtype=bool)),
+            nodal,
         )
         expected = new_interpolation.T @ new_operator @ new_interpolation
         empty = np.diag(expected) == 0.0
         expected[empty, empty] = 1.0
+        if nodal:
+            orphans = new_interpolation.max(axis=0) < 1.0
+            assert 0 < orphans.sum() < orphans.size
+            expected[orphans, orphans] *= 1.0 + ORPHAN_DIAGONAL
         np.testing.assert_allclose(found.toarray(), expected, rtol=0.0, atol=1.0e-13)
         reused += not built.all()
     assert reused > 5
