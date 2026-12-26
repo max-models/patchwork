@@ -338,14 +338,11 @@ void gather_patches_impl(
         return;
     }
     const i64 share = (n + threads - 1) / threads;
+    /* a loop over the parts: the team may be smaller than asked for */
 #ifdef _OPENMP
-    #pragma omp parallel num_threads(threads)
+    #pragma omp parallel for num_threads(threads) schedule(static)
 #endif
-    {
-        int t = 0;
-#ifdef _OPENMP
-        t = omp_get_thread_num();
-#endif
+    for (int t = 0; t < threads; ++t) {
         const i64 first = t * share < n ? t * share : n;
         const i64 last = first + share < n ? first + share : n;
         i64 bad = 0;
