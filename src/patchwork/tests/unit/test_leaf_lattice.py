@@ -10,7 +10,7 @@ from patchwork import AMRHierarchy
 from patchwork.solvers.multigrid import coarser_hierarchies, prolongation
 from patchwork.spaces import leaf_lattice
 from patchwork.spaces.boundaries import INNER, faces_of
-from patchwork.spaces.leaf_lattice import LeafLattice
+from patchwork.spaces.leaf_lattice import LeafLattice, unique_places
 from patchwork.spaces.nodes import CompositeNodes
 
 
@@ -169,3 +169,16 @@ def test_a_point_in_a_gap_has_no_value() -> None:
     coarse = LeafLattice(coarser_hierarchies(fine, 4)[0])
     with pytest.raises(RuntimeError, match="outside the domain"):
         coarse.interpolation(np.array([[12, 14]]), leaf)
+
+
+@pytest.mark.parametrize("width", [1, 7, 10**6])
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+def test_unique_places_is_a_unique_with_the_inverse(width: int, dtype: type) -> None:
+    """With a table (dense keys) and with a sort; of one type, as ranks exchange it."""
+    keys = np.random.default_rng(2).integers(-width, width, 50).astype(dtype)
+    for some in (keys, keys[:0]):
+        found, place = unique_places(some)
+        expected, inverse = np.unique(some, return_inverse=True)
+        assert found.dtype == np.int64
+        np.testing.assert_array_equal(found, expected)
+        np.testing.assert_array_equal(place, inverse.reshape(-1))

@@ -233,9 +233,7 @@ def shapes() -> None:
     )
     check(held < 3 * local._unknowns.size / SIZE * 1.3, "the rows of one rank")
 
-    local, _ = compare(
-        "all on one rank", lambda c: plane(c, spread=False), faces=faces
-    )
+    local, _ = compare("all on one rank", lambda c: plane(c, spread=False), faces=faces)
     check(local.nodes.owned.size == 0 or RANK == SIZE - 1, "patches on other ranks")
     # a chain: nodes of the finer patch hang from its parent's hanging nodes, and those
     # from a base node beside the patch, which another rank owns
@@ -404,7 +402,9 @@ def errors() -> None:
         ZeroDivisionError,
         lambda: build(
             embedded=[
-                EmbeddedDirichlet(lambda p: p[0] < 0.3, 1.0, fraction=lambda a, b: 1 / 0)
+                EmbeddedDirichlet(
+                    lambda p: p[0] < 0.3, 1.0, fraction=lambda a, b: 1 / 0
+                )
             ]
         ),
         "",

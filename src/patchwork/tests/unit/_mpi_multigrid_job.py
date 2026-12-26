@@ -85,7 +85,9 @@ def check_pair(what: str, split: NodalPoisson, serial: NodalPoisson) -> None:
     right = np.empty_like(source)
     right[place] = source
     potential, expected = split.solve(right), serial.solve(source)
-    error = np.abs(potential[place] - expected).max() / max(np.abs(expected).max(), 1e-30)
+    error = np.abs(potential[place] - expected).max() / max(
+        np.abs(expected).max(), 1e-30
+    )
     check(error < 1e-8, f"{what}: the solution differs by {error:.2e}")
     check(
         abs(mine.iterations - reference.iterations) <= 2,

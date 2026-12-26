@@ -1808,7 +1808,9 @@ class NodalPoisson:
                 else:
                     corners, measure, midpoint = nodes.face_pieces(face)
                     share = corners.shape[1]
-                    through = measure * _evaluate(condition.gradient, *midpoint.T) / share
+                    through = (
+                        measure * _evaluate(condition.gradient, *midpoint.T) / share
+                    )
                     shares = np.repeat(through[:, None], share, axis=1)
                     np.add.at(flux_local, corners.reshape(-1), shares.reshape(-1))
         potentials = np.array(

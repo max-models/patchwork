@@ -76,7 +76,9 @@ from patchwork.spaces.leaf_lattice import (
     LeafLattice,
     lattice_points,
     sorted_unique,
+    unique_places,
 )
+from patchwork.spaces.mass import index_type
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -175,7 +177,9 @@ class Bisection:
                 total = np.concatenate(planes)
                 comm.Allreduce(MPI.IN_PLACE, total, op=MPI.SUM)
                 planes = np.split(total, np.cumsum([p.size for p in planes])[:-1])
-            planes = [p.reshape(len(uncut), n) for p, n in zip(planes, extents, strict=True)]
+            planes = [
+                p.reshape(len(uncut), n) for p, n in zip(planes, extents, strict=True)
+            ]
             following = []
             cut_of = np.zeros((len(uncut), 2), dtype=np.int64)
             for k, (first, count, parent, side) in enumerate(open_sets):
@@ -314,9 +318,7 @@ class _Route:
         counts = np.bincount(owner, minlength=comm.Get_size())
         received = np.empty_like(counts)
         comm.Alltoall(counts, received)
-        self._sent, self._received = (
-            (n, np.cumsum(n) - n) for n in (counts, received)
-        )
+        self._sent, self._received = ((n, np.cumsum(n) - n) for n in (counts, received))
 
     def _exchange(self, values: np.ndarray, sent: Any, received: Any) -> np.ndarray:
         result = np.empty(int(received[0].sum()), dtype=values.dtype)
@@ -437,12 +439,14 @@ class _RowSum:
         columns = int(np.shape(matrix)[1])
         lines = np.repeat(names - numbering.low, np.diff(rows.indptr))
         keys = lines.astype(np.int64) * columns + rows.indices
-        found, self._places = np.unique(keys, return_inverse=True)
+        found, places = np.unique(keys, return_inverse=True)
+        #: The place of every received entry among the own ones.
+        self._places = places.reshape(-1).astype(index_type(found.size))
         height = numbering.high - numbering.low
         lengths = np.bincount(found // columns, minlength=height)
         #: The pattern of the own rows of the sum.
         self.pattern = (
-            (found % columns).astype(np.int64),
+            (found % columns).astype(index_type(columns)),
             np.concatenate([[0], np.cumsum(lengths)]),
         )
         self.shape = (height, columns)
@@ -461,7 +465,7 @@ class _RowSum:
             self._comm.Alltoallv([values, self._sent], [received, self._received])
             values = received
         size = self.pattern[0].size
-        total = np.bincount(self._places.ravel(), weights=values, minlength=size)
+        total = np.bincount(self._places, weights=values, minlength=size)
         return sparse.csr_matrix((total, *self.pattern), shape=self.shape)
 
 
@@ -561,6 +565,14 @@ class _Rows:
         """Take ``matrix[rows]`` with the column of every stored entry in ``columns``."""
         rows = np.asarray(rows, dtype=np.int64)
         indptr = np.asarray(matrix.indptr, dtype=np.int64)
+        #: The place in ``matrix`` of every value; None if the rows stay as they are, and
+        #: the values are then those of the matrix, not a copy.
+        self._source: np.ndarray | None = None
+        if np.array_equal(rows, np.arange(indptr.size - 1)):
+            self.pointers = indptr
+            self.columns = np.asarray(columns, dtype=np.int64)
+            self.update(matrix)
+            return
         counts = np.diff(indptr)[rows]
         pointers = np.empty(rows.size + 1, dtype=np.int64)
         pointers[0] = 0
@@ -575,7 +587,8 @@ class _Rows:
 
     def update(self, matrix: sparse.csr_matrix) -> None:
         """Take the values of ``matrix``."""
-        self.values = np.asarray(matrix.data[self._source], dtype=float)
+        values = matrix.data if self._source is None else matrix.data[self._source]
+        self.values = np.asarray(values, dtype=float)
 
     def apply(
         self, x: np.ndarray, out: np.ndarray, keep: float, scale: float, threads: int
@@ -605,9 +618,9 @@ def _colours(
     rows, columns = rows[couples], matrix.indices[couples]
     lattice = numbering.lattice % 2
     weights = 2 ** np.arange(lattice.shape[1])
-    near, place = np.unique(columns, return_inverse=True)
+    near, place = unique_places(columns)
     for colour in (lattice.sum(axis=1) % 2, lattice @ weights):
-        theirs = _fetch(comm, numbering.offsets, colour, near)[place.reshape(-1)]
+        theirs = _fetch(comm, numbering.offsets, colour, near)[place]
         if not comm.allreduce(bool(np.any(colour[rows - low] == theirs)), op=MPI.LOR):
             return colour
     # Jones and Plassmann's method on the graph of matrix + matrix^T, each rank its rows
@@ -708,7 +721,7 @@ class _Level:
         self.low, self.size = low, high - low
         self.threads = threads
         self.smoother = smoother
-        numbers = np.unique(np.concatenate([matrix.indices, *used]))
+        numbers = unique_places(np.concatenate([matrix.indices, *used]))[0]
         self.ghosts = numbers[(numbers < low) | (numbers >= high)]
         receives, sends = _requests(comm, numbering, self.ghosts)
         theirs = np.zeros(self.ghosts.size, dtype=np.int64)
@@ -1016,14 +1029,16 @@ class DistributedMultigrid:
                 break
             planes = [p if p.size <= 2 else np.append(p[:-1:2], p[-1]) for p in planes]
             row, key, weight = _tensor_rows(factors, here.lattice)
-            found, column = np.unique(key, return_inverse=True)
+            found, column = unique_places(key)
             points = lattice_points(found, coarse - 1)
             kept = np.ones(found.size, dtype=bool)
             for face, (axis, side) in faces_of(shape.size).items():
                 if isinstance(system.faces.get(face), Dirichlet):
                     kept &= points[:, axis] != (coarse[axis] - 1 if side else 0)
             # the unknowns are the coarse nodes that a fine one takes a value from
-            points = np.column_stack([p[c] for p, c in zip(planes, points.T, strict=True)])
+            points = np.column_stack(
+                [p[c] for p, c in zip(planes, points.T, strict=True)]
+            )
             route = _Route(self.comm, self.partition.owner(points[kept]))
             asked = route.send(found[kept])
             keys = sorted_unique(asked)
@@ -1031,7 +1046,7 @@ class DistributedMultigrid:
             if not there.size:
                 break
             rows = sparse.csr_matrix(
-                (weight, (row, column.reshape(-1))),
+                (weight, (row, column)),
                 shape=(here.keys.size, found.size),
             )
             numbers = route.back(there.own_numbers(asked))
@@ -1219,10 +1234,10 @@ class DistributedMultigrid:
         """The own rows of the finest operator from the system's ``matrix``."""
         matrix = sparse.csr_matrix(matrix)
         # the numbers of the columns, from the ranks that hold them as rows
-        near, column = np.unique(matrix.indices, return_inverse=True)
+        near, column = unique_places(matrix.indices)
         numbers = _fetch(self.comm, self._row_offsets, self._row_numbers, near)
         renumbered = sparse.csr_matrix(
-            (matrix.data, numbers[column.reshape(-1)], matrix.indptr),
+            (matrix.data, numbers[column], matrix.indptr),
             shape=(self._row_numbers.size, self._numbering[0].size),
         )
         return _rows_to_owners(
@@ -1237,10 +1252,10 @@ class DistributedMultigrid:
             near[0] is matrix.indices or np.array_equal(near[0], matrix.indices)
         )
         if not self.comm.allreduce(known, op=MPI.LAND):
-            columns, compact = np.unique(matrix.indices, return_inverse=True)
+            columns, compact = unique_places(matrix.indices)
             near = (
                 matrix.indices,
-                compact.reshape(-1),
+                compact,
                 _fetch_rows(self.comm, self._prolongations[k], here.offsets, columns),
             )
             self._near[k] = near
@@ -1415,12 +1430,12 @@ class DistributedMultigrid:
 
         maps = [map_of(rows, 0)]
         if self.num_distributed:
-            columns, compact = np.unique(rows.indices, return_inverse=True)
+            columns, compact = unique_places(rows.indices)
             interpolation = _fetch_rows(
                 self.comm, self._prolongations[0], self._numbering[0].offsets, columns
             )
             rows = sparse.csr_matrix(
-                (rows.data, compact.reshape(-1), rows.indptr),
+                (rows.data, compact, rows.indptr),
                 shape=(nodes.size, columns.size),
             )
             maps.append(map_of(sparse.csr_matrix(rows @ interpolation), 1))

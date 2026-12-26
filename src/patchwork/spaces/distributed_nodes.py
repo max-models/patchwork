@@ -49,7 +49,9 @@ class DistributedNodes:
         row = (rows - leaf.lower[patches, 0]) // leaf.spans[patches]
         return self._row_ranks[self._row_starts[patches] + row]
 
-    def _own_grids(self) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    def _own_grids(
+        self,
+    ) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
         """The nodes and leaf cells of every part of a patch this rank holds.
 
         For each: the patch, the first cell, which of the cells are leaf cells, the keys
@@ -275,7 +277,8 @@ class DistributedNodes:
         ]
         owned_cells = sum(len(lower) for lower in lowers)
         patches = [
-            np.full(len(lower), grid[0]) for lower, grid in zip(lowers, grids, strict=True)
+            np.full(len(lower), grid[0])
+            for lower, grid in zip(lowers, grids, strict=True)
         ]
         lower = np.concatenate((*lowers, beside[others]))
         patch = np.concatenate((*patches, beside_patch[others]))
@@ -284,7 +287,9 @@ class DistributedNodes:
 
         # local nodes: the corners of the local cells and what the hanging ones hang from
         halo_corners = leaf.keys(
-            self._corner_points(lower[owned_cells:], span[owned_cells:]).reshape(-1, ndim)
+            self._corner_points(lower[owned_cells:], span[owned_cells:]).reshape(
+                -1, ndim
+            )
         )
         looked_up = sorted_unique(np.concatenate((outer, halo_corners)))
         masters, rows = leaf.reduction(looked_up)
@@ -331,7 +336,10 @@ class DistributedNodes:
             count = np.count_nonzero(leaves)
             for k, corner in enumerate(self._corners):
                 shifted = numbers[
-                    tuple(slice(c, c + n) for c, n in zip(corner, leaves.shape, strict=True))
+                    tuple(
+                        slice(c, c + n)
+                        for c, n in zip(corner, leaves.shape, strict=True)
+                    )
                 ]
                 self.cell_corners[start : start + count, k] = shifted[leaves]
             start += count
@@ -363,17 +371,14 @@ class DistributedNodes:
         )
 
         spacing = self._spacing
-        cell_size = span[:, None] * spacing[None, :]
-        cell_centers = (
-            self._origin[None, :] + (lower + 0.5 * span[:, None]) * spacing[None, :]
-        )
-        self.local_cell_size = cell_size
-        self.local_cell_centers = cell_centers
+        self._cell_size = span[:, None] * spacing[None, :]
         self.logical_lower = self.cell_lower
         self.logical_span = self.cell_span
         self.local_coordinates = np.column_stack(
             [
-                self.hierarchy.node_positions(self._finest, axis)[coords_sorted[:, axis]]
+                self.hierarchy.node_positions(self._finest, axis)[
+                    coords_sorted[:, axis]
+                ]
                 for axis in range(ndim)
             ]
         )
@@ -879,9 +884,10 @@ class DistributedNodes:
     @property
     def cell_size(self) -> np.ndarray:
         """Physical edge lengths of the local leaf cells, ``(m, ndim)``."""
-        return self.local_cell_size
+        return self._cell_size
 
     @property
     def cell_centers(self) -> np.ndarray:
         """Physical centres of the local leaf cells, ``(m, ndim)``."""
-        return self.local_cell_centers
+        centre = self.cell_lower + 0.5 * self.cell_span[:, None]
+        return self._origin + centre * self._spacing

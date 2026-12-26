@@ -87,7 +87,7 @@ def test_the_ranks_give_what_the_serial_multigrid_gives(
 
 
 @needs_mpirun
-@pytest.mark.parametrize("ranks", [2, 4])
+@pytest.mark.parametrize("ranks", [2, 5])
 def test_no_rank_sets_up_the_whole_mesh(ranks: int) -> None:
     """The levels from each rank's part are those of the whole numbering; see the job."""
     _run(SETUP_JOB, ranks)

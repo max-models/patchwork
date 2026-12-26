@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
 #: The largest table of patches over the blocks between their bounds; more points are split.
 MAX_TABLE = 1 << 22
+#: `unique_places` uses a table up to this many entries per key.
+MAX_WIDTH = 4
 
 
 def corner_offsets(ndim: int) -> np.ndarray:
@@ -62,6 +64,25 @@ def sorted_unique(keys: np.ndarray) -> np.ndarray:
     """The distinct values of ``keys``, increasing."""
     keys = np.sort(keys)
     return keys[np.concatenate(([True], keys[1:] != keys[:-1]))] if keys.size else keys
+
+
+def unique_places(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The distinct values of ``keys``, increasing, and the place of every key among them.
+
+    ``np.unique`` with the inverse, from a table instead of a sort where the keys are dense.
+    """
+    if keys.size:
+        low = int(keys.min())
+        width = int(keys.max()) - low + 1
+        if width <= MAX_WIDTH * keys.size:
+            shifted = keys - low
+            present = np.zeros(width, dtype=bool)
+            present[shifted] = True
+            place = np.cumsum(present, dtype=np.int32 if width < 2**31 else np.int64)
+            return np.flatnonzero(present) + low, place[shifted] - 1
+    found, place = np.unique(keys, return_inverse=True)
+    # of one type on every rank, whichever way was taken
+    return found.astype(np.int64), place.reshape(-1)
 
 
 class LeafLattice:
@@ -116,7 +137,9 @@ class LeafLattice:
         if not len(cells):
             return np.zeros(0, dtype=np.int32)
         low, high = cells.min(axis=0), cells.max(axis=0) + 1
-        near = np.all((self.lower[patches] < high) & (self.upper[patches] > low), axis=1)
+        near = np.all(
+            (self.lower[patches] < high) & (self.upper[patches] > low), axis=1
+        )
         patches = patches[near]
         lower = np.clip(self.lower[patches], low, high)
         upper = np.clip(self.upper[patches], low, high)
@@ -299,8 +322,8 @@ class LeafLattice:
         points = self.points(keys)
         hangs = np.flatnonzero(self.hanging(points))
         if not hangs.size:
-            found, column = np.unique(keys, return_inverse=True)
-            ones = (np.ones(count), column.reshape(-1), np.arange(count + 1))
+            found, column = unique_places(keys)
+            ones = (np.ones(count), column, np.arange(count + 1))
             return found, sparse.csr_matrix(ones, shape=(count, found.size))
         points = points[hangs]
         spans = self._spans_of(self.around(points))
@@ -310,12 +333,12 @@ class LeafLattice:
         row, corner, weight = self._in_cells(
             lower, span, (points - lower) / span[:, None]
         )
-        corners, column = np.unique(corner, return_inverse=True)
+        corners, column = unique_places(corner)
         below, chain = self.reduction(corners)
         own = np.setdiff1d(np.arange(count), hangs)
         found = np.union1d(below, keys[own])
         rows = sparse.csr_matrix(
-            (weight, (row, column.reshape(-1))), shape=(hangs.size, corners.size)
+            (weight, (row, column)), shape=(hangs.size, corners.size)
         )
         chained = sparse.coo_matrix(rows @ chain)
         matrix = sparse.csr_matrix(
@@ -351,7 +374,9 @@ class LeafLattice:
         # the cell above the point, or below it on an upper wall or at a gap
         for bits in itertools.product((0, 1), repeat=self.ndim):
             step = np.array(bits, dtype=np.int64)
-            missing = np.flatnonzero((patch < 0) & np.all(on_plane | (step == 0), axis=1))
+            missing = np.flatnonzero(
+                (patch < 0) & np.all(on_plane | (step == 0), axis=1)
+            )
             if not missing.size:
                 continue
             tried = cell[missing] - step
@@ -374,9 +399,9 @@ class LeafLattice:
                 position = np.where(shared, position, logical)
             fraction[:, axis] = (position[points[:, axis]] - lower[:, axis]) / span
         row, corner, weight = self._in_cells(lower, span, fraction)
-        corners, column = np.unique(corner, return_inverse=True)
+        corners, column = unique_places(corner)
         found, chain = self.reduction(corners)
         rows = sparse.csr_matrix(
-            (weight, (row, column.reshape(-1))), shape=(len(points), corners.size)
+            (weight, (row, column)), shape=(len(points), corners.size)
         )
         return found, sparse.csr_matrix(rows @ chain)
