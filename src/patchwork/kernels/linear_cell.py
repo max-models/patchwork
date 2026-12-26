@@ -47,17 +47,20 @@ def linear_cell(
     the last node's right neighbour is the first node; a position is wrapped
     into the period (one that round-off puts on its end is in the last cell, with
     fraction 1).  On a bounded axis the indices are clamped to the last
-    cell, so a point outside the grid uses the edge node.  The fraction (the
-    weight of the right node) is clamped to [0, 1].
+    cell, so a point outside the grid uses the edge node; an axis of one node
+    has that node on both sides.  The fraction (the weight of the right node)
+    is clamped to [0, 1].  A NaN position, or an infinite one on a periodic
+    axis, is in cell 0 with the fraction NaN.
     """
+    last = num_nodes - 1
     if periodic:
-        rel = np.mod(rel, num_nodes)
         # round-off can wrap a position just below 0 to num_nodes: the last cell's end
-        # (a NaN or infinite position: node 0, with a NaN fraction, as on a bounded axis)
-        left = np.clip(np.floor(rel).astype(np.int_), 0, num_nodes - 1)
-        right = (left + 1) % num_nodes
-        fraction = np.clip(rel - left, 0.0, 1.0)
-        return left, right, fraction
-    left = np.clip(np.floor(rel).astype(np.int_), 0, num_nodes - 2)
-    fraction = np.clip(rel - left, 0.0, 1.0)
-    return left, left + 1, fraction
+        rel = np.mod(rel, num_nodes)
+    else:
+        last = max(num_nodes - 2, 0)
+    # clamped before the conversion, which is undefined for a NaN or beyond an integer;
+    # and after it, as float32 may round `last` up
+    left = np.minimum(np.where(rel > 0.0, rel, 0.0), last).astype(np.intp)
+    left = np.minimum(left, last)
+    right = np.where(left + 1 == num_nodes, 0, left + 1)
+    return left, right, np.clip(rel - left, 0.0, 1.0)
