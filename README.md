@@ -81,8 +81,9 @@ function (`placement`) and a large one split over ranks
 (`max_cells_per_rank`).
 
 The composite solve is distributed too: with `backend="petsc"` or
-`"distributed-multigrid"` no rank holds the whole matrix or numbers all nodes, and the ranks solve the refined mesh together,
-in 2D and 3D (see the [distributed
+`"distributed-multigrid"` no rank holds the whole matrix or numbers all
+nodes, and the ranks solve the refined mesh together, in 2D and 3D (see
+the [distributed
 solve](https://max-models.github.io/patchwork/numerics/solvers-distributed/)).
 
 ## Fields on uniform grids
