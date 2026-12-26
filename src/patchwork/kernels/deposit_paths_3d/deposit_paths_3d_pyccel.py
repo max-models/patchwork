@@ -24,7 +24,7 @@ from math import ceil, floor
 from typing import TypeVar
 
 import numpy as np
-from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
+from pyccel.stdlib.internal.openmp import omp_get_max_threads
 
 from patchwork.kernels.linear_cell_pyccel import (
     cell_fraction,
@@ -243,19 +243,19 @@ def deposit_paths_3d(
     # buffer: a slice ``buffer[thread]`` would be one view shared by the threads
     buffer = np.zeros((num_threads, edges.shape[0], edges.shape[1], edges.shape[2], 3))
     chunk = (num_paths + num_threads - 1) // num_threads
+    # a loop over the shares: the team may be smaller than asked for
     # fmt: off
-    #$ omp parallel num_threads(num_threads) private(thread, first, last)
+    #$ omp parallel for num_threads(num_threads) private(first, last) schedule(static)
     # fmt: on
-    thread = int(omp_get_thread_num())
-    first = min(thread * chunk, num_paths)
-    last = min(first + chunk, num_paths)
-    _deposit_chunk_3d(
-        start, end, charges, buffer, thread, first, last,
-        lower_x, lower_y, lower_z, cell_size_x, cell_size_y, cell_size_z,
-        num_x, num_y, num_z, periodic_x, periodic_y, periodic_z,
-    )  # fmt: skip
+    for thread in range(num_threads):
+        first = min(thread * chunk, num_paths)
+        last = min(first + chunk, num_paths)
+        _deposit_chunk_3d(
+            start, end, charges, buffer, thread, first, last,
+            lower_x, lower_y, lower_z, cell_size_x, cell_size_y, cell_size_z,
+            num_x, num_y, num_z, periodic_x, periodic_y, periodic_z,
+        )  # fmt: skip
     # fmt: off
-    #$ omp end parallel
     #$ omp parallel for private(j, k, a, thread)
     # fmt: on
     for i in range(edges.shape[0]):

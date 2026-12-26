@@ -1,5 +1,7 @@
 #include <cstdint>
 
+#include "../cell_stencil.hpp"
+
 template <typename T>
 void cell_vector(
     T* a, const int64_t* a_shape,
@@ -11,11 +13,14 @@ void cell_vector(
     (void)a_shape; (void)b_shape; (void)c_shape; (void)out_shape; (void)gamma;
     const T al = T(alpha);
     const T be = T(beta);
-    if (mode == 0) {
-        for (int64_t i = 0; i < n; ++i)
-            out[i] = a[i] + al * b[i] + be * c[i];
-    } else {
-        for (int64_t i = 0; i < n; ++i)
-            out[i] = a[i] + al * b[i];
-    }
+    patchwork_threads::split(
+        n, patchwork_threads::team(n, CELL_MIN_PARALLEL), [&](int64_t first, int64_t last) {
+            if (mode == 0) {
+                for (int64_t i = first; i < last; ++i)
+                    out[i] = a[i] + al * b[i] + be * c[i];
+            } else {
+                for (int64_t i = first; i < last; ++i)
+                    out[i] = a[i] + al * b[i];
+            }
+        });
 }

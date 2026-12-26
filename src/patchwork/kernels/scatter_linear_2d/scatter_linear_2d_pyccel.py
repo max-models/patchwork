@@ -23,7 +23,7 @@ arithmetic, like the field, is float64.
 from typing import TypeVar
 
 import numpy as np
-from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
+from pyccel.stdlib.internal.openmp import omp_get_max_threads
 
 from patchwork.kernels.linear_cell_pyccel import (
     cell_fraction,
@@ -200,53 +200,49 @@ def scatter_linear_2d(
         chunk = (num_markers + num_threads - 1) // num_threads
         first_rows = np.zeros(num_threads, dtype=int)
         num_rows = np.zeros(num_threads, dtype=int)
+        # a loop over the shares: the team may be smaller than asked for
         # fmt: off
-        #$ omp parallel num_threads(num_threads) private(thread, first, last, band_first, band_rows)
+        #$ omp parallel for num_threads(num_threads) private(first, last, band_first, band_rows) schedule(static)
         # fmt: on
-        thread = int(omp_get_thread_num())
-        first = min(thread * chunk, num_markers)
-        last = min(first + chunk, num_markers)
-        band_first, band_rows = _x_rows(
-            positions, first, last, lower_x, cell_size_x, num_x, periodic_x
-        )
-        first_rows[thread] = band_first
-        num_rows[thread] = band_rows
-        # fmt: off
-        #$ omp end parallel
-        # fmt: on
+        for thread in range(num_threads):
+            first = min(thread * chunk, num_markers)
+            last = min(first + chunk, num_markers)
+            band_first, band_rows = _x_rows(
+                positions, first, last, lower_x, cell_size_x, num_x, periodic_x
+            )
+            first_rows[thread] = band_first
+            num_rows[thread] = band_rows
         offsets = np.zeros(num_threads, dtype=int)
         total_rows = 0
         for thread in range(num_threads):
             offsets[thread] = total_rows
             total_rows += num_rows[thread]
         buffer = np.zeros((max(total_rows, 1), num_y, num_components))
+        # a loop over the shares: the team may be smaller than asked for
         # fmt: off
-        #$ omp parallel num_threads(num_threads) private(thread, first, last)
+        #$ omp parallel for num_threads(num_threads) private(first, last) schedule(static)
         # fmt: on
-        thread = int(omp_get_thread_num())
-        first = min(thread * chunk, num_markers)
-        last = min(first + chunk, num_markers)
-        _scatter_chunk_2d(
-            positions,
-            values,
-            buffer,
-            offsets[thread],
-            first_rows[thread],
-            0,
-            first,
-            last,
-            lower_x,
-            lower_y,
-            cell_size_x,
-            cell_size_y,
-            num_x,
-            num_y,
-            periodic_x,
-            periodic_y,
-        )
-        # fmt: off
-        #$ omp end parallel
-        # fmt: on
+        for thread in range(num_threads):
+            first = min(thread * chunk, num_markers)
+            last = min(first + chunk, num_markers)
+            _scatter_chunk_2d(
+                positions,
+                values,
+                buffer,
+                offsets[thread],
+                first_rows[thread],
+                0,
+                first,
+                last,
+                lower_x,
+                lower_y,
+                cell_size_x,
+                cell_size_y,
+                num_x,
+                num_y,
+                periodic_x,
+                periodic_y,
+            )
         # the buffer rows that hold each x-row, in thread order (so the sum is
         # reproducible); a band past the last row wraps to the first ones
         starts = np.zeros((num_x, 2 * num_threads), dtype=int)

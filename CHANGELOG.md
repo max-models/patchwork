@@ -30,6 +30,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   were ordered by the numbers of their cells within a plane.
 - The compiled cell solver's assembly and V-cycle loops vectorise: the build of a 2D
   `CellOperator` with 655 360 cells takes about 27 % less time.
+- The compiled cell solver behind `CellOperator(backend="multigrid")` and its kernels run on all
+  OpenMP threads (`OMP_NUM_THREADS`) on levels of at least 16384 cells. The iteration counts and
+  the tolerance hold at every thread count; the solution differs by round-off between them.
 - The compiled halo exchange and restriction kernels run on all OpenMP threads
   (`OMP_NUM_THREADS`) from about 10,000 values on, with the same values to the last bit at every
   thread count. Smaller ones stay on one thread.
@@ -42,6 +45,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
+  "Factor is exactly singular" or takes hundreds of iterations for some embedded bodies. Coarse
+  nodes inside a body could reach the same single free fine node, so the coarse operator was
+  singular although the operator itself is not (about 4 % of random 16 x 16 meshes with one or
+  two discs).
 - `NodalPoisson.rebuild` and `CellOperator.rebuild` raise when a coefficient, diffusion or
   reaction array of the old layout is not given again on a changed one: an array of the same
   length was applied to the wrong cells.
@@ -58,8 +66,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `scatter_rows_2d`, `scatter_rows_3d`, `scatter_linear_1d`, `deposit_nodes` and the C++ versions of
   `scatter_patches_*` and `gather_patches_*` lost the markers of the threads they did not get when
   OpenMP gave them fewer than `omp_get_max_threads()` (`OMP_THREAD_LIMIT`, `OMP_DYNAMIC`).
+- The Pyccel versions of 31 deposits and gathers (linear, quadratic, spline and edge forms, paths,
+  lines and composite nodes), which run for strided arrays, had the same fault.
 - The NumPy versions of the linear kernels take an axis of one node, and a position beyond 2^63
   cells or at infinity on a bounded axis is on the face it is beyond.
+- `Field.set_field_data` stored data of the whole grid shifted by the halo when a rank's block
+  with its halo nodes has the shape of the whole grid (3 nodes and 2 halo nodes on a grid of 5).
 
 ## [0.3.0] - 2026-12-25
 

@@ -20,7 +20,7 @@ With OpenMP the paths are split over the threads as in ``deposit_paths_1d``.
 from typing import TypeVar
 
 import numpy as np
-from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
+from pyccel.stdlib.internal.openmp import omp_get_max_threads
 
 from patchwork.kernels.line_cell_pyccel import (
     line_cell,
@@ -130,18 +130,18 @@ def deposit_paths_line_1d(
     # buffer: a slice ``buffer[thread]`` would be one view shared by the threads
     buffer = np.zeros((num_threads, edges.shape[0]))
     chunk = (num_paths + num_threads - 1) // num_threads
+    # a loop over the shares: the team may be smaller than asked for
     # fmt: off
-    #$ omp parallel num_threads(num_threads) private(thread, first, last)
+    #$ omp parallel for num_threads(num_threads) private(first, last) schedule(static)
     # fmt: on
-    thread = int(omp_get_thread_num())
-    first = min(thread * chunk, num_paths)
-    last = min(first + chunk, num_paths)
-    _deposit_chunk_line(
-        start, end, charges, buffer, thread, first, last,
-        points, buckets, inverse_bucket, periodic,
-    )  # fmt: skip
+    for thread in range(num_threads):
+        first = min(thread * chunk, num_paths)
+        last = min(first + chunk, num_paths)
+        _deposit_chunk_line(
+            start, end, charges, buffer, thread, first, last,
+            points, buckets, inverse_bucket, periodic,
+        )  # fmt: skip
     # fmt: off
-    #$ omp end parallel
     #$ omp parallel for private(thread)
     # fmt: on
     for i in range(edges.shape[0]):

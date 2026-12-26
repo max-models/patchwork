@@ -13,7 +13,7 @@ markers are split over the threads as in ``scatter_linear_1d``.
 from typing import TypeVar
 
 import numpy as np
-from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
+from pyccel.stdlib.internal.openmp import omp_get_max_threads
 
 from patchwork.kernels.line_cell_pyccel import line_cell, line_fraction, line_position
 
@@ -86,18 +86,18 @@ def scatter_line_1d(
     else:
         buffer = np.zeros(num_threads * num_nodes)
         chunk = (num_markers + num_threads - 1) // num_threads
+        # a loop over the shares: the team may be smaller than asked for
         # fmt: off
-        #$ omp parallel num_threads(num_threads) private(thread, first, last)
+        #$ omp parallel for num_threads(num_threads) private(first, last) schedule(static)
         # fmt: on
-        thread = int(omp_get_thread_num())
-        first = min(thread * chunk, num_markers)
-        last = min(first + chunk, num_markers)
-        _scatter_chunk_line(
-            positions, values, buffer, thread * num_nodes, first, last,
-            points, buckets, inverse_bucket, periodic,
-        )  # fmt: skip
+        for thread in range(num_threads):
+            first = min(thread * chunk, num_markers)
+            last = min(first + chunk, num_markers)
+            _scatter_chunk_line(
+                positions, values, buffer, thread * num_nodes, first, last,
+                points, buckets, inverse_bucket, periodic,
+            )  # fmt: skip
         # fmt: off
-        #$ omp end parallel
         #$ omp parallel for private(thread, total)
         # fmt: on
         for node in range(num_nodes):

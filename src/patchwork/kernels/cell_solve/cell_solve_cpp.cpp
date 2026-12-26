@@ -2,6 +2,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
+#include <vector>
 
 #include "../cell_level_apply/cell_level_apply_cpp.cpp"
 #include "../cell_transfer/cell_transfer_cpp.cpp"
@@ -53,19 +55,18 @@ inline void apply_top_mixed(
     const F* xl_all = x;
     const F* inv_all = lv.diag;
     if constexpr (MODE == 3) {
-        for (int l = 0; l < lv.P; ++l) {
-            const int64_t off = int64_t(l) * n * n;
+        for_each_patch_rows(n, lv.P, [&](int64_t l, int64_t first, int64_t last) {
+            const int64_t off = l * n * n;
             const F* __restrict__ dl = dgl_all + off;
             const D* __restrict__ bl = b + off;
             F* __restrict__ ol = out + off;
-            const bool ring = (l + 1 < lv.P);
-            if (!ring) {
-                for (int64_t k = 0; k < int64_t(n) * n; ++k)
+            if (l + 1 == lv.P) {
+                for (int64_t k = first * n; k < last * n; ++k)
                     ol[k] = omf * F(bl[k]) / dl[k];
-                continue;
+                return;
             }
-            for (int i = 0; i < n; ++i) {
-                const int64_t row = int64_t(i) * n;
+            for (int64_t i = first; i < last; ++i) {
+                const int64_t row = i * n;
                 if (i >= lo && i < hi) {
                     for (int j = 0; j < lo; ++j)
                         ol[row + j] = omf * F(bl[row + j]) / dl[row + j];
@@ -76,11 +77,11 @@ inline void apply_top_mixed(
                         ol[row + j] = omf * F(bl[row + j]) / dl[row + j];
                 }
             }
-        }
+        });
         return;
     }
-    for (int l = 0; l < lv.P; ++l) {
-        const int64_t off = int64_t(l) * n * n;
+    for_each_patch_rows(n, lv.P, [&](int64_t l, int64_t first, int64_t last) {
+        const int64_t off = l * n * n;
         const F* __restrict__ dl = dgl_all + off;
         const F* __restrict__ sxl = sxl_all + off;
         const F* __restrict__ syl = syl_all + off;
@@ -88,8 +89,10 @@ inline void apply_top_mixed(
         const D* __restrict__ bl = b + off;
         F* __restrict__ ol = out + off;
         const bool ring = (l + 1 < lv.P);
+        const int inner_first = std::max(int(first), 1);
+        const int inner_last = std::min(int(last), n - 1);
         if (n >= 2) {
-            for (int i = 1; i + 1 < n; ++i) {
+            for (int i = inner_first; i < inner_last; ++i) {
                 const int64_t row = int64_t(i) * n;
                 if (ring && i >= lo && i < hi) {
                     for (int j = 1; j < lo; ++j) {
@@ -121,6 +124,7 @@ inline void apply_top_mixed(
             }
             for (int k = 0; k < 2; ++k) {
                 const int i = (k == 0) ? 0 : (n - 1);
+                if (i < first || i >= last) continue;
                 const int64_t row = int64_t(i) * n;
                 for (int j = 0; j < n; ++j) {
                     const int64_t id = row + j;
@@ -135,7 +139,7 @@ inline void apply_top_mixed(
             }
             for (int k = 0; k < 2; ++k) {
                 const int j = (k == 0) ? 0 : (n - 1);
-                for (int i = 1; i + 1 < n; ++i) {
+                for (int i = inner_first; i < inner_last; ++i) {
                     const int64_t id = int64_t(i) * n + j;
                     F v = dl[id] * xl[id]
                         - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n];
@@ -151,7 +155,8 @@ inline void apply_top_mixed(
                 else ol[k] = xl[k] + omf * (F(bl[k]) - xl[k]) / dl[k];
             }
         }
-    }
+    });
+    // on one thread: neighbouring faces add to the same coarse cells
     for_each_cf_face_compact<F>(n, lv.P, lv.cf, arithmetic,
         [&](int64_t f, int64_t iid, int64_t c, int64_t b_, int64_t a,
             F S, int64_t lower) {
@@ -253,14 +258,16 @@ inline void outer_apply_dynamic(
     const int64_t nc = int64_t(n) * n;
     const int lo = n / 4;
     const int hi = 3 * n / 4;
-    double vol = vol0;
-    for (int l = 0; l < P; ++l) {
-        const D* sxl = sx + int64_t(l) * nc;
-        const D* syl = sy + int64_t(l) * nc;
-        const D* xl = in + int64_t(l) * nc;
-        D* ol = out + int64_t(l) * nc;
+    for_each_patch_rows(n, P, [&](int64_t l, int64_t first, int64_t last) {
+        const double vol = std::ldexp(vol0, -2 * int(l));
+        const D* sxl = sx + l * nc;
+        const D* syl = sy + l * nc;
+        const D* xl = in + l * nc;
+        D* ol = out + l * nc;
         const D rv = D(reaction * vol);
         const bool ring = (l + 1 < P);
+        const int inner_first = std::max(int(first), 1);
+        const int inner_last = std::min(int(last), n - 1);
         auto diag_at = [&](int i, int j) -> D {
             const int64_t id = int64_t(i) * n + j;
             D d = rv;
@@ -296,7 +303,7 @@ inline void outer_apply_dynamic(
             ol[id] = v;
         };
         if (n >= 2) {
-            for (int i = 1; i + 1 < n; ++i) {
+            for (int i = inner_first; i < inner_last; ++i) {
                 if (ring && i >= lo && i < hi) {
                     for (int j = 1; j < lo; ++j) cell_fast(i, j);
                     for (int j = hi; j + 1 < n; ++j) cell_fast(i, j);
@@ -306,17 +313,17 @@ inline void outer_apply_dynamic(
             }
             for (int k = 0; k < 2; ++k) {
                 const int i = (k == 0) ? 0 : (n - 1);
+                if (i < first || i >= last) continue;
                 for (int j = 0; j < n; ++j) cell(i, j);
             }
             for (int k = 0; k < 2; ++k) {
                 const int j = (k == 0) ? 0 : (n - 1);
-                for (int i = 1; i + 1 < n; ++i) cell(i, j);
+                for (int i = inner_first; i < inner_last; ++i) cell(i, j);
             }
         } else {
             for (int64_t id = 0; id < nc; ++id) ol[id] = diag_at(0, 0) * xl[id];
         }
-        vol *= 0.25;
-    }
+    });
     // Add the full coarse-fine terms (including their diagonal).
     for_each_cf_face_compact<D>(n, P, cf, arithmetic,
         [&](int64_t f, int64_t iid, int64_t c, int64_t b, int64_t a,
@@ -442,6 +449,36 @@ void cell_solve(
         lv.cinv = row[12] ? data + row[12] : nullptr;
         lv.cinv_m = row[13];
     }
+    const int threads = patchwork_threads::team(m, CELL_MIN_PARALLEL);
+    auto each = [&](auto&& body) {
+        patchwork_threads::split(m, threads, [&](int64_t first, int64_t last) {
+            for (int64_t i = first; i < last; ++i) body(i);
+        });
+    };
+    // Two sums of body(i, first_sum, second_sum) over the cells. The threads' shares are
+    // added in their order, so a thread count always gives the same bits.
+    auto sums = [&](auto&& body) {
+        std::pair<double, double> total{0.0, 0.0};
+        if (threads == 1) {
+            for (int64_t i = 0; i < m; ++i) body(i, total.first, total.second);
+            return total;
+        }
+        struct alignas(64) Share { double one = 0.0, two = 0.0; };
+        std::vector<Share> shares(static_cast<size_t>(threads));
+        patchwork_threads::split(threads, threads, [&](int64_t begin, int64_t end) {
+            for (int64_t share = begin; share < end; ++share) {
+                double one = 0.0, two = 0.0;
+                const int64_t last = m * (share + 1) / threads;
+                for (int64_t i = m * share / threads; i < last; ++i) body(i, one, two);
+                shares[share] = {one, two};
+            }
+        });
+        for (const Share& share : shares) {
+            total.first += share.one;
+            total.second += share.two;
+        }
+        return total;
+    };
     auto outer_apply = [&](const D* in, D* out) {
         outer_apply_dynamic<D>(
             outer_cf, outer_sx, outer_sy, outer_side, int(n), int(npatches),
@@ -451,23 +488,19 @@ void cell_solve(
         F* result = vcycle_top<F, D>(levels, nl, source, arithmetic,
                                      symmetric, omega, smoothing_steps,
                                      extra_smoothing);
-        for (int64_t i = 0; i < m; ++i) target[i] = D(result[i]);
+        each([&](int64_t i) { target[i] = D(result[i]); });
     };
     auto true_residual = [&](D* work) {
         outer_apply(x, work);
-        for (int64_t i = 0; i < m; ++i) work[i] = b[i] - work[i];
+        each([&](int64_t i) { work[i] = b[i] - work[i]; });
     };
     auto dot = [&](const D* a, const D* c) {
-        double sum = 0.0;
-        for (int64_t i = 0; i < m; ++i) sum += double(a[i]) * double(c[i]);
-        return sum;
+        return sums([&](int64_t i, double& sum, double&) {
+            sum += double(a[i]) * double(c[i]);
+        }).first;
     };
-    auto norm = [&](const D* a) {
-        double sum = 0.0;
-        for (int64_t i = 0; i < m; ++i) sum += double(a[i]) * double(a[i]);
-        return std::sqrt(sum);
-    };
-    for (int64_t i = 0; i < m; ++i) x[i] = D(0.0);
+    auto norm = [&](const D* a) { return std::sqrt(dot(a, a)); };
+    each([&](int64_t i) { x[i] = D(0.0); });
     double bnorm = norm(b);
     stats[0] = 0.0;
     stats[1] = 1.0;
@@ -478,7 +511,7 @@ void cell_solve(
         stats[2] = 1.0;
         return;
     }
-    for (int64_t i = 0; i < m; ++i) r[i] = b[i];
+    each([&](int64_t i) { r[i] = b[i]; });
     double rho = 1.0, alpha = 1.0, om = 1.0;
     double rho_current = bnorm * bnorm;
     int64_t iterations = 0;
@@ -493,73 +526,60 @@ void cell_solve(
             break;
         }
         if (iterations == 1) {
-            for (int64_t i = 0; i < m; ++i) p[i] = r[i];
+            each([&](int64_t i) { p[i] = r[i]; });
         } else {
             if (om == 0.0 || !std::isfinite(om)) { failed = true; break; }
             double beta = (rho_new / rho) * (alpha / om);
             if (!std::isfinite(beta)) { failed = true; break; }
             const D bd = D(beta);
             const D bdom = D(beta * om);
-            for (int64_t i = 0; i < m; ++i)
-                p[i] = r[i] + bd * p[i] - bdom * v[i];
+            each([&](int64_t i) { p[i] = r[i] + bd * p[i] - bdom * v[i]; });
         }
         precondition(p, z);
         outer_apply(z, v);
         double denom = dot(b, v);
         if (denom == 0.0 || !std::isfinite(denom)) { failed = true; break; }
         alpha = rho_new / denom;
-        if (alpha != 0.0) {
-            for (int64_t i = 0; i < m; ++i) x[i] += D(alpha) * z[i];
-        }
-        for (int64_t i = 0; i < m; ++i) r[i] -= D(alpha) * v[i];
+        if (alpha != 0.0) each([&](int64_t i) { x[i] += D(alpha) * z[i]; });
+        each([&](int64_t i) { r[i] -= D(alpha) * v[i]; });
         precondition(r, z);
         outer_apply(z, t);
-        double tt = 0.0, ts = 0.0;
-        for (int64_t i = 0; i < m; ++i) {
+        const auto [tt, ts] = sums([&](int64_t i, double& square, double& product) {
             const double ti = double(t[i]);
-            tt += ti * ti;
-            ts += ti * double(r[i]);
-        }
+            square += ti * ti;
+            product += ti * double(r[i]);
+        });
         if (tt == 0.0 || !std::isfinite(tt)) { failed = true; break; }
         om = ts / tt;
         if (!std::isfinite(om)) { failed = true; break; }
-        if (om != 0.0) {
-            for (int64_t i = 0; i < m; ++i) x[i] += D(om) * z[i];
-        }
-        double r2 = 0.0, rho_next = 0.0;
-        for (int64_t i = 0; i < m; ++i) {
+        if (om != 0.0) each([&](int64_t i) { x[i] += D(om) * z[i]; });
+        const auto [r2, rho_next] = sums([&](int64_t i, double& square, double& product) {
             const D ri = r[i] - D(om) * t[i];
             r[i] = ri;
-            r2 += double(ri) * double(ri);
-            rho_next += double(b[i]) * double(ri);
-        }
+            square += double(ri) * double(ri);
+            product += double(b[i]) * double(ri);
+        });
         rho = rho_new;
         rho_current = rho_next;
         if (om == 0.0) { failed = true; break; }
         const double rnorm = std::sqrt(r2);
         if (rnorm <= rtol * bnorm) {
             true_residual(t);
-            double t2 = 0.0;
-            for (int64_t i = 0; i < m; ++i) t2 += double(t[i]) * double(t[i]);
-            const double rel = std::sqrt(t2) / bnorm;
+            const double rel = norm(t) / bnorm;
             last_rel = rel;
             if (rel <= rtol) { converged = true; break; }
-            double rho_reset = 0.0;
-            for (int64_t i = 0; i < m; ++i) {
+            each([&](int64_t i) {
                 r[i] = t[i];
                 p[i] = D(0.0);
                 v[i] = D(0.0);
-                rho_reset += double(b[i]) * double(t[i]);
-            }
-            rho_current = rho_reset;
+            });
+            rho_current = dot(b, t);
             rho = alpha = om = 1.0;
         }
     }
     if (!converged) {
         true_residual(t);
-        double t2 = 0.0;
-        for (int64_t i = 0; i < m; ++i) t2 += double(t[i]) * double(t[i]);
-        last_rel = std::sqrt(t2) / bnorm;
+        last_rel = norm(t) / bnorm;
     }
     stats[0] = double(iterations);
     stats[1] = last_rel;

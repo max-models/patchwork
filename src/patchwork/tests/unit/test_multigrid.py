@@ -15,10 +15,12 @@ from patchwork import (
     NodalPoisson,
 )
 from patchwork.solvers.multigrid import (
+    _orphans,
     _unknowns,
     coarser_hierarchies,
     prolongation,
 )
+from patchwork.spaces.boundaries import EmbeddedNeumann
 
 
 def _nested(n: int, levels: int, **kwargs) -> AMRHierarchy:
@@ -481,3 +483,100 @@ def test_blas_runs_on_one_thread_while_the_compiled_cycle_runs_threaded(
     # the limit ends with the solve
     assert [pool["num_threads"] for pool in threadpool_info()] == before
     assert np.linalg.norm(b - multigrid.matrix @ x) <= 1e-8 * np.linalg.norm(b)
+
+
+def _discs(kind, *discs) -> list:
+    """Bodies of value or normal derivative 1 in the ``discs`` (centre and radius)."""
+    return [
+        kind(
+            lambda p, c=c, r=r: (p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 < r * r,
+            1.0,
+        )
+        for c, r in discs
+    ]
+
+
+def _check_against_the_lu(mesh: AMRHierarchy, smoother: str, **options) -> None:
+    backend = MultigridBackend(smoother=smoother)
+    solver = NodalPoisson(mesh, backend=backend, **options)
+    source = _source(solver)
+    expected = NodalPoisson(mesh, backend="lu", **options).solve(source)
+    error = np.abs(solver.solve(source) - expected).max()
+    assert error < 1.0e-8 * np.abs(expected).max()
+    assert solver.solver.iterations <= 13  # hundreds if regular by round-off only
+
+
+#: Two coarse nodes in the smaller disc reach the same single free fine node.
+SHARED = [((0.61378, 0.33336), 0.19603), ((0.30585, 0.30855), 0.09386)]
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+@pytest.mark.parametrize("kind", [EmbeddedDirichlet, EmbeddedNeumann])
+def test_two_coarse_nodes_in_a_body_reach_the_same_fine_node(kind, smoother) -> None:
+    mesh = AMRHierarchy(base_shape=(16, 16))
+    for box in (
+        ((0, 4), (16, 28)),
+        ((4, 12), (4, 16)),
+        ((16, 24), (0, 4)),
+        ((16, 28), (16, 28)),
+    ):
+        mesh.add_patch(1, box)
+    options = {"reaction": 1.0, "embedded": _discs(kind, *SHARED)}
+    solver = NodalPoisson(mesh, backend=MultigridBackend(smoother=smoother), **options)
+    p = solver.solver.interpolations[0]
+    orphans = _orphans(p)
+    np.testing.assert_array_equal(orphans, p.max(axis=0).toarray().ravel() < 1.0)
+    reached = p.getnnz(axis=0) > 0
+    if kind is EmbeddedDirichlet:
+        columns = p[:, orphans & reached].toarray()
+        assert np.linalg.matrix_rank(columns) < columns.shape[1]
+    _check_against_the_lu(mesh, smoother, **options)
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+@pytest.mark.parametrize("kind", [EmbeddedDirichlet, EmbeddedNeumann])
+def test_random_patches_and_discs_match_the_lu(kind, smoother) -> None:
+    """Also discs smaller than a base cell (radius 0.02 to 0.2, cells of 1/16)."""
+    rng = np.random.default_rng([kind is EmbeddedNeumann, smoother == "chebyshev"])
+    for _ in range(125):
+        mesh = AMRHierarchy(base_shape=(16, 16))
+        for _ in range(int(rng.integers(1, 8))):
+            lower, width = 2 * rng.integers(0, 5, 2), 2 * rng.integers(1, 4, 2)
+            box = tuple(
+                (int(2 * a), int(2 * min(a + w, 16)))
+                for a, w in zip(lower, width, strict=True)
+            )
+            try:
+                mesh.add_patch(1, box)
+            except ValueError:  # it overlaps another
+                pass
+        discs = [
+            (rng.uniform(0.2, 0.8, 2), rng.uniform(0.02, 0.2))
+            for _ in range(int(rng.integers(1, 3)))
+        ]
+        _check_against_the_lu(
+            mesh, smoother, reaction=1.0, embedded=_discs(kind, *discs)
+        )
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_a_box_with_two_balls_matches_the_lu(smoother: str) -> None:
+    rng = np.random.default_rng(5)
+    for _ in range(12):
+        mesh = AMRHierarchy(base_shape=(8, 8, 8))
+        mesh.add_patch(1, ((4, 12),) * 3)
+        balls = [(rng.uniform(0.2, 0.8, 3), rng.uniform(0.1, 0.25)) for _ in range(2)]
+        bodies = [
+            EmbeddedDirichlet(
+                lambda p, c=c, r=r: sum((p[a] - c[a]) ** 2 for a in range(3)) < r * r,
+                1.0,
+            )
+            for c, r in balls
+        ]
+        backend = MultigridBackend(smoother=smoother)
+        solver = NodalPoisson(mesh, reaction=1.0, embedded=bodies, backend=backend)
+        source = np.ones(solver.nodes.num_nodes)
+        potential = solver.solve(source)
+        lu = NodalPoisson(mesh, reaction=1.0, embedded=bodies, backend="lu")
+        assert np.abs(potential - lu.solve(source)).max() < 1.0e-8
+        assert solver.solver.iterations <= 13

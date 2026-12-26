@@ -88,29 +88,53 @@ def _run(host, version, args):
     return args
 
 
+def _run_strided(host, args, changed):
+    """The dispatched kernel, with the arrays it writes one column of a wider storage."""
+    args = [a.copy() if isinstance(a, np.ndarray) else a for a in args]
+    storages = [np.stack([args[i], np.full_like(args[i], 7)], axis=-1) for i in changed]
+    for index, storage in zip(changed, storages, strict=True):
+        args[index] = storage[..., 0]
+    host(*args)
+    assert all((storage[..., 1] == 7).all() for storage in storages)
+    return args
+
+
+def _differences(expected, found):
+    """The indices of the arrays that differ by more than round-off."""
+    wrong = []
+    for index, (a, b) in enumerate(zip(expected, found, strict=True)):
+        if isinstance(a, np.ndarray):
+            scale = max(1.0, float(np.nanmax(np.abs(a), initial=0.0)))
+            if not np.allclose(b, a, rtol=0, atol=1e-11 * scale, equal_nan=True):
+                wrong.append(index)
+    return wrong
+
+
 def check(count, asked):
-    """Compare every compiled kernel with its NumPy version, with ``asked`` threads asked for."""
+    """Compare every compiled version with the NumPy one, with ``asked`` threads asked for."""
     failed = {}
     for name in (*KERNEL_NAMES, *OTHERS):
         folder = importlib.import_module(f"patchwork.kernels.{name}")
         host = folder.kernel.host_kernel.kernel
-        version = "cpp" if host.available("cpp") else "c"
-        assert host.available(version), (name, host.errors)
         args = _case(name, count)
         expected = _run(host, "numpy", args)
-        found = _run(host, version, args)
-        for index, (a, b) in enumerate(zip(expected, found, strict=True)):
-            if isinstance(a, np.ndarray):
-                scale = max(1.0, float(np.nanmax(np.abs(a), initial=0.0)))
-                if not np.allclose(b, a, rtol=0, atol=1e-11 * scale, equal_nan=True):
-                    failed.setdefault(name, []).append(index)
+        found = {}
+        for version in host.compiled_names:
+            assert host.available(version), (name, version, host.errors)
+            found[version] = _run(host, version, args)
+        changed = _differences(args, expected)
+        assert changed, f"{name} writes nothing"
+        found["strided"] = _run_strided(host, args, changed)
+        for version, result in found.items():
+            if wrong := _differences(expected, result):
+                failed[f"{name} {version}"] = wrong
     teams = {
         library["num_threads"]
         for library in threadpool_info()
         if library["user_api"] == "openmp"
     }
     assert teams == {asked}, "OpenMP did not take OMP_NUM_THREADS"
-    assert not failed, f"other than NumPy (kernel: arguments): {failed}"
+    assert not failed, f"other than NumPy (kernel and version: arguments): {failed}"
 
 
 @pytest.mark.parametrize(

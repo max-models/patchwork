@@ -12,7 +12,7 @@ A marker whose values are all zero deposits nothing.
 from typing import TypeVar
 
 import numpy as np
-from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
+from pyccel.stdlib.internal.openmp import omp_get_max_threads
 
 from patchwork.kernels.spline_cell_pyccel import spline_cell
 from patchwork.kernels.spline_edges_pyccel import along_stencil, staggered
@@ -116,28 +116,28 @@ def scatter_forms_spline_1d(
     else:
         buffer = np.zeros((num_threads * field.shape[0], num_components))
         chunk = (num_markers + num_threads - 1) // num_threads
+        # a loop over the shares: the team may be smaller than asked for
         # fmt: off
-        #$ omp parallel num_threads(num_threads) private(thread, first, last)
+        #$ omp parallel for num_threads(num_threads) private(first, last) schedule(static)
         # fmt: on
-        thread = int(omp_get_thread_num())
-        first = min(thread * chunk, num_markers)
-        last = min(first + chunk, num_markers)
-        _scatter_chunk_1d(
-            positions,
-            values,
-            buffer,
-            thread * field.shape[0],
-            first,
-            last,
-            lower_x,
-            cell_size_x,
-            num_x,
-            periodic_x,
-            degree,
-            form,
-        )
+        for thread in range(num_threads):
+            first = min(thread * chunk, num_markers)
+            last = min(first + chunk, num_markers)
+            _scatter_chunk_1d(
+                positions,
+                values,
+                buffer,
+                thread * field.shape[0],
+                first,
+                last,
+                lower_x,
+                cell_size_x,
+                num_x,
+                periodic_x,
+                degree,
+                form,
+            )
         # fmt: off
-        #$ omp end parallel
         #$ omp parallel for private(component, total, thread)
         # fmt: on
         for i in range(field.shape[0]):

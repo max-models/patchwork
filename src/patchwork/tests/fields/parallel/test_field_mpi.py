@@ -44,6 +44,33 @@ def test_initialize_field_mpi(num_ghost_points: int, verbose: bool = False) -> N
 
 
 @pytest.mark.mpi(min_size=2)
+@pytest.mark.parametrize("by_component", [False, True])
+@pytest.mark.parametrize("nodes", [4, 5, 6])
+@pytest.mark.parametrize("ndim", [1, 2])
+def test_whole_data_goes_into_small_blocks(
+    ndim: int, nodes: int, by_component: bool
+) -> None:
+    """A small block and its halo nodes can have the shape of the whole grid."""
+    field = Field(
+        ndim=ndim,
+        lower_bound=(0.0,) * ndim,
+        upper_bound=(1.0,) * ndim,
+        num_gridpoints=(nodes,) * ndim,
+        num_components=2,
+        num_ghost_points=1,
+        comm=MPI.COMM_WORLD,
+    )
+    data = np.arange(1.0, 1.0 + 2 * nodes**ndim).reshape(*(nodes,) * ndim, 2)
+    if by_component:
+        for component in range(2):
+            field.set_field_data(data[..., component], component=component)
+    else:
+        field.set_field_data(data)
+    own = data[field.field_data.layout.global_slices()]
+    np.testing.assert_array_equal(xp.to_numpy(field.field_data.local), own)
+
+
+@pytest.mark.mpi(min_size=2)
 def test_smoothing_matches_serial_reference_for_decomposed_field() -> None:
     """Smoothing on decomposed fields matches non-decomposed reference output."""
     comm = MPI.COMM_WORLD
