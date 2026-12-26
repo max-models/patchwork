@@ -290,6 +290,131 @@ class Accumulation:
         data[src] = 0.0
         np.add.at(data, dest, values)
 
+    def _drop_halos_device(self) -> None:
+        """Empty the halos of all local patches in one assignment to the flat field."""
+        from patchwork.mesh.schedules import flat_field
+
+        flat = flat_field(self._hierarchy, self._name)
+        if self._halo_index is None:
+            inside = np.zeros(int(flat.data.size), dtype=bool)
+            for number, (array, _) in self._local.items():
+                shape = array.local_with_halos.shape
+                block = np.zeros(shape, dtype=bool)
+                block[
+                    tuple(
+                        slice(width, size - width)
+                        for width, size in zip(array.layout.halo, shape, strict=True)
+                    )
+                ] = True
+                start = int(flat.offsets[number])
+                inside[start : start + block.size] = block.reshape(-1)
+            self._halo_index = xp.asarray(np.flatnonzero(~inside).astype(np.intp))
+        if self._halo_index.size:
+            flat.data[self._halo_index] = 0.0
+
+    def _flat_targets(self, owner: np.ndarray, node: tuple[np.ndarray, ...]) -> Any:
+        """The indices in this rank's flat field of nodes of patches it holds."""
+        from patchwork.mesh.schedules import flat_field
+
+        offsets = flat_field(self._hierarchy, self._name).offsets
+        flat = np.empty(owner.size, dtype=np.int64)
+        for held in np.unique(owner):
+            chosen = owner == held
+            array, offset = self._local[int(held)]
+            where = tuple(at[chosen] + o for at, o in zip(node, offset, strict=True))
+            flat[chosen] = np.ravel_multi_index(
+                where, array.local_with_halos.shape
+            ) + int(offsets[int(held)])
+        return flat
+
+    def _gpu_plan(self) -> tuple[Any, Any]:
+        """The plan that adds the moving nodes to their owners, and their flat indices.
+
+        Collective: the owners' ranks get the patch and the node of every value
+        they will receive once, here, so a step sends only the values.
+        """
+        if self._device_plan is None:
+            from patchwork.mesh.schedules import flat_field
+
+            comm, ndim = self._hierarchy.comm, self._hierarchy.ndim
+            rank = comm.Get_rank()
+            offsets = flat_field(self._hierarchy, self._name).offsets
+            empty = np.empty(0, dtype=np.int64)
+            source = np.concatenate(
+                [empty]
+                + [
+                    np.ravel_multi_index(
+                        move["storage"], move["array"].local_with_halos.shape
+                    )
+                    + int(offsets[move["patch"]])
+                    for move in self._moves
+                ]
+            )
+            destination = np.concatenate(
+                [empty] + [move["destination"] for move in self._moves]
+            )
+            owner = np.concatenate([empty] + [move["owner"] for move in self._moves])
+            node = tuple(
+                np.concatenate([empty] + [move["node"][axis] for move in self._moves])
+                for axis in range(ndim)
+            )
+            here = destination == rank
+            sent = np.flatnonzero(~here)
+            sender, order, received_owner, *received_node = (
+                xp.to_numpy(column)
+                for column in mpa.migrate(
+                    destination[sent],
+                    np.full(sent.size, rank, dtype=np.int64),
+                    np.arange(sent.size, dtype=np.int64),
+                    owner[sent],
+                    *(at[sent] for at in node),
+                    comm=comm,
+                )
+            )
+            # the rows between two ranks must be in the sender's order on both
+            rows = np.lexsort((order, sender))
+            sender = sender[rows]
+            target_here = self._flat_targets(
+                owner[here], tuple(at[here] for at in node)
+            )
+            target_received = self._flat_targets(
+                received_owner[rows], tuple(at[rows] for at in received_node)
+            )
+            kept = np.full(target_here.size, rank, dtype=np.int64)
+            sending = np.full(sent.size, rank, dtype=np.int64)
+            receiving = np.full(sender.size, rank, dtype=np.int64)
+            # an index on the other rank is not known here, nor read: 0
+            source_index = np.concatenate(
+                [source[here], source[sent], np.zeros_like(target_received)]
+            )
+            target_index = np.concatenate(
+                [target_here, np.zeros_like(sent), target_received]
+            )
+            zeros = np.zeros_like(source_index)
+            plan = mpa.IndexPlan(
+                np.concatenate([kept, sending, sender]),
+                zeros,
+                source_index,
+                np.concatenate([kept, destination[sent], receiving]),
+                zeros,
+                target_index,
+                mode="add",
+                comm=comm,
+            )
+            self._device_plan = (plan, xp.asarray(source.astype(np.intp)))
+        return self._device_plan
+
+    def _execute_device(self) -> None:
+        """Add the copies on the device; only the values for other ranks go to MPI."""
+        from patchwork.mesh.schedules import flat_field
+
+        plan, sources = self._gpu_plan()
+        data = flat_field(self._hierarchy, self._name).data
+        plan.execute([data], [data])
+        # an owner copy never moves, so no value that was added is emptied here
+        if sources.size:
+            data[sources] = 0.0
+
     def _execute_serial(self) -> None:
         """`execute` on one rank: every patch is one block, nothing to send.
 
@@ -312,28 +437,6 @@ class Accumulation:
             for part in frame:
                 storage[part] = 0.0
         self._execute_serial_flat()
-
-    def _drop_halos_device(self) -> None:
-        """Empty the halos of all local patches in one assignment to the flat field."""
-        from patchwork.mesh.schedules import flat_field
-
-        flat = flat_field(self._hierarchy, self._name)
-        if self._halo_index is None:
-            inside = np.zeros(int(flat.data.size), dtype=bool)
-            for number, (array, _) in self._local.items():
-                shape = array.local_with_halos.shape
-                block = np.zeros(shape, dtype=bool)
-                block[
-                    tuple(
-                        slice(width, size - width)
-                        for width, size in zip(array.layout.halo, shape, strict=True)
-                    )
-                ] = True
-                start = int(flat.offsets[number])
-                inside[start : start + block.size] = block.reshape(-1)
-            self._halo_index = xp.asarray(np.flatnonzero(~inside).astype(np.intp))
-        if self._halo_index.size:
-            flat.data[self._halo_index] = 0.0
 
     def _distributed_plan_cpu(self) -> tuple[Any, ...]:
         """Flat indices of the local moves and packed neighbour rows of the others.
@@ -472,109 +575,6 @@ class Accumulation:
                 node[chosen] + o for node, o in zip(nodes, offset, strict=True)
             )
             np.add.at(storage, where, values[chosen])
-
-    def _flat_targets(self, owner: np.ndarray, node: tuple[np.ndarray, ...]) -> Any:
-        """The indices in this rank's flat field of nodes of patches it holds."""
-        from patchwork.mesh.schedules import flat_field
-
-        offsets = flat_field(self._hierarchy, self._name).offsets
-        flat = np.empty(owner.size, dtype=np.int64)
-        for held in np.unique(owner):
-            chosen = owner == held
-            array, offset = self._local[int(held)]
-            where = tuple(at[chosen] + o for at, o in zip(node, offset, strict=True))
-            flat[chosen] = np.ravel_multi_index(
-                where, array.local_with_halos.shape
-            ) + int(offsets[int(held)])
-        return flat
-
-    def _gpu_plan(self) -> tuple[Any, Any]:
-        """The plan that adds the moving nodes to their owners, and their flat indices.
-
-        Collective: the owners' ranks get the patch and the node of every value
-        they will receive once, here, so a step sends only the values.
-        """
-        if self._device_plan is None:
-            from patchwork.mesh.schedules import flat_field
-
-            comm, ndim = self._hierarchy.comm, self._hierarchy.ndim
-            rank = comm.Get_rank()
-            offsets = flat_field(self._hierarchy, self._name).offsets
-            empty = np.empty(0, dtype=np.int64)
-            source = np.concatenate(
-                [empty]
-                + [
-                    np.ravel_multi_index(
-                        move["storage"], move["array"].local_with_halos.shape
-                    )
-                    + int(offsets[move["patch"]])
-                    for move in self._moves
-                ]
-            )
-            destination = np.concatenate(
-                [empty] + [move["destination"] for move in self._moves]
-            )
-            owner = np.concatenate([empty] + [move["owner"] for move in self._moves])
-            node = tuple(
-                np.concatenate([empty] + [move["node"][axis] for move in self._moves])
-                for axis in range(ndim)
-            )
-            here = destination == rank
-            sent = np.flatnonzero(~here)
-            sender, order, received_owner, *received_node = (
-                xp.to_numpy(column)
-                for column in mpa.migrate(
-                    destination[sent],
-                    np.full(sent.size, rank, dtype=np.int64),
-                    np.arange(sent.size, dtype=np.int64),
-                    owner[sent],
-                    *(at[sent] for at in node),
-                    comm=comm,
-                )
-            )
-            # the rows between two ranks must be in the sender's order on both
-            rows = np.lexsort((order, sender))
-            sender = sender[rows]
-            target_here = self._flat_targets(
-                owner[here], tuple(at[here] for at in node)
-            )
-            target_received = self._flat_targets(
-                received_owner[rows], tuple(at[rows] for at in received_node)
-            )
-            kept = np.full(target_here.size, rank, dtype=np.int64)
-            sending = np.full(sent.size, rank, dtype=np.int64)
-            receiving = np.full(sender.size, rank, dtype=np.int64)
-            # an index on the other rank is not known here, nor read: 0
-            source_index = np.concatenate(
-                [source[here], source[sent], np.zeros_like(target_received)]
-            )
-            target_index = np.concatenate(
-                [target_here, np.zeros_like(sent), target_received]
-            )
-            zeros = np.zeros_like(source_index)
-            plan = mpa.IndexPlan(
-                np.concatenate([kept, sending, sender]),
-                zeros,
-                source_index,
-                np.concatenate([kept, destination[sent], receiving]),
-                zeros,
-                target_index,
-                mode="add",
-                comm=comm,
-            )
-            self._device_plan = (plan, xp.asarray(source.astype(np.intp)))
-        return self._device_plan
-
-    def _execute_device(self) -> None:
-        """Add the copies on the device; only the values for other ranks go to MPI."""
-        from patchwork.mesh.schedules import flat_field
-
-        plan, sources = self._gpu_plan()
-        data = flat_field(self._hierarchy, self._name).data
-        plan.execute([data], [data])
-        # an owner copy never moves, so no value that was added is emptied here
-        if sources.size:
-            data[sources] = 0.0
 
     def execute(self) -> None:
         """Add the halos and move the charge. Collective over the hierarchy's communicator."""
