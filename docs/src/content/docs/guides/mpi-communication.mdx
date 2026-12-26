@@ -284,6 +284,11 @@ brings it all to one copy, in two steps:
    destinations). No field or marker array is allgathered and no per-step all-rank all-to-all
    is made.
 
+On the GPU the owners' ranks learn once, at the first call, which node every value they receive
+belongs to (one `mpiarray.migrate`). A step is then one `mpiarray.IndexPlan` in `"add"` mode on the
+flat field: the copies of this rank are added on the device, and only the packed values for other
+ranks go to MPI (through host buffers where MPI is not CUDA-aware). One rank uses the same plan.
+
 The other copies end up zero, the total is kept, and `CompositeNodes.from_patches` then reads
 the owner copies. On one rank the same paths are followed without MPI.
 

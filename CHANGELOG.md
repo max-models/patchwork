@@ -23,6 +23,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `accumulate_halos` on the GPU with several ranks adds the copies of a node on the device and sends
+  only the values owned by other ranks. It copied every moving node through the host, with
+  its patch and node numbers, at each call.
+  On one rank it does the same, instead of a loop over the patches.
+- The halo fill and the restriction on the GPU make their stencils and weights once instead of at
+  every call.
 - The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
   on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
   against patch.

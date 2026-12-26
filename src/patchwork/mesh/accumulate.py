@@ -15,8 +15,9 @@ mpiarray's ``accumulate_halos``. Then the charge of every copy of a node is move
 owner copy: the one in the finest patch that holds the node (the last one in
 `AMRHierarchy.patches` among the patches of that level), which is the copy
 `CompositeNodes.from_patches` reads.
-The other copies end up zero, so the sum over all copies is kept. The transport is one
-``Alltoallv`` (`mpiarray.migrate`) over the hierarchy's communicator.
+The other copies end up zero, so the sum over all copies is kept. Copies whose owner is on
+the same rank are added in the rank's flat field; the others travel in one exchange, on the
+host with `mpiarray.migrate`, on the GPU with an `mpiarray.IndexPlan` that sends values only.
 
 The owner copy of every node is found with one table on the finest lattice of the whole
 domain (one integer per lattice node, painted patch by patch from the coarsest).
@@ -215,14 +216,15 @@ class Accumulation:
                     for (b0, _), h in zip(layout.index_bounds, layout.halo, strict=True)
                 )
                 self._local[number] = (array, offset)
-        self._serial: tuple[list, list, list] | None = None
+        self._halos: list[tuple[Any, list]] | None = None
+        self._halo_index: Any = None
         self._flat_plan: tuple[Any, Any, Any] | None = None
         self._distributed_plan: tuple[Any, ...] | None = None
+        self._device_plan: tuple[Any, Any] | None = None
         self._distributed_gpu: bool | None = None
-        self._copies = xp.memory.DeviceCopies()
 
-    def _serial_plan(self) -> tuple[list, list, list]:
-        """The halo frames, the copies that move and their owners, for one rank."""
+    def _halo_frames(self) -> list[tuple[Any, list[tuple[slice, ...]]]]:
+        """The halo of every local patch: its array and the slices of the frame."""
         halos = []
         for patch in self._hierarchy.local_patches:
             array = patch.field(self._name)
@@ -235,32 +237,7 @@ class Accumulation:
                     frame.append((*before, slice(0, width)))
                     frame.append((*before, slice(storage.shape[axis] - width, None)))
             halos.append((array, frame))
-        moves, owners, nodes = [], [], []
-        for move in self._moves:
-            array = move["array"]
-            shape = array.local_with_halos.shape
-            flat = np.ravel_multi_index(move["storage"], shape)
-            moves.append((array, flat))
-            owners.append(move["owner"])
-            nodes.append(move["node"])
-        targets = []
-        if moves:
-            owner = np.concatenate(owners)
-            node = [
-                np.concatenate([at[axis] for at in nodes])
-                for axis in range(self._hierarchy.ndim)
-            ]
-            for held in np.unique(owner):
-                array, offset = self._local[int(held)]
-                chosen = np.flatnonzero(owner == held)
-                where = tuple(
-                    values[chosen] + o for values, o in zip(node, offset, strict=True)
-                )
-                # the distinct nodes, and which of them each copy adds to
-                flat = np.ravel_multi_index(where, array.local_with_halos.shape)
-                unique, inverse = np.unique(flat, return_inverse=True)
-                targets.append((array, unique, inverse.reshape(-1), chosen))
-        return halos, moves, targets
+        return halos
 
     def _flat_plan_cpu(self) -> tuple[Any, Any, Any]:
         """The source, owner and halo flat indices of the serial accumulate (one rank)."""
@@ -321,31 +298,42 @@ class Accumulation:
         copies goes straight into the owner copies, along paths found at the first
         call.
         """
-        if self._serial is None:
-            self._serial = self._serial_plan()
-        halos, moves, targets = self._serial
-        module, on_gpu = np, False
-        for array, frame in halos:
+        if self._halos is None:
+            self._halos = self._halo_frames()
+        on_gpu = False
+        for array, _ in self._halos:
+            on_gpu = on_gpu or xp.is_gpu(array.local_with_halos)
+        if on_gpu:
+            self._drop_halos_device()
+            self._execute_device()
+            return
+        for array, frame in self._halos:
             storage = array.local_with_halos
-            module = xp.get_array_module(storage)
-            on_gpu = xp.is_gpu(storage)
             for part in frame:
                 storage[part] = 0.0
-        if not on_gpu:
-            self._execute_serial_flat()
-            return
-        moves, targets = self._copies.get("serial", (tuple(moves), tuple(targets)))
-        charges = []
-        for array, where in moves:
-            flat = array.local_with_halos.reshape(-1)
-            charges.append(flat[where])
-            flat[where] = 0.0  # the copy is emptied before the sum is made
-        charge = module.concatenate(charges) if charges else module.empty(0)
-        for array, unique, inverse, chosen in targets:
-            sums = module.bincount(
-                inverse, weights=charge[chosen], minlength=unique.size
-            )
-            array.local_with_halos.reshape(-1)[unique] += sums
+        self._execute_serial_flat()
+
+    def _drop_halos_device(self) -> None:
+        """Empty the halos of all local patches in one assignment to the flat field."""
+        from patchwork.mesh.schedules import flat_field
+
+        flat = flat_field(self._hierarchy, self._name)
+        if self._halo_index is None:
+            inside = np.zeros(int(flat.data.size), dtype=bool)
+            for number, (array, _) in self._local.items():
+                shape = array.local_with_halos.shape
+                block = np.zeros(shape, dtype=bool)
+                block[
+                    tuple(
+                        slice(width, size - width)
+                        for width, size in zip(array.layout.halo, shape, strict=True)
+                    )
+                ] = True
+                start = int(flat.offsets[number])
+                inside[start : start + block.size] = block.reshape(-1)
+            self._halo_index = xp.asarray(np.flatnonzero(~inside).astype(np.intp))
+        if self._halo_index.size:
+            flat.data[self._halo_index] = 0.0
 
     def _distributed_plan_cpu(self) -> tuple[Any, ...]:
         """Flat indices of the local moves and packed neighbour rows of the others.
@@ -485,56 +473,108 @@ class Accumulation:
             )
             np.add.at(storage, where, values[chosen])
 
-    def _execute_distributed_generic(self) -> None:
-        """Add the copies on any backend through mpiarray's row migrate."""
-        ndim = self._hierarchy.ndim
-        destination, patch_number, charge = [], [], []
-        nodes: list[list[Any]] = [[] for _ in range(ndim)]
-        for move in self._moves:
-            storage = move["array"].local_with_halos
-            # the charge travels through the host (mpiarray's migrate takes NumPy)
-            charge.append(xp.to_numpy(storage[move["storage"]]).astype(np.float64))
-            storage[move["storage"]] = 0.0  # the copy is emptied before the sum is made
-            destination.append(move["destination"])
-            patch_number.append(move["owner"])
-            for axis in range(ndim):
-                nodes[axis].append(move["node"][axis])
+    def _flat_targets(self, owner: np.ndarray, node: tuple[np.ndarray, ...]) -> Any:
+        """The indices in this rank's flat field of nodes of patches it holds."""
+        from patchwork.mesh.schedules import flat_field
 
-        def joined(parts: list[Any], dtype: Any) -> Any:
-            return np.concatenate(parts) if parts else np.empty(0, dtype=dtype)
-
-        received = mpa.migrate(
-            joined(destination, np.int64),
-            joined(patch_number, np.int64),
-            *(joined(parts, np.int64) for parts in nodes),
-            joined(charge, np.float64),
-            comm=self._hierarchy.comm,
-        )
-        number, *index, values = (xp.to_numpy(part) for part in received)
-        for held in np.unique(number):
+        offsets = flat_field(self._hierarchy, self._name).offsets
+        flat = np.empty(owner.size, dtype=np.int64)
+        for held in np.unique(owner):
+            chosen = owner == held
             array, offset = self._local[int(held)]
-            chosen = number == held
-            storage = array.local_with_halos
-            if not xp.is_gpu(storage):
-                np.add.at(
-                    storage,
-                    tuple(
-                        values_[chosen] + o
-                        for values_, o in zip(index, offset, strict=True)
-                    ),
-                    values[chosen],
-                )
-                continue
-            flat = np.ravel_multi_index(
-                tuple(
-                    values_[chosen] + o
-                    for values_, o in zip(index, offset, strict=True)
-                ),
-                storage.shape,
+            where = tuple(at[chosen] + o for at, o in zip(node, offset, strict=True))
+            flat[chosen] = np.ravel_multi_index(
+                where, array.local_with_halos.shape
+            ) + int(offsets[int(held)])
+        return flat
+
+    def _gpu_plan(self) -> tuple[Any, Any]:
+        """The plan that adds the moving nodes to their owners, and their flat indices.
+
+        Collective: the owners' ranks get the patch and the node of every value
+        they will receive once, here, so a step sends only the values.
+        """
+        if self._device_plan is None:
+            from patchwork.mesh.schedules import flat_field
+
+            comm, ndim = self._hierarchy.comm, self._hierarchy.ndim
+            rank = comm.Get_rank()
+            offsets = flat_field(self._hierarchy, self._name).offsets
+            empty = np.empty(0, dtype=np.int64)
+            source = np.concatenate(
+                [empty]
+                + [
+                    np.ravel_multi_index(
+                        move["storage"], move["array"].local_with_halos.shape
+                    )
+                    + int(offsets[move["patch"]])
+                    for move in self._moves
+                ]
             )
-            unique, inverse = np.unique(flat, return_inverse=True)
-            sums = np.bincount(inverse.reshape(-1), weights=values[chosen])
-            storage.reshape(-1)[xp.to_cupy(unique)] += xp.to_cupy(sums)
+            destination = np.concatenate(
+                [empty] + [move["destination"] for move in self._moves]
+            )
+            owner = np.concatenate([empty] + [move["owner"] for move in self._moves])
+            node = tuple(
+                np.concatenate([empty] + [move["node"][axis] for move in self._moves])
+                for axis in range(ndim)
+            )
+            here = destination == rank
+            sent = np.flatnonzero(~here)
+            sender, order, received_owner, *received_node = (
+                xp.to_numpy(column)
+                for column in mpa.migrate(
+                    destination[sent],
+                    np.full(sent.size, rank, dtype=np.int64),
+                    np.arange(sent.size, dtype=np.int64),
+                    owner[sent],
+                    *(at[sent] for at in node),
+                    comm=comm,
+                )
+            )
+            # the rows between two ranks must be in the sender's order on both
+            rows = np.lexsort((order, sender))
+            sender = sender[rows]
+            target_here = self._flat_targets(
+                owner[here], tuple(at[here] for at in node)
+            )
+            target_received = self._flat_targets(
+                received_owner[rows], tuple(at[rows] for at in received_node)
+            )
+            kept = np.full(target_here.size, rank, dtype=np.int64)
+            sending = np.full(sent.size, rank, dtype=np.int64)
+            receiving = np.full(sender.size, rank, dtype=np.int64)
+            # an index on the other rank is not known here, nor read: 0
+            source_index = np.concatenate(
+                [source[here], source[sent], np.zeros_like(target_received)]
+            )
+            target_index = np.concatenate(
+                [target_here, np.zeros_like(sent), target_received]
+            )
+            zeros = np.zeros_like(source_index)
+            plan = mpa.IndexPlan(
+                np.concatenate([kept, sending, sender]),
+                zeros,
+                source_index,
+                np.concatenate([kept, destination[sent], receiving]),
+                zeros,
+                target_index,
+                mode="add",
+                comm=comm,
+            )
+            self._device_plan = (plan, xp.asarray(source.astype(np.intp)))
+        return self._device_plan
+
+    def _execute_device(self) -> None:
+        """Add the copies on the device; only the values for other ranks go to MPI."""
+        from patchwork.mesh.schedules import flat_field
+
+        plan, sources = self._gpu_plan()
+        data = flat_field(self._hierarchy, self._name).data
+        plan.execute([data], [data])
+        # an owner copy never moves, so no value that was added is emptied here
+        if sources.size:
+            data[sources] = 0.0
 
     def execute(self) -> None:
         """Add the halos and move the charge. Collective over the hierarchy's communicator."""
@@ -557,6 +597,6 @@ class Accumulation:
                 self._hierarchy.comm.allreduce(int(local_gpu), op=MPI.MAX)
             )
         if self._distributed_gpu:
-            self._execute_distributed_generic()
+            self._execute_device()
             return
         self._execute_distributed_host()
