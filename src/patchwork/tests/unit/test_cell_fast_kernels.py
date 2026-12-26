@@ -8,12 +8,20 @@ import cunumpy as xp
 import numpy as np
 import pytest
 
-from patchwork import AMRHierarchy, CellOperator, CompositeCells
+from patchwork import (
+    AMRHierarchy,
+    CellOperator,
+    CompositeCells,
+    Dirichlet,
+    EmbeddedDirichlet,
+    Neumann,
+)
 from patchwork.kernels.cell_hierarchy_coeff import kernel as hierarchy_kernel
 from patchwork.kernels.cell_level_apply import kernel as apply_kernel
 from patchwork.kernels.cell_level_setup import kernel as setup_kernel
 from patchwork.kernels.cell_transfer import kernel as transfer_kernel
 from patchwork.kernels.cell_vector import kernel as vector_kernel
+from patchwork.solvers.cell_operator import CellMultigridBackend
 
 
 def _numpy(name: str):
@@ -223,10 +231,13 @@ def _hard_cases() -> dict[str, tuple[float, float, float]]:
     """The coefficient on the two halves of the box and the scale of the source."""
     return {
         "jump up": (1.0, 1.0e4, 1.0),
+        "large jump": (1.0, 1.0e8, 1.0),
         "jump down": (1.0, 1.0e-6, 1.0),
         "partly zero": (1.0, 0.0, 1.0),
         "tiny source": (1.0, 2.0, 1.0e-60),
         "huge source": (1.0, 2.0, 1.0e40),
+        "source with a norm of 0": (1.0, 2.0, 1.0e-200),
+        "source with an infinite norm": (1.0, 2.0, 1.0e200),
         "tiny coefficient": (1.0e-40, 2.0e-40, 1.0),
         "huge coefficient": (1.0e30, 2.0e30, 1.0),
     }
@@ -251,15 +262,16 @@ def test_what_the_compiled_solver_cannot_solve_goes_to_the_general_one(
     found = operator.solve(source)
     assert not operator._fast_mode
     assert operator.last_solve == "iterative"
-    assert 0 < operator.iterations < 40
+    assert 0 < operator.iterations < (100 if case == "large jump" else 40)
     expected = CellOperator(mesh, backend="lu", **options).solve(source)
-    np.testing.assert_allclose(found / scale, expected / scale, rtol=1.0e-9)
+    atol = 1.0e-12 * np.abs(expected / scale).max()
+    np.testing.assert_allclose(found / scale, expected / scale, rtol=1.0e-9, atol=atol)
     # it stays with the general one, also for another coefficient and a new source
     operator.set_diffusion(options["diffusion"] * 2.0)
     again = operator.solve(integrated=source * cells.volumes)
     options["diffusion"] = options["diffusion"] * 2.0
     expected = CellOperator(mesh, backend="lu", **options).solve(source)
-    np.testing.assert_allclose(again / scale, expected / scale, rtol=1.0e-9)
+    np.testing.assert_allclose(again / scale, expected / scale, rtol=1.0e-9, atol=atol)
 
 
 def test_a_mild_jump_stays_with_the_compiled_solver() -> None:
@@ -270,3 +282,184 @@ def test_a_mild_jump_stays_with_the_compiled_solver() -> None:
     )
     operator.solve(np.cos(3.0 * x))
     assert operator._fast_mode
+
+
+@pytest.mark.parametrize("coarse_fine", ["conservative", "symmetric"])
+@pytest.mark.parametrize("right", [0.0, 1.0e3])
+def test_jumps_on_a_large_mesh_are_solved_to_rounding(
+    right: float, coarse_fine: str
+) -> None:
+    """The residual of the LU is above the tolerance as well: ``A x`` cancels to ``b``."""
+    mesh = _mesh(256)
+    cells = CompositeCells(mesh)
+    x, y = cells.centers.T
+    options = {
+        "diffusion": np.where(x < 0.5, 1.0, right),
+        "reaction": 1.0,
+        "coarse_fine": coarse_fine,
+    }
+    source = np.exp(-((x - 0.45) ** 2 + (y - 0.55) ** 2) / 0.02)
+    operator = CellOperator(mesh, **options)
+    found = operator.solve(source)
+    assert operator.iterations < 100
+    expected = CellOperator(mesh, backend="lu", **options).solve(source)
+    assert np.abs(found - expected).max() < 1.0e-10 * np.abs(expected).max()
+
+
+def test_a_solve_that_stops_early_is_no_solution() -> None:
+    """Only rounding is accepted above the tolerance, not a slow convergence."""
+    mesh = _mesh(64)
+    x = CompositeCells(mesh).centers[:, 0]
+    operator = CellOperator(
+        mesh,
+        diffusion=np.where(x < 0.5, 1.0, 1.0e6),
+        reaction=1.0,
+        backend=CellMultigridBackend(max_iterations=8),
+    )
+    with pytest.raises(RuntimeError, match="did not converge in 8 iterations"):
+        operator.solve(np.cos(3.0 * x))
+
+
+@pytest.mark.parametrize("right", [2.0, 1.0e4])
+@pytest.mark.parametrize("form", ["array", "callable", "integrated", "field"])
+def test_a_complex_source_keeps_its_imaginary_part(form: str, right: float) -> None:
+    """The walls' values are real: they add to the real part only."""
+    mesh = _mesh(64)
+    cells = CompositeCells(mesh)
+
+    def source(x, y):
+        return np.cos(3.0 * x) + 1j * np.sin(2.0 * y)
+
+    values = source(*cells.centers.T)
+    options = {
+        "diffusion": np.where(cells.centers[:, 0] < 0.5, 1.0, right),
+        "reaction": 1.0,
+        "faces": {"x_lower": Dirichlet(2.0), "y_upper": Neumann(0.5)},
+    }
+    given = {
+        "array": {"source": values},
+        "callable": {"source": source},
+        "integrated": {"integrated": values * cells.volumes},
+        "field": {"source": "f"},
+    }[form]
+    if form == "field":
+        mesh.allocate_field("f", dtype=complex)
+        cells.to_patches(values, "f")
+    operator = CellOperator(mesh, backend="multigrid", **options)
+    assert operator._fast_mode
+    found = operator.solve(**given, potential="u")
+    expected = CellOperator(mesh, backend="lu", **options).solve(values)
+    assert found.dtype == expected.dtype == complex
+    np.testing.assert_allclose(found, expected, rtol=1.0e-8)
+    np.testing.assert_allclose(cells.from_patches("u"), found, rtol=1.0e-14)
+    np.testing.assert_allclose(
+        CellOperator(mesh, backend="multigrid", **options).apply(found),
+        CellOperator(mesh, backend="lu", **options).apply(found),
+        rtol=1.0e-6,
+        atol=1.0e-9 * np.abs(values * cells.volumes).max(),
+    )
+
+
+def _set(name: str):
+    """A change that the compiled solver cannot take, and what a new operator is given."""
+    if name == "complex reaction":
+        return {"reaction": 1.0 + 2.0j}
+    if name == "reaction array":
+        return {"reaction": lambda x, y: 1.0 + x}
+    if name == "varying wall":
+        return {"faces": {"x_lower": Dirichlet(lambda x, y: 1.0 + y)}}
+    if name == "complex wall":
+        return {"faces": {"x_lower": Neumann(1.0j)}}
+    return {"embedded": [EmbeddedDirichlet(lambda p: p[0] < 0.2, 3.0)]}
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["complex reaction", "reaction array", "varying wall", "complex wall", "body"],
+)
+def test_a_setter_hands_over_what_the_compiled_solver_cannot_take(name: str) -> None:
+    mesh = _mesh(64)
+    x, y = CompositeCells(mesh).centers.T
+    source = np.cos(3.0 * x) * y
+    change = _set(name)
+    operator = CellOperator(mesh, reaction=1.0, backend="multigrid")
+    operator.solve(source)
+    assert operator._fast_mode
+    if "reaction" in change:
+        operator.set_reaction(change["reaction"])
+    else:
+        operator.set_conditions(**change)
+    assert not operator._fast_mode
+    found = operator.solve(source)
+    options = {"reaction": 1.0, "backend": "lu", **change}
+    expected = CellOperator(mesh, **options).solve(source)
+    np.testing.assert_allclose(found, expected, rtol=1.0e-8)
+
+
+@pytest.mark.parametrize("right", [2.0, 1.0e4])
+@pytest.mark.parametrize("backend", ["multigrid", "lu"])
+def test_a_refused_change_leaves_the_operator_as_it_was(
+    backend: str, right: float
+) -> None:
+    """Also for a solve that the general multigrid takes over afterwards."""
+    mesh = _mesh(64)
+    x, y = CompositeCells(mesh).centers.T
+    source = np.cos(3.0 * x) * y
+    faces = {
+        "x_lower": Dirichlet(1.0),
+        "x_upper": Neumann(0.0),
+        "y_lower": Neumann(0.0),
+        "y_upper": Neumann(0.0),
+    }
+    options = {"diffusion": np.where(x < 0.5, 1.0, right), "faces": faces}
+    expected = CellOperator(mesh, backend="lu", **options).solve(source)
+    operator = CellOperator(mesh, backend=backend, **options)
+    varying = Dirichlet(lambda x, y: 5.0 + y)
+    with pytest.raises(ValueError, match="takes no condition"):
+        operator.set_conditions({"x_lower": varying, "z_lower": varying})
+    with pytest.raises(ValueError, match="one value per embedded body"):
+        operator.set_conditions({"x_lower": varying}, body_values=[1.0])
+    with pytest.raises(ValueError, match="singular"):
+        operator.set_conditions({"x_lower": Neumann(0.0)})
+    with pytest.raises(ValueError, match="must not be negative"):
+        operator.set_diffusion(-1.0)
+    with pytest.raises(ValueError):
+        operator.set_reaction(np.ones(3))
+    np.testing.assert_allclose(operator.solve(source), expected, rtol=1.0e-8)
+    again = operator.rebuild(_mesh(64), backend="lu")
+    np.testing.assert_allclose(again.solve(source), expected, rtol=1.0e-8)
+    operator.set_conditions({"x_upper": Dirichlet(0.0)})
+    with pytest.raises(ValueError, match="singular"):
+        operator.set_conditions({"x_lower": Neumann(0.0), "x_upper": Neumann(0.0)})
+
+
+def test_a_reaction_that_would_leave_the_operator_singular_is_refused() -> None:
+    mesh = _mesh(64)
+    walls = ("x_lower", "x_upper", "y_lower", "y_upper")
+    faces = {face: Neumann(0.0) for face in walls}
+    x = CompositeCells(mesh).centers[:, 0]
+    for backend in ("multigrid", "lu"):
+        operator = CellOperator(mesh, reaction=2.0, faces=faces, backend=backend)
+        for zero in (0.0, np.zeros(x.size)):
+            with pytest.raises(ValueError, match="singular"):
+                operator.set_reaction(zero)
+        found = operator.solve(np.cos(3.0 * x))
+        expected = CellOperator(mesh, reaction=2.0, faces=faces, backend="lu")
+        np.testing.assert_allclose(
+            found, expected.solve(np.cos(3.0 * x)), rtol=1.0e-8, atol=1.0e-10
+        )
+
+
+def test_a_hole_in_the_domain_holds_the_constant() -> None:
+    """The edges of a hole are Dirichlet unless something else is given for them."""
+    mesh = AMRHierarchy(
+        base_shape=(16, 16), base_boxes=[((0, 16), (0, 8)), ((0, 8), (8, 16))]
+    )
+    walls = ("x_lower", "x_upper", "y_lower", "y_upper")
+    faces = {face: Neumann(0.0) for face in walls}
+    operator = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+    operator.set_reaction(0.0)
+    assert np.isfinite(operator.solve(1.0)).all()
+    with pytest.raises(ValueError, match="singular"):
+        operator.set_conditions({"inner": Neumann(0.0)})
+    assert np.isfinite(operator.solve(1.0)).all()
