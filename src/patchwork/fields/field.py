@@ -402,8 +402,10 @@ class Field(Grid):
     @staticmethod
     def _fill(array: DistributedArray, data: Array | float) -> None:
         """Set every node from a global array or scalar and zero the halos."""
-        if not xp.isscalar(data) and array.local_with_halos.shape == data.shape:  # pyright: ignore[reportAttributeAccessIssue]
-            # the whole array, without halo nodes, on this rank: a plain copy
+        stored = array.local_with_halos.shape
+        if not xp.isscalar(data) and array.local.shape == stored == data.shape:  # pyright: ignore[reportAttributeAccessIssue]
+            # the whole array, without halo nodes, on this rank: a plain copy (a small
+            # block with its halo nodes can have the shape of the whole array too)
             array.local_with_halos[...] = data
             return
         array[...] = data
@@ -461,7 +463,8 @@ class Field(Grid):
 
         if component is not None and data.shape == self.num_gridpoints:
             stored = self.local_with_halos
-            if stored.shape[:-1] == data.shape:
+            own = self.field_data.local.shape[:-1]
+            if own == stored.shape[:-1] == data.shape:
                 # the whole grid, without halo nodes, on this rank: a plain copy
                 stored[..., component] = data
                 return

@@ -23,7 +23,7 @@ arithmetic, like the field, is float64.
 from typing import TypeVar
 
 import numpy as np
-from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
+from pyccel.stdlib.internal.openmp import omp_get_max_threads
 
 from patchwork.kernels.linear_cell_pyccel import (
     cell_fraction,
@@ -270,57 +270,53 @@ def scatter_linear_3d(
         chunk = (num_markers + num_threads - 1) // num_threads
         first_planes = np.zeros(num_threads, dtype=int)
         num_planes = np.zeros(num_threads, dtype=int)
+        # a loop over the shares: the team may be smaller than asked for
         # fmt: off
-        #$ omp parallel num_threads(num_threads) private(thread, first, last, band_first, band_planes)
+        #$ omp parallel for num_threads(num_threads) private(first, last, band_first, band_planes) schedule(static)
         # fmt: on
-        thread = int(omp_get_thread_num())
-        first = min(thread * chunk, num_markers)
-        last = min(first + chunk, num_markers)
-        band_first, band_planes = _x_planes(
-            positions, first, last, lower_x, cell_size_x, num_x, periodic_x
-        )
-        first_planes[thread] = band_first
-        num_planes[thread] = band_planes
-        # fmt: off
-        #$ omp end parallel
-        # fmt: on
+        for thread in range(num_threads):
+            first = min(thread * chunk, num_markers)
+            last = min(first + chunk, num_markers)
+            band_first, band_planes = _x_planes(
+                positions, first, last, lower_x, cell_size_x, num_x, periodic_x
+            )
+            first_planes[thread] = band_first
+            num_planes[thread] = band_planes
         offsets = np.zeros(num_threads, dtype=int)
         total_planes = 0
         for thread in range(num_threads):
             offsets[thread] = total_planes * plane
             total_planes += num_planes[thread]
         buffer = np.zeros((max(total_planes, 1) * plane, num_components))
+        # a loop over the shares: the team may be smaller than asked for
         # fmt: off
-        #$ omp parallel num_threads(num_threads) private(thread, first, last)
+        #$ omp parallel for num_threads(num_threads) private(first, last) schedule(static)
         # fmt: on
-        thread = int(omp_get_thread_num())
-        first = min(thread * chunk, num_markers)
-        last = min(first + chunk, num_markers)
-        _scatter_chunk_3d(
-            positions,
-            values,
-            buffer,
-            offsets[thread],
-            first_planes[thread],
-            0,
-            first,
-            last,
-            lower_x,
-            lower_y,
-            lower_z,
-            cell_size_x,
-            cell_size_y,
-            cell_size_z,
-            num_x,
-            num_y,
-            num_z,
-            periodic_x,
-            periodic_y,
-            periodic_z,
-        )
-        # fmt: off
-        #$ omp end parallel
-        # fmt: on
+        for thread in range(num_threads):
+            first = min(thread * chunk, num_markers)
+            last = min(first + chunk, num_markers)
+            _scatter_chunk_3d(
+                positions,
+                values,
+                buffer,
+                offsets[thread],
+                first_planes[thread],
+                0,
+                first,
+                last,
+                lower_x,
+                lower_y,
+                lower_z,
+                cell_size_x,
+                cell_size_y,
+                cell_size_z,
+                num_x,
+                num_y,
+                num_z,
+                periodic_x,
+                periodic_y,
+                periodic_z,
+            )
         # the buffer rows that hold each x-plane, in thread order (so the sum is
         # reproducible); a band past the last plane wraps to the first ones
         starts = np.zeros((num_x, 2 * num_threads), dtype=int)
