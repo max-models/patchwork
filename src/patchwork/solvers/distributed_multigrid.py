@@ -1258,16 +1258,15 @@ class DistributedMultigrid:
         assert total is not None
         own = total(product)
         # an unknown inside a body gets a one on its diagonal
-        rows = np.arange(there.high - there.low)
-        empty = np.asarray(own[rows, there.low + rows]).ravel() == 0.0
-        if empty.any():
-            ones = (np.ones(int(empty.sum())), (rows[empty], there.low + rows[empty]))
+        empty = np.flatnonzero(own.diagonal(there.low) == 0.0)
+        if empty.size:
+            ones = (np.ones(empty.size), (empty, there.low + empty))
             own = sparse.csr_matrix(own + sparse.csr_matrix(ones, shape=own.shape))
             own.sum_duplicates()
         orphans = self._orphans[k]
         if orphans.size:
             columns = there.low + orphans
-            extra = ORPHAN_DIAGONAL * np.asarray(own[orphans, columns]).ravel()
+            extra = ORPHAN_DIAGONAL * own.diagonal(there.low)[orphans]
             own = sparse.csr_matrix(
                 own + sparse.csr_matrix((extra, (orphans, columns)), shape=own.shape)
             )
