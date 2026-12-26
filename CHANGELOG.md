@@ -30,6 +30,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   for the numbering of the whole mesh on every rank. `set_coefficient` works on several ranks, with
   a value per leaf cell of the rank's `solver.nodes`, and an error on one rank during the setup
   is raised on all.
+  On a 3-level 3D mesh of 0.75 million nodes (64^3 base) the largest peak memory of one rank falls
+  from 851 to 527 MB on 4 ranks and from 1197 to 910 MB on 2, and the build takes 1.8 instead of 2.2 s on
+  4 ranks; with 3.2 million nodes on 4 ranks 1.7 instead of 3.2 GB and 12.6 instead of 22.4 s.
 - The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
   on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
   against patch.
@@ -56,6 +59,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the old operator after a new reaction or coefficient that left the sparsity as it was.
 - `NodalPoisson.rebuild` with `"distributed-multigrid"` on an unchanged layout shared the levels
   with the old solver, whose operator then changed with the new one's.
+- `"distributed-multigrid"` no longer fails where a rank has no unknowns on a coarse level.
 - The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
   "Factor is exactly singular" or takes hundreds of iterations for some embedded bodies. Coarse
   nodes inside a body could reach the same single free fine node, so the coarse operator was
