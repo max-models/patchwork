@@ -285,6 +285,38 @@ def shapes() -> None:
     compare("a box", cube, faces={"z_lower": Neumann(0.3)})
     compare("a periodic box", lambda c: cube(c, periodic=(False, True, True)))
     compare("auto", plane, faces=faces, backend="auto", whole=False)
+
+    def split(comm) -> AMRHierarchy:
+        """Every patch cut into rows of cells, a part on each rank."""
+        mesh = AMRHierarchy(base_shape=(32, 24), comm=comm)
+        mesh.add_patch(level=1, box=((16, 32), (12, 36)))
+        mesh.add_patch(level=2, box=((40, 64), (32, 56)))
+        return mesh
+
+    def fourfold(comm) -> AMRHierarchy:
+        mesh = AMRHierarchy(
+            base_shape=(16, 16),
+            refinement_ratio=4,
+            base_boxes=boxes((16, 16), 8),
+            placement="balanced",
+            comm=comm,
+        )
+        mesh.add_patch(level=1, box=((16, 40), (16, 48)))
+        mesh.add_patch(level=2, box=((80, 128), (72, 160)))
+        return mesh
+
+    def thin(comm) -> AMRHierarchy:
+        return AMRHierarchy(
+            base_shape=(64, 1),
+            base_boxes=boxes((64, 1), 16),
+            placement="balanced",
+            periodic=(False, True),
+            comm=comm,
+        )
+
+    compare("split patches", split, faces=faces)
+    compare("ratio four", fourfold, faces=faces)
+    compare("one cell across", thin, faces={"x_lower": Neumann(0.3)})
     compare("a line", lambda c: line(c), faces={"x_lower": Neumann(0.3)})
 
 
@@ -328,6 +360,20 @@ def changes() -> None:
     new = fresh()
     new.set_coefficient(coefficient(new.nodes))
     against_new("a coefficient", new)
+
+    def tensor(nodes) -> np.ndarray:
+        x = nodes.cell_centers[:, 0]
+        values = np.zeros((len(x), 2, 2))
+        values[:, 0, 0], values[:, 1, 1] = 2.0 + x, 1.5
+        values[:, 0, 1] = values[:, 1, 0] = 0.4
+        return values
+
+    solver.set_coefficient(tensor(solver.nodes))
+    serial.set_coefficient(tensor(serial.nodes))
+    same_solution("a tensor", solver, serial)
+    source = 1.0 + solver.nodes.coordinates[:, 0]
+    single, double = (solver.solve(source.astype(t)) for t in (np.float32, float))
+    check(np.allclose(single, double, rtol=1e-6), "a float32 source")
     solver.set_coefficient(2.0)
     serial.set_coefficient(2.0)
     against_new("a constant coefficient", fresh(coefficient=2.0))
