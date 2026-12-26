@@ -55,14 +55,27 @@ disk. Each also has a version for [Pyccel](https://github.com/pyccel/pyccel)
 | `PATCHWORK_OPENMP` | `1` | `0` builds them without OpenMP |
 | `OMP_NUM_THREADS` | all cores | threads per process; under MPI, the cores per rank |
 
-The cell solver of `CellOperator(backend="multigrid")` uses all threads of `OMP_NUM_THREADS` on
-levels of at least 16384 cells. Smaller levels run on one thread, since waking the threads would
-take longer; the assembly of the operator does too. The sums of the solver are added per thread:
-the result repeats bit by bit at one thread count and differs by round-off, within the solver's
-tolerance, between counts. A process forked from Python runs on one thread, because OpenMP threads
-do not survive a fork; use the `spawn` start method for children with threads. Under MPI, keep
-ranks × threads at or below the number of cores: with more, the results are as good, but the
-threads wait for each other and every solve gets much slower.
+The compiled kernels use all threads of `OMP_NUM_THREADS` where there is enough work: halo
+exchanges and restrictions from about 10,000 values on, and the cell solver of
+`CellOperator(backend="multigrid")` on levels of at least 16384 cells. Smaller ones run on one
+thread, since waking the threads would take longer; the assembly of the operator does too. The
+first threaded call of a process also starts the threads, about 1 ms for 20 of them.
+
+Halo and restriction values are the same to the last bit at every thread count. The sums of the
+solver are added per thread: the result repeats bit by bit at one thread count and differs by
+round-off, within the solver's tolerance, between counts.
+
+A process forked from Python runs every kernel on one thread, because OpenMP threads do not
+survive a fork; use the `spawn` start method for children with threads. This needs the devel
+branch of cunumpy: with version 0.8.0 the forked process can wait forever. A clone set up with
+`uv sync` has it; elsewhere install it with
+
+```bash
+uv pip install "cunumpy @ git+https://github.com/max-models/cunumpy@devel"
+```
+
+Under MPI, keep ranks × threads at or below the number of cores: with more, the results are as
+good, but the threads wait for each other and every step gets much slower.
 
 Compiling needs a C++ compiler. Without one, run the NumPy versions:
 `cunumpy.kernels.set_host_kernel_implementation("numpy")`. The fields and their kernels are
@@ -79,6 +92,10 @@ its CUDA version (compiled on its first launch). `CompositeMultigrid.solve` with
 device, the V-cycle as one CUDA kernel in a single thread block (the cycle's phases
 depend on each other; other smoothers cycle on the host). The mesh's tables are copied to the device once. Regridding is
 decided on the host: the tags are copied there.
+
+`OMP_NUM_THREADS` and `PATCHWORK_OPENMP` do not change the CUDA versions, only the work that
+stays on the host. That also holds with one GPU per MPI rank: the ranks × threads of the host
+work still have to fit on the cores.
 
 Without a GPU the CUDA versions are tested on the CPU, on cunumpy's fake CuPy with
 the launches emulated (`src/patchwork/tests/unit/test_device.py`).

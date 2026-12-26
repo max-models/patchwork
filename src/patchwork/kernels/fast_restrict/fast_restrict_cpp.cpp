@@ -1,13 +1,23 @@
 // Direct single-rank restriction from fine patches onto coarse patches in place.
+//
+// Where fine patches share a coarse node the last patch counts, in every version: the fine
+// patches of a level are visited in their order and overwrite each other. With threads each
+// takes a slab of coarse indices along the first axis and visits the patches in the same
+// order, one level after the other, so the result is that of one thread.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
 
+#include "patchwork/kernels/threads.hpp"
+
 namespace {
 
 using i64 = int64_t;
 constexpr int D3 = 3;
+
+/* Fewest coarse points under one level worth waking the threads. */
+constexpr i64 MIN_PARALLEL = 8192;
 
 struct Box {
     i64 lo[D3];
@@ -45,7 +55,11 @@ struct Level {
     i64 size[D3] = {1, 1, 1};
     i64 nbins[D3] = {1, 1, 1};
     std::vector<i64> start, members;
-    std::vector<i64> stamp;
+};
+
+// The coarse patches that one search has found already.
+struct Found {
+    std::vector<i64> stamp, patches;
     i64 query = 0;
 };
 
@@ -134,123 +148,199 @@ struct Mesh {
             std::vector<i64> fill(count.begin(), count.end() - 1);
             for (i64 m = 0; m < L.count; ++m)
                 each_bin(L, own(L.first + m), [&](i64 b) { L.members[fill[b]++] = m; });
-            L.stamp.assign(L.count, -1);
         }
     }
 
-    void near(i64 l, const Box& box, std::vector<i64>& found) {
-        Level& L = level[l];
-        found.clear();
-        ++L.query;
+    void near(const Level& L, const Box& box, Found& found) const {
+        found.patches.clear();
+        found.stamp.resize(L.count, 0);
+        ++found.query;
         each_bin(L, box, [&](i64 b) {
             for (i64 j = L.start[b]; j < L.start[b + 1]; ++j) {
                 i64 m = L.members[j];
-                if (L.stamp[m] != L.query) {
-                    L.stamp[m] = L.query;
-                    found.push_back(L.first + m);
+                if (found.stamp[m] != found.query) {
+                    found.stamp[m] = found.query;
+                    found.patches.push_back(L.first + m);
                 }
             }
         });
     }
 };
 
-template <int D>
+// A fine patch over a coarse one: the coarse points `part` it gives values to.
+struct Pair {
+    Box part, fine_store, their_store;
+    const double* fine;
+    double* coarse;
+};
+
+// How many fine values a coarse one takes: one (nodes), 2 per axis (cells, ratio 2) or any.
+enum class Samples { one, halves, any };
+
+// The sum of the fine values at b: over nx, ny and nz where their number is not fixed.
+template <int D, Samples S>
+inline double sample(const double* __restrict__ fine, i64 b, i64 fsx, i64 fsy, i64 nx,
+                     i64 ny, i64 nz) {
+    if constexpr (S == Samples::halves && D == 1) {
+        return fine[b] + fine[b + 1];
+    } else if constexpr (S == Samples::halves && D == 2) {
+        return fine[b] + fine[b + fsy] + fine[b + fsx] + fine[b + fsx + fsy];
+    } else if constexpr (S == Samples::halves) {
+        return fine[b] + fine[b + 1] + fine[b + fsy] + fine[b + fsy + 1] +
+               fine[b + fsx] + fine[b + fsx + 1] + fine[b + fsx + fsy] +
+               fine[b + fsx + fsy + 1];
+    } else {
+        double total = 0.0;
+        for (i64 i = 0; i < nx; ++i)
+            for (i64 j = 0; j < ny; ++j)
+                for (i64 k = 0; k < nz; ++k) total += fine[b + i * fsx + j * fsy + k];
+        return total;
+    }
+}
+
+// The coarse points of a pair whose first index lies in [low, high).
+template <int D, Samples S>
+inline void restrict_pair(const Pair& pair, i64 low, i64 high, i64 r, i64 nx, i64 ny, i64 nz) {
+    Box part = pair.part;
+    part.lo[0] = std::max(part.lo[0], low);
+    part.hi[0] = std::min(part.hi[0], high);
+    if (part.lo[0] >= part.hi[0]) return;
+    const Box& fine_store = pair.fine_store;
+    const Box& their_store = pair.their_store;
+    const double* __restrict__ fine = pair.fine;
+    const double samples = double(nx * ny * nz);
+    const i64 fsy = fine_store.hi[2] - fine_store.lo[2];
+    const i64 fsx = (fine_store.hi[1] - fine_store.lo[1]) * fsy;
+    const i64 csy = their_store.hi[2] - their_store.lo[2];
+    const i64 csx = (their_store.hi[1] - their_store.lo[1]) * csy;
+    i64 corner[D3] = {0, 0, 0};
+    for (int k = 0; k < D; ++k) corner[k] = part.lo[k] * r;
+    const i64 fine_first = index_in(fine_store, corner);
+    const i64 coarse_first = index_in(their_store, part.lo);
+    // rows along the last axis of the mesh, where the values lie one after the other
+    const i64 planes = D >= 2 ? part.hi[0] - part.lo[0] : 1;
+    const i64 rows = D >= 3 ? part.hi[1] - part.lo[1] : 1;
+    const i64 points = part.hi[D - 1] - part.lo[D - 1];
+    for (i64 x = 0; x < planes; ++x)
+        for (i64 y = 0; y < rows; ++y) {
+            const i64 b = fine_first + (x * fsx + y * fsy) * r;
+            const i64 u = coarse_first + x * csx + y * csy;
+            double* __restrict__ to = pair.coarse + u;
+            if constexpr (S == Samples::one) {
+                const double* from = fine + b;
+#pragma GCC novector
+                for (i64 i = 0; i < points; ++i, from += r) to[i] = *from;
+            } else {
+                const i64 step = S == Samples::halves ? 2 : r;
+                for (i64 i = 0; i < points; ++i)
+                    to[i] = sample<D, S>(fine, b + i * step, fsx, fsy, nx, ny, nz) / samples;
+            }
+        }
+}
+
+template <int D, Samples S>
 void restrict_apply(Mesh& mesh, const i64* offsets, i64 width, double* data,
-                    i64 only_fine_level) {
-    std::vector<i64> candidates;
-    std::vector<std::vector<uint8_t>> seen(mesh.npatches);
+                    i64 only_fine_level, i64 nx, i64 ny, i64 nz) {
+    std::vector<std::vector<Pair>> pairs;  // of each thread's fine patches, in their order
+    const i64 r = mesh.ratio;
+    // the patches come level by level: the finest level first, each read once complete
+    for (i64 stop = mesh.npatches; stop > 0;) {
+        const i64 l = mesh.levels[stop - 1];
+        i64 start = stop;
+        while (start > 0 && mesh.levels[start - 1] == l) --start;
+        const i64 first_patch = start, patches = stop - start;
+        stop = start;
+        if (l == 0 || (only_fine_level > 0 && l != only_fine_level)) continue;
+        const Level& coarse_level = mesh.level[l - 1];
+        const auto under = [&](i64 f) {
+            Box box = mesh.own(f);
+            for (int k = 0; k < D; ++k) {
+                box.lo[k] = mesh.boxes[(f * D3 + k) * 2] / r;
+                box.hi[k] =
+                    mesh.boxes[(f * D3 + k) * 2 + 1] / r + (mesh.nodal[k] ? 1 : 0);
+            }
+            return box;
+        };
+        i64 work = 0, low = INT64_MAX, high = INT64_MIN;
+        for (i64 f = first_patch; f < first_patch + patches; ++f) {
+            const Box box = under(f);
+            work += volume(box);
+            low = std::min(low, box.lo[0]);
+            high = std::max(high, box.hi[0]);
+        }
+        // calls take(pair) for the pairs of the fine patches first to last
+        const auto find = [&](i64 first, i64 last, auto&& take) {
+            Found found;
+            Pair pair;
+            const auto add = [&](const Box& box, i64 c) {
+                if (!overlap(box, mesh.own(c), pair.part)) return;
+                pair.their_store = mesh.storage(c, width);
+                pair.coarse = data + offsets[c];
+                take(pair);
+            };
+            for (i64 f = first; f < last; ++f) {
+                const Box box = under(f);
+                pair.fine_store = mesh.storage(f, width);
+                pair.fine = data + offsets[f];
+                if (coarse_level.count <= 4) {
+                    for (i64 m = 0; m < coarse_level.count; ++m)
+                        add(box, coarse_level.first + m);
+                } else {
+                    mesh.near(coarse_level, box, found);
+                    for (i64 c : found.patches) add(box, c);
+                }
+            }
+        };
+        const int threads = patchwork_threads::team(work, MIN_PARALLEL);
+        if (threads == 1) {
+            find(first_patch, first_patch + patches, [&](const Pair& pair) {
+                restrict_pair<D, S>(pair, low, high, r, nx, ny, nz);
+            });
+            continue;
+        }
+        pairs.resize(threads);
+        patchwork_threads::split(threads, threads, [&](i64 begin, i64 end) {
+            for (i64 t = begin; t < end; ++t) {
+                pairs[t].clear();
+                find(first_patch + patches * t / threads,
+                     first_patch + patches * (t + 1) / threads,
+                     [&](const Pair& pair) { pairs[t].push_back(pair); });
+            }
+        });
+        // slabs of about as many points each
+        std::vector<i64> before(high - low + 1, 0);
+        for (i64 f = first_patch; f < first_patch + patches; ++f) {
+            const Box box = under(f);
+            const i64 row = (box.hi[1] - box.lo[1]) * (box.hi[2] - box.lo[2]);
+            for (i64 x = box.lo[0]; x < box.hi[0]; ++x) before[x - low + 1] += row;
+        }
+        for (i64 x = 0; x < high - low; ++x) before[x + 1] += before[x];
+        patchwork_threads::split(work, threads, [&](i64 first, i64 last) {
+            const auto at = [&](i64 points) {
+                return low + (std::lower_bound(before.begin(), before.end(), points) -
+                              before.begin());
+            };
+            const i64 from = at(first), to = at(last);
+            for (const std::vector<Pair>& some : pairs)
+                for (const Pair& pair : some)
+                    restrict_pair<D, S>(pair, from, to, r, nx, ny, nz);
+        });
+    }
+}
+
+template <int D>
+void restrict_levels(Mesh& mesh, const i64* offsets, i64 width, double* data,
+                     i64 only_fine_level) {
     const i64 r = mesh.ratio;
     const i64 nx = mesh.nodal[0] ? 1 : r;
     const i64 ny = D >= 2 && !mesh.nodal[1] ? r : 1;
     const i64 nz = D >= 3 && !mesh.nodal[2] ? r : 1;
-    const i64 sample_count = nx * ny * nz;
-    for (i64 f = mesh.npatches - 1; f >= 0; --f) {
-        const i64 l = mesh.levels[f];
-        if (l == 0 || (only_fine_level > 0 && l != only_fine_level)) continue;
-        const Box fine_store = mesh.storage(f, width);
-        const double* fine = data + offsets[f];
-        const i64 fsy = fine_store.hi[2] - fine_store.lo[2];
-        const i64 fsx = (fine_store.hi[1] - fine_store.lo[1]) * fsy;
-        Box under = mesh.own(f);
-        for (int k = 0; k < D; ++k) {
-            under.lo[k] = mesh.boxes[(f * D3 + k) * 2] / r;
-            under.hi[k] = mesh.boxes[(f * D3 + k) * 2 + 1] / r + (mesh.nodal[k] ? 1 : 0);
-        }
-        const Level& coarse_level = mesh.level[l - 1];
-        if (coarse_level.count <= 4) {
-            candidates.clear();
-            for (i64 m = 0; m < coarse_level.count; ++m)
-                candidates.push_back(coarse_level.first + m);
-        } else {
-            mesh.near(l - 1, under, candidates);
-        }
-        for (i64 c : candidates) {
-            Box part;
-            if (!overlap(under, mesh.own(c), part)) continue;
-            const Box their_store = mesh.storage(c, width);
-            if (seen[c].empty()) seen[c].assign(volume(their_store), 0);
-            double* coarse = data + offsets[c];
-            const i64 ty = their_store.hi[1] - their_store.lo[1];
-            const i64 tz = their_store.hi[2] - their_store.lo[2];
-            i64 u_col = ((part.lo[0] - their_store.lo[0]) * ty +
-                         (part.lo[1] - their_store.lo[1])) *
-                            tz +
-                        (part.lo[2] - their_store.lo[2]);
-            for (i64 y0 = part.lo[0]; y0 < part.hi[0]; ++y0) {
-                i64 u_row = u_col;
-                const i64 b0 = (y0 * r - fine_store.lo[0]) * fsx;
-                for (i64 y1 = part.lo[1]; y1 < part.hi[1]; ++y1) {
-                    i64 u = u_row;
-                    i64 b1 = b0;
-                    if constexpr (D >= 2) b1 += (y1 * r - fine_store.lo[1]) * fsy;
-                    for (i64 y2 = part.lo[2]; y2 < part.hi[2]; ++y2, ++u) {
-                        if (seen[c][u]) continue;
-                        seen[c][u] = 1;
-                        i64 b2 = b1;
-                        if constexpr (D >= 3) b2 += y2 * r - fine_store.lo[2];
-                        double total = 0.0;
-                        if constexpr (D == 1) {
-                            if (nx == 2) {
-                                total = fine[b2] + fine[b2 + 1];
-                            } else {
-                                for (i64 i = 0; i < nx; ++i) total += fine[b2 + i];
-                            }
-                        } else if constexpr (D == 2) {
-                            if (nx == 2 && ny == 2) {
-                                total = fine[b2] + fine[b2 + fsy] +
-                                        fine[b2 + fsx] + fine[b2 + fsx + fsy];
-                            } else {
-                                for (i64 i = 0; i < nx; ++i) {
-                                    i64 xb = b2 + i * fsx;
-                                    for (i64 j = 0; j < ny; ++j)
-                                        total += fine[xb + j * fsy];
-                                }
-                            }
-                        } else {
-                            if (nx == 2 && ny == 2 && nz == 2) {
-                                total = fine[b2] + fine[b2 + 1] + fine[b2 + fsy] +
-                                        fine[b2 + fsy + 1] + fine[b2 + fsx] +
-                                        fine[b2 + fsx + 1] + fine[b2 + fsx + fsy] +
-                                        fine[b2 + fsx + fsy + 1];
-                            } else {
-                                for (i64 i = 0; i < nx; ++i) {
-                                    i64 xb = b2 + i * fsx;
-                                    for (i64 j = 0; j < ny; ++j) {
-                                        i64 yb = xb + j * fsy;
-                                        for (i64 k = 0; k < nz; ++k)
-                                            total += fine[yb + k];
-                                    }
-                                }
-                            }
-                        }
-                        coarse[u] = total / static_cast<double>(sample_count);
-                    }
-                    u_row += tz;
-                }
-                u_col += ty * tz;
-            }
-        }
-    }
+    const i64 count = nx * ny * nz;
+    const auto apply = count == 1 ? restrict_apply<D, Samples::one>
+                       : count == (i64(1) << D) && r == 2
+                           ? restrict_apply<D, Samples::halves>
+                           : restrict_apply<D, Samples::any>;
+    apply(mesh, offsets, width, data, only_fine_level, nx, ny, nz);
 }
 }  // namespace
 
@@ -279,9 +369,9 @@ extern "C" void fast_restrict(
     if (mesh.npatches == 0) return;
     mesh.setup();
     if (ndim == 1)
-        restrict_apply<1>(mesh, offsets, width, data, only_fine_level);
+        restrict_levels<1>(mesh, offsets, width, data, only_fine_level);
     else if (ndim == 2)
-        restrict_apply<2>(mesh, offsets, width, data, only_fine_level);
+        restrict_levels<2>(mesh, offsets, width, data, only_fine_level);
     else
-        restrict_apply<3>(mesh, offsets, width, data, only_fine_level);
+        restrict_levels<3>(mesh, offsets, width, data, only_fine_level);
 }

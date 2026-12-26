@@ -7,10 +7,15 @@
 #endif
 #include <vector>
 
+#include "patchwork/kernels/threads.hpp"
+
 namespace {
 
 using i64 = int64_t;
 constexpr int D3 = 3;
+
+/* Fewest copied values worth waking the threads. */
+constexpr i64 MIN_PARALLEL = 16384;
 
 struct Box {
     i64 lo[D3];
@@ -317,5 +322,29 @@ extern "C" void fast_local_halo(
                    counts);
         return;
     }
-    apply_plan(data, plan_dst, plan_src, plan_geom, counts[0]);
+    // Each rectangle reads own cells and writes halo cells that no other one writes, so
+    // the threads take contiguous shares of them, of about as many values each.
+    const i64 rectangles = counts[0];
+    if (patchwork_threads::team(1, 0) == 1) {
+        apply_plan(data, plan_dst, plan_src, plan_geom, rectangles);
+        return;
+    }
+    static thread_local std::vector<i64> before;
+    before.resize(static_cast<size_t>(rectangles + 1));
+    before[0] = 0;
+    for (i64 r = 0; r < rectangles; ++r) {
+        const i64* g = plan_geom + r * 7;
+        before[r + 1] = before[r] + g[0] * g[1] * g[2];
+    }
+    const i64* values = before.data();
+    const i64 total = values[rectangles];
+    patchwork_threads::split(
+        total, patchwork_threads::team(total, MIN_PARALLEL), [&](i64 first, i64 last) {
+            const i64* end = values + rectangles;
+            const i64 from = std::lower_bound(values, end, first) - values;
+            const i64 to = last == total ? rectangles
+                                         : std::lower_bound(values, end, last) - values;
+            apply_plan(data, plan_dst + from, plan_src + from, plan_geom + from * 7,
+                       to - from);
+        });
 }

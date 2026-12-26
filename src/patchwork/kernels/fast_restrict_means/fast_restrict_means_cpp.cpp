@@ -1,12 +1,22 @@
 // Average cell-centred fine patches into local coarse cells or a send buffer.
+//
+// The fine patches are split over the threads: patches of a level do not overlap, so each
+// writes coarse cells, or a stretch of the send buffer, of its own.
+#include <algorithm>
 #include <cstdint>
+#include <vector>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
+#include "patchwork/kernels/threads.hpp"
+
 namespace {
 
 using i64 = int64_t;
+
+/* Fewest coarse cells worth waking the threads. */
+constexpr i64 MIN_PARALLEL = 8192;
 
 inline bool inside(const i64* inner, const i64* outer) {
     for (int k = 0; k < 3; ++k)
@@ -15,12 +25,25 @@ inline bool inside(const i64* inner, const i64* outer) {
     return true;
 }
 
-void restrict_ratio2_3d(i64 count, const i64* levels, const i64* boxes,
-                        i64 width, const i64* offsets, const double* data,
-                        double* means) {
+// The coarse box a fine patch lies in (the first that holds it), or -1.
+i64 coarse_of(i64 count, const i64* levels, const i64* boxes, const i64* b) {
+    for (i64 c = 0; c < count; ++c) {
+        if (levels[c] != 0) continue;
+        const i64* cb = boxes + c * 6;
+        if (b[0] / 2 >= cb[0] && b[1] / 2 <= cb[1] && b[2] / 2 >= cb[2] &&
+            b[3] / 2 <= cb[3] && b[4] / 2 >= cb[4] && b[5] / 2 <= cb[5])
+            return c;
+    }
+    return -1;
+}
+
+// The means of the fine patches in (after, from], from the last to the first; the first
+// one that goes into the send buffer starts at `remote_row`.
+void restrict_ratio2_3d(i64 from, i64 after, i64 remote_row, i64 count,
+                        const i64* levels, const i64* boxes, i64 width,
+                        const i64* offsets, const double* data, double* means) {
     constexpr double scale = 0.125;
-    i64 remote_row = 0;
-    for (i64 f = count - 1; f >= 0; --f) {
+    for (i64 f = from; f > after; --f) {
         if (levels[f] == 0 || offsets[f] < 0) continue;
         const i64* b = boxes + f * 6;
         const i64 lo0 = b[0], hi0 = b[1];
@@ -34,16 +57,7 @@ void restrict_ratio2_3d(i64 count, const i64* levels, const i64* boxes,
         const i64 v0 = hi0 / 2, v1 = hi1 / 2, v2 = hi2 / 2;
         const i64 sy = ez;
         const i64 sx = ey * ez;
-        i64 coarse = -1;
-        for (i64 c = 0; c < count; ++c) {
-            if (levels[c] != 0) continue;
-            const i64* cb = boxes + c * 6;
-            if (u0 >= cb[0] && v0 <= cb[1] && u1 >= cb[2] && v1 <= cb[3] &&
-                u2 >= cb[4] && v2 <= cb[5]) {
-                coarse = c;
-                break;
-            }
-        }
+        const i64 coarse = coarse_of(count, levels, boxes, b);
         if (coarse < 0) continue;
         const i64* cb = boxes + coarse * 6;
         const i64 c_lo0 = cb[0] - width, c_lo1 = cb[2] - width,
@@ -148,7 +162,43 @@ extern "C" void fast_restrict_means(
     (void)offsets_shape;
     (void)data_shape;
     (void)means_shape;
-    if (ndim == 3 && ratio == 2)
-        restrict_ratio2_3d(levels_shape[0], levels, boxes, width, offsets, data,
+    if (ndim != 3 || ratio != 2) return;
+    const i64 count = levels_shape[0];
+    if (patchwork_threads::team(1, 0) == 1) {
+        restrict_ratio2_3d(count - 1, -1, 0, count, levels, boxes, width, offsets, data,
                            means);
+        return;
+    }
+    // cells[k], remote[k]: the coarse cells and the send rows of the patches before the
+    // k-th in the order of the loop, the last patch first
+    static thread_local std::vector<i64> cells_of, remote_of;
+    cells_of.assign(count + 1, 0);
+    remote_of.assign(count + 1, 0);
+    for (i64 k = 0; k < count; ++k) {
+        const i64 f = count - 1 - k;
+        const i64* b = boxes + f * 6;
+        i64 rows = 0, sent = 0;
+        if (levels[f] != 0 && offsets[f] >= 0) {
+            const i64 coarse = coarse_of(count, levels, boxes, b);
+            if (coarse >= 0) {
+                rows = (b[1] / 2 - b[0] / 2) * (b[3] / 2 - b[2] / 2) *
+                       (b[5] / 2 - b[4] / 2);
+                if (offsets[coarse] < 0) sent = rows;
+            }
+        }
+        cells_of[k + 1] = cells_of[k] + rows;
+        remote_of[k + 1] = remote_of[k] + sent;
+    }
+    const i64* cells = cells_of.data();
+    const i64* remote = remote_of.data();
+    const i64 total = cells[count];
+    patchwork_threads::split(
+        total, patchwork_threads::team(total, MIN_PARALLEL), [&](i64 first, i64 last) {
+            const i64* end = cells + count;
+            const i64 from = std::lower_bound(cells, end, first) - cells;
+            const i64 to =
+                last == total ? count : std::lower_bound(cells, end, last) - cells;
+            restrict_ratio2_3d(count - 1 - from, count - 1 - to, remote[from], count,
+                               levels, boxes, width, offsets, data, means);
+        });
 }

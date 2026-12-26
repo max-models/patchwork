@@ -1,5 +1,9 @@
 // Apply cell-centred bilinear interpolation rows that share a coarse stencil.
+//
+// The groups are split over the threads: every target is written once and read by no group.
 #include <cstdint>
+
+#include "patchwork/kernels/threads.hpp"
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -7,6 +11,9 @@
 namespace {
 
 using i64 = int64_t;
+
+/* Fewest targets worth waking the threads. */
+constexpr i64 MIN_PARALLEL = 16384;
 
 template <int D>
 void grouped_rows(const double* source, const int32_t* group_slots,
@@ -92,14 +99,19 @@ extern "C" void fast_halo_grouped(
     const int64_t* result_shape) {
     (void)source_shape;
     (void)group_slots_shape;
-    (void)member_target_shape;
     (void)member_mask_shape;
     (void)result_shape;
     const i64 groups = group_offsets_shape[0] > 0 ? group_offsets_shape[0] - 1 : 0;
-    if (ndim == 2)
-        grouped_rows<2>(source, group_slots, group_offsets, member_target,
-                        member_mask, result, groups);
-    else if (ndim == 3)
-        grouped_rows<3>(source, group_slots, group_offsets, member_target,
-                        member_mask, result, groups);
+    patchwork_threads::split(
+        groups, patchwork_threads::team(member_target_shape[0], MIN_PARALLEL),
+        [&](i64 first, i64 last) {
+            const i64 count = last - first;
+            const int32_t* slots = group_slots + (first << ndim);
+            if (ndim == 2)
+                grouped_rows<2>(source, slots, group_offsets + first, member_target,
+                                member_mask, result, count);
+            else if (ndim == 3)
+                grouped_rows<3>(source, slots, group_offsets + first, member_target,
+                                member_mask, result, count);
+        });
 }
