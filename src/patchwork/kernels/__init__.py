@@ -7,11 +7,33 @@ Metal version. All versions take the same arguments and give the same results. T
 field kernels and their catalogue are described in `patchwork.kernels.catalog`.
 """
 
+from types import ModuleType
+from typing import NoReturn
+
 import cunumpy as xp
 
 #: The build cache (``PATCHWORK_KERNEL_CACHE``, by default ``~/.cache/patchwork/kernels``)
 #: and the options of every kernel folder: ``KERNEL_PACKAGE.from_folder(__name__)``.
 KERNEL_PACKAGE = xp.kernels.KernelPackage("patchwork")
+
+
+def no_pyccel(module: ModuleType) -> NoReturn:
+    """The ``compile_host`` of a kernel with C++ and NumPy versions only.
+
+    Its ``<name>_pyccel.py`` holds the signature, not a body to run: without this the
+    kernel takes that one, before the NumPy version, where there is no C++ compiler.
+
+    Parameters
+    ----------
+    module : module
+        The kernel's ``<name>_pyccel`` module.
+
+    Raises:
+    ------
+    NotImplementedError
+        Always, so that the next version is taken.
+    """
+    raise NotImplementedError(f"{module.__name__} has no body to compile")
 
 
 def points_of_charges(args: tuple) -> int:

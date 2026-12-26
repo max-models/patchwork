@@ -12,9 +12,22 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
   where a C++ compiler is available. The spline path deposits and the 1D deposit on composite
   nodes now use threads, and a non-finite or far away position no longer indexes outside the field.
+- `NodalPoisson.rebuild` and `CellOperator.rebuild` keep most of the setup when a regrid moves only
+  some patches: the numbering, the rows of the operator and the interpolations and Galerkin
+  operators of the geometric multigrid away from the patches that came or went are taken over,
+  and the result is the operator of a fresh solver. With one ring of patches moved around a
+  refined disc on a 512 x 512 base (1.6 % of the patches, 0.5 million unknowns) a rebuild takes
+  0.23 (nodal) and 0.21 (cells) of a fresh setup, with 8 % moved 0.28 and 0.24; on a 128 x 128 base
+  (6.5 % moved) 0.42 and 0.36. `assembled_rows` counts the rows that were built. A fresh setup is
+  made when the levels change or more than `MAX_MOVED_SHARE` = 40 % of the base cells moved.
 
 ### Changed
 
+- The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
+  on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
+  against patch.
+- `CompositeCells.faces(axis)` lists the faces by plane and position along the face; in 2D they
+  were ordered by the numbers of their cells within a plane.
 - The compiled cell solver's assembly and V-cycle loops vectorise: the build of a 2D
   `CellOperator` with 655 360 cells takes about 27 % less time.
 - `scatter_rows_3d`, the one-component 3D deposit of `LINEAR` on the host, is C++ instead of C, at
@@ -24,6 +37,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `NodalPoisson.rebuild` and `CellOperator.rebuild` raise when a coefficient, diffusion or
+  reaction array of the old layout is not given again on a changed one: an array of the same
+  length was applied to the wrong cells.
 - `CellOperator` with the multigrid or `"auto"` backend solves large jumps of the diffusion
   (up to 1e8 with Dirichlet walls), a partly zero diffusion and sources and coefficients of any size again on
   nested 2D meshes: where the compiled solver does not converge in 60 iterations, the general
