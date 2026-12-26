@@ -15,7 +15,7 @@ markers are split over the threads in contiguous chunks.
 from typing import TypeVar
 
 import numpy as np
-from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
+from pyccel.stdlib.internal.openmp import omp_get_max_threads
 
 # Fewest markers worth starting the threads for.
 MIN_PARALLEL_MARKERS = 4096
@@ -111,23 +111,21 @@ def gather_quadratic_1d(
         )
     else:
         chunk = (num_markers + num_threads - 1) // num_threads
+        # a loop over the shares: the team may be smaller than asked for
         # fmt: off
-        #$ omp parallel num_threads(num_threads) private(thread, first, last)
+        #$ omp parallel for num_threads(num_threads) private(first, last) schedule(static)
         # fmt: on
-        thread = int(omp_get_thread_num())
-        first = min(thread * chunk, num_markers)
-        last = min(first + chunk, num_markers)
-        _gather_chunk_1d(
-            positions,
-            field,
-            result,
-            first,
-            last,
-            lower_x,
-            cell_size_x,
-            num_x,
-            periodic_x,
-        )
-        # fmt: off
-        #$ omp end parallel
-        # fmt: on
+        for thread in range(num_threads):
+            first = min(thread * chunk, num_markers)
+            last = min(first + chunk, num_markers)
+            _gather_chunk_1d(
+                positions,
+                field,
+                result,
+                first,
+                last,
+                lower_x,
+                cell_size_x,
+                num_x,
+                periodic_x,
+            )
