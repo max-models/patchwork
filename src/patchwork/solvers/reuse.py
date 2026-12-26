@@ -2,9 +2,53 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from patchwork.spaces.moves import NodeChange, PatchMove
+
+
+@dataclass
+class LevelChange:
+    """How the unknowns and rows of a system follow from those of the one it replaces.
+
+    Attributes:
+        unknowns: For every old unknown its new number, -1 if it is gone.
+        source: For every new unknown its old number, -1 if it is new.
+        rows: Whether each row of the new matrix is new or changed.
+    """
+
+    unknowns: np.ndarray
+    source: np.ndarray
+    rows: np.ndarray
+
+
+@dataclass
+class SystemChange(LevelChange):
+    """The change of a reduced system after some patches moved.
+
+    A backend that takes it (``setup_moved``) may keep what the unchanged rows
+    of the old system's solver gave.
+
+    Attributes:
+        nodes: The change of the nodes.
+    """
+
+    nodes: NodeChange
+
+
+@dataclass
+class CellSystemChange(LevelChange):
+    """The change of a `CellSystem` after some patches moved, as `SystemChange`.
+
+    Attributes:
+        move: The patches that came and went.
+    """
+
+    move: PatchMove
 
 
 def _array_signature(value: Any) -> tuple | None:
@@ -72,13 +116,9 @@ def hierarchy_layout(hierarchy: Any) -> tuple:
         if mapped and mapping is not None
         else None
     )
+    # a patch's box and ranks are tuples of integers already
     patches = tuple(
-        (
-            int(patch.level),
-            tuple((int(lo), int(hi)) for lo, hi in patch.box),
-            tuple(int(rank) for rank in patch.ranks),
-        )
-        for patch in hierarchy.patches
+        [(patch.level, patch.box, patch.ranks) for patch in hierarchy.patches]
     )
     return (
         tuple(int(n) for n in hierarchy.base_shape),
@@ -148,3 +188,17 @@ def coefficient_shape_key(coefficient: Any, edge_coefficient: Any = None) -> tup
             array = np.asarray(value)
             shapes.append(tuple(int(n) for n in array.shape))
     return tuple(shapes)
+
+
+def require_scalars(kept: dict[str, Any], options: dict[str, Any]) -> None:
+    """Raise if an array among the ``kept`` arguments is not given again in ``options``.
+
+    An array has one value per cell, edge or node of the layout it was made for; on
+    another layout of the same size it would be applied to the wrong places.
+    """
+    for name, value in kept.items():
+        if name not in options and value is not None and np.ndim(value) > 0:
+            raise ValueError(
+                f"the {name} array belongs to the old layout: pass {name} again "
+                "to rebuild on a changed layout"
+            )

@@ -96,10 +96,21 @@ from patchwork.solvers.cell_fast import (
     central_nested_eligible,
     parse_conditions,
 )
+from patchwork.solvers.multigrid import (
+    VCycle,
+    _moved_bounds,
+    _moved_galerkin,
+    _num_threads,
+    coarser_hierarchies,
+    without_finest,
+)
 from patchwork.solvers.reuse import (
+    CellSystemChange,
+    LevelChange,
     copy_solver,
     hierarchy_layout,
     require_layout,
+    require_scalars,
 )
 from patchwork.spaces.boundaries import (
     FACES,
@@ -114,6 +125,15 @@ from patchwork.spaces.boundaries import (
 )
 from patchwork.spaces.cells import CellValue, CompositeCells
 from patchwork.spaces.mass import index_type
+from patchwork.spaces.moves import (
+    CellChange,
+    PatchMove,
+    inverse,
+    is_identity,
+    renumbering,
+    same_among_kept,
+    spliced,
+)
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
@@ -122,6 +142,9 @@ COMPONENTS = ("scalar", "azimuthal")
 #: The corrections a solve with a reused factorization may take before the
 #: operator is factorized again (`CellOperator`, ``reuse_factorization``).
 MAX_REUSE_ITERATIONS = 8
+#: The share of the base cells in and next to a move above which every row is
+#: assembled again (`CellOperator.rebuild`).
+MAX_ASSEMBLED_SHARE = 0.6
 
 
 def _face_points(
@@ -150,6 +173,30 @@ def _evaluate_complex(value: Any, *coordinates: np.ndarray) -> np.ndarray:
     result: Any = value(*coordinates) if callable(value) else value
     dtype = complex if np.iscomplexobj(result) else float
     return np.broadcast_to(np.asarray(result, dtype=dtype), coordinates[0].shape).copy()
+
+
+def _is_symmetry(condition: Dirichlet | Neumann | None) -> bool:
+    """Whether a face condition is a zero gradient, across which a field is mirrored."""
+    return (
+        isinstance(condition, Neumann)
+        and not callable(condition.gradient)
+        and bool(condition.gradient == 0.0)
+    )
+
+
+def _taken(value: Any, chosen: np.ndarray) -> Any:
+    """The entries ``chosen`` of the arrays in ``value``, whose names stay."""
+    if isinstance(value, tuple):
+        return tuple(_taken(item, chosen) for item in value)
+    return value[chosen] if isinstance(value, np.ndarray) else value
+
+
+def _joined(values: list[Any]) -> Any:
+    """The arrays in ``values`` one after the other; a name is that of the first."""
+    first = values[0]
+    if isinstance(first, tuple):
+        return tuple(_joined(list(items)) for items in zip(*values, strict=True))
+    return np.concatenate(values) if isinstance(first, np.ndarray) else first
 
 
 def _solve(
@@ -287,6 +334,13 @@ def _cell_prolongation(
     )
 
 
+def _places(cells: CompositeCells, free: np.ndarray) -> np.ndarray:
+    """The unknown of every leaf cell, -1 for the cells that are not ``free``."""
+    places = np.full(cells.num_cells, -1, dtype=np.int64)
+    places[free] = np.arange(free.size)
+    return places
+
+
 def _coarse_free_cells(cells: CompositeCells, embedded: tuple[Body, ...]) -> np.ndarray:
     """Free leaf cells of a coarse level: their centres are in no body."""
     if not embedded:
@@ -316,6 +370,139 @@ class CellMultigrid:
         last_residual: The last relative residual computed.
     """
 
+    def _build_spaces(
+        self, system: CellSystem, coarsest_unknowns: int
+    ) -> list[sparse.csr_matrix]:
+        """The coarse spaces and the interpolations between them, all built."""
+        floating = int(system.floating)
+        interpolations: list[sparse.csr_matrix] = []
+        fine_cells, fine_free = system.cells, np.asarray(system.free)
+        for hierarchy in coarser_hierarchies(system.cells.hierarchy, coarsest_unknowns):
+            coarse_cells = CompositeCells(hierarchy)
+            coarse_free = _coarse_free_cells(coarse_cells, system.embedded)
+            if not coarse_free.size and not floating:
+                break
+            prolongation = _cell_prolongation(
+                coarse_cells, fine_cells, fine_free, _places(coarse_cells, coarse_free)
+            )
+            if floating:
+                prolongation = sparse.csr_matrix(
+                    sparse.block_diag(
+                        (prolongation, sparse.identity(floating, format="csr")),
+                        format="csr",
+                    )
+                )
+            interpolations.append(prolongation)
+            self._spaces.append((coarse_cells, coarse_free))
+            fine_cells, fine_free = coarse_cells, coarse_free
+        return interpolations
+
+    def _move_spaces(
+        self, system: CellSystem, old: CellMultigrid, change: CellSystemChange
+    ) -> tuple[list[sparse.csr_matrix], list[LevelChange], list[np.ndarray]] | None:
+        """The coarse spaces after some patches moved, from those of ``old``.
+
+        A coarse space without a patch that came or went is the old one. The
+        interpolation to a cell looks at the coarse cell around its centre and at that
+        one's neighbours: it changes only if the cell is new, or if a coarse cell came
+        or went in the base cells next to its own. Returns the interpolations, the
+        change of every level's unknowns (the finest first; the rows of the coarse
+        ones are filled in by `_take_moved`) and the new or changed rows of every
+        interpolation. ``None`` if a coarse cell that stays is in a body now and was not
+        before, or the other way round (a body whose shape changed).
+        """
+        move, floating = change.move, int(system.floating)
+        fine_cells, fine_free = system.cells, np.asarray(system.free)
+        changes: list[LevelChange] = [change]
+        interpolations, points = [], []
+        above = move  # that of the finer level
+        for depth, (old_cells, old_free) in enumerate(old._spaces):
+            top = move.finest - 1 - depth
+            fresh = changes[-1].source < 0
+            if top >= move.lowest:
+                below = CellChange(move.restricted(top), old_cells)
+                coarse_cells = CompositeCells(
+                    without_finest(system.cells.hierarchy, top), change=below
+                )
+                coarse_free = _coarse_free_cells(coarse_cells, system.embedded)
+                if not same_among_kept(old_free, coarse_free, below.to_new):
+                    return None
+                numbers = renumbering(old_free, coarse_free, below.to_new)
+                near = move.near(below.move.region)
+                fresh[: fine_free.size] |= above.cells_in(
+                    near, fine_cells.lattice[fine_free]
+                )
+                above = below.move
+            else:
+                coarse_cells, coarse_free = old_cells, old_free
+                if system.embedded and not np.array_equal(
+                    _coarse_free_cells(old_cells, system.embedded), old_free
+                ):
+                    return None
+                numbers = np.arange(old_free.size)
+            if not coarse_free.size and not floating:
+                break
+            numbers = np.concatenate(
+                (numbers, coarse_free.size + np.arange(floating, dtype=np.int64))
+            )
+            columns = coarse_free.size + floating
+            before = old.vcycle.interpolations[depth]
+            if (
+                fresh.any()
+                or not is_identity(changes[-1].source, int(np.shape(before)[0]))
+                or not is_identity(numbers, columns)
+            ):
+                rows = _cell_prolongation(
+                    coarse_cells,
+                    fine_cells,
+                    fine_free[fresh[: fine_free.size]],
+                    _places(coarse_cells, coarse_free),
+                )
+                rows = sparse.csr_matrix(
+                    (rows.data, rows.indices, rows.indptr),
+                    shape=(int(np.shape(rows)[0]), columns),
+                )
+                kept = np.where(fresh, -1, changes[-1].source)
+                interpolations.append(spliced(before, rows, kept, numbers))
+            else:
+                interpolations.append(before)
+            points.append(fresh)
+            changes.append(
+                LevelChange(numbers, inverse(numbers, columns), np.zeros(0, dtype=bool))
+            )
+            self._spaces.append((coarse_cells, coarse_free))
+            fine_cells, fine_free = coarse_cells, coarse_free
+        return interpolations, changes, points
+
+    def _take_moved(
+        self, old: CellMultigrid, changes: list[LevelChange], points: list[np.ndarray]
+    ) -> None:
+        """The levels of the operator, from those of ``old`` outside the changed rows."""
+        cycle = old.vcycle
+        old_operators = [
+            *(level.matrix for level in cycle.levels),
+            cycle._coarsest_operator,
+        ]
+        operators = [self.matrix]
+        for depth, interpolation in enumerate(self.vcycle.interpolations):
+            coarse, changes[depth + 1].rows = _moved_galerkin(
+                (cycle.interpolations[depth], old_operators[depth + 1]),
+                interpolation,
+                points[depth],
+                operators[-1],
+                changes[depth],
+                changes[depth + 1],
+            )
+            operators.append(coarse)
+            self.coarse_rows.append(int(changes[depth + 1].rows.sum()))
+        intervals = [
+            _moved_bounds(level, matrix, change.rows, depth)
+            for depth, (level, matrix, change) in enumerate(
+                zip(cycle.levels, operators, changes, strict=False)
+            )
+        ]
+        self.vcycle.take_levels(operators, intervals)
+
     def __init__(
         self,
         system: CellSystem,
@@ -326,14 +513,9 @@ class CellMultigrid:
         coarsest_unknowns: int = 65536,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
+        _moved: tuple[CellMultigrid, CellSystemChange] | None = None,
     ) -> None:
         """Build the coarse spaces, interpolations and Galerkin operators."""
-        from patchwork.solvers.multigrid import (  # noqa: PLC0415
-            VCycle,
-            _num_threads,
-            coarser_hierarchies,
-        )
-
         if system.complex or np.iscomplexobj(system.matrix):
             raise ValueError("geometric multigrid solves real operators")
         self.rtol = float(rtol)
@@ -346,31 +528,21 @@ class CellMultigrid:
         self.updates = 0
         self.residuals: list[float] = []
         self.last_residual = 0.0
-        floating = int(system.floating)
-        interpolations: list[sparse.csr_matrix] = []
-        fine_cells, fine_free = system.cells, np.asarray(system.free)
-        for hierarchy in coarser_hierarchies(system.cells.hierarchy, coarsest_unknowns):
-            coarse_cells = CompositeCells(hierarchy)
-            coarse_free = _coarse_free_cells(coarse_cells, system.embedded)
-            if not coarse_free.size and not floating:
-                break
-            lookup = np.full(coarse_cells.num_cells, -1, dtype=np.int64)
-            lookup[coarse_free] = np.arange(coarse_free.size)
-            prolongation = _cell_prolongation(
-                coarse_cells, fine_cells, fine_free, lookup
-            )
-            if floating:
-                prolongation = sparse.csr_matrix(
-                    sparse.block_diag(
-                        (
-                            prolongation,
-                            sparse.identity(floating, format="csr"),
-                        ),
-                        format="csr",
-                    )
-                )
-            interpolations.append(prolongation)
-            fine_cells, fine_free = coarse_cells, coarse_free
+        #: The cells and free cells of the coarse spaces, the finest first: what a
+        #: solver on a moved hierarchy takes over.
+        self._spaces: list[tuple[CompositeCells, np.ndarray]] = []
+        #: The rows of every coarse operator that were multiplied out, the finest
+        #: first: fewer than all after a move, none listed for a fresh setup.
+        self.coarse_rows: list[int] = []
+        changes: list[LevelChange] = []
+        points: list[np.ndarray] = []
+        spaces = None if _moved is None else self._move_spaces(system, *_moved)
+        if spaces is None:
+            _moved = None
+            self._spaces = []
+            interpolations = self._build_spaces(system, coarsest_unknowns)
+        else:
+            interpolations, changes, points = spaces
         coordinates: list[Any] = (
             [None] * (len(interpolations) + 1) if smoother == "gauss-seidel" else []
         )
@@ -381,7 +553,10 @@ class CellMultigrid:
             smoothing_steps=int(smoothing_steps),
             num_threads=_num_threads() if num_threads is None else int(num_threads),
         )
-        self.vcycle.take_levels([self.matrix])
+        if _moved is None:
+            self.vcycle.take_levels([self.matrix])
+        else:
+            self._take_moved(_moved[0], changes, points)
 
     def update(self, system: CellSystem) -> None:
         """Take a new operator on the same unknowns, keeping the multigrid spaces.
@@ -548,7 +723,11 @@ class CellMultigridBackend:
             )
         return None
 
-    def setup(self, system: CellSystem) -> CellMultigrid:
+    def setup(
+        self,
+        system: CellSystem,
+        _moved: tuple[CellMultigrid, CellSystemChange] | None = None,
+    ) -> CellMultigrid:
         """Build the levels."""
         reason = self.unsupported(system)
         if reason is not None:
@@ -561,6 +740,7 @@ class CellMultigridBackend:
             coarsest_unknowns=self.coarsest_unknowns,
             smoother=self.smoother,
             num_threads=self.num_threads,
+            _moved=_moved,
         )
 
     def __repr__(self) -> str:
@@ -939,9 +1119,7 @@ class CellOperator:
             return -1.0 if self._azimuthal else 1.0
         name = next(face for face, (a, s) in FACES.items() if a == axis and s == side)
         condition = self._faces.get(name)
-        if not isinstance(condition, Neumann) or callable(condition.gradient):
-            return 0.0
-        if condition.gradient != 0.0 or (self._azimuthal and axis == 0):
+        if not _is_symmetry(condition) or (self._azimuthal and axis == 0):
             return 0.0
         return 1.0
 
@@ -1153,7 +1331,12 @@ class CellOperator:
         return columns, coefficients
 
     def _memo(self, key: tuple, compute: Callable[[], Any]) -> Any:
-        """``compute()``, kept: the geometry of the operator, found at its first assembly."""
+        """``compute()``, kept: the geometry of the operator, found at its first assembly.
+
+        That of the rows after a move alone (`_assemble_moved`) is not kept.
+        """
+        if self._part is not None:
+            return compute()
         if key not in self._geometry:
             self._geometry[key] = compute()
         return self._geometry[key]
@@ -1274,6 +1457,13 @@ class CellOperator:
             self._float_self.append((strength * wall_weight**2)[floating])
             self._float_body.append(column[floating])
 
+    def _face_geometry(self, axis: int) -> tuple[dict, tuple]:
+        """The faces normal to ``axis`` between two cells, and their metric."""
+        faces = self.cells.faces(axis, self._part)
+        return faces, self.cells.face_metric(
+            axis, faces["plane"], faces["start"], faces["count"]
+        )
+
     def _interior(
         self,
         axis: int,
@@ -1285,7 +1475,8 @@ class CellOperator:
         """The faces normal to ``axis`` between two cells: stencils, or surfaces."""
         cells = self.cells
         recipe = None
-        if not self.solid.any():
+        keep_recipe = self._part is None and not self.solid.any()
+        if keep_recipe:
             recipe = self._geometry.get(("interior", axis))
         if recipe is not None:
             low, high, geom = recipe["low"], recipe["high"], recipe["geom"]
@@ -1309,16 +1500,7 @@ class CellOperator:
             strengths.append(strength_all[recipe["keep_faces"]])
             return
         faces, (area, position, _) = self._memo(
-            ("faces", axis),
-            lambda: (
-                cells.faces(axis),
-                cells.face_metric(
-                    axis,
-                    cells.faces(axis)["plane"],
-                    cells.faces(axis)["start"],
-                    cells.faces(axis)["count"],
-                ),
-            ),
+            ("faces", axis), lambda: self._face_geometry(axis)
         )
         low_all, high_all = faces["low"], faces["high"]
         distance = 0.5 * (cells.sizes[low_all, axis] + cells.sizes[high_all, axis])
@@ -1401,7 +1583,7 @@ class CellOperator:
         stencil_cells.append(index)
         stencil_weights.append(weight)
         strengths.append(strength)
-        if not self.solid.any():
+        if keep_recipe:
             self._geometry[("interior", axis)] = {
                 "low": low_all,
                 "high": high_all,
@@ -1427,7 +1609,7 @@ class CellOperator:
     def _boundary_geometry(self, axis: int) -> tuple[dict, tuple, np.ndarray]:
         """The free cells' faces on the domain's boundary normal to ``axis``, their metric and names."""
         cells = self.cells
-        boundary = cells.boundary(axis)
+        boundary = cells.boundary(axis, self._part)
         keep = ~self.solid[boundary["cell"]]
         boundary = {key: value[keep] for key, value in boundary.items()}
         metric = cells.face_metric(
@@ -1516,8 +1698,7 @@ class CellOperator:
         columns with weights; a face between two cells of one size has two). Then
         the conservative coarse–fine entries and the diagonal. ``bincount`` of the
         values over ``csr`` gives the data of the CSR stiffness, whose pattern is
-        ``csr_indices`` and ``csr_indptr``; ``csc_diagonal`` is where the diagonal
-        is in its CSC form.
+        ``csr_indices`` and ``csr_indptr``.
         """
         integer = index_type(n)
         if n == 0:
@@ -1528,8 +1709,6 @@ class CellOperator:
                 "csr_size": 0,
                 "csr_indices": np.zeros(0, dtype=integer),
                 "csr_indptr": np.zeros(1, dtype=integer),
-                "csc_diagonal": np.zeros(0, dtype=integer),
-                "whole": not self.solid.any(),
             }
         keys: list[np.ndarray] = []
         faces: list[np.ndarray] = []
@@ -1568,13 +1747,7 @@ class CellOperator:
         counts = np.bincount(unique // n, minlength=n)
         csr_indptr = np.zeros(n + 1, dtype=integer)
         csr_indptr[1:] = np.cumsum(counts)
-        diagonal_keys = every * n + every
-        # the diagonal of the CSC form: sorted by column, then row
-        csc_keys = np.sort((unique % n) * n + unique // n)
-        csc_diagonal = np.searchsorted(csc_keys, diagonal_keys).astype(
-            index_type(unique.size)
-        )
-        del unique, csc_keys, diagonal_keys
+        del unique
         return {
             "entry_face": np.concatenate(faces) if faces else np.zeros(0, int),
             "entry_weight": np.concatenate(weights) if weights else np.zeros(0),
@@ -1582,19 +1755,21 @@ class CellOperator:
             "csr_size": int(csr_indptr[-1]),
             "csr_indices": csr_indices,
             "csr_indptr": csr_indptr,
-            "csc_diagonal": csc_diagonal,
-            # no bodies: the free block is the whole matrix
-            "whole": not self.solid.any(),
         }
 
-    def _assemble(self) -> None:
-        """The face energy (real, symmetric) and the boundary couplings."""
+    def _couplings(
+        self,
+    ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], np.ndarray]:
+        """The stencils of the faces, their strengths and the walls' diagonal terms.
+
+        The boundary couplings go in lists of their own. Of the faces of the cells
+        ``_part`` only, if it is set.
+        """
         cells = self.cells
-        n = cells.num_cells
         stencil_cells: list[np.ndarray] = []
         stencil_weights: list[np.ndarray] = []
         strengths: list[np.ndarray] = []
-        diagonal = np.zeros(n)
+        diagonal = np.zeros(cells.num_cells)
         # boundary couplings: diagonal terms and the right-hand side they lift,
         # per prescribed value (filled by _update_values)
         self._wall_cells: list[np.ndarray] = []
@@ -1613,37 +1788,16 @@ class CellOperator:
         for axis in range(cells.hierarchy.ndim):
             self._interior(axis, stencil_cells, stencil_weights, strengths, diagonal)
             self._domain_boundary(axis, diagonal)
+        return stencil_cells, stencil_weights, strengths, diagonal
+
+    def _reduce(self) -> None:
+        """The stiffness of the free cells and the couplings of the floating bodies."""
+        cells = self.cells
+        n = cells.num_cells
         self.free = np.nonzero(~self.solid)[0]
-        strength = np.concatenate(strengths) if strengths else np.zeros(0)
-        unsymmetric = [vals for _, _, vals in self._unsymmetric]
-        self._symmetric = self.coarse_fine == "symmetric" or not any(
-            vals.size for vals in unsymmetric
-        )
-        if self._pattern is None:
-            # the entries and the sparsity pattern depend on the mesh, the bodies and
-            # the conditions only: found once; a new assembly (`set_diffusion`) then
-            # only multiplies and sums values
-            self._pattern = self._entries(
-                stencil_cells, stencil_weights, self._unsymmetric, n
-            )
-        pattern = self._pattern
-        vals = np.concatenate(
-            [
-                strength[pattern["entry_face"]] * pattern["entry_weight"],
-                *unsymmetric,
-                diagonal,
-            ]
-        )
-        self._stiffness = sparse.csr_matrix(
-            (
-                np.bincount(pattern["csr"], vals, minlength=pattern["csr_size"]),
-                pattern["csr_indices"],
-                pattern["csr_indptr"],
-            ),
-            shape=(n, n),
-        )
-        del vals
-        if pattern["whole"]:
+        self._symmetric = not self._one_sided.any()
+        assert self._stiffness is not None
+        if self.free.size == n:
             # no bodies: the free block is the whole matrix, kept as CSC for the LU
             self._stiffness_free = self._stiffness.tocsc()
         else:
@@ -1669,6 +1823,167 @@ class CellOperator:
             (cross, (rows, cols)), shape=(self.free.size, count)
         )
         self._floating_self = sparse.diags(own) if count else sparse.csr_matrix((0, 0))
+
+    def _assemble(self) -> None:
+        """The face energy (real, symmetric) and the boundary couplings."""
+        cells = self.cells
+        n = cells.num_cells
+        stencil_cells, stencil_weights, strengths, diagonal = self._couplings()
+        strength = np.concatenate(strengths) if strengths else np.zeros(0)
+        unsymmetric = [vals for _, _, vals in self._unsymmetric]
+        self._one_sided = np.zeros(n, dtype=bool)
+        for rows, _, _ in self._unsymmetric:
+            self._one_sided[rows] = True
+        if self._pattern is None:
+            # the entries and the sparsity pattern depend on the mesh, the bodies and
+            # the conditions only: found once; a new assembly (`set_diffusion`) then
+            # only multiplies and sums values
+            self._pattern = self._entries(
+                stencil_cells, stencil_weights, self._unsymmetric, n
+            )
+        pattern = self._pattern
+        vals = np.concatenate(
+            [
+                strength[pattern["entry_face"]] * pattern["entry_weight"],
+                *unsymmetric,
+                diagonal,
+            ]
+        )
+        self._stiffness = sparse.csr_matrix(
+            (
+                np.bincount(pattern["csr"], vals, minlength=pattern["csr_size"]),
+                pattern["csr_indices"],
+                pattern["csr_indptr"],
+            ),
+            shape=(n, n),
+        )
+        del vals
+        self.assembled_rows = n
+        self._reduce()
+
+    def _entries_of(
+        self,
+        rows: np.ndarray,
+        stencil_cells: list[np.ndarray],
+        stencil_weights: list[np.ndarray],
+        strengths: list[np.ndarray],
+        diagonal: np.ndarray,
+    ) -> sparse.csr_matrix:
+        """The ``rows`` (a mask) of the stiffness, summed from the faces' stencils."""
+        place = np.cumsum(rows) - 1
+        chosen = np.flatnonzero(rows)
+        row_parts, columns, values = [chosen], [chosen], [diagonal[chosen]]
+        for index, weight, strength in zip(
+            stencil_cells, stencil_weights, strengths, strict=True
+        ):
+            for p, q in np.ndindex(index.shape[1], index.shape[1]):
+                keep = np.flatnonzero(
+                    (weight[:, p] != 0.0) & (weight[:, q] != 0.0) & rows[index[:, p]]
+                )
+                row_parts.append(index[keep, p])
+                columns.append(index[keep, q])
+                values.append(strength[keep] * (weight[keep, p] * weight[keep, q]))
+        for row, column, value in self._unsymmetric:
+            keep = np.flatnonzero(rows[row])
+            row_parts.append(row[keep])
+            columns.append(column[keep])
+            values.append(value[keep])
+        return sparse.csr_matrix(
+            (
+                np.concatenate(values),
+                (place[np.concatenate(row_parts)], np.concatenate(columns)),
+            ),
+            shape=(chosen.size, rows.size),
+        )
+
+    def _splice_walls(
+        self, old: CellOperator, kept: np.ndarray, rows: np.ndarray
+    ) -> None:
+        """The boundary couplings after a move: of ``old`` those with a ``kept`` cell.
+
+        ``kept`` is the new number of every old cell whose row stays, -1 for the
+        others; of the new couplings those of the cells ``rows`` (a mask) count. The
+        couplings of one face of the domain, or of the bodies, become one part.
+        """
+
+        def parts(names: tuple[str, ...], key: Callable[[tuple], Any]) -> None:
+            """Splice the lists ``names``, the first one that of the cells."""
+            merged: dict[Any, list[tuple]] = {}
+            for operator in (old, self):
+                lists = (getattr(operator, name) for name in names)
+                for cell, *entries in zip(*lists, strict=True):
+                    if operator is old:
+                        cell = kept[cell]
+                        chosen = np.flatnonzero(cell >= 0)
+                    else:
+                        chosen = np.flatnonzero(rows[cell])
+                    if chosen.size:
+                        part = tuple(_taken(e, chosen) for e in (cell, *entries))
+                        merged.setdefault(key(part), []).append(part)
+            for number, name in enumerate(names):
+                joined = [
+                    _joined([part[number] for part in same]) for same in merged.values()
+                ]
+                setattr(self, name, joined)
+
+        parts(
+            ("_wall_cells", "_wall_strength", "_wall_weight", "_wall_value"),
+            lambda part: part[-1][:2] if part[-1][0] == "face" else "body",
+        )
+        parts(("_flux_cells", "_flux"), lambda part: part[-1][0])
+        parts(
+            ("_float_cells", "_float_cross", "_float_self", "_float_body"),
+            lambda part: "floating",
+        )
+
+    def _assemble_moved(self, old: CellOperator, change: CellChange) -> bool:
+        """The couplings after some patches moved: those of ``old`` away from them.
+
+        The stencil of a face looks no further than the base cells next to those of its
+        two cells: only the rows of the cells in and next to the region of the move
+        change, with ``coarse_fine="symmetric"``, where a coarse cell's neighbours have
+        a share of its faces, also those next to them. A kept cell whose diffusion
+        changed counts as moved, and so do those at the surface of a body: its shape is
+        the user's function, which may have changed since. ``False`` (nothing is done) if
+        that is most of the domain.
+        """
+        cells, move = self.cells, change.move
+        stays = np.flatnonzero(change.source >= 0)
+        other = self.diffusion[stays] != old.diffusion[change.source[stays]]
+        other |= self._owner[stays] != old._owner[change.source[stays]]
+        region = move.region
+        if other.any():
+            region = region | move.base_cells(cells.lattice[stays[other]])
+        if self._embedded:
+            solid = move.base_cells(cells.lattice[self.solid])
+            open_cells = move.base_cells(cells.lattice[~self.solid])
+            region = region | (solid & move.near(open_cells))
+        around = near = move.near(region)
+        if self.coarse_fine == "symmetric":
+            near = move.near(near)
+            around = move.near(near)
+        if near.mean() > MAX_ASSEMBLED_SHARE:
+            return False
+        rows = move.cells_in(near, cells.lattice)
+        self._part = rows if around is near else move.cells_in(around, cells.lattice)
+        try:
+            fresh = self._entries_of(rows, *self._couplings())
+        finally:
+            self._part = None
+        source = np.where(rows, -1, change.source)
+        self._stiffness = spliced(old.stiffness, fresh, source, change.to_new)
+        self._one_sided = change.take(old._one_sided, False)
+        self._one_sided[rows] = False
+        for one_sided, _, _ in self._unsymmetric:
+            self._one_sided[one_sided[rows[one_sided]]] = True
+        self._unsymmetric = []
+        kept = np.where(change.to_new >= 0, change.to_new, 0)
+        kept[(change.to_new < 0) | rows[kept]] = -1
+        self._splice_walls(old, kept, rows)
+        self.assembled_rows = int(rows.sum())
+        self._reduce()
+        self._changed_rows = rows
+        return True
 
     def _fast_backend(self) -> Any | None:
         """The multigrid options of the selected backend, or None for LU/AMG."""
@@ -1810,6 +2125,7 @@ class CellOperator:
         order: int = 6,
         samples: int = 8,
         maxiter: int = 200,
+        _moved: tuple[CellOperator, PatchMove] | None = None,
     ) -> None:
         """Assemble the operator and set up its backend.
 
@@ -1925,8 +2241,14 @@ class CellOperator:
                 )
         if mean not in ("harmonic", "arithmetic"):
             raise ValueError(f"mean must be 'harmonic' or 'arithmetic', got {mean!r}")
+        change = None
+        if _moved is not None:
+            change = CellChange(_moved[1], _moved[0].cells)
+            cells = CompositeCells(hierarchy, change=change)
         self.cells = CompositeCells(hierarchy) if cells is None else cells
-        self._layout = hierarchy_layout(hierarchy)
+        self._layout = (
+            hierarchy_layout(hierarchy) if _moved is None else _moved[1].layouts[1]
+        )
         self.solver_setups = 0
         self.solver_updates = 0
         self.condition_updates = 0
@@ -1941,6 +2263,13 @@ class CellOperator:
         self._pattern: dict[str, Any] | None = None
         self._stiffness: sparse.csr_matrix | None = None
         self._geometry: dict[tuple, Any] = {}
+        #: The cells whose faces are assembled (a mask), all if ``None``.
+        self._part: np.ndarray | None = None
+        #: The rows of the stiffness that the last assembly built: fewer than all
+        #: after a `rebuild` on a hierarchy where some patches moved.
+        self.assembled_rows = 0
+        self._changed_rows: np.ndarray | None = None
+        self._moved: tuple[CellOperator, CellChange] | None = None
         self._preconditioner: Any = None
         self._factorization: Any = None
         self.solver: Any = None
@@ -1966,8 +2295,19 @@ class CellOperator:
         if self._try_fast_setup(reaction):
             return
         self._classify_bodies()
-        self._assemble()
-        self.set_reaction(reaction)
+        if (
+            _moved is not None
+            and change is not None
+            and self._assemble_moved(_moved[0], change)
+        ):
+            self._moved = (_moved[0], change)
+        else:
+            self._assemble()
+        try:
+            self.set_reaction(reaction)
+        finally:
+            # nothing of the old operator is kept alive
+            self._moved = self._changed_rows = None
 
     def _ensure_fast_solver(self) -> CompiledCellSolver:
         """The compiled solver, rebuilt after close if it was released."""
@@ -2242,7 +2582,10 @@ class CellOperator:
                 "reaction the solution is only known up to a constant"
             )
         if self._num_unknowns:
-            empty = np.asarray(abs(self.matrix).sum(axis=1)).ravel() == 0.0
+            # its rows without an entry other than zero
+            nonzero = np.zeros(self._num_unknowns, dtype=bool)
+            nonzero[self.matrix.indices[self.matrix.data != 0.0]] = True
+            empty = ~nonzero
             if empty.any():
                 raise ValueError(
                     f"the operator is singular: {int(empty.sum())} unknowns have "
@@ -2301,6 +2644,40 @@ class CellOperator:
             )
             self.solver_setups += 1
 
+    def _system_change(
+        self, backend: Any
+    ) -> tuple[CellMultigrid, CellSystemChange] | None:
+        """The old operator's multigrid and how the unknowns and rows follow from its own.
+
+        ``None`` if there is none to start from: no move, another backend, or a solver
+        that was released or never took the old operator's last matrix.
+        """
+        if self._moved is None or not isinstance(backend, CellMultigridBackend):
+            return None
+        old, change = self._moved
+        if (
+            backend is not old._chosen_backend
+            or type(old.solver) is not CellMultigrid
+            or old._solver_matrix is not old.matrix
+        ):
+            return None
+        assert self._changed_rows is not None
+        rows = self._changed_rows[self.free]
+        numbers = renumbering(old.free, self.free, change.to_new)
+        source = inverse(numbers, self.free.size)
+        stays = np.flatnonzero(source >= 0)
+        rows[stays] |= (
+            self.reaction[self.free[stays]] != old.reaction[old.free[source[stays]]]
+        )
+        # the rows of the floating bodies sum over their whole surface
+        bodies = np.arange(len(self._floating))
+        return old.solver, CellSystemChange(
+            unknowns=np.concatenate((numbers, self.free.size + bodies)),
+            source=np.concatenate((source, old.free.size + bodies)),
+            rows=np.concatenate((rows, np.ones(bodies.size, dtype=bool))),
+            move=change.move,
+        )
+
     def _setup_iterative(self) -> None:
         """Set up the iterative solver of the current matrix."""
         self._check_anchored(self.reaction)
@@ -2315,7 +2692,11 @@ class CellOperator:
         reason = backend.unsupported(system)
         if reason is not None:
             raise ValueError(reason)
-        self.solver = backend.setup(system)
+        change = self._system_change(backend)
+        if change is None:
+            self.solver = backend.setup(system)
+        else:
+            self.solver = backend.setup(system, _moved=change)
         self._solver_matrix = system.matrix
         self._solver_backend_name = backend.name
         self.solver_setups += 1
@@ -2386,17 +2767,32 @@ class CellOperator:
         self._solver_matrix = None
         self._solver_backend_name = None
 
+    def _same_kinds(self, faces: Mapping[str, Dirichlet | Neumann]) -> bool:
+        """Whether ``faces`` give the same stencils: only the values may differ."""
+        return all(
+            type(condition) is type(faces.get(face, Dirichlet(0.0)))
+            and _is_symmetry(condition) == _is_symmetry(faces.get(face, Dirichlet(0.0)))
+            for face, condition in self._faces.items()
+        )
+
     def rebuild(self, hierarchy: AMRHierarchy, **options: Any) -> CellOperator:
         """Build an operator for ``hierarchy``, reusing the setup if the layout is unchanged.
 
         With the same patch layout the cells, pattern and solver are reused,
         with independent copies of the mutable conditions, values and solver
-        containers (only the hierarchy binding is replaced). A changed layout
-        is assembled fresh with the same configuration (diffusion, reaction,
-        faces, bodies, ...), overridden by ``options``.
+        containers (only the hierarchy binding is replaced). For a changed layout
+        an operator is assembled with the same configuration (diffusion, reaction,
+        faces, bodies, ...), overridden by ``options``. If only some patches came or
+        went (`PatchMove`), the cells, the rows of the operator and the
+        interpolations and coarse operators of its multigrid (not those of the
+        compiled solver) are kept away from them and only the rest is built
+        (`assembled_rows`); the result is that of a fresh operator. A diffusion or
+        reaction array belongs to the old layout: it must be given again.
+        A body changed in place takes effect with a changed layout only.
         """
         self._check_layout()
-        if not options and hierarchy_layout(hierarchy) == self._layout:
+        layout = hierarchy_layout(hierarchy)
+        if not options and layout == self._layout:
             from copy import copy  # noqa: PLC0415
 
             new = copy(self)
@@ -2446,7 +2842,16 @@ class CellOperator:
             "backend": self.backend,
             "rtol": self.rtol,
         }
+        if layout != self._layout:
+            require_scalars(
+                {key: defaults[key] for key in ("diffusion", "reaction")}, options
+            )
         defaults.update(options)
+        same = set(options) <= {"diffusion", "reaction", "faces"}
+        if same and not self._fast_mode and self._same_kinds(defaults["faces"]):
+            move = PatchMove.between(self._layout, layout)
+            if move is not None:
+                defaults["_moved"] = (self, move)
         return CellOperator(hierarchy, **defaults)
 
     @sp.profile("patchwork.cell_operator_factorize", tags=PROFILE_TAGS)
@@ -2488,12 +2893,12 @@ class CellOperator:
         if np.all(np.imag(c) == 0.0):
             c = np.real(c)
         self.reaction = c
-        pattern = self._pattern
-        if pattern is not None and pattern["whole"]:
-            # no bodies: add the reaction on the diagonal of the kept pattern
+        if self.free.size == self.cells.num_cells:
+            # no bodies: every cell has a diagonal entry to add the reaction to
             stiffness = self._stiffness_free
             data = stiffness.data.astype(np.result_type(stiffness.data, c))
-            data[pattern["csc_diagonal"]] += c * self._volumes_free
+            columns = np.repeat(np.arange(c.size), np.diff(stiffness.indptr))
+            data[stiffness.indices == columns] += c * self._volumes_free
             free_block = sparse.csc_matrix(
                 (data, stiffness.indices, stiffness.indptr), shape=stiffness.shape
             )
@@ -2543,7 +2948,9 @@ class CellOperator:
             raise ValueError("the diffusion coefficient must not be negative")
         self.diffusion = values
         self._assemble()
+        reaction = self._reaction_arg
         self.set_reaction(self.reaction)
+        self._reaction_arg = reaction  # a number or a function, not its values here
 
     # Solving --------------------------------------------------------------------#
     @property
