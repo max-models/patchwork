@@ -24,7 +24,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `CellOperator` with the multigrid or `"auto"` backend solves large jumps of the diffusion
-  (tested up to 1e8), a partly zero diffusion and sources and coefficients of any size again on
+  (up to 1e8 with Dirichlet walls), a partly zero diffusion and sources and coefficients of any size again on
   nested 2D meshes: where the compiled solver does not converge in 60 iterations, the general
   multigrid takes over. That one also ends where rounding keeps the residual above the tolerance,
   as an LU does, instead of raising.
