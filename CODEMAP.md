@@ -360,7 +360,7 @@ Kernel folders (46 in the catalog, plus 2 host-only): `gather_/scatter_` x `line
 C++, Pyccel, NumPy, CUDA) and `gather_patches_1d/2d/3d` (its transpose, reading the same
 arrays); `*_line_1d` (node and
 edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometry`); and the host-only
-`scatter_rows_2d`, `scatter_rows_3d` (C, Pyccel, NumPy; not in the catalog).
+`scatter_rows_2d` (C, Pyccel, NumPy) and `scatter_rows_3d` (C++, NumPy), not in the catalog.
 
 ### Fields objects
 
@@ -410,7 +410,7 @@ edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometr
    C host kernels) is taken for C-contiguous arrays where built. `weighting.py` wraps some
    kernels: `_scatter_linear_1d` loops over components (GPU: shared-memory grid, NumPy fallback
    when it does not fit), `_scatter_linear_2d`/`_scatter_linear_3d` route one-component host
-   deposits to `scatter_rows_2d`/`scatter_rows_3d` when their C version is selected, and the
+   deposits to `scatter_rows_2d` (C)/`scatter_rows_3d` (C++) when that version is selected, and the
    3D linear kernels take the field as rows `(nx*ny*nz, ncomp)` (`_rows`). The linear kernels
    take float32 markers as they are (`_marker_dtype`); the others get float64 copies. Metal versions are
    not dispatched automatically: get them with `catalog.metal_kernel(name)`.
@@ -439,7 +439,7 @@ edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometr
   `quadratic_cell.*`); all must agree, `tests/kernels/test_cpp_kernels.py` and
   `test_cuda_emulated.py` compare them.
 - Optimise one kernel on the CPU: `kernels/<name>/<name>_cpp.cpp` and its header (and `<name>_c.c` for
-  `scatter_linear_1d`, `scatter_rows_2d`, `scatter_rows_3d`).
+  `scatter_linear_1d`, `scatter_rows_2d`).
 - Add a kernel: a new folder `kernels/<name>/` with `__init__.py` and the versions, add the
   name to `KERNEL_NAMES` in `kernels/catalog.py` (and the Metal exclusion list if needed).
 - Add a weighting: `Weighting(name, scatter={...}, gather={...}, halo, degree)` in

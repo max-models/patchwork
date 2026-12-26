@@ -2,8 +2,8 @@
  *
  * The same cells, weights and operations as the Pyccel version, without fused
  * multiply-adds (the same charge on one thread). On one thread the points are deposited
- * straight into the charge; on several, each thread deposits a contiguous share into its
- * own zeroed copy and the copies are added to the charge in thread order.
+ * straight into the charge; on several, each contiguous share of them goes into its
+ * own zeroed copy and the copies are added to the charge in their order.
  * Taken for C-contiguous arrays; cunumpy runs the Pyccel version for strided ones.
  */
 #include <float.h>
@@ -155,16 +155,15 @@ void deposit_nodes(
     const int64_t share = (n + threads - 1) / threads;
     #pragma omp parallel num_threads(threads)
     {
-        int t = 0;
-#ifdef _OPENMP
-        t = omp_get_thread_num();
-#endif
-        const int64_t first = t * share < n ? t * share : n;
-        const int64_t last = first + share < n ? first + share : n;
-        deposit(first, last, px, py, charges, origin, spacing, cells, periodic, leaf_map,
-                cell_corners, cell_lower, cell_span, cell_patch, found,
-                grids + (size_t)t * nodes);
-        #pragma omp barrier
+        /* a loop over the parts: the team may be smaller than asked for */
+        #pragma omp for schedule(static)
+        for (int t = 0; t < threads; ++t) {
+            const int64_t first = t * share < n ? t * share : n;
+            const int64_t last = first + share < n ? first + share : n;
+            deposit(first, last, px, py, charges, origin, spacing, cells, periodic,
+                    leaf_map, cell_corners, cell_lower, cell_span, cell_patch, found,
+                    grids + (size_t)t * nodes);
+        }
         #pragma omp for schedule(static)
         for (int64_t node = 0; node < nodes; ++node) {
             double total = 0.0;

@@ -2,8 +2,8 @@
  *
  * The same cells, weights, owner check and operations as the Pyccel version (see
  * scatter_patches_1d_pyccel.py). On one thread the markers are deposited straight
- * into the field; on several, each thread deposits a contiguous share into its own
- * zeroed copy and the copies are added to the field in thread order.
+ * into the field; on several, each contiguous share of them goes into its own
+ * zeroed copy and the copies are added to the field in their order.
  */
 #include <cstdint>
 #include <cstdlib>
@@ -152,18 +152,19 @@ void scatter_patches_1d(
     #pragma omp parallel num_threads(threads)
 #endif
     {
-        int t = 0;
+        /* a loop over the parts: the team may be smaller than asked for */
 #ifdef _OPENMP
-        t = omp_get_thread_num();
+        #pragma omp for schedule(static)
 #endif
-        const i64 first = t * share < n ? t * share : n;
-        const i64 last = first + share < n ? first + share : n;
-        deposit<Real>(first, last, positions, values, origin, spacing, cells,
-                      periodic, map_shift, patch_map, patch_base,
-                      patch_strides, patch_shift, patch_inv_span,
-                      grids + (size_t)t * (size_t)nodes, &bad[t]);
+        for (int t = 0; t < threads; ++t) {
+            const i64 first = t * share < n ? t * share : n;
+            const i64 last = first + share < n ? first + share : n;
+            deposit<Real>(first, last, positions, values, origin, spacing,
+                          cells, periodic, map_shift, patch_map, patch_base,
+                          patch_strides, patch_shift, patch_inv_span,
+                          grids + (size_t)t * (size_t)nodes, &bad[t]);
+        }
 #ifdef _OPENMP
-        #pragma omp barrier
         #pragma omp for schedule(static)
 #endif
         for (i64 node = 0; node < nodes; ++node) {

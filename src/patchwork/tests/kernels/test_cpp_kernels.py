@@ -169,11 +169,8 @@ def test_edge_fields(periodic, ndim, count, dtype):
         _compare(name, args, _tolerance(dtype))
 
 
-@dtypes
-@pytest.mark.parametrize("count", [0, 1, 300, 21000])
-@dimensions
-@pytest.mark.parametrize("periodic", [*AXES, (2, 2, 2)])
-def test_path_deposits(periodic, ndim, count, dtype):
+def _path_case(ndim, periodic, dtype, count, degree=None):
+    """The arguments of a deposit_paths_* kernel on a uniform grid."""
     rng = np.random.default_rng(4)
     grid = _grid(ndim, periodic)
     lower, size, num, periodic = grid
@@ -184,23 +181,29 @@ def test_path_deposits(periodic, ndim, count, dtype):
     step[:, ::11] = 0.0
     end = (start + step * np.asarray(size)[:, None]).astype(dtype)
     charges = _values(rng, 1, count, dtype)[0]
+    edges = rng.normal(size=(*_extents(num, periodic, degree or 0), ndim))
     tail = [*lower, *size, *num, *periodic]
-    tolerance = _tolerance(dtype, count)
-    if 2 not in periodic:
-        edges = rng.normal(size=(*num, ndim))
-        args = [start, end, charges, edges, *tail]
-        _compare(f"deposit_paths_{ndim}d", args, tolerance)
-    # the threads need many paths, not every degree
-    for degree in (1, 2, 3) if count < 1000 else (2,):
-        edges = rng.normal(size=(*_extents(num, periodic, degree), ndim))
-        args = [start, end, charges, edges, *tail, degree]
-        _compare(f"deposit_paths_spline_{ndim}d", args, tolerance)
+    tail += [] if degree is None else [degree]
+    return [start, end, charges, edges, *tail]
 
 
 @dtypes
-@counts
-@pytest.mark.parametrize("periodic", [False, True])
-def test_line_kernels(periodic, count, dtype):
+@pytest.mark.parametrize("count", [0, 1, 300, 21000])
+@dimensions
+@pytest.mark.parametrize("periodic", [*AXES, (2, 2, 2)])
+def test_path_deposits(periodic, ndim, count, dtype):
+    tolerance = _tolerance(dtype, count)
+    if 2 not in periodic:
+        args = _path_case(ndim, periodic, dtype, count)
+        _compare(f"deposit_paths_{ndim}d", args, tolerance)
+    # the threads need many paths, not every degree
+    for degree in (1, 2, 3) if count < 1000 else (2,):
+        args = _path_case(ndim, periodic, dtype, count, degree)
+        _compare(f"deposit_paths_spline_{ndim}d", args, tolerance)
+
+
+def _line_cases(periodic, dtype, count):
+    """The arguments of the kernels on a line of sorted nodes, by name."""
     rng = np.random.default_rng(5)
     nodes = np.array([0.0, 0.125, 0.5, 0.75, 2.0, 2.25, 4.0])
     grid = LineGrid.from_nodes(nodes, 5.0 if periodic else None)
@@ -209,25 +212,26 @@ def test_line_kernels(periodic, count, dtype):
     x[0, ::3] = rng.choice([*nodes, -4.0, 8.0], x[0, ::3].size)
     end = (x + rng.normal(size=(1, count)) * 2.0).astype(dtype)
     charges = _values(rng, 1, count, dtype)[0]
-    tolerance = _tolerance(dtype, count)
     result = np.zeros((2, count), dtype)
-    _compare(
-        "scatter_line_1d", [x[0], charges, rng.normal(size=size), *line], tolerance
-    )
-    _compare(
-        "gather_line_1d", [x, rng.normal(size=(size, 2)), result, *line], tolerance
-    )
     edges = rng.normal(size=(grid.num_cells, 1))
-    _compare(
-        "gather_edges_line_1d", [x, edges, result[:1].copy(), *line], tolerance * 10
-    )
-    _compare("deposit_paths_line_1d", [x, end, charges, edges, *line], tolerance)
+    return {
+        "scatter_line_1d": [x[0], charges, rng.normal(size=size), *line],
+        "gather_line_1d": [x, rng.normal(size=(size, 2)), result, *line],
+        "gather_edges_line_1d": [x, edges, result[:1].copy(), *line],
+        "deposit_paths_line_1d": [x, end, charges, edges, *line],
+    }
 
 
-@pytest.mark.parametrize("ndim", [1, 3])
-@pytest.mark.parametrize("periodic", AXES)
-@pytest.mark.parametrize("count", [0, 1, 500, MANY])
-def test_deposit_nodes(count, periodic, ndim):
+@dtypes
+@counts
+@pytest.mark.parametrize("periodic", [False, True])
+def test_line_kernels(periodic, count, dtype):
+    tolerance = _tolerance(dtype, count)
+    for name, args in _line_cases(periodic, dtype, count).items():
+        _compare(name, args, tolerance * (10 if name == "gather_edges_line_1d" else 1))
+
+
+def _nodes_case(ndim, periodic, count):
     """Leaf cells of span 1 and 2 with a gap, points on its walls and outside."""
     rng = np.random.default_rng(6)
     cells = np.array([8, 4, 4][:ndim], dtype=np.int64)
@@ -255,7 +259,7 @@ def test_deposit_nodes(count, periodic, ndim):
     rel[:, ::4] = rng.integers(0, 9, rel[:, ::4].shape)
     rel[:, 5:6] = np.nan
     rel[:, 6:7] = np.inf
-    args = [
+    return [
         origin[:, None] + rel * spacing[:, None],
         rng.normal(size=count),
         origin,
@@ -270,7 +274,13 @@ def test_deposit_nodes(count, periodic, ndim):
         np.zeros(count, dtype=np.int64),
         rng.normal(size=int(np.prod(shape))),
     ]
-    _compare(f"deposit_nodes_{ndim}d", args)
+
+
+@pytest.mark.parametrize("ndim", [1, 3])
+@pytest.mark.parametrize("periodic", AXES)
+@pytest.mark.parametrize("count", [0, 1, 500, MANY])
+def test_deposit_nodes(count, periodic, ndim):
+    _compare(f"deposit_nodes_{ndim}d", _nodes_case(ndim, periodic, count))
 
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])

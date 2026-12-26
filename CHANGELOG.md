@@ -20,6 +20,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   thread count. Smaller ones stay on one thread.
   On one thread the restriction of large meshes takes 25 to 70 % less time; that of a few small
   patches is unchanged.
+- `scatter_rows_3d`, the one-component 3D deposit of `LINEAR` on the host, is C++ instead of C, at
+  the same speed; its Pyccel version is gone and the NumPy one runs without a compiler. A marker
+  with a value at a NaN position gives NaN on nodes of the grid, as in `scatter_linear_3d`, where it
+  went to the last node.
+
+### Fixed
+
+- `scatter_rows_2d`, `scatter_rows_3d`, `scatter_linear_1d`, `deposit_nodes` and the C++ versions of
+  `scatter_patches_*` and `gather_patches_*` lost the markers of the threads they did not get when
+  OpenMP gave them fewer than `omp_get_max_threads()` (`OMP_THREAD_LIMIT`, `OMP_DYNAMIC`).
+- The NumPy versions of the linear kernels take an axis of one node, and a position beyond 2^63
+  cells or at infinity on a bounded axis is on the face it is beyond.
 
 ## [0.3.0] - 2026-12-25
 

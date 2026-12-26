@@ -69,15 +69,14 @@ void SR2_NAME(scatter_rows_2d)(
     const int64_t share = (n + threads - 1) / threads;
     #pragma omp parallel num_threads(threads)
     {
-        int t = 0;
-#ifdef _OPENMP
-        t = omp_get_thread_num();
-#endif
-        const int64_t first = t * share < n ? t * share : n;
-        const int64_t last = first + share < n ? first + share : n;
-        SR2_NAME(deposit)(first, last, px, py, values, grids + (size_t)t * nodes, lower_x,
-                lower_y, ix, iy, num_x, num_y, periodic_x, periodic_y);
-        #pragma omp barrier
+        /* a loop over the parts: the team may be smaller than asked for */
+        #pragma omp for schedule(static)
+        for (int t = 0; t < threads; ++t) {
+            const int64_t first = t * share < n ? t * share : n;
+            const int64_t last = first + share < n ? first + share : n;
+            SR2_NAME(deposit)(first, last, px, py, values, grids + (size_t)t * nodes,
+                    lower_x, lower_y, ix, iy, num_x, num_y, periodic_x, periodic_y);
+        }
         #pragma omp for schedule(static)
         for (int64_t node = 0; node < nodes; ++node) {
             double total = field[node];
