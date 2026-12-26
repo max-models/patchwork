@@ -22,8 +22,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- `scatter_rows_3d` lost the markers of the threads it did not get when OpenMP gave it fewer than
-  `omp_get_max_threads()` (`OMP_THREAD_LIMIT`, `OMP_DYNAMIC`).
+- `scatter_rows_2d`, `scatter_rows_3d`, `scatter_linear_1d`, `deposit_nodes` and the C++ versions of
+  `scatter_patches_*` and `gather_patches_*` lost the markers of the threads they did not get when
+  OpenMP gave them fewer than `omp_get_max_threads()` (`OMP_THREAD_LIMIT`, `OMP_DYNAMIC`).
 - The NumPy versions of the linear kernels take an axis of one node, and a position beyond 2^63
   cells or at infinity on a bounded axis is on the face it is beyond.
 
