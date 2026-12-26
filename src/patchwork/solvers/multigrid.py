@@ -90,6 +90,10 @@ if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
     from patchwork.solvers.reuse import SystemChange
 
+#: Relative increase of a coarse operator's diagonal at its orphans (`_orphans`): far above
+#: round-off, and too small to cost an iteration.
+ORPHAN_DIAGONAL = 1.0e-6
+
 #: Stop coarsening the base level once a level has at most this many unknowns.
 COARSEST_UNKNOWNS = 1000
 
@@ -541,13 +545,46 @@ def _unit_diagonal_where_empty(matrix: sparse.csr_matrix) -> sparse.csr_matrix:
     return sparse.csr_matrix(matrix + sparse.diags(empty.astype(float)))
 
 
+def _orphans(interpolation: sparse.csr_matrix) -> np.ndarray:
+    """The coarse nodes that are no fine unknown themselves, as a mask.
+
+    A coarse node is normally also a fine unknown, which takes its value alone (weight
+    one). Inside a body it is not: at most fine unknowns around it take a share of its
+    value. Two orphans can reach the same single fine unknown; their columns of
+    ``interpolation`` are then multiples of each other and ``P^T A P`` is singular. Only
+    columns of orphans can depend on each other.
+    """
+    result = np.ones(np.shape(interpolation)[1], dtype=bool)
+    alone = interpolation.data > 1.0 - ROUND_OFF_WEIGHT
+    result[interpolation.indices[alone]] = False
+    return result
+
+
+def _regular_at(matrix: sparse.csr_matrix, orphans: np.ndarray) -> sparse.csr_matrix:
+    """The coarse operator ``matrix`` with a slightly larger diagonal at its ``orphans``.
+
+    It picks one of the coarse functions that interpolate to the same fine one; the
+    correction on the fine level does not depend on which.
+    """
+    if not orphans.any():
+        return matrix
+    return sparse.csr_matrix(
+        matrix
+        + sparse.diags(np.where(orphans, ORPHAN_DIAGONAL * matrix.diagonal(), 0.0))
+    )
+
+
 def _galerkin(
-    interpolation: sparse.csr_matrix, operator: sparse.csr_matrix
+    interpolation: sparse.csr_matrix, operator: sparse.csr_matrix, nodal: bool
 ) -> sparse.csr_matrix:
-    """The coarse operator ``P^T A P``, with a one on the diagonal of its empty rows."""
-    return _unit_diagonal_where_empty(
+    """The coarse operator ``P^T A P``, with a one on the diagonal of its empty rows.
+
+    ``nodal``: the unknowns are values at nodes, and their `_orphans` are kept regular.
+    """
+    coarse = _unit_diagonal_where_empty(
         sparse.csr_matrix(interpolation.T @ operator @ interpolation)
     )
+    return _regular_at(coarse, _orphans(interpolation)) if nodal else coarse
 
 
 def _largest_eigenvalue(
@@ -675,15 +712,16 @@ def _moved_galerkin(
     operator: sparse.csr_matrix,
     fine: LevelChange,
     coarse: LevelChange,
+    nodal: bool,
 ) -> tuple[sparse.csr_matrix, np.ndarray]:
     """``P^T A P`` after a move, only the coarse rows that changed multiplied out.
 
     ``old`` holds the interpolation and the coarse operator before the move, ``points``
     the rows of ``interpolation`` that are new or changed (a mask), ``fine`` the change
-    of ``operator`` and ``coarse`` that of the coarse unknowns. A coarse
-    row is a sum over the fine rows it interpolates to: it changes if one of them came,
-    went or changed, or has an entry on a point whose interpolation changed. Returns the
-    coarse operator and the mask of its new or changed rows.
+    of ``operator`` and ``coarse`` that of the coarse unknowns, ``nodal`` as for
+    `_galerkin`. A coarse row is a sum over the fine rows it interpolates to: it changes
+    if one of them came, went or changed, or has an entry on a point whose interpolation
+    changed. Returns the coarse operator and the mask of its new or changed rows.
     """
     before, old_coarse = old
     touched = fine.rows | points
@@ -697,13 +735,16 @@ def _moved_galerkin(
     lost = coarse.unknowns[columns_of(before, gone)]
     rows[lost[lost >= 0]] = True
     if 2 * int(rows.sum()) > rows.size:
-        return _galerkin(interpolation, operator), np.ones_like(rows)
+        return _galerkin(interpolation, operator, nodal), np.ones_like(rows)
     picked = transposed_rows(interpolation, rows)
     source = np.where(rows, -1, coarse.source)
     result = spliced(
         old_coarse, picked @ operator @ interpolation, source, coarse.unknowns
     )
-    return _unit_diagonal_where_empty(result), rows
+    result = _unit_diagonal_where_empty(result)
+    if nodal:  # the kept rows have it already
+        result = _regular_at(result, _orphans(interpolation) & rows)
+    return result, rows
 
 
 class VCycle:
@@ -714,6 +755,7 @@ class VCycle:
     ``interpolations`` are from each level to the next finer one, the finest first,
     ``coordinates`` the lattice coordinates of every level's unknowns (for the colours of
     the Gauss--Seidel smoother; empty with Chebyshev). `take_levels` sets the operators.
+    ``nodal`` is false for unknowns that are cell means, not values at nodes (`_galerkin`).
     """
 
     def __init__(
@@ -725,6 +767,7 @@ class VCycle:
         smoothing_steps: int,
         num_threads: int,
         singular: bool = False,
+        nodal: bool = True,
     ) -> None:
         """Keep the interpolations; no operators yet."""
         if smoother not in SMOOTHERS:
@@ -736,6 +779,7 @@ class VCycle:
         self.smoothing_steps = int(smoothing_steps)
         self.num_threads = int(num_threads)
         self.singular = bool(singular)
+        self.nodal = bool(nodal)
         self._patterns: list[tuple[np.ndarray, np.ndarray]] | None = None
         self._groups: list[list[np.ndarray]] = []
         self._orders: list[np.ndarray] = []
@@ -836,7 +880,7 @@ class VCycle:
         """
         operators = list(operators)
         for interpolation in self.interpolations[len(operators) - 1 :]:
-            operators.append(_galerkin(interpolation, operators[-1]))
+            operators.append(_galerkin(interpolation, operators[-1], self.nodal))
         patterns = [(m.indptr, m.indices) for m in operators]
         old = self._patterns
         same = old is not None and len(old) == len(patterns)
@@ -1163,6 +1207,7 @@ class CompositeMultigrid(VCycle):
                 operators[-1],
                 changes[depth],
                 changes[depth + 1],
+                self.nodal,
             )
             operators.append(coarse)
             self.coarse_rows.append(int(changes[depth + 1].rows.sum()))
@@ -1290,7 +1335,7 @@ class CompositeMultigrid(VCycle):
             if change is None:
                 self._diagonal_map = None
                 first = self.interpolations[0]
-                coarse = _galerkin(first, operator)
+                coarse = _galerkin(first, operator, self.nodal)
                 self._reference_coarse = coarse
             else:
                 if self._diagonal_map is None:
@@ -1333,7 +1378,7 @@ class CompositeMultigrid(VCycle):
             maps = [_galerkin_of_diagonal(transfer, stiffness)]
             if self.interpolations:
                 first = self.interpolations[0]
-                coarse = _galerkin(first, stiffness)
+                coarse = _galerkin(first, stiffness, self.nodal)
                 maps.append(
                     _galerkin_of_diagonal(sparse.csr_matrix(transfer @ first), coarse)
                 )
