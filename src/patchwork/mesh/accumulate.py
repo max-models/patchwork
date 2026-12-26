@@ -604,5 +604,5 @@ class Accumulation:
         if xp.get_backend() == backend:
             self._execute()
         else:  # mpiarray makes its indices and buffers with the active backend
-            with xp.use_backend(backend, strict=True):
+            with xp.use_backend(backend):
                 self._execute()
