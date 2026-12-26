@@ -2,8 +2,8 @@
  *
  * The same nodes, weights and operations, without fused multiply-adds (the same field as
  * a Pyccel build that does not contract them, on one thread). On several OpenMP threads
- * each deposits a contiguous share of the markers into its own grid and the grids are
- * added to the field, as the Pyccel version does.
+ * each contiguous share of the markers, one per thread asked for, goes into its own grid
+ * and the grids are added to the field.
  * Taken for C-contiguous arrays; cunumpy runs the Pyccel version for strided ones.
  */
 #include <stdint.h>
@@ -23,20 +23,12 @@
 /* MIN_PARALLEL_MARKERS of the Pyccel version */
 #define MIN_PARALLEL 20000
 
-/* the OpenMP thread count and number, 1 and 0 without OpenMP */
+/* the OpenMP thread count, 1 without OpenMP */
 static int scatter_threads(void) {
 #ifdef _OPENMP
     return omp_get_max_threads();
 #else
     return 1;
-#endif
-}
-
-static int scatter_thread(void) {
-#ifdef _OPENMP
-    return omp_get_thread_num();
-#else
-    return 0;
 #endif
 }
 
@@ -90,12 +82,15 @@ void scatter_linear_1d_##SUFFIX(REAL *positions, const int64_t *positions_shape,
     const int64_t share = (n + threads - 1) / threads;                                  \
     _Pragma("omp parallel num_threads(threads)")                                        \
     {                                                                                   \
-        int t = scatter_thread();                                                       \
-        const int64_t first = t * share < n ? t * share : n;                            \
-        const int64_t last = first + share < n ? first + share : n;                     \
-        deposit_##SUFFIX(first, last, positions, values, grids + (size_t)t * num_gridpoints, \
-                lower_x, cell_size, num_gridpoints, periodic_x);                        \
-        _Pragma("omp barrier")                                                          \
+        /* a loop over the parts: the team may be smaller than asked for */             \
+        _Pragma("omp for schedule(static)")                                             \
+        for (int t = 0; t < threads; ++t) {                                             \
+            const int64_t first = t * share < n ? t * share : n;                        \
+            const int64_t last = first + share < n ? first + share : n;                 \
+            deposit_##SUFFIX(first, last, positions, values,                            \
+                    grids + (size_t)t * num_gridpoints, lower_x, cell_size,             \
+                    num_gridpoints, periodic_x);                                        \
+        }                                                                               \
         _Pragma("omp for schedule(static)")                                             \
         for (int64_t node = 0; node < nodes; ++node) {                                  \
             double total = 0.0;                                                         \

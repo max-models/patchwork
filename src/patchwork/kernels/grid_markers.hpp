@@ -33,14 +33,6 @@ inline int max_threads() {
 #endif
 }
 
-inline int this_thread() {
-#ifdef _OPENMP
-    return omp_get_thread_num();
-#else
-    return 0;
-#endif
-}
-
 // The uniform grid of the kernels' arguments.
 template <int NDIM>
 struct Grid {

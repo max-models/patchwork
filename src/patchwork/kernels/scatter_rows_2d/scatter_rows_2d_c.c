@@ -1,7 +1,7 @@
 /* The C version (CPU) of the scatter_rows_2d kernel: see scatter_rows_2d_pyccel.py.
  *
  * With one OpenMP thread the markers are deposited straight into the field; with more,
- * each thread deposits a contiguous share of them into its own zeroed grid and the grids
+ * each contiguous share of them goes into its own zeroed grid and the grids
  * are summed into the field (no atomics; the order of the sum, hence the last bits,
  * depends on the number of threads). Indices are clamped as integers and the operations
  * are those of the Pyccel version, but for the weights of the two nodes along y, which
