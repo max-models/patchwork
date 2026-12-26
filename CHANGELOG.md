@@ -33,8 +33,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `DistributedNodes.deposit`, `deposit_owned`, `fetch`, `node_sum` and `evaluation` still build
   the whole numbering at their first call.
   On a 3-level 3D mesh of 0.75 million nodes (64^3 base) the largest peak memory of one rank falls
-  from 851 to 527 MB on 4 ranks and from 1197 to 910 MB on 2, and the build takes 1.8 instead of 2.2 s on
-  4 ranks; with 3.2 million nodes on 4 ranks 1.7 instead of 3.2 GB and 12.6 instead of 22.4 s.
+  from 861 to 529 MB on 4 ranks and from 1209 to 913 MB on 2, and the build takes 1.8 instead of
+  2.2 s on 4 ranks; with 3.2 million nodes on 4 ranks 1.7 instead of 3.3 GB and 14 instead of 23 s.
 - The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
   on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
   against patch.
