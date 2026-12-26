@@ -194,9 +194,7 @@ def nodal_sources(args: argparse.Namespace, solver: NodalPoisson) -> tuple:
     points = nodes.local_coordinates.T
     # the hanging nodes' share goes to the nodes they hang from
     share = nodes.local_reduction.T.tocsr()[nodes.owned_nonhanging_local]
-    charges = [
-        share @ (nodes.local_volumes * -laplacian(points, c)) for c in centres
-    ]
+    charges = [share @ (nodes.local_volumes * -laplacian(points, c)) for c in centres]
     return solver.solve_owned, points[:, nodes.owned_nonhanging_local], charges
 
 
@@ -293,7 +291,9 @@ def run(args: argparse.Namespace, comm) -> dict:
         "nlevels": args.nlevels,
         "ranks": comm.size,
         "placement": args.placement,
-        "points": solver.nodes.num_nodes if args.mode == "nodal" else int(points.shape[1]),
+        "points": solver.nodes.num_nodes
+        if args.mode == "nodal"
+        else int(points.shape[1]),
         "data_s": data,
         "build_s": build,
         "first_solve_s": times[0],

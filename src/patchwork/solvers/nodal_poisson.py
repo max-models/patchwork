@@ -1684,6 +1684,40 @@ class NodalPoisson:
             self.solver = self.backend.setup(self.system)
             self.solver_setups += 1
 
+    def _reduce_local(self) -> None:
+        """Reduce the local operator to this rank's rows; add the reaction, set up the backend."""
+        nodes = cast(DistributedNodes, self.nodes)
+        row_local = self._row_local
+        T_local = nodes.local_reduction
+        P_local = sparse.csr_matrix(T_local[:, row_local].T)
+        with _raised_on_all(nodes.hierarchy.comm, "assemble its rows"):
+            operator, wall_local = self._operator_local()
+            reduced = sparse.csr_matrix(P_local @ operator @ T_local)
+            del operator
+        coo = reduced.tocoo()
+        column = self._unknown_index_local[coo.col]
+        keep = column >= 0
+        self.stiffness = sparse.csr_matrix(
+            (coo.data[keep], (coo.row[keep], column[keep])),
+            shape=(row_local.size, self._unknowns.size),
+        )
+        self.stiffness.sum_duplicates()
+        self.stiffness.sort_indices()
+        self._P_local = P_local
+        self._wall = sparse.csr_matrix(P_local @ wall_local)
+        # the map to the right-hand side over global node numbers
+        p_coo = P_local.tocoo()
+        self._integral_load = sparse.csr_matrix(
+            (p_coo.data, (p_coo.row, nodes.global_ids[p_coo.col])),
+            shape=(row_local.size, nodes.total_nodes),
+        )
+        self._load = None  # made when asked for
+        self._fixed_local_idx = self._fixed_local
+        self._base_lift_local = sparse.csr_matrix(reduced[:, self._fixed_local])
+        self.assembled_rows = int(row_local.size)
+        self._reduction_rows = None
+        self._react_local()
+
     def _assemble_distributed(self) -> None:
         """Assemble this rank's rows on the local nodes and set up the backend."""
         nodes = cast(DistributedNodes, self.nodes)
@@ -1752,40 +1786,6 @@ class NodalPoisson:
         self._weighted_scatter = None
         self.solver = None
         self._reduce_local()
-
-    def _reduce_local(self) -> None:
-        """Reduce the local operator to this rank's rows; add the reaction, set up the backend."""
-        nodes = cast(DistributedNodes, self.nodes)
-        row_local = self._row_local
-        T_local = nodes.local_reduction
-        P_local = sparse.csr_matrix(T_local[:, row_local].T)
-        with _raised_on_all(nodes.hierarchy.comm, "assemble its rows"):
-            operator, wall_local = self._operator_local()
-            reduced = sparse.csr_matrix(P_local @ operator @ T_local)
-            del operator
-        coo = reduced.tocoo()
-        column = self._unknown_index_local[coo.col]
-        keep = column >= 0
-        self.stiffness = sparse.csr_matrix(
-            (coo.data[keep], (coo.row[keep], column[keep])),
-            shape=(row_local.size, self._unknowns.size),
-        )
-        self.stiffness.sum_duplicates()
-        self.stiffness.sort_indices()
-        self._P_local = P_local
-        self._wall = sparse.csr_matrix(P_local @ wall_local)
-        # the map to the right-hand side over global node numbers
-        p_coo = P_local.tocoo()
-        self._integral_load = sparse.csr_matrix(
-            (p_coo.data, (p_coo.row, nodes.global_ids[p_coo.col])),
-            shape=(row_local.size, nodes.total_nodes),
-        )
-        self._load = None  # made when asked for
-        self._fixed_local_idx = self._fixed_local
-        self._base_lift_local = sparse.csr_matrix(reduced[:, self._fixed_local])
-        self.assembled_rows = int(row_local.size)
-        self._reduction_rows = None
-        self._react_local()
 
     def _update_values_distributed(self) -> None:
         """Prescribed values and constants of this rank's rows, on local nodes."""
@@ -2094,6 +2094,17 @@ class NodalPoisson:
             potential[self._row_local] = solution
         return potential[nodes._owned_local]
 
+    def _warn_of_the_host(self) -> None:
+        """Warn that ``"auto"`` chose a backend that solves device arrays on the host."""
+        if self.backend.name == "auto":
+            reason = getattr(self.backend, "reason", "the chosen backend")
+            warnings.warn(
+                f"backend='auto' solves on the host with {reason}: "
+                "the device arrays are copied to and from the host",
+                RuntimeWarning,
+                stacklevel=4,
+            )
+
     def _solve_reduced_local(self, right_hand_side: Any) -> Any:
         nodes = cast(DistributedNodes, self.nodes)
         error = None
@@ -2380,17 +2391,6 @@ class NodalPoisson:
     def constant(self) -> np.ndarray:
         """The share of the right-hand side that the prescribed values give."""
         return self._constant
-
-    def _warn_of_the_host(self) -> None:
-        """Warn that ``"auto"`` chose a backend that solves device arrays on the host."""
-        if self.backend.name == "auto":
-            reason = getattr(self.backend, "reason", "the chosen backend")
-            warnings.warn(
-                f"backend='auto' solves on the host with {reason}: "
-                "the device arrays are copied to and from the host",
-                RuntimeWarning,
-                stacklevel=4,
-            )
 
     def _solve_on_device(self, right_hand_side: Any) -> Any:
         """`solve_reduced` for a CuPy right-hand side: the potential on the device."""

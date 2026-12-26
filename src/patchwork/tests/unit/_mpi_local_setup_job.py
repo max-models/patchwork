@@ -163,6 +163,19 @@ def same_solution(what: str, solver, serial, tolerance: float = 1e-8) -> None:
     check(error < tolerance, f"{what}: the solution differs by {error:.1e}")
 
 
+def same_hanging(what: str, nodes: DistributedNodes, whole: CompositeNodes) -> None:
+    """A rank knows every node that hangs from one of its own, wherever that one is."""
+    shape = tuple(whole._cells + 1)
+    keys = np.ravel_multi_index(tuple(np.asarray(whole.lattice).T), shape)
+    owned = nodes._owned_keys
+    free = owned[~nodes.local_hanging[nodes._owned_local]]
+    rows = whole.reduction.tocsr()[np.flatnonzero(whole.hanging)]
+    takes = rows[:, np.isin(keys, free)].getnnz(axis=1) > 0
+    expected = np.sort(keys[whole.hanging][takes])
+    found = np.sort(nodes._hanging_from(free))
+    check(np.array_equal(found, expected), f"{what}: the nodes that hang from its own")
+
+
 def compare(what: str, build, *, whole: bool = True, **kwargs) -> tuple:
     """A solver from the parts, one from the whole numbering, and one on one rank."""
     kwargs.setdefault("backend", backend())
@@ -195,19 +208,6 @@ def compare(what: str, build, *, whole: bool = True, **kwargs) -> tuple:
     return local, serial
 
 
-def same_hanging(what: str, nodes: DistributedNodes, whole: CompositeNodes) -> None:
-    """A rank knows every node that hangs from one of its own, wherever that one is."""
-    shape = tuple(whole._cells + 1)
-    keys = np.ravel_multi_index(tuple(np.asarray(whole.lattice).T), shape)
-    owned = nodes._owned_keys
-    free = owned[~nodes.local_hanging[nodes._owned_local]]
-    rows = whole.reduction.tocsr()[np.flatnonzero(whole.hanging)]
-    takes = rows[:, np.isin(keys, free)].getnnz(axis=1) > 0
-    expected = np.sort(keys[whole.hanging][takes])
-    found = np.sort(nodes._hanging_from(free))
-    check(np.array_equal(found, expected), f"{what}: the nodes that hang from its own")
-
-
 def raises(what: str, error, build, text: str = "") -> None:
     """Every rank raises (this one ``error`` or, for another rank's, a `RuntimeError`)."""
     try:
@@ -217,6 +217,17 @@ def raises(what: str, error, build, text: str = "") -> None:
     else:
         check(False, f"{what}: no error")
     WORLD.Barrier()
+
+
+def line(comm) -> AMRHierarchy:
+    mesh = AMRHierarchy(
+        base_shape=(128,),
+        base_boxes=boxes((128,), 32),
+        placement="balanced",
+        comm=comm,
+    )
+    mesh.add_patch(level=1, box=((100, 160),))
+    return mesh
 
 
 def shapes() -> None:
@@ -275,17 +286,6 @@ def shapes() -> None:
     compare("a periodic box", lambda c: cube(c, periodic=(False, True, True)))
     compare("auto", plane, faces=faces, backend="auto", whole=False)
     compare("a line", lambda c: line(c), faces={"x_lower": Neumann(0.3)})
-
-
-def line(comm) -> AMRHierarchy:
-    mesh = AMRHierarchy(
-        base_shape=(128,),
-        base_boxes=boxes((128,), 32),
-        placement="balanced",
-        comm=comm,
-    )
-    mesh.add_patch(level=1, box=((100, 160),))
-    return mesh
 
 
 def changes() -> None:

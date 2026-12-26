@@ -247,6 +247,52 @@ class Bisection:
         return result
 
 
+def _offsets(comm: Any, count: int) -> np.ndarray:
+    """Where the numbers of every rank begin if each has ``count``, and their sum. Collective."""
+    counts = [count] if comm.Get_size() == 1 else comm.allgather(count)
+    return np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+
+
+class _Route:
+    """Values sent to the ranks ``owner``, each to one, and answers brought back.
+
+    `send` returns what the ranks sent here, rank by rank; `back` takes a value for each of
+    those and returns the ones for the values this rank sent, in their order.
+    """
+
+    def __init__(self, comm: Any, owner: np.ndarray) -> None:
+        """Tell every rank how many values it gets. Collective."""
+        self._comm = comm
+        self._alone = comm.Get_size() == 1
+        if self._alone:
+            return
+        self._order = np.argsort(owner, kind="stable")
+        counts = np.bincount(owner, minlength=comm.Get_size())
+        received = np.empty_like(counts)
+        comm.Alltoall(counts, received)
+        self._sent, self._received = ((n, np.cumsum(n) - n) for n in (counts, received))
+
+    def _exchange(self, values: np.ndarray, sent: Any, received: Any) -> np.ndarray:
+        result = np.empty(int(received[0].sum()), dtype=values.dtype)
+        self._comm.Alltoallv([values, sent], [result, received])
+        return result
+
+    def send(self, values: np.ndarray) -> np.ndarray:
+        """The values that all ranks sent to this one. Collective."""
+        if self._alone:
+            return values
+        return self._exchange(values[self._order], self._sent, self._received)
+
+    def back(self, values: np.ndarray) -> np.ndarray:
+        """The answers to the values sent. Collective."""
+        if self._alone:
+            return values
+        result = np.empty(self._order.size, dtype=values.dtype)
+        answers = np.ascontiguousarray(values)
+        result[self._order] = self._exchange(answers, self._received, self._sent)
+        return result
+
+
 class _Numbering:
     """The unknowns of a level numbered rank by rank, in node order within each rank.
 
@@ -295,52 +341,6 @@ class _Numbering:
         return place, np.concatenate(self.comm.allgather(self.lattice))[order]
 
 
-def _offsets(comm: Any, count: int) -> np.ndarray:
-    """Where the numbers of every rank begin if each has ``count``, and their sum. Collective."""
-    counts = [count] if comm.Get_size() == 1 else comm.allgather(count)
-    return np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
-
-
-class _Route:
-    """Values sent to the ranks ``owner``, each to one, and answers brought back.
-
-    `send` returns what the ranks sent here, rank by rank; `back` takes a value for each of
-    those and returns the ones for the values this rank sent, in their order.
-    """
-
-    def __init__(self, comm: Any, owner: np.ndarray) -> None:
-        """Tell every rank how many values it gets. Collective."""
-        self._comm = comm
-        self._alone = comm.Get_size() == 1
-        if self._alone:
-            return
-        self._order = np.argsort(owner, kind="stable")
-        counts = np.bincount(owner, minlength=comm.Get_size())
-        received = np.empty_like(counts)
-        comm.Alltoall(counts, received)
-        self._sent, self._received = ((n, np.cumsum(n) - n) for n in (counts, received))
-
-    def _exchange(self, values: np.ndarray, sent: Any, received: Any) -> np.ndarray:
-        result = np.empty(int(received[0].sum()), dtype=values.dtype)
-        self._comm.Alltoallv([values, sent], [result, received])
-        return result
-
-    def send(self, values: np.ndarray) -> np.ndarray:
-        """The values that all ranks sent to this one. Collective."""
-        if self._alone:
-            return values
-        return self._exchange(values[self._order], self._sent, self._received)
-
-    def back(self, values: np.ndarray) -> np.ndarray:
-        """The answers to the values sent. Collective."""
-        if self._alone:
-            return values
-        result = np.empty(self._order.size, dtype=values.dtype)
-        answers = np.ascontiguousarray(values)
-        result[self._order] = self._exchange(answers, self._received, self._sent)
-        return result
-
-
 def _fetch(
     comm: Any, offsets: np.ndarray, values: np.ndarray, wanted: np.ndarray
 ) -> np.ndarray:
@@ -350,21 +350,6 @@ def _fetch(
     """
     route = _Route(comm, np.searchsorted(offsets, wanted, side="right") - 1)
     return route.back(values[route.send(wanted) - offsets[comm.Get_rank()]])
-
-
-def _fetch_rows(
-    comm: Any, matrix: sparse.csr_matrix, offsets: np.ndarray, wanted: np.ndarray
-) -> sparse.csr_matrix:
-    """The rows ``wanted`` (increasing) of a matrix split as in `_fetch`. Collective."""
-    if comm.Get_size() == 1:
-        if wanted.size == np.shape(matrix)[0]:
-            return matrix
-        return sparse.csr_matrix(matrix[wanted])
-    cuts = np.searchsorted(wanted, offsets)
-    asked = comm.alltoall([wanted[a:b] for a, b in itertools.pairwise(cuts)])
-    low = offsets[comm.Get_rank()]
-    # rank by rank, so in the order of the numbers
-    return _exchange_rows(comm, matrix, [rows - low for rows in asked])[1]
 
 
 def _exchange_rows(
@@ -391,6 +376,21 @@ def _exchange_rows(
     pointers = np.concatenate([[0], np.cumsum(lengths)])
     shape = (names.size, int(np.shape(matrix)[1]))
     return names, sparse.csr_matrix((data, indices, pointers), shape=shape)
+
+
+def _fetch_rows(
+    comm: Any, matrix: sparse.csr_matrix, offsets: np.ndarray, wanted: np.ndarray
+) -> sparse.csr_matrix:
+    """The rows ``wanted`` (increasing) of a matrix split as in `_fetch`. Collective."""
+    if comm.Get_size() == 1:
+        if wanted.size == np.shape(matrix)[0]:
+            return matrix
+        return sparse.csr_matrix(matrix[wanted])
+    cuts = np.searchsorted(wanted, offsets)
+    asked = comm.alltoall([wanted[a:b] for a, b in itertools.pairwise(cuts)])
+    low = offsets[comm.Get_rank()]
+    # rank by rank, so in the order of the numbers
+    return _exchange_rows(comm, matrix, [rows - low for rows in asked])[1]
 
 
 def _rows_to_owners(
@@ -702,6 +702,26 @@ class _Level:
             largest = float(np.sqrt(comm.allreduce(float(vector @ vector))))
         self.lower, self.upper = 0.1 * largest, 1.1 * largest
 
+    def _take_smoother(self, comm: Any, matrix: sparse.csr_matrix) -> None:
+        """The Chebyshev smoother's diagonal, interval and operator for ``matrix``. Collective."""
+        rows = np.repeat(np.arange(self.size), np.diff(matrix.indptr))
+        diagonal = np.zeros(self.size)
+        local = matrix.indices == self.low + rows
+        diagonal[rows[local]] = matrix.data[local]
+        self.inverse_diagonal = 1.0 / diagonal
+        self._estimate(comm)
+        # the smoother runs in single precision on scipy's CSR product: half
+        # the memory traffic of the double operator, and only a preconditioner
+        self._f32 = sparse.csr_matrix(
+            (
+                self.matrix.values.astype(np.float32),
+                self.matrix.columns,
+                self.matrix.pointers,
+            ),
+            shape=(self.size, self.size + self.ghosts.size),
+        )
+        self._inv32 = self.inverse_diagonal.astype(np.float32)
+
     def __init__(
         self,
         comm: Any,
@@ -781,26 +801,6 @@ class _Level:
             self._r32 = np.zeros(self.size, dtype=np.float32)
             self._s32 = np.zeros(self.size, dtype=np.float32)
             self._halo32 = _Halo(comm, self._x32, *everything)
-
-    def _take_smoother(self, comm: Any, matrix: sparse.csr_matrix) -> None:
-        """The Chebyshev smoother's diagonal, interval and operator for ``matrix``. Collective."""
-        rows = np.repeat(np.arange(self.size), np.diff(matrix.indptr))
-        diagonal = np.zeros(self.size)
-        local = matrix.indices == self.low + rows
-        diagonal[rows[local]] = matrix.data[local]
-        self.inverse_diagonal = 1.0 / diagonal
-        self._estimate(comm)
-        # the smoother runs in single precision on scipy's CSR product: half
-        # the memory traffic of the double operator, and only a preconditioner
-        self._f32 = sparse.csr_matrix(
-            (
-                self.matrix.values.astype(np.float32),
-                self.matrix.columns,
-                self.matrix.pointers,
-            ),
-            shape=(self.size, self.size + self.ghosts.size),
-        )
-        self._inv32 = self.inverse_diagonal.astype(np.float32)
 
     def update(self, comm: Any, matrix: sparse.csr_matrix) -> None:
         """Take a new ``matrix`` of the same pattern. Collective."""
@@ -1053,6 +1053,47 @@ class DistributedMultigrid:
             self._add_level(rows, kept, numbers, there)
             shape, here = coarse, there
 
+    def _gather_levels(self) -> None:
+        """The V-cycle of the gathered levels, whole on every rank and in node order."""
+        gathered = self.num_distributed
+        numbering = self._numbering[gathered:]
+        places, lattices = zip(*(level.whole() for level in numbering), strict=True)
+        below = []
+        for k, rows in enumerate(self._prolongations[gathered:]):
+            entries = rows.tocoo()
+            pieces = [(entries.row + numbering[k].low, entries.col, entries.data)]
+            if self._size > 1:
+                pieces = self.comm.allgather(pieces[0])
+            row, column, data = (
+                np.concatenate([piece[i] for piece in pieces]) for i in range(3)
+            )
+            below.append(
+                sparse.csr_matrix(
+                    (data, (places[k][row], places[k + 1][column])),
+                    shape=(numbering[k].size, numbering[k + 1].size),
+                )
+            )
+        del self._prolongations[gathered:], self._numbering[gathered + 1 :]
+        #: The place in node order of every unknown of the first gathered level.
+        self._places = places[0]
+        self._gathered = VCycle(
+            below,
+            list(lattices),
+            smoother="gauss-seidel",
+            smoothing_steps=self.smoothing_steps,
+            num_threads=self.num_threads,
+        )
+
+    def _to_parts(self, values: np.ndarray) -> np.ndarray:
+        """Values on the system's rows of all ranks, at the own unknowns. Collective."""
+        return self._route.send(values)[self._arrivals]
+
+    def _from_parts(self, values: np.ndarray) -> np.ndarray:
+        """Values at the ranks' own unknowns, on this rank's rows of the system. Collective."""
+        arrived = np.empty_like(values)
+        arrived[self._arrivals] = values
+        return self._route.back(arrived)
+
     def _build_levels(self, system: LinearSystem, coarsest_unknowns: int) -> None:
         """Split the unknowns of all levels, find the interpolations, gather the small levels."""
         comm = self.comm
@@ -1128,47 +1169,6 @@ class DistributedMultigrid:
         self._near: list[tuple[np.ndarray, np.ndarray, sparse.csr_matrix] | None]
         self._near = [None] * gathered
         self._sums: list[_RowSum | None] = [None] * gathered
-
-    def _gather_levels(self) -> None:
-        """The V-cycle of the gathered levels, whole on every rank and in node order."""
-        gathered = self.num_distributed
-        numbering = self._numbering[gathered:]
-        places, lattices = zip(*(level.whole() for level in numbering), strict=True)
-        below = []
-        for k, rows in enumerate(self._prolongations[gathered:]):
-            entries = rows.tocoo()
-            pieces = [(entries.row + numbering[k].low, entries.col, entries.data)]
-            if self._size > 1:
-                pieces = self.comm.allgather(pieces[0])
-            row, column, data = (
-                np.concatenate([piece[i] for piece in pieces]) for i in range(3)
-            )
-            below.append(
-                sparse.csr_matrix(
-                    (data, (places[k][row], places[k + 1][column])),
-                    shape=(numbering[k].size, numbering[k + 1].size),
-                )
-            )
-        del self._prolongations[gathered:], self._numbering[gathered + 1 :]
-        #: The place in node order of every unknown of the first gathered level.
-        self._places = places[0]
-        self._gathered = VCycle(
-            below,
-            list(lattices),
-            smoother="gauss-seidel",
-            smoothing_steps=self.smoothing_steps,
-            num_threads=self.num_threads,
-        )
-
-    def _to_parts(self, values: np.ndarray) -> np.ndarray:
-        """Values on the system's rows of all ranks, at the own unknowns. Collective."""
-        return self._route.send(values)[self._arrivals]
-
-    def _from_parts(self, values: np.ndarray) -> np.ndarray:
-        """Values at the ranks' own unknowns, on this rank's rows of the system. Collective."""
-        arrived = np.empty_like(values)
-        arrived[self._arrivals] = values
-        return self._route.back(arrived)
 
     @sp.profile("patchwork.distributed_multigrid_setup", tags=PROFILE_TAGS)
     def __init__(
@@ -1406,6 +1406,37 @@ class DistributedMultigrid:
             self._stiffness_singular = self.singular
             self._reaction_maps = None
 
+    def _node_rows(self) -> tuple[np.ndarray, sparse.csr_matrix]:
+        """Some nodes, each on one rank, and what they take from the unknowns, by number."""
+        nodes = self._nodes
+        finest = self._numbering[0]
+        if isinstance(nodes, DistributedNodes):
+            chosen = nodes.owned_numbers
+            rows = sparse.csr_matrix(nodes.local_reduction[nodes.local_numbers(chosen)])
+            number = np.full(chosen.size, -1, dtype=np.int64)
+            number[nodes.owned_positions(self._rows)] = self._row_numbers
+            number = nodes.exchange_owned_field(number)
+        else:
+            parts = self.partition.owner(np.asarray(nodes.lattice, dtype=np.int64))
+            chosen = np.flatnonzero(parts == self._rank)
+            rows = sparse.csr_matrix(nodes.reduction[chosen])
+            number = np.full(nodes.num_nodes, -1, dtype=np.int64)
+            near = np.unique(rows.indices)
+            column = np.full(nodes.num_nodes, -1, dtype=np.int64)
+            column[self._unknowns] = np.arange(self._unknowns.size)
+            near = near[column[near] >= 0]
+            number[near] = _fetch(
+                self.comm, self._row_offsets, self._row_numbers, column[near]
+            )
+        entries = rows.tocoo()
+        column = number[entries.col]
+        kept = column >= 0
+        numbered = sparse.csr_matrix(
+            (entries.data[kept], (entries.row[kept], column[kept])),
+            shape=(chosen.size, finest.size),
+        )
+        return chosen, numbered
+
     def _maps_of_reaction(
         self, stiffness: list[sparse.csr_matrix]
     ) -> list[tuple[sparse.csr_matrix, sparse.csr_matrix, np.ndarray]]:
@@ -1440,37 +1471,6 @@ class DistributedMultigrid:
             )
             maps.append(map_of(sparse.csr_matrix(rows @ interpolation), 1))
         return maps
-
-    def _node_rows(self) -> tuple[np.ndarray, sparse.csr_matrix]:
-        """Some nodes, each on one rank, and what they take from the unknowns, by number."""
-        nodes = self._nodes
-        finest = self._numbering[0]
-        if isinstance(nodes, DistributedNodes):
-            chosen = nodes.owned_numbers
-            rows = sparse.csr_matrix(nodes.local_reduction[nodes.local_numbers(chosen)])
-            number = np.full(chosen.size, -1, dtype=np.int64)
-            number[nodes.owned_positions(self._rows)] = self._row_numbers
-            number = nodes.exchange_owned_field(number)
-        else:
-            parts = self.partition.owner(np.asarray(nodes.lattice, dtype=np.int64))
-            chosen = np.flatnonzero(parts == self._rank)
-            rows = sparse.csr_matrix(nodes.reduction[chosen])
-            number = np.full(nodes.num_nodes, -1, dtype=np.int64)
-            near = np.unique(rows.indices)
-            column = np.full(nodes.num_nodes, -1, dtype=np.int64)
-            column[self._unknowns] = np.arange(self._unknowns.size)
-            near = near[column[near] >= 0]
-            number[near] = _fetch(
-                self.comm, self._row_offsets, self._row_numbers, column[near]
-            )
-        entries = rows.tocoo()
-        column = number[entries.col]
-        kept = column >= 0
-        numbered = sparse.csr_matrix(
-            (entries.data[kept], (entries.row[kept], column[kept])),
-            shape=(chosen.size, finest.size),
-        )
-        return chosen, numbered
 
     @sp.profile("patchwork.distributed_multigrid_update", tags=PROFILE_TAGS)
     def update_reaction(self, weights: np.ndarray) -> None:

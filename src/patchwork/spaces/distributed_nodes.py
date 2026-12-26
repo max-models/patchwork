@@ -113,6 +113,10 @@ class DistributedNodes:
         np.minimum.at(owner, point, ranks)
         return owner
 
+    def _leaf_patch_of(self, points: np.ndarray) -> np.ndarray:
+        """A patch next to every node: the last in the list."""
+        return self._leaf.around(points).max(axis=1)
+
     def _hanging_from(self, keys: np.ndarray) -> np.ndarray:
         """The keys of the hanging nodes that take a value from one of the nodes ``keys``."""
         leaf = self._leaf
@@ -134,10 +138,6 @@ class DistributedNodes:
         masters, rows = leaf.reduction(found)
         mine = np.isin(masters, keys, assume_unique=True)
         return found[np.asarray(rows[:, mine].getnnz(axis=1)) > 0]
-
-    def _leaf_patch_of(self, points: np.ndarray) -> np.ndarray:
-        """A patch next to every node: the last in the list."""
-        return self._leaf.around(points).max(axis=1)
 
     # Numbering and local space --------------------------------------------------#
     def _corner_points(self, lower: np.ndarray, span: np.ndarray) -> np.ndarray:
