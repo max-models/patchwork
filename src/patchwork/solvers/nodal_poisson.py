@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -153,19 +153,20 @@ def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
 
 
 def _pinned_nodes_distributed(nodes: Any, pinned: Any) -> np.ndarray:
-    """``pinned`` as int64 global node numbers of non-hanging nodes."""
-    pinned = np.asarray(pinned)
-    if pinned.size == 0:
-        return np.zeros(0, dtype=np.int64)
-    if not np.issubdtype(pinned.dtype, np.integer):
-        raise TypeError(f"pinned must be integer node numbers, got {pinned.dtype}")
-    pinned = pinned.astype(np.int64).reshape(-1)
-    bad = (pinned < 0) | (pinned >= nodes.total_nodes)
-    if bad.any():
-        raise IndexError(
-            f"pinned node {int(pinned[bad][0])} is not one of the "
-            f"{nodes.total_nodes} nodes"
-        )
+    """``pinned`` of all ranks as int64 global node numbers of non-hanging nodes. Collective."""
+    comm = nodes.hierarchy.comm
+    with _raised_on_all(comm, "take its pinned nodes"):
+        pinned = np.asarray(pinned)
+        if pinned.size and not np.issubdtype(pinned.dtype, np.integer):
+            raise TypeError(f"pinned must be integer node numbers, got {pinned.dtype}")
+        pinned = pinned.astype(np.int64).reshape(-1)
+        bad = (pinned < 0) | (pinned >= nodes.total_nodes)
+        if bad.any():
+            raise IndexError(
+                f"pinned node {int(pinned[bad][0])} is not one of the "
+                f"{nodes.total_nodes} nodes"
+            )
+    pinned = np.unique(np.concatenate(comm.allgather(pinned)))
     owned_hanging = nodes.local_hanging[nodes._owned_local].astype(bool)
     hanging = nodes.query_owned_field(pinned, owned_hanging)
     if hanging.any():
@@ -173,7 +174,7 @@ def _pinned_nodes_distributed(nodes: Any, pinned: Any) -> np.ndarray:
             f"pinned node {int(pinned[hanging][0])} hangs: it is "
             "interpolated, not an unknown"
         )
-    return np.unique(pinned)
+    return pinned
 
 
 def _summed(
@@ -1334,6 +1335,12 @@ class NodalPoisson:
             minlength=nodes.num_nodes,
         )
 
+    def _on_all_ranks(self, what: str) -> AbstractContextManager[None]:
+        """`_raised_on_all` where the ranks set up one solver together."""
+        comm = self.nodes.hierarchy.comm
+        together = self.backend.distributed and comm.Get_size() > 1
+        return _raised_on_all(comm, what) if together else nullcontext()
+
     def _reaction_of(self, reaction: np.ndarray | float | None) -> np.ndarray | None:
         """The reaction coefficient on all nodes, or None."""
         if reaction is None:
@@ -2032,36 +2039,37 @@ class NodalPoisson:
         self._embedded = tuple(embedded)
         self._min_fraction = float(min_fraction)
         self._edges = edges
-        self._tensor, self._edge_scale = self._coefficients(
-            coefficient, edge_coefficient
-        )
+        with self._on_all_ranks("take its coefficients and conditions"):
+            self._tensor, self._edge_scale = self._coefficients(
+                coefficient, edge_coefficient
+            )
+            self._reaction = self._reaction_of(reaction)
+            known = faces_of(hierarchy.ndim)
+            axis_face = metric == "cylindrical" and hierarchy.on_axis
+            if axis_face and isinstance((faces or {}).get("x_lower"), Dirichlet):
+                raise ValueError(
+                    "x_lower is the axis of the cylindrical domain: it takes no "
+                    "Dirichlet condition"
+                )
+            unknown = set(faces or ()) - set(known) - {INNER}
+            if unknown:
+                raise ValueError(
+                    f"unknown faces {sorted(unknown)}; expected {[*known, INNER]}"
+                )
+            self._faces: dict[str, Dirichlet | Neumann] = {}
+            for face, (axis, _) in known.items():
+                if hierarchy.periodic[axis]:
+                    if faces and face in faces:
+                        raise ValueError(
+                            f"{face} is on a periodic axis: it takes no condition"
+                        )
+                    continue
+                if axis_face and face == "x_lower":
+                    continue  # the axis: no flux through it, no condition
+                self._faces[face] = (faces or {}).get(face, Dirichlet(0.0))
+            # after the faces of the rectangle, which decide the nodes they share
+            self._faces[INNER] = (faces or {}).get(INNER, Dirichlet(0.0))
         self.volumes = self._control_volumes()
-        self._reaction = self._reaction_of(reaction)
-        known = faces_of(hierarchy.ndim)
-        axis_face = metric == "cylindrical" and hierarchy.on_axis
-        if axis_face and isinstance((faces or {}).get("x_lower"), Dirichlet):
-            raise ValueError(
-                "x_lower is the axis of the cylindrical domain: it takes no "
-                "Dirichlet condition"
-            )
-        unknown = set(faces or ()) - set(known) - {INNER}
-        if unknown:
-            raise ValueError(
-                f"unknown faces {sorted(unknown)}; expected {[*known, INNER]}"
-            )
-        self._faces: dict[str, Dirichlet | Neumann] = {}
-        for face, (axis, _) in known.items():
-            if hierarchy.periodic[axis]:
-                if faces and face in faces:
-                    raise ValueError(
-                        f"{face} is on a periodic axis: it takes no condition"
-                    )
-                continue
-            if axis_face and face == "x_lower":
-                continue  # the axis: no flux through it, no condition
-            self._faces[face] = (faces or {}).get(face, Dirichlet(0.0))
-        # after the faces of the rectangle, which decide the nodes they share
-        self._faces[INNER] = (faces or {}).get(INNER, Dirichlet(0.0))
         if self._distributed_local:
             self._assemble_distributed()
             self._update_values_distributed()
@@ -2160,8 +2168,9 @@ class NodalPoisson:
         nothing is assembled or reduced again.
         """
         self._check_layout()
-        self._reaction_arg = reaction
-        self._reaction = self._reaction_of(reaction)
+        with self._on_all_ranks("take its reaction"):
+            values = self._reaction_of(reaction)
+        self._reaction_arg, self._reaction = reaction, values
         if self._distributed_local:
             self._react_local()
             self._update_values_distributed()
@@ -2213,9 +2222,7 @@ class NodalPoisson:
                     "of the mesh: pass nodes=CompositeNodes(hierarchy) to the solver for "
                     "an edge coefficient"
                 )
-            with _raised_on_all(self.nodes.hierarchy.comm, "take its coefficient"):
-                tensor, scale = self._coefficients(coefficient, None)
-        else:
+        with self._on_all_ranks("take its coefficient"):
             tensor, scale = self._coefficients(coefficient, edge_coefficient)
         self._tensor, self._edge_scale = tensor, scale
         self._coefficient_arg = coefficient
@@ -2251,7 +2258,9 @@ class NodalPoisson:
         interpolations and coarse operators away from them are kept and only the
         rest is built (`assembled_rows`); the result is that of a fresh solver.
         ``pinned`` node numbers and coefficient or reaction arrays belong to the
-        old layout: they must be given again in ``options``.
+        old layout: they must be given again in ``options``, in the numbering the
+        constructor takes. A solver with a `CompositeNodes` on several ranks is
+        followed by one with a `CompositeNodes`.
         A body changed in place takes effect with a changed layout only.
         """
         self._check_layout()
@@ -2288,6 +2297,14 @@ class NodalPoisson:
         }
         if layout != self._layout:
             require_scalars(kept, options)
+        own: dict[str, Any] = {}
+        if self._distributed_local:
+            # arrays in the numbering of this solver's nodes, not in the constructor's
+            comm = self.nodes.hierarchy.comm
+            for name in ("coefficient", "reaction"):
+                here = name not in options and np.ndim(kept[name]) > 0
+                if comm.allreduce(int(here)):
+                    own[name], kept[name] = kept[name], None
         defaults: dict[str, Any] = {
             "faces": dict(self._faces),
             "embedded": self._embedded,
@@ -2310,7 +2327,21 @@ class NodalPoisson:
             move = PatchMove.between(self._layout, layout)
             if move is not None:
                 defaults["_moved"] = (self, move)
-        return NodalPoisson(hierarchy, **defaults)
+        if not self._distributed_local and "_moved" not in defaults:
+            # the callers' node arrays are in the whole numbering
+            if "nodes" not in defaults:
+                defaults["nodes"] = CompositeNodes(hierarchy)
+        new = NodalPoisson(hierarchy, **defaults)
+        if own and not new._distributed_local:
+            raise ValueError(
+                f"the {' and '.join(own)} array is on this rank's part of the mesh and the "
+                "new solver has the whole numbering: pass it again to rebuild"
+            )
+        if "coefficient" in own:
+            new.set_coefficient(own["coefficient"])
+        if "reaction" in own:
+            new.set_reaction(own["reaction"])
+        return new
 
     def set_conditions(
         self,
@@ -2332,23 +2363,24 @@ class NodalPoisson:
         """
         self._check_layout()
         kind_changed = False
-        for face, condition in (faces or {}).items():
-            if face not in self._faces:
-                raise ValueError(f"{face} takes no condition")
-            kind_changed |= type(condition) is not type(self._faces[face])
-            self._faces[face] = condition
         embedded_changed = embedded is not None
-        if embedded is not None:
-            self._embedded = tuple(embedded)
-        if body_values is not None:
-            if len(body_values) != len(self._embedded):
-                raise ValueError("one potential per embedded body is needed")
-            self._embedded = tuple(
-                replace(body, gradient=float(value))
-                if isinstance(body, EmbeddedNeumann)
-                else replace(body, value=float(value))
-                for body, value in zip(self._embedded, body_values, strict=True)
-            )
+        with self._on_all_ranks("take its conditions"):
+            bodies = self._embedded if embedded is None else tuple(embedded)
+            for face, condition in (faces or {}).items():
+                if face not in self._faces:
+                    raise ValueError(f"{face} takes no condition")
+                kind_changed |= type(condition) is not type(self._faces[face])
+            if body_values is not None:
+                if len(body_values) != len(bodies):
+                    raise ValueError("one potential per embedded body is needed")
+                bodies = tuple(
+                    replace(body, gradient=float(value))
+                    if isinstance(body, EmbeddedNeumann)
+                    else replace(body, value=float(value))
+                    for body, value in zip(bodies, body_values, strict=True)
+                )
+        self._faces.update(faces or {})
+        self._embedded = bodies
         if kind_changed or embedded_changed:
             self.cache_invalidations += 1
             self._device = DeviceOperators()

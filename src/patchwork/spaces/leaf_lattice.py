@@ -243,32 +243,43 @@ class LeafLattice:
         low = np.zeros(self.ndim, dtype=np.int64) if low is None else low
         high = self.cells if high is None else high
         keys, suspects = [], []
-        for number, span in enumerate(self.spans):
-            axes, ends = [], []
-            for axis in range(self.ndim):
-                lo, hi = self.lower[number, axis], self.upper[number, axis]
-                values = np.arange(lo, hi + 1, span)
-                end = (values == lo) | (values == hi)
-                if self.periodic[axis]:
-                    values = values % self.cells[axis]
-                chosen = (values >= low[axis]) & (values <= high[axis])
-                axes.append(values[chosen])
-                ends.append(end[chosen])
-            if not all(values.size for values in axes):
-                continue
-            key = np.zeros((1,) * self.ndim, dtype=np.int64)
-            edge = np.zeros((1,) * self.ndim, dtype=bool)
-            for axis, (values, end) in enumerate(zip(axes, ends, strict=True)):
-                shape = [1] * self.ndim
-                shape[axis] = -1
-                key = key * (int(self.cells[axis]) + 1) + values.reshape(shape)
-                edge = edge | end.reshape(shape)
-            keys.append(key.reshape(-1))
-            if self.levels[number] > 0:
-                # a node hangs only on the boundary of a refined patch
-                suspects.append(key[edge])
-        if not keys:
+        near = np.ones(self.spans.size, dtype=bool)
+        for axis in range(self.ndim):
+            if not self.periodic[axis]:
+                near &= self.lower[:, axis] <= high[axis]
+                near &= self.upper[:, axis] >= low[axis]
+        # the patches of one shape together: there may be thousands of small ones
+        near = np.flatnonzero(near)
+        if not near.size:
             return np.zeros((0, self.ndim), dtype=np.int64), np.zeros(0, dtype=bool)
+        counts = (self.upper - self.lower)[near] // self.spans[near, None]
+        shapes = np.column_stack((counts, self.levels[near]))
+        kinds, kind = np.unique(shapes, axis=0, return_inverse=True)
+        order = np.argsort(kind.reshape(-1), kind="stable")
+        ends = np.cumsum(np.bincount(kind.reshape(-1), minlength=len(kinds)))
+        for (*count, level), alike in zip(
+            kinds, np.split(near[order], ends[:-1]), strict=True
+        ):
+            span = self.spans[alike[0]]
+            key = np.zeros((alike.size,) + (1,) * self.ndim, dtype=np.int64)
+            edge = np.zeros(key.shape, dtype=bool)
+            inside = np.ones(key.shape, dtype=bool)
+            for axis, n in enumerate(count):
+                values = self.lower[alike, axis, None] + np.arange(n + 1) * span
+                if self.periodic[axis]:
+                    values %= self.cells[axis]
+                chosen = (values >= low[axis]) & (values <= high[axis])
+                used = np.flatnonzero(chosen.any(axis=0))
+                shape = [alike.size] + [1] * self.ndim
+                shape[axis + 1] = used.size
+                key = key * (int(self.cells[axis]) + 1) + values[:, used].reshape(shape)
+                inside = inside & chosen[:, used].reshape(shape)
+                shape[0] = 1
+                edge = edge | ((used == 0) | (used == n)).reshape(shape)
+            keys.append(key[inside])
+            if level > 0:
+                # a node hangs only on the boundary of a refined patch
+                suspects.append(key[inside & edge])
         found = sorted_unique(np.concatenate(keys))
         hangs = np.zeros(found.size, dtype=bool)
         if suspects:

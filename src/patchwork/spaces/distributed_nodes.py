@@ -18,17 +18,21 @@ needs:
 
 The public attributes `owned`, `num_nodes`, `coordinates`, `lattice`,
 `hanging`, `volumes` ... are the global ones when they do not cost a full node
-space to answer, and otherwise are computed on demand (or the method builds a
-full `CompositeNodes` as a fallback).
+space to answer, and otherwise are computed on demand. `deposit`, `deposit_owned`,
+`fetch`, `node_sum`, `evaluation` and `reduction` build a full `CompositeNodes` at their
+first call; `from_patches` and `to_patches` work from the rank's own patches.
 """
 
 from __future__ import annotations
 
+import itertools
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import numpy as np
 import scipy.sparse as sparse
 
+from patchwork.mesh.hierarchy import field_blocks
 from patchwork.spaces.boundaries import INNER, faces_of
 from patchwork.spaces.leaf_lattice import LeafLattice, lattice_keys, sorted_unique
 
@@ -71,11 +75,11 @@ class DistributedNodes:
             first, last, span = box[:, 0], box[:, 1], leaf.spans[number]
             leaves = np.ones(last - first, dtype=bool)
             # the patches of the next level hold all finer ones
-            for finer in np.flatnonzero(leaf.levels == patch.level + 1):
-                low = np.maximum(leaf.lower[finer] // span, first) - first
-                high = np.minimum(leaf.upper[finer] // span, last) - first
-                if np.all(low < high):
-                    leaves[tuple(map(slice, low, high))] = False
+            finer = leaf.levels == patch.level + 1
+            low = np.maximum(leaf.lower[finer] // span, first) - first
+            high = np.minimum(leaf.upper[finer] // span, last) - first
+            for k in np.flatnonzero(np.all(low < high, axis=1)):
+                leaves[tuple(map(slice, low[k], high[k]))] = False
             around = np.pad(leaves, 1)
             some = every = around
             keys = np.zeros((1,) * self.ndim, dtype=np.int64)
@@ -187,7 +191,6 @@ class DistributedNodes:
             face: ([], [], []) for face in (*faces, INNER)
         }
         if self.cell_lower.size:
-            base_span = self._base_span
             centre = self.cell_lower + 0.5 * self.cell_span[:, None]
             for face, (axis, side) in faces.items():
                 beyond = self.cell_lower[:, axis] + (
@@ -200,11 +203,9 @@ class DistributedNodes:
                     at_rectangle = (beyond < 0) | (beyond >= cells[axis])
                 where = self.cell_lower.copy()
                 where[:, axis] = np.clip(beyond, 0, cells[axis] - 1)
-                base_cell = where // base_span
-                inside = np.zeros(base_cell.shape[0], dtype=bool)
-                for lo, hi in self._base_boxes:
-                    inside |= np.all((base_cell >= lo) & (base_cell < hi), axis=1)
-                outside = at_rectangle | ~inside
+                outside = at_rectangle
+                if not self._leaf.filled:
+                    outside = at_rectangle | (self._leaf.patches_at(where) < 0)
                 midpoint = centre.copy()
                 midpoint[:, axis] += (0.5 if side else -0.5) * self.cell_span
                 on_side = np.flatnonzero(self._corners[:, axis] == side)
@@ -407,7 +408,6 @@ class DistributedNodes:
         self._periodic = tuple(bool(p) for p in hierarchy.periodic)
         self._spacing = np.array(hierarchy.spacing(finest), dtype=float)
         self._origin = np.asarray(hierarchy.lower_bound, dtype=float)
-        ratio = int(hierarchy.refinement_ratio)
         self.mapped = False
         self.logical_lower: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
         self.logical_span: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
@@ -429,15 +429,9 @@ class DistributedNodes:
         )
         rows = np.array([patch.shape[0] for patch in self._patches])
         self._row_starts = np.cumsum(rows) - rows
-        self._base_boxes = [
-            (
-                np.array([box[0] for box in patch.box], dtype=np.int64),
-                np.array([box[1] for box in patch.box], dtype=np.int64),
-            )
-            for patch in self._patches
-            if patch.level == 0
-        ]
-        self._base_span = ratio**finest
+        self._numbers = {(p.level, p.box): k for k, p in enumerate(self._patches)}
+        #: Where `from_patches` takes and sends the values, for the blocks it was made for.
+        self._reads: tuple[Any, ...] | None = None
         self._corners = leaf.corners
         self._build()
 
@@ -674,12 +668,7 @@ class DistributedNodes:
 
     def _patch_node_coords(self, patch: Patch) -> tuple[np.ndarray, tuple[int, ...]]:
         """Finest-lattice coordinates and shape of the node grid of ``patch``."""
-        number = next(
-            i
-            for i, item in enumerate(self._patches)
-            if item.level == patch.level and item.box == patch.box
-        )
-        span = int(self._spans[number])
+        span = int(self._spans[self._numbers[patch.level, patch.box]])
         axes = [np.arange(lo, hi + 1, dtype=np.int64) * span for lo, hi in patch.box]
         shape = tuple(axis.size for axis in axes)
         grid = np.meshgrid(*axes, indexing="ij")
@@ -692,7 +681,11 @@ class DistributedNodes:
     def _global_ids_of_coords(self, coords: np.ndarray) -> np.ndarray:
         """Global node numbers of arbitrary lattice points (collective)."""
         coords = np.asarray(coords, dtype=np.int64).reshape(-1, self.ndim)
-        owners = self._owners(coords)
+        owners = np.full(len(coords), self.rank, dtype=np.int64)
+        others = np.flatnonzero(
+            ~np.isin(lattice_keys(coords, self._cells), self._owned_keys)
+        )
+        owners[others] = self._owners(coords[others])
         missing = owners == _MAX_RANK
         if self.size > 1:
             any_missing = max(self.comm.allgather(int(missing.any())))
@@ -711,7 +704,7 @@ class DistributedNodes:
 
     def to_patches(self, values: np.ndarray, name: str) -> None:
         """Write node values ``(total_nodes,)`` into the node-centered field ``name``."""
-        values = np.asarray(values)
+        values = xp.to_numpy(values)
         patches = self.hierarchy.local_patches
         coords_list = []
         shapes = []
@@ -731,14 +724,92 @@ class DistributedNodes:
             offset += size
             array = patch.field(name)
             block = tuple(slice(b0, b1) for b0, b1 in array.layout.index_bounds)
-            array.local[...] = values[local_ids][block]
+            part = values[local_ids][block]
+            array.local[...] = xp.to_cupy(part) if xp.is_gpu(array.local) else part
+
+    def _plan_reads(self, layouts: dict) -> tuple[Any, ...]:
+        """The places in this rank's blocks of the nodes it gives, and in the owned ones.
+
+        A node shared by several patches is read from the finest, the last of that level in
+        the order of the patches; one that a patch holds twice, on a periodic seam, from the
+        upper copy (`CompositeNodes.from_patches`): both are sent and it arrives last, as a
+        patch's rows go to its ranks in increasing order. Collective.
+        """
+        leaf = self._leaf
+        chosen, points = [], [np.zeros((0, self.ndim), dtype=np.int64)]
+        for patch in self.hierarchy.local_patches:
+            number = self._numbers[patch.level, patch.box]
+            members, replicated = layouts[number]
+            if replicated and members[0][0] != self.rank:
+                chosen.append(np.zeros(0, dtype=np.int64))
+                continue
+            block = dict(members)[self.rank]
+            axes = [
+                (lo + np.arange(*bounds)) * leaf.spans[number]
+                for (lo, _), bounds in zip(patch.box, block, strict=True)
+            ]
+            mine = np.ones([axis.size for axis in axes], dtype=bool)
+            # the nodes of the later patches, and of their periodic images
+            shifts = [
+                (0, n, -n) if periodic else (0,)
+                for n, periodic in zip(self._cells, self._periodic, strict=True)
+            ]
+            for image in itertools.product(*shifts):
+                shift = np.array(image, dtype=np.int64)
+                low = leaf.lower[number + 1 :] - shift
+                high = leaf.upper[number + 1 :] - shift
+                start = [np.searchsorted(a, low[:, k]) for k, a in enumerate(axes)]
+                stop = [
+                    np.searchsorted(a, high[:, k], side="right")
+                    for k, a in enumerate(axes)
+                ]
+                start, stop = np.column_stack(start), np.column_stack(stop)
+                for k in np.flatnonzero(np.all(start < stop, axis=1)):
+                    mine[tuple(map(slice, start[k], stop[k]))] = False
+            index = np.nonzero(mine)
+            chosen.append(np.flatnonzero(mine))
+            at = [axis[i] for axis, i in zip(axes, index, strict=True)]
+            points.append(leaf.wrap(np.column_stack(at)))
+        ids = self._global_ids_of_coords(np.concatenate(points))
+        owners = np.searchsorted(self._node_offsets, ids, side="right") - 1
+        sent = [np.flatnonzero(owners == owner) for owner in range(self.size)]
+        arrived = self.comm.alltoall(
+            [ids[s] - self._node_offsets[q] for q, s in enumerate(sent)]
+        )
+        return chosen, sent, arrived
 
     def from_patches(self, name: str) -> np.ndarray:
-        """Node values on all nodes from the node-centered field ``name``."""
-        full_values = self._require_full().from_patches(name)
-        result = np.empty(self.total_nodes, dtype=full_values.dtype)
-        result[self._full_to_dist] = full_values
-        return result
+        """Node values on all nodes from the node-centered field ``name``.
+
+        The values `CompositeNodes.from_patches` takes, from the patches this rank holds.
+        Collective. Fields on the device give a device array.
+        """
+        if name not in self.hierarchy.field_names:
+            raise KeyError(f"the hierarchy has no field {name!r}")
+        if name in self.hierarchy.field_names:
+            centering = self.hierarchy.centering(name)
+            if centering != "node":
+                raise ValueError(f"field {name!r} is {centering}-centered, not node")
+        layouts = self.hierarchy._schedule("blocks", name, field_blocks)
+        if self._reads is None or self._reads[0] != layouts:
+            self._reads = (layouts, *self._plan_reads(layouts))
+        _, chosen, sent, arrived = self._reads
+        blocks = [p.field(name).local for p in self.hierarchy.local_patches]
+        values = np.concatenate(
+            [
+                np.zeros(0),
+                *(
+                    xp.to_numpy(block).reshape(-1)[places]
+                    for block, places in zip(blocks, chosen, strict=True)
+                ),
+            ]
+        )
+        owned = np.empty(self._owned_keys.size)
+        parts = self.comm.alltoall([values[places] for places in sent])
+        for places, part in zip(arrived, parts, strict=True):
+            owned[places] = part
+        result = self.gather_owned_field(owned)
+        return xp.to_cupy(result) if any(map(xp.is_gpu, blocks)) else result
 
     def deposit(
         self,

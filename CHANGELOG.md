@@ -29,7 +29,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   nodes of `solver.nodes` are then numbered rank by rank; pass `nodes=CompositeNodes(hierarchy)`
   for the numbering of the whole mesh on every rank. `set_coefficient` works on several ranks, with
   a value per leaf cell of the rank's `solver.nodes`, and an error on one rank during the setup
-  is raised on all.
+  is raised on all. `solve("rho", "phi")` reads the field from the rank's own patches.
+  `DistributedNodes.deposit`, `deposit_owned`, `fetch`, `node_sum` and `evaluation` still build
+  the whole numbering at their first call.
   On a 3-level 3D mesh of 0.75 million nodes (64^3 base) the largest peak memory of one rank falls
   from 851 to 527 MB on 4 ranks and from 1197 to 910 MB on 2, and the build takes 1.8 instead of 2.2 s on
   4 ranks; with 3.2 million nodes on 4 ranks 1.7 instead of 3.2 GB and 12.6 instead of 22.4 s.
@@ -59,7 +61,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the old operator after a new reaction or coefficient that left the sparsity as it was.
 - `NodalPoisson.rebuild` with `"distributed-multigrid"` on an unchanged layout shared the levels
   with the old solver, whose operator then changed with the new one's.
-- `"distributed-multigrid"` no longer fails where a rank has no unknowns on a coarse level.
+- `"distributed-multigrid"` no longer fails where a rank has no unknowns on a coarse level, also
+  if it has ghosts there.
+- `"distributed-multigrid"` solves again after a source with a NaN; every later solve failed.
+- `NodalPoisson.rebuild` with new conditions keeps a reaction or coefficient array that was set on
+  a distributed solver (`"petsc"`) in the numbering of its nodes.
+- An invalid `pinned`, reaction or condition on one rank is raised on all ranks of a distributed
+  solve; the others waited for ever.
 - The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
   "Factor is exactly singular" or takes hundreds of iterations for some embedded bodies. Coarse
   nodes inside a body could reach the same single free fine node, so the coarse operator was

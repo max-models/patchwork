@@ -11,8 +11,10 @@ Prints ``MPI_JOB_OK`` on rank 0 if all checks pass; a failed check aborts the jo
 
 from __future__ import annotations
 
+import time
 import traceback
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -153,12 +155,9 @@ def same_solution(what: str, solver, serial, tolerance: float = 1e-8) -> None:
     x = serial.nodes.coordinates.T
     source = np.exp(-sum((c - 0.45) ** 2 for c in x) / 0.05)
     expected = serial.solve(source)
-    if serial.system.singular:
-        expected -= (serial.volumes @ expected) / serial.volumes.sum()
     order = place(solver, serial)
+    # the constant of a singular problem too: the mean over the volumes is zero
     found = solver.solve(on_nodes(solver, serial, source))[order]
-    if serial.system.singular:
-        found -= (serial.volumes @ found) / serial.volumes.sum()
     error = np.abs(found - expected).max() / np.abs(expected).max()
     check(error < tolerance, f"{what}: the solution differs by {error:.1e}")
 
@@ -208,6 +207,67 @@ def compare(what: str, build, *, whole: bool = True, **kwargs) -> tuple:
     return local, serial
 
 
+def tiny() -> None:
+    """Ranks without unknowns on a split level, and with ghosts there: they still exchange."""
+
+    def three(comm) -> AMRHierarchy:
+        return AMRHierarchy(base_shape=(3,), comm=comm)
+
+    def corner(comm) -> AMRHierarchy:
+        """Refined towards one cell: most unknowns of the coarse levels are elsewhere."""
+        mesh = AMRHierarchy(
+            base_shape=(24, 4),
+            base_boxes=boxes((24, 4), 4),
+            placement="balanced",
+            comm=comm,
+        )
+        for level in range(1, 6):
+            low = 12 * 2**level
+            mesh.add_patch(
+                level=level, box=((low, low + 2**level), (2 * 2**level, 3 * 2**level))
+            )
+        return mesh
+
+    all_split = {"gathered_unknowns": 0, "coarsest_unknowns": 1}
+    faces = {"x_lower": Neumann(0.3)}
+    waiting = 0
+    for what, build in (("three cells", three), ("one refined cell", corner)):
+        local, _ = compare(what, build, faces=faces, backend=backend(**all_split))
+        waiting += sum(
+            level.size == 0 and level.ghosts.size > 0 for level in local.solver.levels
+        )
+    waiting = WORLD.allreduce(waiting)
+    check(waiting > 0 or SIZE < 4, "no rank has ghosts only")
+
+
+def many_patches() -> None:
+    """The setup takes no time of cells times patches: as fast as from the whole numbering."""
+    step, shape = 4, (256, 256)
+
+    def mesh() -> AMRHierarchy:
+        return AMRHierarchy(
+            base_shape=shape,
+            base_boxes=boxes(shape, step),
+            placement="balanced",
+            comm=WORLD,
+        )
+
+    def seconds(whole: bool) -> float:
+        times = []
+        for _ in range(2):
+            hierarchy = mesh()
+            WORLD.Barrier()
+            start = time.perf_counter()
+            nodes = CompositeNodes(hierarchy) if whole else None
+            NodalPoisson(hierarchy, backend=backend(), nodes=nodes)
+            WORLD.Barrier()
+            times.append(time.perf_counter() - start)
+        return WORLD.allreduce(min(times), op=MPI.MAX)
+
+    local, whole = seconds(False), seconds(True)
+    check(local < 4 * whole, f"4096 patches: {local:.2f} s, all nodes {whole:.2f} s")
+
+
 def raises(what: str, error, build, text: str = "") -> None:
     """Every rank raises (this one ``error`` or, for another rank's, a `RuntimeError`)."""
     try:
@@ -228,6 +288,67 @@ def line(comm) -> AMRHierarchy:
     )
     mesh.add_patch(level=1, box=((100, 160),))
     return mesh
+
+
+def fields() -> None:
+    """The node values of a field, from the patches of every rank, and the solve by name."""
+
+    def seam(comm) -> AMRHierarchy:
+        mesh = AMRHierarchy(base_shape=(16, 12), periodic=(True, True), comm=comm)
+        mesh.add_patch(level=1, box=((0, 8), (0, 24)))
+        mesh.add_patch(level=1, box=((24, 32), (4, 16)))
+        return mesh
+
+    def around(comm) -> AMRHierarchy:
+        """A patch around the period, its first rows on the last rank."""
+        mesh = AMRHierarchy(base_shape=(16, 12), periodic=(True, False), comm=comm)
+        mesh.add_patch(
+            level=1, box=((0, 32), (4, 16)), ranks=list(range(comm.Get_size()))[::-1]
+        )
+        return mesh
+
+    def beside(comm) -> AMRHierarchy:
+        return plane(comm, periodic=(True, False), patches=((1, ((56, 64), (12, 32))),))
+
+    meshes = {
+        "patches in turn": plane,
+        "all on one rank": lambda c: plane(c, spread=False),
+        "a seam": seam,
+        "a patch around the period": around,
+        "a patch beside a seam": beside,
+        "a periodic box": lambda c: cube(c, periodic=(False, True, True)),
+        "a line": line,
+    }
+    for what, build in meshes.items():
+        mesh = build(WORLD)
+        mesh.allocate_field("rho", centering="node", halo=1)
+        for number, patch in enumerate(mesh.patches):
+            if patch.is_local:
+                # another value in every copy of a node
+                array = patch.field("rho")
+                whole = np.random.default_rng(number).random(
+                    [hi - lo + 1 for lo, hi in patch.box]
+                )
+                block = tuple(slice(*bounds) for bounds in array.layout.index_bounds)
+                array.local[...] = whole[block]
+        nodes = CompositeNodes(mesh)
+        expected = nodes.from_patches("rho")
+        with no_whole_nodes():
+            solver = NodalPoisson(mesh, backend=backend())
+            order = place(solver, SimpleNamespace(nodes=nodes))
+            for _ in range(2):  # also with the places found before
+                found = solver.nodes.from_patches("rho")[order]
+                check(np.array_equal(found, expected), f"{what}: the values of a field")
+            potential = solver.solve("rho", "phi")
+        full = NodalPoisson(mesh, nodes=nodes, backend=backend())
+        error = np.abs(potential[order] - full.solve("rho")).max()
+        check(error < 1e-10 * np.abs(potential).max(), f"{what}: the solve by name")
+        # the potential is on the patches
+        written = nodes.from_patches("phi")
+        check(np.array_equal(written, potential[order]), f"{what}: the potential")
+    mesh.allocate_field("cells")
+    raises("an unknown field", KeyError, lambda: solver.solve("nothing"), "nothing")
+    raises("a field of cells", ValueError, lambda: solver.solve("cells"), "cell")
 
 
 def shapes() -> None:
@@ -383,6 +504,32 @@ def changes() -> None:
     solver.set_conditions(faces)
     serial.set_conditions(faces)
     against_new("other conditions", fresh())
+    # a new solver with other conditions keeps what was set on this one's own nodes
+    for name in ("reaction", "coefficient"):
+        values = {
+            s: coefficient(s.nodes)
+            if name == "coefficient"
+            else 1.0e4 * s.nodes.coordinates[:, 0]
+            for s in (solver, serial)
+        }
+        for s in (solver, serial):
+            getattr(s, f"set_{name}")(values[s])
+        other = {"x_lower": Neumann(0.7)}
+        new = solver.rebuild(plane(WORLD), faces=other)
+        check(isinstance(new.nodes, DistributedNodes), "other nodes after a rebuild")
+        same_solution(
+            f"rebuilt with a {name}",
+            new,
+            serial.rebuild(plane(MPI.COMM_SELF), faces=other),
+        )
+        raises(
+            f"a {name} for the whole numbering",
+            ValueError,
+            lambda: solver.rebuild(plane(WORLD), backend="lu"),
+            "pass it again",
+        )
+        for s in (solver, serial):
+            getattr(s, f"set_{name}")(None)
     solver.close()
     check(solver.solver is None, "a closed solver")
     against_new_solver = solver.solve(np.ones(solver.nodes.num_nodes))
@@ -423,6 +570,16 @@ def moves() -> None:
     same_solution(
         "moved patches", after, NodalPoisson(moved(MPI.COMM_SELF), faces=faces)
     )
+    # a caller's arrays in the whole numbering stay right
+    mesh = plane(WORLD)
+    whole = NodalPoisson(
+        mesh, faces=faces, backend=backend(), nodes=CompositeNodes(mesh)
+    )
+    for what, new in (
+        ("moved patches", whole.rebuild(moved(WORLD))),
+        ("other conditions", whole.rebuild(plane(WORLD), faces={})),
+    ):
+        check(isinstance(new.nodes, CompositeNodes), f"{what}: other nodes")
 
 
 def errors() -> None:
@@ -463,7 +620,35 @@ def errors() -> None:
             lambda condition=condition: build(faces=dict.fromkeys(SIDES, condition)),
             text,
         )
+    for pinned, error in ((10**7, IndexError), (0.5, TypeError)):
+        raises(
+            "a pinned node",
+            error,
+            lambda pinned=pinned: build(pinned=[pinned] if RANK == 0 else []),
+            "pinned",
+        )
+    raises(
+        "an unknown face",
+        ValueError,
+        lambda: build(faces={"up": Dirichlet(0.0)} if RANK == 0 else {}),
+        "unknown faces",
+    )
     solver = build()
+    raises(
+        "a reaction of a wrong size",
+        ValueError,
+        lambda: solver.set_reaction(np.ones(solver.nodes.num_nodes + (RANK == 0))),
+        "expected a reaction",
+    )
+    raises(
+        "a condition on an unknown face",
+        ValueError,
+        lambda: solver.set_conditions({"up": Dirichlet(0.0)} if RANK == 0 else {}),
+        "takes no condition",
+    )
+    invalid = np.ones(solver.nodes.num_nodes)
+    invalid[solver.unknowns[solver.unknowns.size // 2]] = np.nan
+    raises("a NaN", RuntimeError, lambda: solver.solve(invalid), "did not converge")
     count = len(solver.nodes.cell_size) + (RANK == 0)
     raises(
         "a coefficient of a wrong size",
@@ -474,7 +659,9 @@ def errors() -> None:
     raises(
         "an edge coefficient",
         NotImplementedError,
-        lambda: solver.set_coefficient(edge_coefficient=np.ones(3)),
+        lambda: solver.set_coefficient(
+            edge_coefficient=np.ones(3) if RANK == 0 else None
+        ),
         "nodes=CompositeNodes",
     )
     raises(
@@ -503,11 +690,21 @@ def choices() -> None:
     whole("a coefficient", plane(WORLD), coefficient=np.ones(len(nodes.cell_span)))
     whole("a reaction", plane(WORLD), reaction=np.ones(nodes.num_nodes))
     whole("graded", plane(WORLD, axis_nodes=[np.linspace(0, 1, 33) ** 1.2, None]))
+    mapped = AMRHierarchy((16, 16), ((1.0, 2.0), (0.0, 0.25)), map="annulus")
+    raises(
+        "mapped patches",
+        ValueError,
+        lambda: NodalPoisson(mapped, backend=backend()),
+        "mapped patches",
+    )
     whole("r-z", plane(WORLD, geometry="cylindrical"), metric="cylindrical")
 
 
 def main() -> None:
     shapes()
+    tiny()
+    many_patches()
+    fields()
     changes()
     moves()
     errors()

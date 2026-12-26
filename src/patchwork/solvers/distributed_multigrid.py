@@ -594,6 +594,8 @@ class _Rows:
         self, x: np.ndarray, out: np.ndarray, keep: float, scale: float, threads: int
     ) -> None:
         """Set ``out`` to ``keep * out + scale * A x``."""
+        if keep == 0.0:
+            out[:] = 0.0  # a NaN of an earlier solve would stay in the product
         if not self.values.size:  # no unknowns here: the kernel takes no empty arrays
             out *= keep
             return
@@ -682,8 +684,8 @@ class _Level:
     def _estimate(self, comm: Any) -> None:
         """The Chebyshev interval from the largest eigenvalue (power iteration).
 
-        A rank with no unknowns takes part in every ``allreduce`` with an empty
-        vector, so the ranks stay in step and the same interval is used on all.
+        A rank with no unknowns takes part in every ``allreduce`` and every exchange
+        (it may have ghosts), so the ranks stay in step and use the same interval.
         """
         vector = np.random.default_rng(1).standard_normal(self.size)
         largest = 1.0
@@ -691,14 +693,13 @@ class _Level:
             norm = float(np.sqrt(comm.allreduce(float(vector @ vector))))
             if norm == 0.0:
                 break
-            if self.size:
-                vector /= norm
-                self.x[: self.size] = vector
-                self.fill_x()
-                out = self.step
-                out[:] = 0.0
-                self.matrix.apply(self.x, out, 0.0, 1.0, 1)
-                vector = self.inverse_diagonal * out
+            vector /= norm
+            self.x[: self.size] = vector
+            self.fill_x()
+            out = self.step
+            out[:] = 0.0
+            self.matrix.apply(self.x, out, 0.0, 1.0, 1)
+            vector = self.inverse_diagonal * out
             largest = float(np.sqrt(comm.allreduce(float(vector @ vector))))
         self.lower, self.upper = 0.1 * largest, 1.1 * largest
 
@@ -818,9 +819,10 @@ class _Level:
         return result
 
     def smooth_chebyshev(self, steps: int) -> None:
-        """Chebyshev iteration with Jacobi preconditioning on ``A x = b``."""
-        if self.size == 0:
-            return
+        """Chebyshev iteration with Jacobi preconditioning on ``A x = b``.
+
+        A rank with no unknowns takes part: it may have ghosts, which the others send.
+        """
         theta = 0.5 * (self.upper + self.lower)
         delta = 0.5 * (self.upper - self.lower)
         sigma = theta / delta
