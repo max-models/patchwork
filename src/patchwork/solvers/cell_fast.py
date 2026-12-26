@@ -120,13 +120,23 @@ def central_nested_eligible(
     return True
 
 
+#: The iterations after which `CompiledCellSolver` gives up and `CellOperator` goes on
+#: with the general multigrid: it needs about 20 where a jump of the coefficient
+#: brings the compiled one to this.
+MAX_COMPILED_ITERATIONS = 60
+
+
+class NotConvergedError(RuntimeError):
+    """The compiled solver did not reach its tolerance."""
+
+
 class CompiledCellSolver:
     """Structured cell assembly and compiled multigrid preconditioner.
 
     The finest level has ``p`` dense patches of ``n x n`` cells (the patch
     levels ``0..p-1``); dropping the finest patch gives the next composite
     level, and the base patch is coarsened uniformly by two while its extent
-    is even and larger than eight cells. The coarsest level is inverted densely.
+    is even and larger than four cells. The coarsest level is inverted densely.
     """
 
     # Assembly ------------------------------------------------------------------#
@@ -319,7 +329,7 @@ class CompiledCellSolver:
         specs: list[dict[str, Any]] = []
         uniform_ns: list[int] = []
         cn = n
-        while cn > 8 and cn % 2 == 0:
+        while cn > 4 and cn % 2 == 0:
             cn = cn // 2
             uniform_ns.append(cn)
         cursor = 0
@@ -534,7 +544,7 @@ class CompiledCellSolver:
         self.arithmetic = 1 if mean == "arithmetic" else 0
         self.symmetric = bool(coarse_fine == "symmetric" or self.npatches <= 1)
         self.rtol = float(rtol)
-        self.max_iterations = int(max_iterations)
+        self.max_iterations = min(int(max_iterations), MAX_COMPILED_ITERATIONS)
         self.smoothing_steps = int(smoothing_steps)
         self.extra_smoothing = 0
         self.restart = max(1, int(restart))
@@ -815,13 +825,16 @@ class CompiledCellSolver:
                 out[start:stop] = view.ravel()
         return out
 
-    def prepare_rhs(self, load: np.ndarray) -> np.ndarray:
-        """Fill the dense right-hand side workspace from a leaf load ``V f``."""
+    def prepare_rhs(self, load: np.ndarray, *, boundary: bool = True) -> np.ndarray:
+        """Fill the dense right-hand side workspace from a leaf load ``V f``.
+
+        Without ``boundary`` the prescribed values are left out.
+        """
         self._ensure_workspace()
         rhs = self._b
         rhs.fill(0.0)
         self._leaf_to_dense(load, rhs)
-        if self.boundary_idx.size:
+        if boundary and self.boundary_idx.size:
             np.add.at(rhs, self.boundary_idx, self.boundary_val)
         return rhs
 
@@ -925,7 +938,7 @@ class CompiledCellSolver:
             self.residuals.append(self.last_residual)
             if self.last_residual <= self.rtol:
                 return x
-        raise RuntimeError(
+        raise NotConvergedError(
             f"the multigrid solve did not converge in {self.max_iterations} "
             f"iterations (relative residual {self.last_residual:.2e})"
         )
@@ -970,7 +983,7 @@ class CompiledCellSolver:
             if self._stats[3] >= 0.5 and self.iterations < self.max_iterations:
                 self._gmres_right(self._b, self.max_iterations - self.iterations)
             else:
-                raise RuntimeError(
+                raise NotConvergedError(
                     f"the multigrid solve did not converge in {self.max_iterations} "
                     f"iterations (relative residual {self.last_residual:.2e})"
                 )
@@ -1074,7 +1087,7 @@ class CompiledCellSolver:
             t_norm = self._true_residual(b, x)
             self.last_residual = t_norm / bnorm
             self.residuals.append(self.last_residual)
-            raise RuntimeError(
+            raise NotConvergedError(
                 f"the multigrid solve did not converge in {self.max_iterations} "
                 f"iterations (relative residual {self.last_residual:.2e})"
             )
