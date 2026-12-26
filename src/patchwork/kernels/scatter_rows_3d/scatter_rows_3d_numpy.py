@@ -42,11 +42,33 @@ def scatter_rows_3d(
     arithmetic are float64. A marker with a zero value deposits nothing, whatever its
     position.
 
+    Parameters
+    ----------
+    px, py, pz : np.ndarray
+        The positions of the markers along each axis.
+    values : np.ndarray
+        What each marker deposits.
+    field : np.ndarray
+        The node values, added to in place.
+    lower_x, lower_y, lower_z : float
+        The position of the first node.
+    cell_size_x, cell_size_y, cell_size_z : float
+        The node spacing.
+    num_x, num_y, num_z : int
+        The number of nodes.
+    periodic_x, periodic_y, periodic_z : int
+        1 for a periodic axis, 0 for a bounded one.
+
     Raises:
     ------
     TypeError
-        If the rows and the values do not share one element type, or the field is not float64.
+        If the rows and the values do not share one element type, the field is not float64
+        or an array does not have one dimension.
     """
+    if any(a.ndim != 1 for a in (px, py, pz, values, field)):
+        raise TypeError(
+            "the marker rows, the values and the field must have 1 dimension"
+        )
     if len({a.dtype for a in (px, py, pz, values)}) > 1 or field.dtype != np.float64:
         raise TypeError(
             "the marker rows and the values must share one element type and the field "

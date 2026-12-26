@@ -285,6 +285,23 @@ def test_mixed_element_types_are_refused(implementation, other):
         deposit(*arrays, *UNIT, 3, 3, 3, 0, 0, 0)
 
 
+@pytest.mark.parametrize("implementation", ["cpp", "numpy", "selected"])
+@pytest.mark.parametrize("shape", [(27, 1), (3, 3, 3), "strided", "row", "values"])
+def test_arrays_of_more_dimensions_are_refused(implementation, shape):
+    """The NumPy version wrote into a copy of a strided 2D field: nothing was deposited."""
+    selected = implementation == "selected"
+    deposit = scatter_rows_3d if selected else _version(implementation)
+    arrays = [np.ones(2), np.ones(2), np.ones(2), np.ones(2), np.zeros(27)]
+    if shape == "strided":
+        arrays[4] = np.zeros((9, 6))[:, ::2]
+    elif shape in ("row", "values"):
+        arrays[0 if shape == "row" else 3] = np.ones((2, 1))
+    else:
+        arrays[4] = np.zeros(shape)
+    with pytest.raises(TypeError):
+        deposit(*arrays, *UNIT, 3, 3, 3, 0, 0, 0)
+
+
 def test_strided_arrays_run_the_numpy_version():
     """The C++ version takes contiguous arrays only: a direct call falls back."""
     positions, values, geometry = _case((0, 1, 1), n=500)
