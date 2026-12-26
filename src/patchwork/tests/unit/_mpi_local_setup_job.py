@@ -183,6 +183,7 @@ def compare(what: str, build, *, whole: bool = True, **kwargs) -> tuple:
         local = NodalPoisson(mesh, **kwargs, **here)
         check(isinstance(local.nodes, DistributedNodes), f"{what}: the whole nodes")
         same_solution(what, local, serial)
+    same_hanging(what, local.nodes, serial.nodes)
     if whole:
         mesh = build(WORLD)
         here = {} if pinned is None else {"pinned": [pinned]}
@@ -192,6 +193,19 @@ def compare(what: str, build, *, whole: bool = True, **kwargs) -> tuple:
         more = abs(local.solver.iterations - full.solver.iterations)
         check(more == 0, f"{what}: {more} other iterations")
     return local, serial
+
+
+def same_hanging(what: str, nodes: DistributedNodes, whole: CompositeNodes) -> None:
+    """A rank knows every node that hangs from one of its own, wherever that one is."""
+    shape = tuple(whole._cells + 1)
+    keys = np.ravel_multi_index(tuple(np.asarray(whole.lattice).T), shape)
+    owned = nodes._owned_keys
+    free = owned[~nodes.local_hanging[nodes._owned_local]]
+    rows = whole.reduction.tocsr()[np.flatnonzero(whole.hanging)]
+    takes = rows[:, np.isin(keys, free)].getnnz(axis=1) > 0
+    expected = np.sort(keys[whole.hanging][takes])
+    found = np.sort(nodes._hanging_from(free))
+    check(np.array_equal(found, expected), f"{what}: the nodes that hang from its own")
 
 
 def raises(what: str, error, build, text: str = "") -> None:
@@ -223,6 +237,10 @@ def shapes() -> None:
         "all on one rank", lambda c: plane(c, spread=False), faces=faces
     )
     check(local.nodes.owned.size == 0 or RANK == SIZE - 1, "patches on other ranks")
+    # a chain: nodes of the finer patch hang from its parent's hanging nodes, and those
+    # from a base node beside the patch, which another rank owns
+    chain = ((1, ((32, 44), (12, 28))), (2, ((66, 82), (24, 48))))
+    compare("a chain", lambda c: plane(c, step=16, patches=chain), faces=faces)
     compare("one box", lambda c: plane(c, step=32, patches=()), faces=faces)
     compare(
         "gauss-seidel",

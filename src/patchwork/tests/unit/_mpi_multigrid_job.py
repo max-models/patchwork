@@ -138,7 +138,7 @@ def check_default_smoother(what: str, build, *, gathered: int = 60, **kwargs) ->
     split = NodalPoisson(
         build(WORLD),
         backend=DistributedMultigridBackend(
-            gathered_unknowns=gathered, num_threads=1, rtol=1e-10
+            gathered_unknowns=gathered, num_threads=1, rtol=1e-12
         ),
         **kwargs,
     )
