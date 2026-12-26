@@ -31,6 +31,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
+  "Factor is exactly singular" or takes hundreds of iterations for some embedded bodies. Coarse
+  nodes inside a body could reach the same single free fine node, so the coarse operator was
+  singular although the operator itself is not (about 4 % of random 16 x 16 meshes with one or
+  two discs).
 - `NodalPoisson.rebuild` and `CellOperator.rebuild` raise when a coefficient, diffusion or
   reaction array of the old layout is not given again on a changed one: an array of the same
   length was applied to the wrong cells.

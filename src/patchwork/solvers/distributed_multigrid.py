@@ -54,6 +54,8 @@ from patchwork.solvers.backends import (
     one_blas_thread,
 )
 from patchwork.solvers.multigrid import (
+    ORPHAN_DIAGONAL,
+    ROUND_OFF_WEIGHT,
     SMOOTHERS,
     CompositeMultigrid,
     MultigridBackend,
@@ -813,6 +815,8 @@ class DistributedMultigrid:
         #: Every level's interpolation rows on this rank and its rows of the restriction.
         self._prolongations = []
         self._restrictions = []
+        #: This rank's orphans of the next level (`multigrid._orphans`), as own rows.
+        self._orphans: list[np.ndarray] = []
         for k in range(gathered):
             here, there = self._numbering[k], self._numbering[k + 1]
             rows = self._interpolation(k, here.order[here.low : here.high])
@@ -822,7 +826,11 @@ class DistributedMultigrid:
             transposed = sparse.csr_matrix(
                 (coo.data, (coo.col, coo.row + here.low)), shape=(there.size, here.size)
             )
-            self._restrictions.append(self._to_owners(transposed, there))
+            restriction = self._to_owners(transposed, there)
+            self._restrictions.append(restriction)
+            alone = restriction.tocoo()
+            alone = alone.row[alone.data > 1.0 - ROUND_OFF_WEIGHT]
+            self._orphans.append(np.setdiff1d(np.arange(there.high - there.low), alone))
         self._transposed = [sparse.csr_matrix(p.T) for p in self._prolongations]
         # for the Galerkin products of operators of one pattern: the operator's columns
         # and their interpolation, and the sum of the ranks' rows
@@ -946,6 +954,14 @@ class DistributedMultigrid:
         if empty.any():
             ones = (np.ones(int(empty.sum())), (rows[empty], there.low + rows[empty]))
             own = sparse.csr_matrix(own + sparse.csr_matrix(ones, shape=own.shape))
+            own.sum_duplicates()
+        orphans = self._orphans[k]
+        if orphans.size:
+            columns = there.low + orphans
+            extra = ORPHAN_DIAGONAL * np.asarray(own[orphans, columns]).ravel()
+            own = sparse.csr_matrix(
+                own + sparse.csr_matrix((extra, (orphans, columns)), shape=own.shape)
+            )
             own.sum_duplicates()
         return own
 

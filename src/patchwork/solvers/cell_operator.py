@@ -492,6 +492,7 @@ class CellMultigrid:
                 operators[-1],
                 changes[depth],
                 changes[depth + 1],
+                nodal=False,
             )
             operators.append(coarse)
             self.coarse_rows.append(int(changes[depth + 1].rows.sum()))
@@ -552,6 +553,7 @@ class CellMultigrid:
             smoother=smoother,
             smoothing_steps=int(smoothing_steps),
             num_threads=_num_threads() if num_threads is None else int(num_threads),
+            nodal=False,
         )
         if _moved is None:
             self.vcycle.take_levels([self.matrix])
