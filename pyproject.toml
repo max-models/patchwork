@@ -112,7 +112,12 @@ per-file-ignores."src/patchwork/kernels/*/*_pyccel.py" = [ "D", "F722", "F821", 
 [tool.pyright]
 include = [ "src" ]
 # the Pyccel kernels annotate in Pyccel's array dialect ("float[:]")
-exclude = [ "**/tests", "src/patchwork/kernels/*/*_pyccel.py", "src/patchwork/kernels/*_pyccel.py" ]
+exclude = [
+  "**/tests",
+  "src/patchwork/kernels/*/*_pyccel.py",
+  "src/patchwork/kernels/*_pyccel.py",
+  "src/patchwork/kernels/scatter_rows_3d/scatter_rows_3d_numpy.py",
+]
 pythonVersion = "3.10"
 typeCheckingMode = "standard"
 

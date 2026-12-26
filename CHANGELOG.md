@@ -12,17 +12,37 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
   where a C++ compiler is available. The spline path deposits and the 1D deposit on composite
   nodes now use threads, and a non-finite or far away position no longer indexes outside the field.
+- `NodalPoisson.rebuild` and `CellOperator.rebuild` keep most of the setup when a regrid moves only
+  some patches: the numbering, the rows of the operator and the interpolations and Galerkin
+  operators of the geometric multigrid away from the patches that came or went are taken over,
+  and the result is the operator of a fresh solver. With one ring of patches moved around a
+  refined disc on a 512 x 512 base (1.6 % of the patches, 0.5 million unknowns) a rebuild takes
+  0.23 (nodal) and 0.21 (cells) of a fresh setup, with 8 % moved 0.28 and 0.24; on a 128 x 128 base
+  (6.5 % moved) 0.42 and 0.36. `assembled_rows` counts the rows that were built. A fresh setup is
+  made when the levels change or more than `MAX_MOVED_SHARE` = 40 % of the base cells moved.
 
 ### Changed
 
+- The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
+  on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
+  against patch.
+- `CompositeCells.faces(axis)` lists the faces by plane and position along the face; in 2D they
+  were ordered by the numbers of their cells within a plane.
 - The compiled cell solver's assembly and V-cycle loops vectorise: the build of a 2D
   `CellOperator` with 655 360 cells takes about 27 % less time.
 - The compiled cell solver behind `CellOperator(backend="multigrid")` and its kernels run on all
   OpenMP threads (`OMP_NUM_THREADS`) on levels of at least 16384 cells. The iteration counts and
   the tolerance hold at every thread count; the solution differs by round-off between them.
+- `scatter_rows_3d`, the one-component 3D deposit of `LINEAR` on the host, is C++ instead of C, at
+  the same speed; its Pyccel version is gone and the NumPy one runs without a compiler. A marker
+  with a value at a NaN position gives NaN on nodes of the grid, as in `scatter_linear_3d`, where it
+  went to the last node.
 
 ### Fixed
 
+- `NodalPoisson.rebuild` and `CellOperator.rebuild` raise when a coefficient, diffusion or
+  reaction array of the old layout is not given again on a changed one: an array of the same
+  length was applied to the wrong cells.
 - `CellOperator` with the multigrid or `"auto"` backend solves large jumps of the diffusion
   (up to 1e8 with Dirichlet walls), a partly zero diffusion and sources and coefficients of any size again on
   nested 2D meshes: where the compiled solver does not converge in 60 iterations, the general
@@ -33,6 +53,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `CellOperator.set_reaction` and `set_conditions` on nested 2D meshes take what the constructor
   takes (complex or varying values, bodies), and a change that is refused leaves the operator as
   it was.
+- `scatter_rows_2d`, `scatter_rows_3d`, `scatter_linear_1d`, `deposit_nodes` and the C++ versions of
+  `scatter_patches_*` and `gather_patches_*` lost the markers of the threads they did not get when
+  OpenMP gave them fewer than `omp_get_max_threads()` (`OMP_THREAD_LIMIT`, `OMP_DYNAMIC`).
+- The NumPy versions of the linear kernels take an axis of one node, and a position beyond 2^63
+  cells or at infinity on a bounded axis is on the face it is beyond.
 
 ## [0.3.0] - 2026-12-25
 
