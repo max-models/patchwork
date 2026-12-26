@@ -181,9 +181,7 @@ enum class Samples { one, halves, any };
 template <int D, Samples S>
 inline double sample(const double* __restrict__ fine, i64 b, i64 fsx, i64 fsy, i64 nx,
                      i64 ny, i64 nz) {
-    if constexpr (S == Samples::one) {
-        return fine[b];
-    } else if constexpr (S == Samples::halves && D == 1) {
+    if constexpr (S == Samples::halves && D == 1) {
         return fine[b] + fine[b + 1];
     } else if constexpr (S == Samples::halves && D == 2) {
         return fine[b] + fine[b + fsy] + fine[b + fsx] + fine[b + fsx + fsy];
@@ -202,7 +200,7 @@ inline double sample(const double* __restrict__ fine, i64 b, i64 fsx, i64 fsy, i
 
 // The coarse points of a pair whose first index lies in [low, high).
 template <int D, Samples S>
-void restrict_pair(const Pair& pair, i64 low, i64 high, i64 r, i64 nx, i64 ny, i64 nz) {
+inline void restrict_pair(const Pair& pair, i64 low, i64 high, i64 r, i64 nx, i64 ny, i64 nz) {
     Box part = pair.part;
     part.lo[0] = std::max(part.lo[0], low);
     part.hi[0] = std::min(part.hi[0], high);
@@ -232,30 +230,19 @@ void restrict_pair(const Pair& pair, i64 low, i64 high, i64 r, i64 nx, i64 ny, i
                 const double* from = fine + b;
 #pragma GCC novector
                 for (i64 i = 0; i < points; ++i, from += r) to[i] = *from;
-                continue;
-            }
-            const i64 step = S == Samples::halves ? 2 : r;
-            for (i64 i = 0; i < points; ++i) {
-                const double total =
-                    sample<D, S>(fine, b + i * step, fsx, fsy, nx, ny, nz);
-                to[i] = S == Samples::one ? total : total / samples;
+            } else {
+                const i64 step = S == Samples::halves ? 2 : r;
+                for (i64 i = 0; i < points; ++i)
+                    to[i] = sample<D, S>(fine, b + i * step, fsx, fsy, nx, ny, nz) / samples;
             }
         }
 }
 
-template <int D>
+template <int D, Samples S>
 void restrict_apply(Mesh& mesh, const i64* offsets, i64 width, double* data,
-                    i64 only_fine_level) {
+                    i64 only_fine_level, i64 nx, i64 ny, i64 nz) {
     std::vector<std::vector<Pair>> pairs;  // of each thread's fine patches, in their order
     const i64 r = mesh.ratio;
-    const i64 nx = mesh.nodal[0] ? 1 : r;
-    const i64 ny = D >= 2 && !mesh.nodal[1] ? r : 1;
-    const i64 nz = D >= 3 && !mesh.nodal[2] ? r : 1;
-    const i64 count = nx * ny * nz;
-    const auto restrict_part = count == 1 ? restrict_pair<D, Samples::one>
-                               : count == (i64(1) << D) && r == 2
-                                   ? restrict_pair<D, Samples::halves>
-                                   : restrict_pair<D, Samples::any>;
     // the patches come level by level: the finest level first, each read once complete
     for (i64 stop = mesh.npatches; stop > 0;) {
         const i64 l = mesh.levels[stop - 1];
@@ -284,30 +271,30 @@ void restrict_apply(Mesh& mesh, const i64* offsets, i64 width, double* data,
         // calls take(pair) for the pairs of the fine patches first to last
         const auto find = [&](i64 first, i64 last, auto&& take) {
             Found found;
-            const auto add = [&](i64 f, const Box& box, i64 c) {
-                Pair pair;
+            Pair pair;
+            const auto add = [&](const Box& box, i64 c) {
                 if (!overlap(box, mesh.own(c), pair.part)) return;
-                pair.fine_store = mesh.storage(f, width);
                 pair.their_store = mesh.storage(c, width);
-                pair.fine = data + offsets[f];
                 pair.coarse = data + offsets[c];
                 take(pair);
             };
             for (i64 f = first; f < last; ++f) {
                 const Box box = under(f);
+                pair.fine_store = mesh.storage(f, width);
+                pair.fine = data + offsets[f];
                 if (coarse_level.count <= 4) {
                     for (i64 m = 0; m < coarse_level.count; ++m)
-                        add(f, box, coarse_level.first + m);
+                        add(box, coarse_level.first + m);
                 } else {
                     mesh.near(coarse_level, box, found);
-                    for (i64 c : found.patches) add(f, box, c);
+                    for (i64 c : found.patches) add(box, c);
                 }
             }
         };
         const int threads = patchwork_threads::team(work, MIN_PARALLEL);
         if (threads == 1) {
             find(first_patch, first_patch + patches, [&](const Pair& pair) {
-                restrict_part(pair, low, high, r, nx, ny, nz);
+                restrict_pair<D, S>(pair, low, high, r, nx, ny, nz);
             });
             continue;
         }
@@ -336,9 +323,24 @@ void restrict_apply(Mesh& mesh, const i64* offsets, i64 width, double* data,
             const i64 from = at(first), to = at(last);
             for (const std::vector<Pair>& some : pairs)
                 for (const Pair& pair : some)
-                    restrict_part(pair, from, to, r, nx, ny, nz);
+                    restrict_pair<D, S>(pair, from, to, r, nx, ny, nz);
         });
     }
+}
+
+template <int D>
+void restrict_levels(Mesh& mesh, const i64* offsets, i64 width, double* data,
+                     i64 only_fine_level) {
+    const i64 r = mesh.ratio;
+    const i64 nx = mesh.nodal[0] ? 1 : r;
+    const i64 ny = D >= 2 && !mesh.nodal[1] ? r : 1;
+    const i64 nz = D >= 3 && !mesh.nodal[2] ? r : 1;
+    const i64 count = nx * ny * nz;
+    const auto apply = count == 1 ? restrict_apply<D, Samples::one>
+                       : count == (i64(1) << D) && r == 2
+                           ? restrict_apply<D, Samples::halves>
+                           : restrict_apply<D, Samples::any>;
+    apply(mesh, offsets, width, data, only_fine_level, nx, ny, nz);
 }
 }  // namespace
 
@@ -367,9 +369,9 @@ extern "C" void fast_restrict(
     if (mesh.npatches == 0) return;
     mesh.setup();
     if (ndim == 1)
-        restrict_apply<1>(mesh, offsets, width, data, only_fine_level);
+        restrict_levels<1>(mesh, offsets, width, data, only_fine_level);
     else if (ndim == 2)
-        restrict_apply<2>(mesh, offsets, width, data, only_fine_level);
+        restrict_levels<2>(mesh, offsets, width, data, only_fine_level);
     else
-        restrict_apply<3>(mesh, offsets, width, data, only_fine_level);
+        restrict_levels<3>(mesh, offsets, width, data, only_fine_level);
 }

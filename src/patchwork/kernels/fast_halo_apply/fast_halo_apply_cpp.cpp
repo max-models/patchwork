@@ -3,7 +3,8 @@
 // The three stages (gather, scatter, interpolate) each run on all threads once the rows and
 // copies are worth it. No interpolation row reads a point that a copy or another row writes,
 // and each writes a point of its own. The copies of a nodal field write a shared node once
-// per patch that holds it, and the last one counts: their scatter stays on one thread.
+// per patch that holds it, and the last one counts: their scatter is shared out by target, so
+// that one thread writes all copies of a point, in their order.
 #include <cstdint>
 
 #include "patchwork/kernels/threads.hpp"
