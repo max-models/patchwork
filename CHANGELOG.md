@@ -30,6 +30,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   were ordered by the numbers of their cells within a plane.
 - The compiled cell solver's assembly and V-cycle loops vectorise: the build of a 2D
   `CellOperator` with 655 360 cells takes about 27 % less time.
+- The compiled halo exchange and restriction kernels run on all OpenMP threads
+  (`OMP_NUM_THREADS`) from about 10,000 values on, with the same values to the last bit at every
+  thread count. Smaller ones stay on one thread.
+  On one thread the restriction of large meshes takes 25 to 70 % less time; that of a few small
+  patches takes no longer than before.
 - `scatter_rows_3d`, the one-component 3D deposit of `LINEAR` on the host, is C++ instead of C, at
   the same speed; its Pyccel version is gone and the NumPy one runs without a compiler. A marker
   with a value at a NaN position gives NaN on nodes of the grid, as in `scatter_linear_3d`, where it
