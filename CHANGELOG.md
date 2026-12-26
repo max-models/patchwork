@@ -28,20 +28,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   against patch.
 - `CompositeCells.faces(axis)` lists the faces by plane and position along the face; in 2D they
   were ordered by the numbers of their cells within a plane.
-
-### Fixed
-
-- `NodalPoisson.rebuild` and `CellOperator.rebuild` raise when a coefficient, diffusion or
-  reaction array of the old layout is not given again on a changed one: an array of the same
-  length was applied to the wrong cells.
-
-### Changed
-
+- The compiled cell solver's assembly and V-cycle loops vectorise: the build of a 2D
+  `CellOperator` with 655 360 cells takes about 27 % less time.
 - The compiled halo exchange and restriction kernels run on all OpenMP threads
   (`OMP_NUM_THREADS`) from about 10,000 values on, with the same values to the last bit at every
   thread count. Smaller ones stay on one thread.
   On one thread the restriction of large meshes takes 25 to 70 % less time; that of a few small
-  patches is unchanged.
+  patches takes no longer than before.
 - `scatter_rows_3d`, the one-component 3D deposit of `LINEAR` on the host, is C++ instead of C, at
   the same speed; its Pyccel version is gone and the NumPy one runs without a compiler. A marker
   with a value at a NaN position gives NaN on nodes of the grid, as in `scatter_linear_3d`, where it
@@ -49,6 +42,19 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `NodalPoisson.rebuild` and `CellOperator.rebuild` raise when a coefficient, diffusion or
+  reaction array of the old layout is not given again on a changed one: an array of the same
+  length was applied to the wrong cells.
+- `CellOperator` with the multigrid or `"auto"` backend solves large jumps of the diffusion
+  (up to 1e8 with Dirichlet walls), a partly zero diffusion and sources and coefficients of any size again on
+  nested 2D meshes: where the compiled solver does not converge in 60 iterations, the general
+  multigrid takes over. That one also ends where rounding keeps the residual above the tolerance,
+  as an LU does, instead of raising.
+- `CellOperator.solve` and `apply` on nested 2D meshes no longer drop the imaginary part of a
+  complex source or field.
+- `CellOperator.set_reaction` and `set_conditions` on nested 2D meshes take what the constructor
+  takes (complex or varying values, bodies), and a change that is refused leaves the operator as
+  it was.
 - `scatter_rows_2d`, `scatter_rows_3d`, `scatter_linear_1d`, `deposit_nodes` and the C++ versions of
   `scatter_patches_*` and `gather_patches_*` lost the markers of the threads they did not get when
   OpenMP gave them fewer than `omp_get_max_threads()` (`OMP_THREAD_LIMIT`, `OMP_DYNAMIC`).

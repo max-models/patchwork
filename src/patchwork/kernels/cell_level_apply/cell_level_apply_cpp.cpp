@@ -5,60 +5,79 @@ template <typename T, int MODE>
 inline void apply_base_patch(
     const T* __restrict__ dgl, const T* __restrict__ sxl,
     const T* __restrict__ syl, const T* __restrict__ xl,
-    const T* __restrict__ bl, const T* __restrict__ ivl,
-    T* __restrict__ ol, int n, T om, bool ring, int lo, int hi) {
-    (void)ivl;
-    auto finish = [&](int64_t id, T base) {
-        if constexpr (MODE == 0) {
-            ol[id] = base;
-        } else if constexpr (MODE == 1) {
-            ol[id] = bl[id] - base;
-        } else {
-            ol[id] = xl[id] + om * (bl[id] - base) / dgl[id];
-        }
-    };
-    auto cell = [&](int i, int j) {
-        const int64_t id = int64_t(i) * n + j;
-        finish(id, dgl[id] * xl[id]
-            - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
-            - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1]);
-    };
+    const T* __restrict__ bl, T* __restrict__ ol, int n, T om, bool ring,
+    int lo, int hi) {
     if (n >= 2) {
-        for (int i = 1; i + 1 < n; ++i) {
+        const int nn = n;
+        for (int i = 1; i + 1 < nn; ++i) {
+            const int64_t row = int64_t(i) * n;
             if (ring && i >= lo && i < hi) {
-                for (int j = 1; j < lo; ++j) cell(i, j);
-                for (int j = hi; j + 1 < n; ++j) cell(i, j);
+                for (int j = 1; j < lo; ++j) {
+                    const int64_t id = row + j;
+                    const T base = dgl[id] * xl[id]
+                        - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
+                        - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
+                    if constexpr (MODE == 0) ol[id] = base;
+                    else if constexpr (MODE == 1) ol[id] = bl[id] - base;
+                    else ol[id] = xl[id] + om * (bl[id] - base) / dgl[id];
+                }
+                for (int j = hi; j + 1 < nn; ++j) {
+                    const int64_t id = row + j;
+                    const T base = dgl[id] * xl[id]
+                        - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
+                        - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
+                    if constexpr (MODE == 0) ol[id] = base;
+                    else if constexpr (MODE == 1) ol[id] = bl[id] - base;
+                    else ol[id] = xl[id] + om * (bl[id] - base) / dgl[id];
+                }
             } else {
-                for (int j = 1; j + 1 < n; ++j) cell(i, j);
+                for (int j = 1; j + 1 < nn; ++j) {
+                    const int64_t id = row + j;
+                    const T base = dgl[id] * xl[id]
+                        - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
+                        - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
+                    if constexpr (MODE == 0) ol[id] = base;
+                    else if constexpr (MODE == 1) ol[id] = bl[id] - base;
+                    else ol[id] = xl[id] + om * (bl[id] - base) / dgl[id];
+                }
             }
         }
         for (int k = 0; k < 2; ++k) {
-            const int i = (k == 0) ? 0 : (n - 1);
+            const int i = (k == 0) ? 0 : (nn - 1);
             const int64_t row = int64_t(i) * n;
-            for (int j = 0; j < n; ++j) {
+            for (int j = 0; j < nn; ++j) {
                 const int64_t id = row + j;
                 T v = dgl[id] * xl[id];
                 if (i > 0) v -= sxl[id - n] * xl[id - n];
-                if (i + 1 < n) v -= sxl[id] * xl[id + n];
+                if (i + 1 < nn) v -= sxl[id] * xl[id + n];
                 if (j > 0) v -= syl[id - 1] * xl[id - 1];
-                if (j + 1 < n) v -= syl[id] * xl[id + 1];
-                finish(id, v);
+                if (j + 1 < nn) v -= syl[id] * xl[id + 1];
+                if constexpr (MODE == 0) ol[id] = v;
+                else if constexpr (MODE == 1) ol[id] = bl[id] - v;
+                else ol[id] = xl[id] + om * (bl[id] - v) / dgl[id];
             }
         }
         for (int k = 0; k < 2; ++k) {
-            const int j = (k == 0) ? 0 : (n - 1);
-            for (int i = 1; i + 1 < n; ++i) {
+            const int j = (k == 0) ? 0 : (nn - 1);
+            for (int i = 1; i + 1 < nn; ++i) {
                 const int64_t id = int64_t(i) * n + j;
-                T v = dgl[id] * xl[id]
-                    - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n];
+                T v = dgl[id] * xl[id];
+                if (i > 0) v -= sxl[id - n] * xl[id - n];
+                if (i + 1 < nn) v -= sxl[id] * xl[id + n];
                 if (j > 0) v -= syl[id - 1] * xl[id - 1];
-                if (j + 1 < n) v -= syl[id] * xl[id + 1];
-                finish(id, v);
+                if (j + 1 < nn) v -= syl[id] * xl[id + 1];
+                if constexpr (MODE == 0) ol[id] = v;
+                else if constexpr (MODE == 1) ol[id] = bl[id] - v;
+                else ol[id] = xl[id] + om * (bl[id] - v) / dgl[id];
             }
         }
     } else {
-        for (int64_t id = 0; id < int64_t(n) * n; ++id)
-            finish(id, dgl[id] * xl[id]);
+        for (int64_t id = 0; id < int64_t(n) * n; ++id) {
+            const T base = dgl[id] * xl[id];
+            if constexpr (MODE == 0) ol[id] = base;
+            else if constexpr (MODE == 1) ol[id] = bl[id] - base;
+            else ol[id] = xl[id] + om * (bl[id] - base) / dgl[id];
+        }
     }
 }
 
@@ -105,26 +124,42 @@ inline void apply_level_mode(
     const int lo = n / 4;
     const int hi = 3 * n / 4;
     if constexpr (MODE == 3) {
-        for (int64_t l = 0; l < npatches; ++l) {
-            const int64_t off = l * nc;
-            const T* il = diag + off;
-            const T* bl = b + off;
-            T* ol = out + off;
-            if (l + 1 == npatches || n < 2) {
-                for (int64_t k = 0; k < nc; ++k) ol[k] = om * bl[k] / il[k];
-            } else {
-                for (int i = 0; i < n; ++i) {
-                    const int64_t row = int64_t(i) * n;
-                    if (i >= lo && i < hi) {
-                        for (int j = 0; j < lo; ++j)
-                            ol[row + j] = om * bl[row + j] / il[row + j];
-                        for (int j = hi; j < n; ++j)
-                            ol[row + j] = om * bl[row + j] / il[row + j];
-                    } else {
-                        for (int j = 0; j < n; ++j)
-                            ol[row + j] = om * bl[row + j] / il[row + j];
-                    }
+        if (n >= 2) {
+            for (int64_t l = 0; l < npatches; ++l) {
+                const int64_t off = l * nc;
+                const T* __restrict__ il = diag + off;
+                const T* __restrict__ bl = b + off;
+                T* __restrict__ ol = out + off;
+                const bool ring = (l + 1 < npatches);
+                if (!ring) {
+                    for (int64_t k = 0; k < nc; ++k)
+                        ol[k] = om * bl[k] / il[k];
+                    continue;
                 }
+                const int nn = n;
+                for (int i = 0; i < lo; ++i) {
+                    const int64_t row = int64_t(i) * nn;
+                    for (int j = 0; j < nn; ++j)
+                        ol[row + j] = om * bl[row + j] / il[row + j];
+                }
+                for (int i = lo; i < hi; ++i) {
+                    const int64_t row = int64_t(i) * nn;
+                    for (int j = 0; j < lo; ++j)
+                        ol[row + j] = om * bl[row + j] / il[row + j];
+                    for (int j = hi; j < nn; ++j)
+                        ol[row + j] = om * bl[row + j] / il[row + j];
+                }
+                for (int i = hi; i < nn; ++i) {
+                    const int64_t row = int64_t(i) * nn;
+                    for (int j = 0; j < nn; ++j)
+                        ol[row + j] = om * bl[row + j] / il[row + j];
+                }
+            }
+        } else {
+            for (int64_t l = 0; l < npatches; ++l) {
+                const int64_t off = l * nc;
+                for (int64_t k = 0; k < nc; ++k)
+                    out[off + k] = om * b[off + k] / diag[off + k];
             }
         }
         return;
@@ -133,7 +168,7 @@ inline void apply_level_mode(
         const int64_t off = l * nc;
         const bool ring = (l + 1 < npatches);
         apply_base_patch<T, MODE>(diag + off, sx + off, sy + off,
-            x + off, b + off, inv + off, out + off, n, om, ring, lo, hi);
+            x + off, b + off, out + off, n, om, ring, lo, hi);
     }
     for_each_cf_face_compact<T>(n, npatches, cf, arithmetic,
         [&](int64_t f, int64_t iid, int64_t c, int64_t b, int64_t a,
