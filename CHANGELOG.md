@@ -56,6 +56,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The NumPy versions of the linear kernels take an axis of one node, and a position beyond 2^63
   cells or at infinity on a bounded axis is on the face it is beyond.
 
+### Fixed
+
+- `Field.set_field_data` stored data of the whole grid shifted by the halo when a rank's block
+  with its halo nodes has the shape of the whole grid (3 nodes and 2 halo nodes on a grid of 5).
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
