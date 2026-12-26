@@ -100,7 +100,7 @@ struct Cells {
 // division is slow: next to a multiple of the period this may take the other side of the
 // seam, the same deposit to round-off. A NaN is in cell 0 with the fraction NaN.
 template <typename Index>
-static inline __attribute__((always_inline)) Index locate(double rel, const Axis<Index>& axis, double& fraction) {
+SCATTER_ROWS_INLINE Index locate(double rel, const Axis<Index>& axis, double& fraction) {
     const double around = rel - axis.nodes * __builtin_floor(rel * axis.inverse_nodes);
     const bool keep = !axis.periodic | ((rel >= 0.0) & (rel < axis.nodes));
     rel = keep ? rel : around;
@@ -116,9 +116,10 @@ static inline __attribute__((always_inline)) Index locate(double rel, const Axis
 
 template <typename Real, typename Index>
 SCATTER_ROWS_INLINE void locate_block(const Real* __restrict px, const Real* __restrict py,
-                         const Real* __restrict pz, const Real* __restrict values, int count,
-                         const Axis<Index>& along_x, const Axis<Index>& along_y,
-                         const Axis<Index>& along_z, Cells<Index>& cells) {
+                                      const Real* __restrict pz, const Real* __restrict values,
+                                      int count, const Axis<Index>& along_x,
+                                      const Axis<Index>& along_y, const Axis<Index>& along_z,
+                                      Cells<Index>& cells) {
     const Axis<Index> x = along_x, y = along_y, z = along_z;
     const double x_cells = x.last + 1.0, y_cells = y.last + 1.0, z_cells = z.last + 1.0;
     // the positions in cells, until the fractions take their place
@@ -160,8 +161,8 @@ SCATTER_ROWS_INLINE void locate_block(const Real* __restrict px, const Real* __r
 // The weights of the eight nodes times the values: node 4 a + 2 b + c is a cells to the
 // right along x, b along y and c along z.
 template <typename Real, typename Index>
-SCATTER_ROWS_INLINE void weigh_block(const Real* __restrict values, int count, const Cells<Index>& cells,
-                        double (*__restrict w)[PAD]) {
+SCATTER_ROWS_INLINE void weigh_block(const Real* __restrict values, int count,
+                                     const Cells<Index>& cells, double (*__restrict w)[PAD]) {
     #pragma omp simd
     for (int i = 0; i < count; ++i) {
         const double v = values[i];
@@ -213,7 +214,7 @@ struct Run {
 
 template <typename Index>
 SCATTER_ROWS_INLINE void add_each(const Cells<Index>& cells, const double (*w)[PAD], int count,
-                     double* __restrict field) {
+                                  double* __restrict field) {
     for (int i = 0; i < count; ++i) {
         if (cells.key[i] < 0) continue;
         const Index kl = cells.left[i], kr = cells.right[i];
@@ -234,7 +235,7 @@ SCATTER_ROWS_INLINE void add_each(const Cells<Index>& cells, const double (*w)[P
 
 template <typename Index>
 SCATTER_ROWS_INLINE void add_runs(const Cells<Index>& cells, const double (*w)[PAD], int count,
-                     Run<Index>& run, double* __restrict field) {
+                                  Run<Index>& run, double* __restrict field) {
     const Index* const key = cells.key;
     int i = 0;
     while (i < count) {
