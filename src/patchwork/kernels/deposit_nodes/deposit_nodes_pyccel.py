@@ -30,7 +30,7 @@ from math import floor
 
 import numpy as np
 from numpy import zeros
-from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
+from pyccel.stdlib.internal.openmp import omp_get_max_threads
 
 #: The spacing of float64 at 1.
 EPSILON = 2.220446049250313e-16
@@ -194,33 +194,31 @@ def deposit_nodes(
         num_threads = 1
     chunk = (num_points + num_threads - 1) // num_threads
     buffer = zeros((num_threads, num_nodes))
+    # a loop over the shares: the team may be smaller than asked for
     # fmt: off
-    #$ omp parallel num_threads(num_threads) private(thread, first, last)
+    #$ omp parallel for num_threads(num_threads) private(first, last) schedule(static)
     # fmt: on
-    thread = int(omp_get_thread_num())
-    first = min(thread * chunk, num_points)
-    last = min(first + chunk, num_points)
-    _deposit_chunk(
-        points,
-        charges,
-        origin,
-        spacing,
-        cells,
-        periodic,
-        leaf_map,
-        cell_corners,
-        cell_lower,
-        cell_span,
-        cell_patch,
-        found,
-        buffer,
-        thread,
-        first,
-        last,
-    )
-    # fmt: off
-    #$ omp end parallel
-    # fmt: on
+    for thread in range(num_threads):
+        first = min(thread * chunk, num_points)
+        last = min(first + chunk, num_points)
+        _deposit_chunk(
+            points,
+            charges,
+            origin,
+            spacing,
+            cells,
+            periodic,
+            leaf_map,
+            cell_corners,
+            cell_lower,
+            cell_span,
+            cell_patch,
+            found,
+            buffer,
+            thread,
+            first,
+            last,
+        )
     # fmt: off
     #$ omp parallel for private(thread, total)
     # fmt: on

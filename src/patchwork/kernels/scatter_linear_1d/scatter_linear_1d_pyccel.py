@@ -13,7 +13,7 @@ the last bits, differs from the serial one). Few markers are deposited serially.
 from typing import TypeVar
 
 import numpy as np
-from pyccel.stdlib.internal.openmp import omp_get_max_threads, omp_get_thread_num
+from pyccel.stdlib.internal.openmp import omp_get_max_threads
 
 from patchwork.kernels.linear_cell_pyccel import (
     cell_fraction,
@@ -97,26 +97,26 @@ def scatter_linear_1d(
     else:
         buffer = np.zeros(num_threads * num_gridpoints)
         chunk = (num_markers + num_threads - 1) // num_threads
+        # a loop over the shares: the team may be smaller than asked for
         # fmt: off
-        #$ omp parallel num_threads(num_threads) private(thread, first, last)
+        #$ omp parallel for num_threads(num_threads) private(first, last) schedule(static)
         # fmt: on
-        thread = int(omp_get_thread_num())
-        first = thread * chunk
-        last = min(first + chunk, num_markers)
-        _scatter_chunk_1d(
-            positions,
-            values,
-            buffer,
-            thread * num_gridpoints,
-            first,
-            last,
-            lower_x,
-            cell_size,
-            num_gridpoints,
-            periodic_x,
-        )
+        for thread in range(num_threads):
+            first = min(thread * chunk, num_markers)
+            last = min(first + chunk, num_markers)
+            _scatter_chunk_1d(
+                positions,
+                values,
+                buffer,
+                thread * num_gridpoints,
+                first,
+                last,
+                lower_x,
+                cell_size,
+                num_gridpoints,
+                periodic_x,
+            )
         # fmt: off
-        #$ omp end parallel
         #$ omp parallel for private(thread, total)
         # fmt: on
         for node in range(field.shape[0]):
