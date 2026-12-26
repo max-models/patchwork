@@ -142,18 +142,15 @@ print(json.dumps({"digest": digest.hexdigest(), "solves": solves, "threads": thr
 
 
 FORK = r"""
+import json
 import multiprocessing
-import os
 
 import numpy as np
-from cunumpy.threads import openmp_threads
 
 from patchwork import AMRHierarchy, CellOperator, CompositeCells
 
 
-def solve(n, child=False):
-    if child and openmp_threads() != 1:
-        os._exit(77)  # a threaded kernel would wait forever
+def solve(n):
     mesh = AMRHierarchy(base_shape=(n, n))
     mesh.add_patch(level=1, box=((n // 2, 3 * n // 2),) * 2)
     cells = CompositeCells(mesh)
@@ -165,12 +162,12 @@ def solve(n, child=False):
 
 
 solve(160)
-child = multiprocessing.get_context("fork").Process(target=solve, args=(160, True))
+child = multiprocessing.get_context("fork").Process(target=solve, args=(160,))
 child.start()
 child.join(60)
 exitcode = child.exitcode
 child.kill()
-print(exitcode)
+print(json.dumps(exitcode))
 """
 
 
@@ -214,7 +211,4 @@ def test_the_cell_kernels_and_the_solver_do_not_depend_on_the_threads() -> None:
 @pytest.mark.skipif(emulation_compiler() is None, reason="no C++ compiler")
 @pytest.mark.skipif(sys.platform != "linux", reason="forks")
 def test_the_solver_finishes_in_a_forked_child() -> None:
-    exitcode = _run("3", FORK)
-    if exitcode == 77:
-        pytest.skip("this cunumpy does not set one thread in forked processes")
-    assert exitcode == 0
+    assert _run("3", FORK) == 0
