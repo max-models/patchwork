@@ -47,7 +47,7 @@ def no_whole_nodes():
     """Fail where a `CompositeNodes` is built."""
 
     def refuse(self, hierarchy, *args, **kwargs) -> None:
-        check(False, f"the nodes of a whole mesh of {hierarchy.num_levels} levels")
+        check(False, f"the nodes of a whole mesh of {hierarchy.max_level + 1} levels")
 
     with mock.patch.object(CompositeNodes, "__init__", refuse):
         yield
