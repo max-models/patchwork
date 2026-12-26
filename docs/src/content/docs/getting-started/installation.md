@@ -66,9 +66,16 @@ solver are added per thread: the result repeats bit by bit at one thread count a
 round-off, within the solver's tolerance, between counts.
 
 A process forked from Python runs every kernel on one thread, because OpenMP threads do not
-survive a fork; use the `spawn` start method for children with threads. Under MPI, keep
-ranks × threads at or below the number of cores: with more, the results are as good, but the
-threads wait for each other and every step gets much slower.
+survive a fork; use the `spawn` start method for children with threads. This needs the devel
+branch of cunumpy: with version 0.8.0 the forked process can wait forever. A clone set up with
+`uv sync` has it; elsewhere install it with
+
+```bash
+uv pip install "cunumpy @ git+https://github.com/max-models/cunumpy@devel"
+```
+
+Under MPI, keep ranks × threads at or below the number of cores: with more, the results are as
+good, but the threads wait for each other and every step gets much slower.
 
 Compiling needs a C++ compiler. Without one, run the NumPy versions:
 `cunumpy.kernels.set_host_kernel_implementation("numpy")`. The fields and their kernels are
