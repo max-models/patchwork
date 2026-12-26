@@ -188,7 +188,9 @@ def _run(threads: str, job: str = JOB):
 
 
 @pytest.mark.skipif(emulation_compiler() is None, reason="no C++ compiler")
-def test_the_cell_kernels_and_the_solver_do_not_depend_on_the_threads() -> None:
+def test_the_cell_kernels_and_the_solver_do_not_depend_on_the_threads(
+    monkeypatch,
+) -> None:
     """The kernels to the last bit, the solver to its tolerance and iteration count.
 
     The sums of the solver are added per thread (and in SIMD lanes with OpenMP), so its
@@ -206,6 +208,8 @@ def test_the_cell_kernels_and_the_solver_do_not_depend_on_the_threads() -> None:
             assert one[0] == two[0], threads
             assert one[1] <= one[2], threads
             assert one[3] == pytest.approx(two[3], rel=1e-9, abs=1e-12), threads
+    monkeypatch.setenv("OMP_THREAD_LIMIT", "2")  # OpenMP gives two of the four threads
+    assert _run("4")["digest"] == serial["digest"]
 
 
 @pytest.mark.skipif(emulation_compiler() is None, reason="no C++ compiler")
