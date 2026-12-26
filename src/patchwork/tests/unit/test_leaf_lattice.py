@@ -94,6 +94,23 @@ def test_the_nodes_of_boxes_add_up(mesh) -> None:
     assert nothing.shape == (0, mesh.ndim)
 
 
+def test_the_boundaries_near_a_box_hold_its_hanging_nodes(mesh) -> None:
+    leaf = LeafLattice(mesh)
+    points, hangs = leaf.nodes()
+    third = np.maximum(leaf.cells // 3, 1)
+    for start in np.ndindex(*(3,) * mesh.ndim):
+        low = np.array(start) * third
+        high = np.minimum(low + third, leaf.cells)
+        near = leaf.refined_boundaries(low[None], high[None])
+        inside = np.all((points >= low) & (points <= high), axis=1)
+        assert np.isin(leaf.keys(points[inside & hangs]), near).all()
+        assert np.isin(near, leaf.keys(points)).all()
+        # a box one period further has the same nodes
+        shift = np.where(leaf.periodic, leaf.cells, 0)
+        beyond = leaf.refined_boundaries((low - shift)[None], (high - shift)[None])
+        assert np.isin(leaf.keys(points[inside & hangs]), beyond).all()
+
+
 def test_the_leaf_cells(mesh) -> None:
     nodes, leaf = CompositeNodes(mesh), LeafLattice(mesh)
     lattice = np.stack(

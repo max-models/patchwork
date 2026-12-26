@@ -23,6 +23,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The setup of `NodalPoisson` with `"distributed-multigrid"` or `"auto"` on several ranks is
+  distributed: a rank numbers the nodes of its own patches (`DistributedNodes`, before only with
+  `"petsc"`) and finds its part of every split multigrid level from the patch boxes. The
+  nodes of `solver.nodes` are then numbered rank by rank; pass `nodes=CompositeNodes(hierarchy)`
+  for the numbering of the whole mesh on every rank. `set_coefficient` works on several ranks, with
+  a value per leaf cell of the rank's `solver.nodes`, and an error on one rank during the setup
+  is raised on all.
 - The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
   on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
   against patch.
@@ -45,6 +52,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `NodalPoisson` with `"distributed-multigrid"` and the Chebyshev smoother kept smoothing with
+  the old operator after a new reaction or coefficient that left the sparsity as it was.
+- `NodalPoisson.rebuild` with `"distributed-multigrid"` on an unchanged layout shared the levels
+  with the old solver, whose operator then changed with the new one's.
 - The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
   "Factor is exactly singular" or takes hundreds of iterations for some embedded bodies. Coarse
   nodes inside a body could reach the same single free fine node, so the coarse operator was

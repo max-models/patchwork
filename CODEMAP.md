@@ -40,6 +40,8 @@ src/patchwork/
     projections.py       interpolate (de Rham interpolants), project (L2 projection)
     cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, interface measures/quadrature, markers
     transfer.py          StaggeredTransfer: edge and face values to and from patch fields
+    leaf_lattice.py      LeafLattice: leaf cells, nodes, hanging nodes and interpolation at any lattice points, from the patch boxes
+    distributed_nodes.py DistributedNodes: the nodes and leaf cells of a rank's patches and halos
     owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
@@ -244,7 +246,8 @@ the base level; prolongations come from `CompositeNodes.evaluation`, coarse oper
 are Galerkin products; Chebyshev or Gauss-Seidel smoothing, LU on the coarsest level;
 the V-cycle preconditions CG (GMRES with embedded bodies). The cycle itself can run as
 the `multigrid_vcycle` kernel. `solvers/distributed_multigrid.py` splits the levels above
-`GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, `_Level` per level, ghosts by
+`GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, each rank's box of every level
+from `LeafLattice` without any `CompositeNodes`, `_Level` per level, ghosts by
 persistent messages in `_Halo`, `scipy.sparse` single-precision Chebyshev by default or kernels
 `csr_relax` and `csr_apply` for Gauss--Seidel) and runs the levels below on every rank
 (`VCycle`).

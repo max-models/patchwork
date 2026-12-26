@@ -23,6 +23,7 @@ from patchwork.solvers.multigrid import coarser_hierarchies
 from patchwork.tests.unit import _mpi_multigrid_job
 
 JOB = Path(_mpi_multigrid_job.__file__)
+SETUP_JOB = JOB.with_name("_mpi_local_setup_job.py")
 MPIRUN = shutil.which("mpirun")
 
 
@@ -48,17 +49,9 @@ def test_with_cupy_as_the_active_backend() -> None:
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
 
 
-@pytest.mark.skipif(
-    MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
-    reason="needs mpirun and mpi4py",
-)
-@pytest.mark.parametrize(
-    ("ranks", "backend"), [(2, "numpy"), (3, "numpy"), (5, "numpy"), (2, "cupy")]
-)
-def test_the_ranks_give_what_the_serial_multigrid_gives(
-    ranks: int, backend: str
-) -> None:
-    """The same cycle on any number of ranks; see the job's docstring."""
+def _run(job: Path, ranks: int, backend: str = "numpy") -> None:
+    """Run ``job`` under ``mpirun``; a rank that waits for another ends at the time limit."""
+    assert MPIRUN is not None
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
     if backend == "cupy":
@@ -66,7 +59,7 @@ def test_the_ranks_give_what_the_serial_multigrid_gives(
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
     result = subprocess.run(
-        [MPIRUN, "-n", str(ranks), "--oversubscribe", sys.executable, str(JOB)],
+        [MPIRUN, "-n", str(ranks), "--oversubscribe", sys.executable, str(job)],
         capture_output=True,
         text=True,
         timeout=300,
@@ -74,6 +67,30 @@ def test_the_ranks_give_what_the_serial_multigrid_gives(
         env=env,
     )
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
+
+
+needs_mpirun = pytest.mark.skipif(
+    MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
+    reason="needs mpirun and mpi4py",
+)
+
+
+@needs_mpirun
+@pytest.mark.parametrize(
+    ("ranks", "backend"), [(2, "numpy"), (3, "numpy"), (5, "numpy"), (2, "cupy")]
+)
+def test_the_ranks_give_what_the_serial_multigrid_gives(
+    ranks: int, backend: str
+) -> None:
+    """The same cycle on any number of ranks; see the job's docstring."""
+    _run(JOB, ranks, backend)
+
+
+@needs_mpirun
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_no_rank_sets_up_the_whole_mesh(ranks: int) -> None:
+    """The levels from each rank's part are those of the whole numbering; see the job."""
+    _run(SETUP_JOB, ranks)
 
 
 @pytest.mark.parametrize("parts", [1, 3, 8, 13])
@@ -87,6 +104,22 @@ def test_the_bisection_balances_points_with_holes(parts: int) -> None:
     counts = np.bincount(owner, minlength=parts)
     assert counts.size == parts
     assert counts.max() < 1.15 * len(points) / parts
+
+
+@pytest.mark.parametrize("parts", [1, 5, 8])
+def test_the_boxes_of_the_bisection_hold_their_parts(parts: int) -> None:
+    """The boxes of the parts cover the lattice once and agree with `Bisection.owner`."""
+    cells = np.array([11, 6])
+    axes = np.meshgrid(*(np.arange(n + 1) for n in cells), indexing="ij")
+    lattice = np.stack(axes, -1).reshape(-1, 2)
+    split = Bisection(lattice[lattice.sum(axis=1) > 6], parts)
+    owner = np.full(len(lattice), -1)
+    for part in range(parts):
+        low, high = split.box(part, cells)
+        inside = np.all((lattice >= low) & (lattice <= high), axis=1)
+        assert np.all(owner[inside] == -1)
+        owner[inside] = part
+    np.testing.assert_array_equal(owner, split.owner(lattice))
 
 
 def test_a_bisection_into_more_parts_than_points() -> None:

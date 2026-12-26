@@ -137,13 +137,14 @@ class Bisection:
         """Cut the ``points`` ``(n, ndim)``, of all ranks of ``comm``."""
         points = np.asarray(points, dtype=np.int64)
         ndim = points.shape[1]
-        several = comm is not None and comm.Get_size() > 1
+        if comm is not None and comm.Get_size() == 1:
+            comm = None
         largest = np.iinfo(np.int64).max
         # the lowest plane and minus the highest one of every axis
         ends = np.full((2, ndim), largest, dtype=np.int64)
         if len(points):
             ends[:] = points.min(axis=0), -points.max(axis=0)
-        if several:
+        if comm is not None:
             comm.Allreduce(MPI.IN_PLACE, ends, op=MPI.MIN)
         if ends[0, 0] == largest:  # no points at all
             ends[:] = 0
@@ -170,7 +171,7 @@ class Bisection:
                 )
                 for a in range(ndim)
             ]
-            if several and uncut:
+            if comm is not None and uncut:
                 total = np.concatenate(planes)
                 comm.Allreduce(MPI.IN_PLACE, total, op=MPI.SUM)
                 planes = np.split(total, np.cumsum([p.size for p in planes])[:-1])

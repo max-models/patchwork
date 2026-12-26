@@ -335,16 +335,23 @@ the hierarchy, the same on every rank, without a message. `from_patches(name)` g
 field of **every patch to every rank** (`gather`: one `bcast` per patch that is not on all
 ranks), so that the right-hand side of a solve is complete everywhere. With the `"lu"` and
 `"fft"` backends every rank then assembles and solves the whole system; `to_patches` writes the
-solution back into the blocks locally. With the `"petsc"` backend on several ranks,
-`NodalPoisson` builds a local node space (`DistributedNodes`) from each rank's patches and the
+solution back into the blocks locally. With a distributed backend (`"petsc"`,
+`"distributed-multigrid"`, `"auto"`) on several ranks, `NodalPoisson` builds a local node space (`DistributedNodes`) from each rank's patches and the
 halo cells around them instead of numbering all nodes on every rank: each node has an owner,
 `node_ranks` (the lowest rank among those that hold the leaf cells around it), the global node
 numbers are the owners' contiguous rank blocks from a prefix sum over the ranks, and the
 hanging nodes at the coarse–fine interfaces next to the patches are interpolated locally.
+The nodes are then numbered rank by rank, not in the order of `CompositeNodes`, a coefficient
+given to `set_coefficient` is per leaf cell of the rank's own `solver.nodes`, and the methods that
+gather (`coordinates`, `volumes`, `to_patches`) are collective. Graded, mapped and r-z meshes, the
+consistent mass, and arrays of a coefficient or reaction given to the constructor keep the whole
+numbering, and so does `NodalPoisson(hierarchy, nodes=CompositeNodes(hierarchy))`.
+
 Every rank assembles **only the rows of the nodes it owns**, in a numbering in which each
-rank's unknowns are contiguous, into a PETSc `MPIAIJ` matrix over the hierarchy's communicator,
-and PETSc's Krylov solve and multigrid preconditioner do the rest; a `Scatter.toAll` brings
-the solution to every rank at the end.
+rank's unknowns are contiguous. For `"petsc"` they become a PETSc `MPIAIJ` matrix over the
+hierarchy's communicator, and PETSc's Krylov solve and multigrid preconditioner do the rest; an
+`Allgatherv` brings the solution to every rank at the end. An error on one rank during the
+setup, for example in a boundary function, is raised on all of them.
 
 **The geometric multigrid split over the ranks.** `NodalPoisson(backend="distributed-multigrid")`
 solves the same rows without PETSc, and `backend="auto"` takes it for refined meshes above
@@ -359,9 +366,11 @@ with one ghost exchange per step; `smoother="gauss-seidel"` gives the multicolou
 the right-hand side, solves the gathered levels and prolongates back with a smooth at every level;
 `initial_guess="zero"` starts from zero and no solve warms its start from the previous answer. The
 levels of at most `gathered_unknowns` unknowns are gathered by one `Allgatherv` and run on every
-rank. The composite nodes of every level stay on every rank; each rank assembles and keeps only
-its owned rows (`CompositeNodes.node_ranks`). The smoother and starting guess are options of the
-backend:
+rank. No rank holds the nodes of a whole split level: the bisection cuts the lattice into one box per
+rank, and each rank finds the unknowns of its box on every level, the nodes they interpolate from
+and the ranks of those from the boxes of the patches alone (`LeafLattice`). The rows of the
+Galerkin products that belong to neighbours are exchanged. The smoother and starting guess are
+options of the backend:
 
 ```python
 from patchwork import DistributedMultigridBackend, NodalPoisson
@@ -378,8 +387,7 @@ reference = NodalPoisson(
 )
 ```
 
-**Refined patches with nothing gathered.** The PETSc solve above still brings the whole
-solution to every rank, and a right-hand side from `deposit` is a vector of all nodes on every
+**Refined patches with nothing gathered.** `solve` still brings the whole solution to every rank, and a right-hand side from `deposit` is a vector of all nodes on every
 rank. Three calls keep every per-node value on the rank that needs it. `CompositeNodes.owned`
 are the nodes a rank owns (not hanging, `node_ranks` the rank). `deposit_owned` deposits this
 rank's markers, hands the charge of the hanging nodes to the nodes they hang from and adds the
@@ -449,8 +457,8 @@ the potential, which stays a 64-bit array.
 | `FluxRegister.reflux`              | as `restrict`                                        | `allreduce` of the face records, then as `restrict`                 |
 | `integral`                         | none                                                 | `allreduce`                                                         |
 | `CompositeNodes.from_patches`      | none                                                 | `bcast` per patch                                                   |
-| `NodalPoisson(backend="petsc")`    | local nodes/cells from patches and halos, prefix sum of node counts, `allgather` of row counts; PETSc's setup | PETSc's solve; `Scatter.toAll`                                      |
-| `NodalPoisson(backend="distributed-multigrid")` | `alltoall`s of rows and requests per split level | per split level of a V-cycle: one ghost exchange per Chebyshev step (after every colour with `smoother="gauss-seidel"`); `Allgatherv` of the gathered level; `Allreduce`s of the dot products; `Allgatherv` of the solution |
+| `NodalPoisson(backend="petsc")`    | local nodes/cells from patches and halos, prefix sum of node counts, `allgather` of row counts; PETSc's setup | PETSc's solve; `Allgatherv` of the solution                         |
+| `NodalPoisson(backend="distributed-multigrid")` | local nodes/cells as `"petsc"`; `Allreduce`s of plane counts (the bisection); `Alltoallv`s of rows and requests per split level | per split level of a V-cycle: one ghost exchange per Chebyshev step (after every colour with `smoother="gauss-seidel"`); `Allgatherv` of the gathered level; `Allreduce`s of the dot products; `Allgatherv` of the solution |
 | `CompositeNodes.fetch`, `deposit_owned` | `alltoall` of the requested nodes (the plan)      | one `Alltoallv`; `deposit_owned` also an `allreduce` of a count     |
 | `CompositeNodes.node_sum`          | `alltoall` of the requested nodes (the plans)        | `Alltoallv` to the owners and back; `to_owned` one                  |
 | `NodalPoisson.solve_owned` (PETSc) | as `NodalPoisson(backend="petsc")`                   | PETSc's solve                                                       |
