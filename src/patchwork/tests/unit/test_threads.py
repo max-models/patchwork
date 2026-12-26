@@ -51,11 +51,13 @@ def _job(threads: int, ranks: int = 0, *arguments: str) -> str:
     return lines[0]
 
 
-def test_halos_and_restriction_do_not_depend_on_the_threads() -> None:
+def test_halos_and_restriction_do_not_depend_on_the_threads(monkeypatch) -> None:
     """To the last bit: cells and nodes, 1D to 3D, small and large, periodic or not."""
     serial = _job(0)
     for threads in (1, 2, 4):
         assert _job(threads) == serial, threads
+    monkeypatch.setenv("OMP_THREAD_LIMIT", "2")  # OpenMP gives two of the four threads
+    assert _job(4) == serial
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="counts threads in /proc")
