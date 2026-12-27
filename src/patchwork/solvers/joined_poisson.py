@@ -134,7 +134,8 @@ class JoinedPoisson:
     must cover the whole line, and the nodes of the coarser side must lie on
     nodes of the finer one; the others hang from their neighbours along the
     join. The potential is then continuous and what flows out of one block flows
-    into the other to round-off.
+    into the other to round-off. At the end of a join on a wall every block has its own
+    prescribed value, so give both blocks the same one.
 
     ``faces``, ``coefficient`` and ``embedded`` have one entry per block, each
     as `NodalPoisson` takes it (``None``: its default, so a face that is
@@ -274,15 +275,6 @@ class JoinedPoisson:
             raise ValueError(
                 "a node of a join has a prescribed value in one block only: give the "
                 "faces that meet at the end of a join the same kind of condition"
-            )
-        low, high = np.full(groups, np.inf), np.full(groups, -np.inf)
-        held = linked[~free[linked]]
-        np.minimum.at(low, group[held], values[held])
-        np.maximum.at(high, group[held], values[held])
-        size = np.abs(values[held]).max(initial=0.0)
-        if (high - low > 1.0e-9 * size).any():
-            raise ValueError(
-                "a node of a join has different prescribed values in its blocks"
             )
         slaves = np.array([node for node, _, _ in hanging], dtype=np.int64)
         if np.unique(slaves).size != slaves.size or np.isin(slaves, linked).any():

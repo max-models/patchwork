@@ -334,6 +334,62 @@ def test_a_join_along_a_periodic_axis(cells, ratio, finer):
         np.testing.assert_allclose(potential, 0.5 * x * (1.0 - x), atol=1.0e-13)
 
 
+@pytest.mark.parametrize("ratio", [2, 4])
+@pytest.mark.parametrize("finer", [0, 1])
+def test_second_order_across_a_periodic_seam(ratio, finer):
+    """A potential that varies along the join, with one side finer up to the seam."""
+
+    def wave(x, y):
+        return np.sin(np.pi * x) * np.cos(2.0 * np.pi * y + 0.4)
+
+    errors = []
+    for n in (16, 32):
+        counts = [n, n]
+        counts[finer] *= ratio
+        blocks = [
+            AMRHierarchy(
+                (n // 2, m),
+                ((0.5 * i, 0.5 * i + 0.5), (0.0, 1.0)),
+                periodic=(False, True),
+            )
+            for i, m in enumerate(counts)
+        ]
+        solver = JoinedPoisson(blocks, HALVES)
+        points = [block.nodes.coordinates.T for block in solver.blocks]
+        found = solver.solve([5.0 * np.pi**2 * wave(*xy) for xy in points])
+        errors.append(
+            max(
+                np.abs(u - wave(*xy)).max() for u, xy in zip(found, points, strict=True)
+            )
+        )
+    assert errors[1] < 6.0e-3
+    assert np.log2(errors[0] / errors[1]) > 1.85
+
+
+def test_prescribed_values_that_vanish_at_the_ends_of_a_join():
+    """Zero to round-off, and not the same round-off in both blocks."""
+
+    def linear(x, y):
+        return y * (1.0 - y) + 1.0e-17 * np.cos(1.0e3 * x)
+
+    ends = [Dirichlet(linear), Dirichlet(lambda x, y: -linear(x, y) * 0.0 - 3.0e-17)]
+    solver = JoinedPoisson(
+        halves(8),
+        HALVES,
+        faces=[
+            {"x_lower": ends[0], "y_lower": ends[0], "y_upper": ends[0]},
+            {"x_upper": ends[0], "y_lower": ends[1], "y_upper": ends[1]},
+        ],
+    )
+    for block, potential in zip(
+        solver.blocks,
+        solver.solve([np.full(b.nodes.num_nodes, 2.0) for b in solver.blocks]),
+        strict=True,
+    ):
+        expected = linear(*block.nodes.coordinates.T)
+        np.testing.assert_allclose(potential, expected, atol=1.0e-13)
+
+
 def test_four_blocks_meet_at_a_node():
     """The corner of four blocks is one unknown."""
     quarters = [
@@ -421,8 +477,6 @@ def test_what_does_not_fit_is_refused():
             [((0, "x_lower"), (1, SQUARE[:3]))],
             faces=[None, {"y_upper": Neumann(0.0)}],
         )
-    with pytest.raises(ValueError, match="different prescribed values"):
-        JoinedPoisson(good, HALVES, faces=[{"y_lower": Dirichlet(1.0)}, None])
     with pytest.raises(ValueError, match="one block only"):
         JoinedPoisson(good, HALVES, faces=[{"y_lower": Neumann(0.0)}, None])
     insulated = [
