@@ -10,6 +10,8 @@ centroids and body-interface measures of an embedded body);
 `projections` puts given fields on them (`interpolate`, the de Rham
 interpolants, and `project`, the L² projection), `transfer` moves edge and
 face values to and from the patch fields.
+`polar` (`PolarSplines`) is a space of its own, not on a hierarchy: smooth splines of degree
+2 or 3 on a disc-like domain with an axis.
 The spaces build on `patchwork.mesh`; the solvers (`patchwork.solvers`) on them.
 """
 
@@ -25,6 +27,7 @@ from patchwork.spaces.cut_cells import CutCellGeometry
 from patchwork.spaces.edges import CompositeEdges
 from patchwork.spaces.faces import CompositeFaces
 from patchwork.spaces.nodes import CompositeNodes
+from patchwork.spaces.polar import PolarSplines
 from patchwork.spaces.projections import interpolate, project
 
 __all__ = [
@@ -38,6 +41,7 @@ __all__ = [
     "EmbeddedFloating",
     "EmbeddedNeumann",
     "Neumann",
+    "PolarSplines",
     "cell_body",
     "interpolate",
     "project",
