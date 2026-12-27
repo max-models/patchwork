@@ -125,6 +125,53 @@ def test_a_solve_that_does_not_converge_falls_back() -> None:
     assert np.abs(found - direct.solve(_source(x, y))).max() < 1e-7
 
 
+def test_options_of_the_solvers_inside_a_preconditioner_take_effect() -> None:
+    """One block with an exact solver inside is a direct solve, not incomplete factors."""
+    options = {"pc_type": "asm", "sub_pc_type": "lu"}
+    exact = NodalPoisson(_mesh("nested"), backend=PetscBackend(options=options))
+    exact.solve(np.ones(exact.nodes.num_nodes))
+    assert exact.solver.iterations == 1
+    incomplete = NodalPoisson(
+        _mesh("nested"), backend=PetscBackend(options={"pc_type": "asm"})
+    )
+    incomplete.solve(np.ones(incomplete.nodes.num_nodes))
+    assert incomplete.solver.iterations > 1
+
+
+class _Stops:
+    """A Krylov solver that reports convergence and leaves the solution as it is."""
+
+    def solve(self, b, x) -> None:
+        """Do nothing."""
+
+    def getConvergedReason(self) -> int:  # noqa: N802 - PETSc's name
+        """A small preconditioned residual."""
+        return 2
+
+    def getIterationNumber(self) -> int:  # noqa: N802
+        """No iterations."""
+        return 0
+
+
+def test_a_wrong_solution_is_not_accepted(monkeypatch) -> None:
+    """PETSc's convergence is that of the preconditioned residual: the true one decides."""
+    direct = NodalPoisson(_mesh("nested"))
+    iterative = NodalPoisson(_mesh("nested"), backend="petsc")
+    source = _source(*direct.nodes.coordinates.T)
+    right = iterative.solve(source)
+    assert not iterative.solver.fell_back
+    monkeypatch.setattr(iterative.solver, "ksp", _Stops())
+    # the solution of the last solve still solves this one, not the next
+    np.testing.assert_allclose(iterative.solve(source), right, rtol=1e-12)
+    assert not iterative.solver.fell_back
+    found = iterative.solve(2.0 * source)
+    assert iterative.solver.fell_back
+    np.testing.assert_allclose(found, 2.0 * direct.solve(source), atol=1e-7)
+    monkeypatch.setattr(iterative.solver, "_solver", lambda *_: _Stops())
+    with pytest.raises(RuntimeError, match="true one"):
+        iterative.solve(source)
+
+
 def test_an_unknown_backend_is_refused() -> None:
     with pytest.raises(ValueError, match="backend"):
         NodalPoisson(_mesh("uniform"), backend="mumps")
