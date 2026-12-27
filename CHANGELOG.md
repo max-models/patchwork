@@ -40,6 +40,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `accumulate_halos` on the GPU with several ranks adds the copies of a node on the device and sends
+  only the values owned by other ranks. It copied every moving node through the host, with
+  its patch and node numbers, at each call.
+  On one rank it does the same, instead of a loop over the patches.
+- The halo fill and the restriction on the GPU make their stencils and weights once instead of at
+  every call, and sum the samples of a point in one reduction instead of a matrix product.
 - The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
   on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
   against patch.
@@ -82,8 +88,14 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   last bit. A marker on the upper wall keeps its charge for every mesh size (49 or 98 cells on [0, 1] lost it), and
   one within round-off of a face of blocks or refinement levels gives the same nodal values on any number of
   ranks; some mesh sizes gave the error "markers must be on the rank that owns them".
+- A refined mesh without periodic axes can be used on a GPU on several ranks: allocating a field
+  raised a `TypeError` when the schedule of its restriction was built.
+- `accumulate_halos` works when the active backend is not the one the fields were made with.
 - The Pyccel versions of `scatter_patches_3d` and `gather_patches_3d` take a marker on the wall of a gap
   into the cell across it, as the other versions do; they left it out.
+- `AMRHierarchy.wrap` and `wrapped` return positions in `[lower, upper)` in the type of the points, on the
+  same side of a periodic seam as `locate`: a position just below the lower face was stored as the upper
+  one, and float32 positions several periods outside could land in another patch than the one located.
 - `ColellaMap` and `CoreDiscMap` invert every point on its own: the result no longer depends on the other
   points of the call. A point outside the circle of a `CoreDiscMap` or `TokamakMap` is found outside the domain.
 - `AMRHierarchy.save` with an MPI build of h5py: an error on one rank while the file is written

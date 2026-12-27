@@ -459,12 +459,14 @@ class _Points:
 def _weighted_sum(values: Any, weights: Any) -> Any:
     """The sum along the last axis of ``values * weights``, fast for a few columns.
 
-    A matrix product with a vector of ones beats ``(values * weights).sum(axis=1)``
-    by 3-5x for the four (2D) to eight (3D) stencil columns, in NumPy and CuPy alike.
+    In NumPy a matrix product with a vector of ones beats
+    ``(values * weights).sum(axis=1)`` by 3-5x for the four (2D) to eight (3D) stencil
+    columns. In CuPy the sum is the fast one: one reduction, against a product that takes
+    4-6x its time from 3e4 rows on.
     """
-    module = xp.get_array_module(values, weights)
-    ones = module.ones(values.shape[1], dtype=weights.dtype)
-    return (values * weights) @ ones
+    if xp.is_gpu(values):
+        return (values * weights).sum(axis=1)
+    return (values * weights) @ np.ones(values.shape[1], dtype=weights.dtype)
 
 
 def _weighted_rows(source: Any, samples: Any, weights: Any) -> Any:
@@ -491,8 +493,28 @@ def _weighted_rows(source: Any, samples: Any, weights: Any) -> Any:
     return _weighted_sum(source[samples], weights)
 
 
-def _uniform_rows(source: Any, samples: Any) -> Any:
-    """The mean of each row of ``source[samples]`` with uniform weights."""
+def _expanded_rows(
+    base: np.ndarray, fractions: np.ndarray, strides: Any
+) -> tuple[np.ndarray, np.ndarray]:
+    """The stencil and weights of (bi-, tri-)linear rows given by a corner and fractions.
+
+    The corners are in C order: the last axis runs fastest.
+    """
+    ndim = int(fractions.shape[1])
+    stencil = np.repeat(np.asarray(base, dtype=np.intp)[:, None], 1 << ndim, axis=1)
+    weights = np.ones((fractions.shape[0], 1 << ndim), dtype=np.float64)
+    for corner in range(1 << ndim):
+        for axis in range(ndim):
+            if (corner >> (ndim - 1 - axis)) & 1:
+                stencil[:, corner] += int(strides[axis])
+                weights[:, corner] *= fractions[:, axis]
+            else:
+                weights[:, corner] *= 1.0 - fractions[:, axis]
+    return stencil, weights
+
+
+def _uniform_rows(source: Any, samples: Any, weights: Any) -> Any:
+    """The mean of each row of ``source[samples]``; ``weights`` holds the equal weights."""
     if source.dtype == np.float64 and not xp.is_gpu(source) and not xp.is_gpu(samples):
         try:
             result = np.empty(samples.shape[0], dtype=np.float64)
@@ -503,8 +525,9 @@ def _uniform_rows(source: Any, samples: Any) -> Any:
             return result
         except Exception:  # noqa: BLE001 -- no compiled kernel: fall back
             pass
-    weights = xp.full(samples.shape, 1.0 / max(samples.shape[1], 1))
-    return _weighted_rows(source, samples.astype(np.intp), weights)
+    if not xp.is_gpu(samples):
+        samples = samples.astype(np.intp)  # the ``row_sum`` kernel's type
+    return _weighted_rows(source, samples, weights)
 
 
 def _uniform_rows_into(target: Any, source: Any, samples: Any) -> bool:
@@ -736,7 +759,8 @@ class _FastIndexPlan:
         if len(self._send_parts) == 1:
             number, start, end, index = self._send_parts[0]
             if (
-                start == 0
+                isinstance(index, np.ndarray)  # sent without packing on the host only
+                and start == 0
                 and end == self._send_size
                 and index.dtype == np.int32
                 and index.size == self._send_size
@@ -931,7 +955,7 @@ class _FastIndexPlan:
                 else:
                     for number, start, end, index in self._send_parts:
                         send[start:end] = flat_sources[number][index]
-            itemsize = int(np.asarray(send).dtype.itemsize)
+            itemsize = int(send.dtype.itemsize)
             sent_bytes = int(self._send_size) * itemsize
             received_bytes = int(self._receive_size) * itemsize
             sent_messages = int(np.count_nonzero(self._send_counts))
@@ -1061,6 +1085,7 @@ class HaloExchange:
         self._copy_count = 0
         self._interpolated: tuple | None = None
         self._compact: tuple | None = None
+        self._expanded: tuple[np.ndarray, np.ndarray] | None = None
         self._fill_mode: str | None = None
         self._host_execution = False
         self._copy_scratch: np.ndarray | None = None
@@ -1123,24 +1148,15 @@ class HaloExchange:
                 self._copy_count = int(same_target.size)
                 self._local_copy_count = self._copy_count
                 target = rows["interp_target"]
-                if rows.get("compact"):
-                    self._compact = (
-                        (
-                            target,
-                            rows["interp_slots"],
-                            rows["interp_weights"],
-                            rows["interp_strides"],
-                        )
-                        if host
-                        else (
-                            xp.asarray(target),
-                            xp.asarray(rows["interp_slots"]),
-                            xp.asarray(rows["interp_weights"]),
-                            rows["interp_strides"],
-                        )
-                    )
+                if rows.get("compact") and host:
+                    self._compact = (target, stencil, weights, rows["interp_strides"])
                     self._fill_mode = "compact"
                 else:
+                    if rows.get("compact"):
+                        # the device gathers whole rows, so they are made once
+                        stencil, weights = _expanded_rows(
+                            stencil, weights, rows["interp_strides"]
+                        )
                     self._interpolated = (
                         (target, stencil, weights)
                         if host
@@ -1813,32 +1829,12 @@ class HaloExchange:
             target, stencil, weights = self._interpolated
             data[target] = _weighted_rows(source, stencil, weights)
         if not applied_fill and self._compact is not None:
+            # no compiled kernel for this field: the rows, expanded at the first call
             target, base, fractions, strides = self._compact
+            if self._expanded is None:
+                self._expanded = _expanded_rows(base, fractions, strides)
             if target.size:
-                ndim = int(fractions.shape[1])
-                columns = 1 << ndim
-                offsets = []
-                for mask in range(columns):
-                    offset = 0
-                    for axis in range(ndim):
-                        if (mask >> (ndim - 1 - axis)) & 1:
-                            offset += int(strides[axis])
-                    offsets.append(offset)
-                stencil = (
-                    base[:, None]
-                    + xp.asarray(np.asarray(offsets, dtype=np.intp))[None, :]
-                )
-                weight_parts = []
-                for mask in range(columns):
-                    part = None
-                    for axis in range(ndim):
-                        fraction = fractions[:, axis]
-                        bit = (mask >> (ndim - 1 - axis)) & 1
-                        factor = fraction if bit else 1.0 - fraction
-                        part = factor if part is None else part * factor
-                    weight_parts.append(part)
-                weights = xp.stack(weight_parts, axis=1)
-                data[target] = _weighted_rows(source, stencil, weights)
+                data[target] = _weighted_rows(source, *self._expanded)
         for patch in self._shared:
             patch.field(field_name).update_halos()
 
@@ -2369,7 +2365,7 @@ class Restriction:
                         ):
                             continue
                         values = (
-                            _uniform_rows(source, samples)
+                            _uniform_rows(source, samples, weights)
                             if self._uniform
                             else _weighted_rows(source, samples, weights)
                         )
@@ -2379,7 +2375,7 @@ class Restriction:
             if remote is not None:
                 places, samples, weights, _ = remote
                 values = (
-                    _uniform_rows(scratch, samples)
+                    _uniform_rows(scratch, samples, weights)
                     if self._uniform
                     else _weighted_rows(scratch, samples, weights)
                 )

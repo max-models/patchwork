@@ -57,11 +57,11 @@ def test_distributed_deposit_and_gather_traffic(ranks: int) -> None:
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
 
 
-@pytest.mark.parametrize("ranks", [2, 3])
-def test_distributed_device_deposit_with_empty_ranks(ranks: int) -> None:
-    """Device deposit/gather agrees on 2-3 ranks, including ranks without patches."""
+@pytest.mark.parametrize("ranks", [1, 2, 3])
+def test_gpu_deposit_gather_and_accumulation(ranks: int) -> None:
+    """On fake CuPy as on the host, also on ranks without patches (see the job)."""
     env = os.environ.copy()
-    env.update(CUNUMPY_FAKE_CUPY="1", CUNUMPY_BACKEND="cupy")
+    env.update(CUNUMPY_FAKE_CUPY="1", CUNUMPY_BACKEND="numpy")  # the job switches
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
     result = subprocess.run(

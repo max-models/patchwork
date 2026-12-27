@@ -546,3 +546,85 @@ for backend in backends:
 def test_a_block_solve_stays_on_the_device() -> None:
     """A CuPy source of `BlockPoisson`: the block multigrid on the device, PETSc through the host."""
     kernel_testing.run_in_fake_cupy_subprocess(BLOCK_CHECK, timeout=900)
+
+
+SCHEDULES_CHECK = """
+from contextlib import contextmanager
+from itertools import product
+
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+from cunumpy.profiling import count_transfers
+
+from patchwork import AMRHierarchy
+from patchwork.mesh import halos, schedules
+
+calls = []
+
+
+@contextmanager
+def counted_calls(device):
+    # name the calls that build or upload a schedule's arrays
+    if not device:
+        yield
+        return
+    import cupy
+    places = ((cupy, "asarray"), (cupy, "full"), (halos, "_expanded_rows"))
+    kept = [getattr(*place) for place in places]
+    for (module, name), function in zip(places, kept, strict=True):
+        def counted(*args, _f=function, _name=name, **kwargs):
+            if _name != "asarray" or isinstance(args[0], np.ndarray):
+                calls.append(_name)
+            return _f(*args, **kwargs)
+        setattr(module, name, counted)
+    try:
+        yield
+    finally:
+        for (module, name), function in zip(places, kept, strict=True):
+            setattr(module, name, function)
+
+
+def run(ndim, periodic, levels, dtype, device):
+    mesh = AMRHierarchy(base_shape=(8,) * ndim, periodic=(periodic,) + (False,) * (ndim - 1))
+    if levels > 1:
+        mesh.add_patch(level=1, box=((4, 10),) * ndim)
+        mesh.add_patch(level=1, box=((10, 14),) + ((4, 10),) * (ndim - 1))
+    calls.clear()
+    with counted_calls(device):
+        mesh.allocate_field("u", halo=1, dtype=dtype)
+    assert bool(calls) == device  # the schedules are built here
+    if device and levels > 1 and schedules.fast_capable(mesh):
+        assert not periodic
+        assert "_expanded_rows" in calls, ndim  # a corner and fractions per point
+    fields = []
+    for seed in (1, 2):
+        rng = np.random.default_rng(seed)
+        for patch in mesh.local_patches:
+            values = rng.normal(size=patch.field("u").local.shape).astype(dtype)
+            patch.field("u").local[...] = xp.asarray(values) if device else values
+        calls.clear()
+        with count_transfers() as counter, counted_calls(device):
+            mesh.restrict("u")
+            mesh.exchange_halos("u")
+        assert not calls, (ndim, levels, calls)
+        if device:
+            assert not counter.events, (ndim, levels, counter.events)
+        fields += [xp.to_numpy(p.field("u").local_with_halos).copy() for p in mesh.local_patches]
+    return fields
+
+
+for ndim, periodic, levels in product((1, 2, 3), (False, True), (1, 2)):
+    for dtype, tolerance in ((np.float64, 1e-12), (np.float32, 1e-6)):
+        host = run(ndim, periodic, levels, dtype, False)
+        with kernel_testing.fake_cupy_session(), \\
+                xp.kernels.use_device_kernel_implementation("cuda"):
+            device = run(ndim, periodic, levels, dtype, True)
+        for a, b in zip(host, device, strict=True):
+            assert np.allclose(b, a, rtol=0, atol=tolerance * max(abs(a).max(), 1.0)), (
+                ndim, periodic, levels, dtype)
+"""
+
+
+def test_a_second_halo_fill_and_restriction_build_and_copy_nothing() -> None:
+    kernel_testing.run_in_fake_cupy_subprocess(SCHEDULES_CHECK, timeout=900)
