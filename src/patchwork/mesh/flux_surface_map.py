@@ -1,0 +1,352 @@
+r"""The map of the flux surfaces of an axisymmetric equilibrium, without the magnetic axis.
+
+`FluxSurfaceMap` takes $(s, \theta)$ to $(R, Z)$, or with the toroidal angle to a torus. It
+needs only the table of points $R(s_i, \theta_j)$, $Z(s_i, \theta_j)$ on the surfaces, from
+any source; `FluxSurfaceMap.from_polarfeec` takes them from a `polarfeec` equilibrium (GVEC,
+DESC, G-EQDSK or IMAS), the only place that knows that package.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import numpy as np
+from methodcard import method
+from scipy.interpolate import NdBSpline, make_interp_spline
+from scipy.spatial import KDTree
+
+from patchwork.mesh.mapping import CoordinateMap, torus_jacobian
+from patchwork.mesh.polar_map import TURN, _in_turn, real_values
+
+__all__ = ["FluxSurfaceMap"]
+
+
+def _cross(first: np.ndarray, second: np.ndarray) -> np.ndarray:
+    """The cross product of vectors of the plane on the last axis."""
+    return first[..., 0] * second[..., 1] - first[..., 1] * second[..., 0]
+
+
+@method(
+    equations={
+        "surfaces": r"R(s, \theta) = \sum_{ij} R_{ij}\, B_i(s)\, P_j(\theta), \qquad Z(s, \theta) = \sum_{ij} Z_{ij}\, B_i(s)\, P_j(\theta), \qquad \psi(R(s, \theta), Z(s, \theta)) \approx \psi(s)",
+        "determinant": r"\det DF = \partial_s R\, \partial_\theta Z - \partial_\theta R\, \partial_s Z\ [\times R \text{ on the torus}]",
+        "torus": r"F(s, \theta, \varphi) = (R\cos\varphi,\ -R\sin\varphi,\ Z)",
+    },
+    assumptions=(
+        "$B_i$ are cubic splines (not-a-knot) and $P_j$ periodic cubic splines that interpolate the table, so the map is $C^2$ and the flux is constant along $\\theta$ up to $O(h_s^4 + h_\\theta^4)$ between its points",
+        "$s_i > 0$: the magnetic axis is left out by the small hole inside the first surface",
+        "the label $s$ should grow linearly with the distance from the axis, as $\\sqrt{\\psi_N}$ does; in $\\psi_N$ itself $R$ and $Z$ have a square root at the axis",
+        "nested surfaces inside the separatrix: no X-point and no open field lines",
+    ),
+    references=(
+        "[D'haeseleer, Hitchon, Callen and Shohet, Flux Coordinates and Magnetic Field Structure, Springer (1991)](https://doi.org/10.1007/978-3-642-75595-8)",
+    ),
+)
+class FluxSurfaceMap(CoordinateMap):
+    r"""Nested flux surfaces as a mapped mesh: angular logical lines lie on the surfaces.
+
+    The logical axes are the surface label $s \in [s_0, s_1]$ and the poloidal angle
+    $\theta \in [0, 2\pi)$, counterclockwise in the $(R, Z)$ plane; `bounds` and
+    ``periodic`` are what the hierarchy needs:
+
+        mapping = FluxSurfaceMap(s, radius, height)
+        mesh = AMRHierarchy((32, 64), mapping.bounds, periodic=mapping.periodic, map=mapping)
+
+    In 2D the physical axes are $(R, Z)$ and the measure is $dR\,dZ$: the weight $R$ of the
+    torus is the caller's, as for the `TokamakMap`. In 3D the third logical axis is the
+    toroidal angle $\varphi \in [0, 2\pi)$, clockwise seen from above.
+
+    Only $[s_0, s_1]$ is the domain, and `jacobian` refuses other labels. `physical` and
+    `inverse` go on beyond it by scaling the nearest end surface about the centre of the
+    first one, so that a point outside the last surface is found at $s > s_1$ and one in
+    the hole at $0 \le s < s_0$. For that both end surfaces must be star-shaped about
+    this centre.
+    """
+
+    #: Newton steps after which `inverse` gives up on a point.
+    max_newton_steps = 50
+
+    def _at(self, s: Any, angle: Any, order: tuple[int, int] = (0, 0)) -> np.ndarray:
+        """The point $(R, Z)$ on the last axis, or its derivative of ``order``."""
+        s, angle = np.broadcast_arrays(s, np.mod(angle, TURN))
+        return self._spline(np.stack([s, angle], axis=-1), nu=order)
+
+    def __init__(self, labels: Any, radius: Any, height: Any, ndim: int = 2) -> None:
+        r"""The map through the points $(R, Z)$ of the surfaces.
+
+        Args:
+            labels: The labels $s_i$ of the surfaces, positive and increasing, at least 4.
+            radius: $R(s_i, \theta_j)$, shape ``(len(labels), num_angle)``, on the angles
+                $\theta_j = 2\pi j / n$, $j = 0, \dots, n - 1$ (without the end point).
+            height: $Z(s_i, \theta_j)$, the same shape.
+            ndim: 2 for the poloidal plane, 3 for the full torus.
+        """
+        if ndim not in (2, 3):
+            raise ValueError("the flux-surface map is the 2D or the 3D one")
+        labels = real_values(np, labels)
+        points = np.stack([real_values(np, radius), real_values(np, height)], axis=-1)
+        if labels.ndim != 1 or points.shape[:-1] != (labels.size, *points.shape[1:-1]):
+            raise ValueError(
+                "radius and height need one row per label, got shapes "
+                f"{labels.shape} and {points.shape[:-1]}"
+            )
+        if points.ndim != 3 or labels.size < 4 or points.shape[1] < 4:
+            raise ValueError(
+                "the map needs at least 4 surfaces and 4 angles, got the shape "
+                f"{points.shape[:-1]}"
+            )
+        if not np.isfinite(labels).all() or not np.isfinite(points).all():
+            raise ValueError("the labels and the points of the surfaces must be finite")
+        if not labels[0] > 0.0 or not np.all(np.diff(labels) > 0.0):
+            raise ValueError(
+                "the labels must be positive and increasing: the magnetic axis (s = 0) "
+                "is not part of the map, start at a small hole around it"
+            )
+        self.ndim = int(ndim)
+        self.periodic = (False, True, True)[: self.ndim]
+        self.labels = labels
+        num_angle = points.shape[1]
+        angles = TURN * np.arange(num_angle + 1) / num_angle
+        closed = np.concatenate([points, points[:, :1]], axis=1)
+        around = make_interp_spline(angles, closed, k=3, axis=1, bc_type="periodic")
+        # the coefficients come with the interpolated axis first
+        along = make_interp_spline(labels, np.moveaxis(around.c, 0, 1), k=3, axis=0)
+        self._spline = NdBSpline((along.t, around.t), along.c, k=3)
+        #: The centre $(R, Z)$ of the hole, about which the end surfaces are scaled.
+        self.center = points[0].mean(axis=0)
+
+        # the checks, on a grid finer than the table
+        fine_s = np.interp(
+            np.arange(4 * labels.size - 3) / 4.0, np.arange(labels.size), labels
+        )
+        fine_angle = TURN * np.arange(4 * num_angle + 1) / (4 * num_angle)
+        grid_s, grid_angle = np.meshgrid(fine_s, fine_angle, indexing="ij")
+        if not self._at(grid_s, grid_angle)[..., 0].min() > 0.0:
+            raise ValueError("the surfaces must not reach the axis R = 0")
+        determinant = _cross(
+            self._at(grid_s, grid_angle, (1, 0)), self._at(grid_s, grid_angle, (0, 1))
+        )
+        if np.all(determinant < 0.0):
+            raise ValueError(
+                "the angle runs clockwise in the (R, Z) plane, which makes the map "
+                "left-handed: reverse the order of the angles of radius and height"
+            )
+        if not np.all(determinant > 0.0):
+            raise ValueError(
+                "the surfaces are not nested: det DF changes its sign between them"
+            )
+        # the polar angle about the centre along both end surfaces, for the inverse
+        self._polar = []
+        for end in (labels[0], labels[-1]):
+            ray = self._at(np.full_like(fine_angle, end), fine_angle) - self.center
+            polar = np.unwrap(np.arctan2(ray[:, 1], ray[:, 0]))
+            if not np.all(np.diff(polar) > 0.0) or not np.isclose(
+                polar[-1] - polar[0], TURN
+            ):
+                raise ValueError(
+                    "the first and the last surface must be star-shaped about the "
+                    "centre of the first one"
+                )
+            self._polar.append(polar)
+        self._fine_angle = fine_angle
+        # the points Newton's method starts from
+        self._start = np.stack(
+            [grid_s[:, :-1].ravel(), grid_angle[:, :-1].ravel()], axis=-1
+        )
+        self._tree = KDTree(self._at(*self._start.T))
+
+    @classmethod
+    def from_polarfeec(
+        cls,
+        equilibrium: Any,
+        ndim: int = 2,
+        labels: Any = None,
+        num_angle: int = 256,
+    ) -> FluxSurfaceMap:
+        r"""The map of the flux surfaces of a `polarfeec` equilibrium.
+
+        The label is polarfeec's $\rho$, the square root of the normalised toroidal flux, and
+        the angle is polarfeec's (for a G-EQDSK or IMAS tokamak that of PEST), reversed where it
+        runs clockwise. $\rho = 1$ is the last surface of the equilibrium; for a tokamak file
+        that is just inside the separatrix.
+
+        Args:
+            equilibrium: A ``polarfeec.Equilibrium``, or the path of a file or folder that
+                ``polarfeec.load_equilibrium`` reads (this needs polarfeec). It must be
+                axisymmetric.
+            ndim: 2 for the poloidal plane, 3 for the full torus.
+            labels: The $\rho$ of the surfaces of the table, in $(0, 1]$; by default 65
+                equidistant ones from 0.1, the edge of the hole, to 1.
+            num_angle: The number of angles of the table.
+        """
+        if isinstance(equilibrium, (str, os.PathLike)):
+            try:
+                import polarfeec  # type: ignore[import-not-found]
+            except ImportError as error:
+                raise ImportError(
+                    "reading an equilibrium file needs polarfeec: uv pip install "
+                    '"polarfeec @ git+https://gitlab.mpcdf.mpg.de/polarplasma/'
+                    'polarfeec.jl#subdirectory=python"'
+                ) from error
+            equilibrium = polarfeec.load_equilibrium(equilibrium)
+        rho = np.linspace(0.1, 1.0, 65) if labels is None else real_values(np, labels)
+        logical = np.zeros((rho.size, int(num_angle), 3))
+        logical[..., 0] = rho[:, None]
+        logical[..., 1] = np.arange(int(num_angle)) / int(num_angle)  # in turns
+        x, y, height = np.moveaxis(equilibrium.to_cartesian(logical), -1, 0)
+        radius = np.hypot(x, y)
+        turned = logical[-1].copy()
+        turned[:, 2] = 0.37  # another poloidal plane, at no symmetry of a stellarator
+        x, y, other = equilibrium.to_cartesian(turned).T
+        gap = np.hypot(np.hypot(x, y) - radius[-1], other - height[-1])
+        if np.max(gap) > 1e-6 * np.ptp(radius[-1]):
+            raise ValueError(
+                "the equilibrium is not axisymmetric: its flux surfaces have no "
+                "single cross-section"
+            )
+        # the area the last surface encloses is negative when the angle runs clockwise
+        area = np.sum(radius[-1] * (np.roll(height[-1], -1) - np.roll(height[-1], 1)))
+        if area < 0.0:
+            radius, height = (
+                np.roll(values[:, ::-1], 1, axis=1) for values in (radius, height)
+            )
+        return cls(rho, radius, height, ndim)
+
+    @property
+    def bounds(self) -> tuple[tuple[float, float], ...]:
+        r"""The logical box of the map: $[s_0, s_1] \times [0, 2\pi]\,[\times [0, 2\pi]]$."""
+        ends = (float(self.labels[0]), float(self.labels[-1]))
+        return (ends, (0.0, TURN), (0.0, TURN))[: self.ndim]
+
+    def _poloidal(self, logical: tuple[Any, ...]) -> tuple[np.ndarray, np.ndarray]:
+        """The point $(R, Z)$, scaled about the centre beyond the end surfaces."""
+        s, angle = np.broadcast_arrays(*(real_values(np, v) for v in logical[:2]))
+        held = np.clip(s, self.labels[0], self.labels[-1])
+        points = self._at(held, angle)
+        scaled = self.center + (points - self.center) * (s / held)[..., None]
+        points = np.where((s == held)[..., None], points, scaled)
+        return points[..., 0], points[..., 1]
+
+    def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        r"""$(R, Z)$ in 2D, $(R\cos\varphi, -R\sin\varphi, Z)$ in 3D."""
+        radius, height = self._poloidal(logical)
+        if self.ndim == 2:
+            return radius, height
+        turn = real_values(np, logical[2])
+        x = radius * np.cos(turn)
+        return x, -radius * np.sin(turn), np.broadcast_to(height, x.shape)
+
+    def _inside(self, s: Any) -> np.ndarray:
+        """The labels, those within round-off of an end moved onto it; others are refused."""
+        s = real_values(np, s)
+        low, high = self.labels[0], self.labels[-1]
+        slack = 1e-9 * (high - low)
+        if np.any(s < low - slack) or np.any(s > high + slack):
+            raise ValueError(
+                f"the map has flux surfaces for s in [{low:g}, {high:g}] only: the "
+                "bounds of a hierarchy must lie within its bounds"
+            )
+        return np.clip(s, low, high)
+
+    def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
+        """The analytic derivatives of the splines (times the rotation in 3D)."""
+        s = self._inside(logical[0])
+        angle = real_values(np, logical[1])
+        slopes = [self._at(s, angle, order) for order in ((1, 0), (0, 1))]
+        poloidal = np.moveaxis(np.stack(slopes, axis=-1), (-2, -1), (0, 1))
+        if self.ndim == 2:
+            return poloidal
+        return torus_jacobian(poloidal, self._at(s, angle)[..., 0], logical[2])
+
+    def det(self, logical: tuple[Any, ...]) -> np.ndarray:
+        r"""$\partial_s R\,\partial_\theta Z - \partial_\theta R\,\partial_s Z$, times $R$ in 3D."""
+        s = self._inside(logical[0])
+        angle = real_values(np, logical[1])
+        value = _cross(self._at(s, angle, (1, 0)), self._at(s, angle, (0, 1)))
+        if self.ndim == 2:
+            return value
+        shape = np.broadcast_shapes(value.shape, np.shape(logical[2]))
+        return np.broadcast_to(value * self._at(s, angle)[..., 0], shape)
+
+    def _along_ray(self, ray: np.ndarray, end: int) -> tuple[np.ndarray, ...]:
+        """Where rays from the centre cross an end surface.
+
+        Returns the angle there, the distance of the surface from the centre and the length
+        of the ray.
+        """
+        polar = self._polar[end]
+        direction = np.arctan2(ray[:, 1], ray[:, 0])
+        direction = polar[0] + _in_turn(np, direction - polar[0])
+        angle = np.interp(direction, polar, self._fine_angle)
+        s = np.full_like(angle, self.labels[end])
+        length = np.hypot(ray[:, 0], ray[:, 1])
+        unit = ray / np.where(length > 0.0, length, 1.0)[:, None]
+        unit[length == 0.0] = np.cos(polar[0]), np.sin(polar[0])
+        for _ in range(4):  # from an error of the fine grid's spacing squared
+            edge = self._at(s, angle) - self.center
+            angle = angle - _cross(unit, edge) / _cross(
+                unit, self._at(s, angle, (0, 1))
+            )
+        edge = self._at(s, angle) - self.center
+        return angle, np.hypot(edge[:, 0], edge[:, 1]), length
+
+    def _newton(self, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The logical points of ``target``, ``(points, 2)``, between the end surfaces."""
+        low, high = self.labels[0], self.labels[-1]
+        s, angle = self._start[self._tree.query(target)[1]].T.copy()
+        active = np.arange(s.size)
+        for _ in range(self.max_newton_steps):
+            if not active.size:
+                break
+            here = s[active], angle[active]
+            miss = target[active] - self._at(*here)
+            along_s, along_angle = self._at(*here, (1, 0)), self._at(*here, (0, 1))
+            determinant = _cross(along_s, along_angle)
+            new = np.clip(here[0] + _cross(miss, along_angle) / determinant, low, high)
+            turn = np.clip(_cross(along_s, miss) / determinant, -0.5, 0.5)
+            s[active], angle[active] = new, here[1] + turn
+            # quadratic convergence: after a step this small only round-off is left
+            moved = np.abs(new - here[0]) / (high - low) + np.abs(turn)
+            active = active[moved > 1e-9]
+        if active.size:
+            raise RuntimeError(
+                f"the inverse of the flux-surface map did not converge for {active.size} "
+                f"points, the first at (R, Z) = {tuple(target[active[0]].tolist())}"
+            )
+        return s, angle
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        r"""The logical points, by Newton's method from the nearest point of a table.
+
+        A point beyond the last surface gets $s > s_1$ and one in the hole $s < s_0$, on the
+        ray through the centre. A point that is not finite gives NaN. The result of a point
+        does not depend on the others of the call.
+        """
+        coordinates = np.broadcast_arrays(*(real_values(np, v) for v in physical))
+        if self.ndim == 2:
+            radius, height = coordinates
+        else:
+            radius, height = np.hypot(coordinates[0], coordinates[1]), coordinates[2]
+        target = np.stack([radius.ravel(), height.ravel()], axis=-1)
+        s, angle = np.full((2, target.shape[0]), np.nan)
+        finite = np.isfinite(target).all(axis=1)
+        inside = finite.copy()
+        ray = target[finite] - self.center
+        # the round-off of the coordinates of a point on an end surface
+        noise = 1e-15 * np.abs(self.center).sum()
+        for end, sign in ((0, -1.0), (-1, 1.0)):
+            around, distance, length = self._along_ray(ray, end)
+            beyond = sign * (length - distance) > 1e-12 * distance + noise
+            index = np.flatnonzero(finite)[beyond]
+            s[index] = self.labels[end] * (length / distance)[beyond]
+            angle[index] = around[beyond]
+            inside[index] = False
+        index = np.flatnonzero(inside)
+        s[index], angle[index] = self._newton(target[index])
+        angle = np.where(np.isnan(angle), angle, _in_turn(np, angle))
+        s, angle = s.reshape(radius.shape), angle.reshape(radius.shape)
+        if self.ndim == 2:
+            return s, angle
+        turn = _in_turn(np, np.arctan2(-coordinates[1], coordinates[0]))
+        return s, angle, turn

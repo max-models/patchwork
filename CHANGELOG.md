@@ -24,6 +24,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `TokamakMap` (`map="tokamak"`): a D-shaped cross-section given by its major and minor radius, elongation
   and triangularity, on the logical square of `CoreDiscMap`, so without a singular axis; in 3D the full
   torus with a periodic toroidal angle. The boundary is the D, but the mesh inside does not follow flux surfaces.
+- `FluxSurfaceMap`: a mesh whose angular lines lie on the flux surfaces of an axisymmetric equilibrium, in the
+  poloidal plane or as the full torus, with a small hole at the magnetic axis. It is made from a table of points
+  of the surfaces, joined by cubic splines, or with `FluxSurfaceMap.from_polarfeec` from an equilibrium of
+  `polarfeec`, which is not a dependency. Points beyond the last surface or in the hole are found
+  outside the domain. Section "Flux surfaces" of the tutorial "Mapped domains".
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
