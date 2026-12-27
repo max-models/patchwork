@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
+import itertools
 import os
 import shutil
 import subprocess
@@ -240,66 +242,235 @@ def test_a_marker_on_a_wall_is_inside(case) -> None:
             assert total == pytest.approx(400.0, rel=1e-12)
 
 
-@pytest.mark.parametrize("version", ["numpy", "cpp", "pyccel", "cuda"])
-@pytest.mark.parametrize("ndim", [1, 2, 3])
-def test_a_marker_on_the_face_of_another_rank_s_block_is_deposited(
-    ndim, version, monkeypatch
-) -> None:
-    """The owner of a marker on a face may differ from the kernel's cell by round-off.
+VERSIONS = ["numpy", "cpp", "pyccel", "cuda"]
 
-    `AMRHierarchy.locate` divides by the spacing and the kernels multiply by its inverse,
-    so next to a face the kernel can find the cell on the other side. On a Cartesian
-    hierarchy of two blocks, the upper one is given to another rank (-2 in the leaf map).
-    """
-    import importlib
 
+def patch_kernel(name: str, ndim: int, version: str):
+    """One version of ``scatter_patches`` or ``gather_patches``, as a function."""
     if version != "numpy" and shutil.which("g++") is None:
         pytest.skip("needs a compiler")
-    shape = (12,) + (4,) * (ndim - 1)
-    boxes = [
-        ((0, 6),) + ((0, 4),) * (ndim - 1),
-        ((6, 12),) + ((0, 4),) * (ndim - 1),
-    ]
-    mesh = AMRHierarchy(shape, ((0.0, 1.0),) * ndim, base_boxes=boxes)
-    mesh.allocate_field("q", centering="node", halo=1)
-    calls = {}
+    module = importlib.import_module(f"patchwork.kernels.{name}_patches_{ndim}d")
+    if version != "cuda":
+        return module, module.kernel.host_kernel.kernel.get(version)
+    instance = module.kernel.cuda_kernel.instantiate(Real=float)
+    return module, lambda *args: emulate_cuda_kernel(
+        instance, *args, n_threads=args[0].shape[1]
+    )
+
+
+def use(monkeypatch, ndim: int, version: str) -> None:
+    """Have `deposit` and `interpolate` run one version of their kernels."""
     for name in ("scatter", "gather"):
-        module = importlib.import_module(f"patchwork.kernels.{name}_patches_{ndim}d")
+        module, kernel = patch_kernel(name, ndim, version)
+        monkeypatch.setattr(module, "kernel", kernel)
 
-        def spy(*args, name=name, kernel=module.kernel):
-            calls[name] = (kernel, args)
-            return kernel(*args)
 
-        monkeypatch.setattr(module, "kernel", spy)
-    face = 0.5
-    points = np.full((ndim, 4), 0.4)
-    points[0] = [face, np.nextafter(face, 1.0), 0.75, 0.1]
-    mesh.deposit(*points, np.ones(4), "q")
-    mesh.interpolate(*points, "q")
-    for name, (kernel, args) in calls.items():
-        # both take the leaf map before the five arrays of the patches and the field
-        scatter = name == "scatter"
-        leaf, field = (7, 12) if scatter else (6, 11)
-        leaf_map = np.where(args[leaf] == 1, -2, args[leaf]).astype(args[leaf].dtype)
-        assert set(np.unique(leaf_map)) == {-2, 0}
-        for chosen, wrong in ([0, 1, 3], False), ([2], True):
-            given = list(args)
-            given[0] = args[0][:, chosen].copy(order="C")
-            given[leaf] = leaf_map
-            status = given[-1] = np.zeros(1, dtype=np.int64)
-            result = np.zeros_like(args[field]) if scatter else np.zeros(len(chosen))
-            if scatter:
-                given[1], given[field] = np.ones(len(chosen)), result
-            else:
-                given[field], given[-2] = np.ones_like(args[field]), result
-            if version == "cuda":
-                emulate_cuda_kernel(
-                    kernel.cuda_kernel.instantiate(Real=float),
-                    *given,
-                    n_threads=len(chosen),
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_a_marker_on_the_upper_wall_is_kept_for_every_mesh_size(
+    ndim, version, monkeypatch
+) -> None:
+    """The wall is at a rounded number of cells, on some sizes just above the last one."""
+    use(monkeypatch, ndim, version)
+    sizes = range(4, 200) if ndim == 1 else (12, 49, 98, 103)
+    for bounds in ((0.0, 1.0), (1.0, 1.7), (-0.3, 0.4)):
+        for size in sizes:
+            shape = (size,) + (4,) * (ndim - 1)
+            mesh = AMRHierarchy(shape, (bounds,) + ((0.0, 1.0),) * (ndim - 1))
+            mesh.allocate_field("q", centering="node", halo=1)
+            points = np.full((ndim, 4), 0.3)
+            low, high = bounds
+            points[0] = high, low, np.nextafter(high, 9.0), np.nextafter(low, -9.0)
+            assert (mesh.locate(*points) >= 0).tolist() == [True, True, False, False]
+            mesh.deposit(*points, np.ones(4), "q")
+            total = sum(p.field("q").local.sum() for p in mesh.patches)
+            assert total == pytest.approx(2.0, rel=1e-13), (bounds, size)
+            for patch in mesh.patches:
+                patch.field("q").local_with_halos[...] = 1.0
+            found = mesh.interpolate(*points, "q")
+            np.testing.assert_allclose(found, [1.0, 1.0, 0.0, 0.0], atol=1e-13)
+
+
+def test_a_marker_on_the_wall_of_an_annulus_is_kept_for_every_mesh_size() -> None:
+    angle = np.linspace(0.0, 6.0, 50)
+    for size in range(4, 60):
+        mesh = AMRHierarchy(
+            (size, 8), ((1.0, 1.7), (0.0, TURN)), periodic=(False, True), map="annulus"
+        )
+        mesh.allocate_field("q", centering="node", halo=1)
+        logical = np.full(50, 1.7), angle
+        for given in (logical, mesh.physical_points(logical)):
+            mesh.deposit(*given, np.ones(50), "q", logical=given is logical)
+            total = sum(p.field("q").local.sum() for p in mesh.patches)
+            assert total == pytest.approx(50.0, rel=1e-13), size
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("periodic", [False, True])
+def test_the_kernels_and_the_owner_choose_the_same_cell(
+    ndim, version, periodic
+) -> None:
+    """Next to a face too: a kernel that found the other side would refuse the marker.
+
+    On a hierarchy of two blocks, one of them is given to another rank (-2 in the map of
+    the patches); the markers that `locate` puts into the other one are all taken.
+    """
+    calls = {}
+    kernels = {n: patch_kernel(n, ndim, version)[1] for n in ("scatter", "gather")}
+    with pytest.MonkeyPatch.context() as patched:
+        for name in ("scatter", "gather"):
+            module = importlib.import_module(
+                f"patchwork.kernels.{name}_patches_{ndim}d"
+            )
+            patched.setattr(
+                module, "kernel", lambda *args, name=name: calls.update({name: args})
+            )
+        for size in (12, 24, 48, 98, 14, 22):
+            for lower, upper in ((0.0, 1.0), (1.0, 1.7)):
+                rest = ((0, 4),) * (ndim - 1)
+                half = size // 2
+                mesh = AMRHierarchy(
+                    (size,) + (4,) * (ndim - 1),
+                    ((lower, upper),) + ((0.0, 1.0),) * (ndim - 1),
+                    base_boxes=[((0, half), *rest), ((half, size), *rest)],
+                    periodic=(periodic,) + (False,) * (ndim - 1),
                 )
-            else:
-                kernel.host_kernel.kernel.get(version)(*given)
-            assert bool(status[0]) == wrong, (name, chosen)
-            expected = 0.0 if wrong else float(len(chosen))
-            assert result.sum() == pytest.approx(expected, rel=1e-14), (name, chosen)
+                mesh.allocate_field("q", centering="node", halo=1)
+                face = lower + 0.5 * (upper - lower)
+                near = [face]
+                for _ in range(3):
+                    near = [
+                        np.nextafter(near[0], -9.0),
+                        *near,
+                        np.nextafter(near[-1], 9.0),
+                    ]
+                near += [lower, upper, np.nextafter(upper, 0.0)]
+                if periodic:
+                    turn = upper - lower
+                    near += [x + n * turn for x in near for n in (-2, -1, 1, 3)]
+                points = np.full((ndim, len(near)), 0.4)
+                points[0] = near
+                located = mesh.locate(*points)
+                assert set(located) == {0, 1}
+                assert np.array_equal(mesh.owner(*points, "q"), 0 * located)
+                mesh.deposit(*points, np.ones(len(near)), "q")
+                mesh.interpolate(*points, "q")
+                for name, args in calls.items():
+                    # the map of the patches is before the five arrays of the blocks
+                    scatter = name == "scatter"
+                    leaf, field = (7, 12) if scatter else (6, 11)
+                    for block in (0, 1):
+                        given = list(args)
+                        given[leaf] = np.where(args[leaf] == block, block, -2).astype(
+                            args[leaf].dtype
+                        )
+                        for chosen in (located == block, located != block):
+                            count = int(chosen.sum())
+                            given[0] = args[0][:, chosen].copy(order="C")
+                            status = given[-1] = np.zeros(1, dtype=np.int64)
+                            result = np.zeros(args[field].size if scatter else count)
+                            if scatter:
+                                given[1], given[field] = np.ones(count), result
+                            else:
+                                given[field] = np.ones_like(args[field])
+                                given[-2] = result
+                            kernels[name](*given)
+                            mine = bool(chosen[located == block].any())
+                            assert bool(status[0]) != mine, (name, size, block)
+                            expected = float(count) if mine else 0.0
+                            assert result.sum() == pytest.approx(expected, rel=1e-13)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_marker_on_an_edge_of_a_gap_goes_to_the_block_across(
+    version, monkeypatch
+) -> None:
+    """In 3D, across x, y, z, two of them and all three."""
+    use(monkeypatch, 3, version)
+    mesh = AMRHierarchy((6,) * 3, ((0.0, 1.0),) * 3, base_boxes=[((0, 2),) * 3])
+    mesh.allocate_field("q", centering="node", halo=1)
+    for axes in itertools.product((False, True), repeat=3):
+        point = np.where(axes, 1.0 / 3.0, 0.2)[:, None]
+        mesh.deposit(*point, np.ones(1), "q")
+        values = mesh.patches[0].field("q").local
+        assert values.sum() == pytest.approx(1.0, rel=1e-13), axes
+        # all of it on the last nodes of the axes that are crossed
+        for axis in range(3):
+            if axes[axis]:
+                assert np.take(values, -1, axis).sum() == pytest.approx(1.0, rel=1e-13)
+        mesh.patches[0].field("q").local_with_halos[...] = 1.0
+        assert mesh.interpolate(*point, "q")[0] == pytest.approx(1.0, rel=1e-13), axes
+
+
+@pytest.mark.parametrize("case", list(CASES))
+@pytest.mark.parametrize("logical", [False, True])
+def test_a_marker_that_is_not_finite_does_nothing(case, logical) -> None:
+    mesh = mapped(case)
+    points, _ = markers(mesh, 4)
+    if not logical:
+        points = np.stack(mesh.physical_points(tuple(points)))
+    for axis in range(mesh.ndim):
+        for bad in (np.nan, np.inf, -np.inf):
+            given = points.copy()
+            given[axis, 1] = bad
+            kept = np.array([True, False, True, True])
+            for degree in (1, 2):
+                options = {"splines": degree, "logical": logical}
+                with np.errstate(invalid="ignore"):
+                    assert ((mesh.locate(*given, logical=logical) >= 0) == kept).all()
+                    owner = mesh.owner(*given, "q", logical=logical)
+                    mesh.deposit(*given, np.ones(4), "q", **options)
+                    total = sum(p.field("q").local.sum() for p in mesh.patches)
+                    for patch in mesh.patches:
+                        patch.field("q").local_with_halos[...] = 1.0
+                    found = mesh.interpolate(*given, "q", **options)
+                assert np.array_equal(owner, np.where(kept, 0, -1))
+                assert total == pytest.approx(3.0, rel=1e-12)
+                np.testing.assert_allclose(found, kept, atol=1e-12)
+
+
+@pytest.mark.parametrize("degree", [1, 2, 3])
+def test_a_marker_on_the_seam_of_an_annulus(degree) -> None:
+    mesh = mapped("annulus")
+    seam = [0.0, TURN, np.nextafter(TURN, 0.0), -1e-17, -TURN, 3 * TURN]
+    results = []
+    for angle in seam:
+        mesh.deposit([1.3], [angle], np.ones(1), "q", splines=degree, logical=True)
+        mesh.accumulate_halos("q")
+        nodes = CompositeNodes(mesh)
+        # the two images of a node of the seam are one
+        results.append(nodes.reduction.T @ nodes.from_patches("q"))
+        assert results[-1].sum() == pytest.approx(1.0, rel=1e-13)
+        if degree == 1:  # the wider splines are one-sided at the seam
+            np.testing.assert_allclose(results[-1], results[0], atol=1e-12)
+
+
+def test_the_owner_of_logical_points() -> None:
+    """The annulus's logical radius and angle are not its physical coordinates."""
+    mesh = mapped("annulus")
+    points, _ = markers(mesh)
+    physical = mesh.physical_points(tuple(points))
+    assert (mesh.owner(*points, "q", logical=True) == 0).all()
+    assert np.array_equal(
+        mesh.owner(*points, "q", logical=True), mesh.owner(*physical, "q")
+    )
+    assert (mesh.owner(*points, "q") == -1).any()
+
+
+def test_logical_points_are_not_inverted(monkeypatch) -> None:
+    """So they may be on the device, where the inverse maps do not run."""
+    mesh = mapped("annulus")
+    points, charge = markers(mesh)
+
+    def refuse(*_):
+        raise AssertionError("logical points were inverted")
+
+    monkeypatch.setattr(type(mesh), "logical_points", refuse)
+    for degree in (1, 2):
+        mesh.deposit(*points, charge, "q", splines=degree, logical=True)
+        mesh.interpolate(*points, "q", splines=degree, logical=True)
+    mesh.locate(*points, logical=True)
+    mesh.owner(*points, "q", logical=True)
+    mesh.migrate(*points, charge, name="q", logical=True)
+    CompositeNodes(mesh).deposit(points, charge, logical=True)

@@ -11,8 +11,6 @@ the wall as the end of its cell. The map gives the local patch (``-1`` in a gap,
 from math import floor
 from typing import TypeVar
 
-import numpy as np
-
 S = TypeVar("S", "float32", "float64")
 
 #: The spacing of float64 at 1.
@@ -60,40 +58,33 @@ def scatter_patches_1d(
 ) -> None:
     """Add the charges of the markers to ``field`` (see the module)."""
     num_x = cells[0]
-    inverse_x = 1.0 / spacing[0]
-    origin_x = origin[0]
+    low_x = origin[0]
+    high_x = origin[1]
     for point in range(values.shape[0]):
-        position_x = (float(points[0, point]) - origin_x) * inverse_x
-        if not (position_x > -1.0e300 and position_x < 1.0e300):
-            continue
-        local_x = position_x
-        if periodic[0] == 1:
-            if not (position_x >= 0.0 and position_x < num_x):
-                local_x = position_x - num_x * np.floor(position_x / num_x)
-            cell_x = int(np.floor(local_x))
-            if cell_x > num_x - 1:
-                cell_x = num_x - 1
-            if cell_x < 0:
-                cell_x = 0
-        else:
-            if position_x < 0.0 or position_x > num_x:
+        x = float(points[0, point])
+        if periodic[0] == 1 and not (x >= low_x and x < high_x):
+            if not (abs((x - low_x) / spacing[0]) < 1.0e300):
                 continue
-            cell_x = int(position_x)
-            if cell_x > num_x - 1:
-                cell_x = num_x - 1
+            x = low_x + (x - low_x) % (high_x - low_x)
+            if x > high_x:
+                x = high_x
+        # also False for NaN
+        if not (x >= low_x and x <= high_x):
+            continue
+        local_x = (x - low_x) / spacing[0]
+        cell_x = int(local_x)
+        if cell_x > num_x - 1:
+            cell_x = num_x - 1
         patch = int(patch_map[cell_x >> map_shift])
         if patch < 0:
-            across_x = _across(
-                local_x, cell_x, num_x, periodic[0], origin_x, spacing[0]
-            )
+            if patch == -2:
+                status[0] = 1
+                continue
+            across_x = _across(local_x, cell_x, num_x, periodic[0], low_x, spacing[0])
             if across_x < 0:
-                if patch == -2:
-                    status[0] = 1
                 continue
             found = int(patch_map[across_x >> map_shift])
             if found < 0:
-                if patch == -2:
-                    status[0] = 1
                 continue
             patch = int(found)
             if floor(local_x + 0.5) <= cell_x:
