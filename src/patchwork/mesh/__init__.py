@@ -28,6 +28,7 @@ from patchwork.mesh.mapping import (
     CoordinateMap,
     CoreDiscMap,
     IdentityMap,
+    SquareRingMap,
     TokamakMap,
 )
 from patchwork.mesh.plotting import plot_patches
@@ -63,6 +64,7 @@ __all__ = [
     "IndexBox",
     "Line",
     "Patch",
+    "SquareRingMap",
     "TokamakMap",
     "box_costs",
     "cluster",
