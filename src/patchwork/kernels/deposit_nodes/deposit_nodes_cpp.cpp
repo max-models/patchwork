@@ -1,15 +1,14 @@
-/* The C version (CPU) of the deposit_nodes kernel: see deposit_nodes_pyccel.py.
- *
- * The same cells, weights and operations as the Pyccel version, without fused
- * multiply-adds (the same charge on one thread). On one thread the points are deposited
- * straight into the charge; on several, each contiguous share of them goes into its
- * own zeroed copy and the copies are added to the charge in their order.
- * Taken for C-contiguous arrays; cunumpy runs the Pyccel version for strided ones.
- */
-#include <float.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <math.h>
+// The C++ version (CPU) of the deposit_nodes kernel: see deposit_nodes_pyccel.py.
+//
+// The same cells, weights and operations as the Pyccel version, without fused
+// multiply-adds (the same charge on one thread). On one thread the points are deposited
+// straight into the charge; on several, each contiguous share of them goes into its
+// own zeroed copy and the copies are added to the charge in their order.
+// Taken for C-contiguous arrays; cunumpy runs the Pyccel version for strided ones.
+#include <cfloat>
+#include <cstdint>
+#include <cstdlib>
+#include <cmath>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -21,11 +20,11 @@
 #pragma clang fp contract(off)
 #endif
 
-/* MIN_PARALLEL_POINTS of the Pyccel version */
-#define MIN_PARALLEL 20000
+// MIN_PARALLEL_POINTS of the Pyccel version
+constexpr int64_t MIN_PARALLEL = 20000;
 
-/* The cell across the lattice plane a position is on, -1 if it is on none: within
- * 8 eps (cells + |origin| / spacing) of it, from either side; far is the last term. */
+// The cell across the lattice plane a position is on, -1 if it is on none: within
+// 8 eps (cells + |origin| / spacing) of it, from either side; far is the last term.
 static int64_t across_plane(double local, int64_t cell, int64_t cells, int periodic,
                             double far) {
     const double near = floor(local + 0.5);
@@ -36,31 +35,31 @@ static int64_t across_plane(double local, int64_t cell, int64_t cells, int perio
     return other;
 }
 
-/* That plane as an end of the cell across it. */
+// That plane as an end of the cell across it.
 static double plane_of(double local, int64_t cell, int64_t across) {
     return floor(local + 0.5) <= (double)cell ? (double)across + 1.0 : (double)across;
 }
 
-static void deposit(int64_t first, int64_t last, const double *restrict px,
-                    const double *restrict py, const double *restrict charges,
+static void deposit(int64_t first, int64_t last, const double *__restrict px,
+                    const double *__restrict py, const double *__restrict charges,
                     const double *origin, const double *spacing, const int64_t *cells,
-                    const int64_t *periodic, const int64_t *restrict leaf_map,
-                    const int64_t *restrict cell_corners,
-                    const int64_t *restrict cell_lower, const int64_t *restrict cell_span,
-                    const int64_t *restrict cell_patch, int64_t *restrict found,
-                    double *restrict grid) {
+                    const int64_t *periodic, const int64_t *__restrict leaf_map,
+                    const int64_t *__restrict cell_corners,
+                    const int64_t *__restrict cell_lower, const int64_t *__restrict cell_span,
+                    const int64_t *__restrict cell_patch, int64_t *__restrict found,
+                    double *__restrict grid) {
     const int64_t num_x = cells[0], num_y = cells[1];
     const double nx = (double)num_x, ny = (double)num_y;
     const double inverse_x = 1.0 / spacing[0], inverse_y = 1.0 / spacing[1];
     const double origin_x = origin[0], origin_y = origin[1];
-    /* the origin's distance from zero in cells, for the rounding of a position */
+    // the origin's distance from zero in cells, for the rounding of a position
     const double far_x = fabs(origin_x) / spacing[0], far_y = fabs(origin_y) / spacing[1];
     const int periodic_x = periodic[0] == 1, periodic_y = periodic[1] == 1;
     for (int64_t p = first; p < last; ++p) {
         found[p] = -1;
         const double position_x = (px[p] - origin_x) * inverse_x;
         const double position_y = (py[p] - origin_y) * inverse_y;
-        /* NaN and infinite positions deposit nothing */
+        // NaN and infinite positions deposit nothing
         if (!(position_x > -1.0e300 && position_x < 1.0e300)) continue;
         if (!(position_y > -1.0e300 && position_y < 1.0e300)) continue;
         double local_x = position_x, local_y = position_y;
@@ -89,7 +88,7 @@ static void deposit(int64_t first, int64_t last, const double *restrict px,
         if (leaf >= 0) {
             found[p] = cell_patch[leaf];
         } else {
-            /* in a gap: on its wall, the cell across it, and the wall as its end */
+            // in a gap: on its wall, the cell across it, and the wall as its end
             const int64_t across_x = across_plane(local_x, cell_x, num_x, periodic_x, far_x);
             const int64_t across_y = across_plane(local_y, cell_y, num_y, periodic_y, far_y);
             int cross_x = 0, cross_y = 0;
@@ -123,7 +122,7 @@ static void deposit(int64_t first, int64_t last, const double *restrict px,
     }
 }
 
-void deposit_nodes(
+extern "C" void deposit_nodes(
     double *points, const int64_t *points_shape, double *charges,
     const int64_t *charges_shape, double *origin, const int64_t *origin_shape,
     double *spacing, const int64_t *spacing_shape, int64_t *cells,
@@ -136,7 +135,7 @@ void deposit_nodes(
     (void)origin_shape; (void)spacing_shape; (void)cells_shape; (void)periodic_shape;
     (void)leaf_map_shape; (void)cell_corners_shape; (void)cell_lower_shape;
     (void)cell_span_shape; (void)cell_patch_shape; (void)found_shape;
-    /* the first charges_shape[0] columns: the points may have room to spare */
+    // the first charges_shape[0] columns: the points may have room to spare
     const int64_t n = charges_shape[0], stride = points_shape[1];
     const int64_t nodes = charge_shape[0];
     const double *px = points, *py = points + stride;
@@ -144,10 +143,11 @@ void deposit_nodes(
 #ifdef _OPENMP
     threads = omp_get_max_threads();
 #endif
-    double *grids = NULL;
+    double *grids = nullptr;
     if (threads > 1 && n >= MIN_PARALLEL && n >= nodes)
-        grids = calloc((size_t)threads * (size_t)nodes, sizeof(double));
-    if (grids == NULL) {
+        grids = static_cast<double *>(
+            calloc((size_t)threads * (size_t)nodes, sizeof(double)));
+    if (grids == nullptr) {
         deposit(0, n, px, py, charges, origin, spacing, cells, periodic, leaf_map,
                 cell_corners, cell_lower, cell_span, cell_patch, found, charge);
         return;
@@ -155,7 +155,7 @@ void deposit_nodes(
     const int64_t share = (n + threads - 1) / threads;
     #pragma omp parallel num_threads(threads)
     {
-        /* a loop over the parts: the team may be smaller than asked for */
+        // a loop over the parts: the team may be smaller than asked for
         #pragma omp for schedule(static)
         for (int t = 0; t < threads; ++t) {
             const int64_t first = t * share < n ? t * share : n;
