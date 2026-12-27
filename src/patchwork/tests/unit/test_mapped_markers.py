@@ -17,7 +17,13 @@ import pytest
 from cunumpy.kernel_testing import emulate_cuda_kernel
 from maybempi import MPI
 
-from patchwork import AMRHierarchy, ColellaMap, CompositeNodes, CoreDiscMap
+from patchwork import (
+    AMRHierarchy,
+    ColellaMap,
+    CompositeCells,
+    CompositeNodes,
+    CoreDiscMap,
+)
 
 TURN = 2.0 * np.pi
 SERIAL = pytest.mark.skipif(
@@ -224,8 +230,9 @@ def test_the_ranks_give_what_one_rank_gives(ranks) -> None:
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-3000:]
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("case", list(CASES))
-def test_a_marker_on_a_wall_is_inside(case) -> None:
+def test_a_marker_on_a_wall_is_inside(case, dtype) -> None:
     """The way back to logical coordinates rounds; the charge on the wall is kept."""
     mesh = mapped(case)
     rng = np.random.default_rng(8)
@@ -234,8 +241,19 @@ def test_a_marker_on_a_wall_is_inside(case) -> None:
         for side in () if periodic else (0, 1):
             points = rng.uniform(bounds[:, :1], bounds[:, 1:], (mesh.ndim, 400))
             points[axis] = bounds[axis, side]
-            physical = mesh.physical_points(tuple(points))
+            physical = [x.astype(dtype) for x in mesh.physical_points(tuple(points))]
             assert (mesh.locate(*physical) >= 0).all()
+            assert (mesh.owner(*physical, "q") >= 0).all()
+            nodes = CompositeNodes(mesh)
+            load = nodes.deposit(np.stack(physical), np.ones(400))
+            assert load.sum() == pytest.approx(400.0, rel=1e-12)
+            cells = CompositeCells(mesh)
+            assert cells.deposit(np.stack(physical), np.ones(400)).sum() == 400.0
+            for patch in mesh.patches:
+                patch.field("q").local_with_halos[...] = 1.0
+            np.testing.assert_allclose(
+                mesh.interpolate(*physical, "q"), 1.0, rtol=1e-12
+            )
             mesh.deposit(*physical, np.ones(400), "q")
             mesh.accumulate_halos("q")
             total = CompositeNodes(mesh).from_patches("q").sum()
@@ -474,3 +492,34 @@ def test_logical_points_are_not_inverted(monkeypatch) -> None:
     mesh.owner(*points, "q", logical=True)
     mesh.migrate(*points, charge, name="q", logical=True)
     CompositeNodes(mesh).deposit(points, charge, logical=True)
+
+
+@pytest.mark.parametrize(("dtype", "beyond"), [(np.float64, 1e-12), (np.float32, 1e-4)])
+@pytest.mark.parametrize("case", ["annulus", "tokamak", "core_disc"])
+def test_a_marker_beyond_its_rounding_is_outside(case, dtype, beyond) -> None:
+    mesh = mapped(case)
+    points, _ = markers(mesh, 400)
+    points[0] = mesh.bounds[0][1]
+    wall = np.stack(mesh.physical_points(tuple(points)))
+    middle = np.zeros((2, 1))
+    if case != "annulus":
+        middle = np.stack(mesh.physical_points((np.full(1, 0.5), np.full(1, 0.5))))
+    # the section's size is about 1, and the coordinates are up to a few times that
+    reach = 1.0 + 40 * beyond
+    outside = (middle + reach * (wall - middle)).astype(dtype)
+    assert (mesh.locate(*outside) == -1).all()
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_the_leaf_cell_of_a_physical_point_is_that_of_its_logical_one(case) -> None:
+    mesh = mapped(case)
+    points, _ = markers(mesh, 400)
+    cells = CompositeCells(mesh)
+    size = [
+        (hi - lo) / n
+        for (lo, hi), n in zip(mesh.bounds, cells.owner.shape, strict=True)
+    ]
+    lattice = (points.T - [lo for lo, _ in mesh.bounds]) // size
+    expected = cells.owner[tuple(lattice.astype(int).T)]
+    found = cells.locate(np.stack(mesh.physical_points(tuple(points))))
+    np.testing.assert_array_equal(found, expected)
