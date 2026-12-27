@@ -24,7 +24,7 @@ using i64 = std::int64_t;
 template <int NDIM, typename Real, bool BOUNDED>
 inline void gather_marker_generic(
     i64 p, const Real* __restrict__ positions, i64 stride,
-    const double* __restrict__ num, const double* __restrict__ inverse,
+    const double* __restrict__ high, const double* __restrict__ spacing,
     const double* __restrict__ origin_a, const double* __restrict__ far,
     const i64* __restrict__ cells, const int* __restrict__ periodic_a,
     const i64* __restrict__ map_dim, i64 map_shift,
@@ -36,43 +36,13 @@ inline void gather_marker_generic(
     i64* __restrict__ status) {
     const int bits_list[7] = {1, 2, 4, 3, 5, 6, 7};
     result[p] = 0.0;
-    double local[3], position[3];
+    double local[3];
     i64 cell[3];
-    bool inside = true;
-    for (int axis = 0; axis < NDIM; ++axis) {
-        const double raw =
-            ((double)positions[axis * stride + p] - origin_a[axis]);
-        const double value = raw * inverse[axis];
-        if (!std::isfinite(value)) {
-            inside = false;
-            break;
-        }
-        position[axis] = value;
-        local[axis] = value;
-        if constexpr (BOUNDED) {
-            if (value < 0.0 || value > num[axis]) {
-                inside = false;
-                break;
-            }
-            cell[axis] = (i64)value;
-            if (cell[axis] > cells[axis] - 1) cell[axis] = cells[axis] - 1;
-        } else if (periodic_a[axis]) {
-            if (!(value >= 0.0 && value < num[axis]))
-                local[axis] = value - num[axis] * std::floor(value / num[axis]);
-            cell[axis] = (i64)std::floor(local[axis]);
-            if (cell[axis] > cells[axis] - 1) cell[axis] = cells[axis] - 1;
-            if (cell[axis] < 0) cell[axis] = 0;
-        } else {
-            if (value < 0.0 || value > num[axis]) {
-                inside = false;
-                break;
-            }
-            cell[axis] = (i64)value;
-            if (cell[axis] > cells[axis] - 1) cell[axis] = cells[axis] - 1;
-        }
-    }
-    (void)position;
-    if (!inside) return;
+    for (int axis = 0; axis < NDIM; ++axis)
+        if (!place((double)positions[axis * stride + p], origin_a[axis], high[axis],
+                   spacing[axis], cells[axis], BOUNDED ? 0 : periodic_a[axis], GATHER_REACH,
+                   local[axis], cell[axis]))
+            return;
     i64 flat = cell[0] >> map_shift;
     for (int axis = 1; axis < NDIM; ++axis)
         flat = flat * map_dim[axis] + (cell[axis] >> map_shift);
@@ -191,38 +161,32 @@ void gather_cells(
     const double* __restrict__ field, double* __restrict__ result,
     i64* __restrict__ status) {
     (void)patch_inv_span;
-    double num[3], inverse[3], origin_a[3], far[3];
+    double high[3], origin_a[3], far[3];
     i64 map_dim[3];
     int periodic_a[3];
     for (int axis = 0; axis < NDIM; ++axis) {
-        num[axis] = (double)cells[axis];
-        inverse[axis] = 1.0 / spacing[axis];
+        high[axis] = origin[NDIM + axis];
         origin_a[axis] = origin[axis];
         far[axis] = std::fabs(origin_a[axis]) / spacing[axis];
         periodic_a[axis] = periodic[axis] == 1;
         map_dim[axis] = cells[axis] >> map_shift;
     }
     if constexpr (NDIM == 2 && BOUNDED) {
-        const double num0 = num[0], num1 = num[1];
-        const double inv0 = inverse[0], inv1 = inverse[1];
         const double o0 = origin_a[0], o1 = origin_a[1];
         const i64 cell0 = cells[0], cell1 = cells[1];
-        const i64 lim0 = cell0 - 1, lim1 = cell1 - 1;
         const i64 dim0 = map_dim[0], dim1 = map_dim[1];
         for (i64 p = first; p < last; ++p) {
-            const double x = ((double)positions[p] - o0) * inv0;
-            const double y = ((double)positions[stride + p] - o1) * inv1;
-            if (!(x >= 0.0 && x <= num0 && y >= 0.0 && y <= num1)) {
+            double x, y;
+            i64 cx, cy;
+            if (!(place((double)positions[p], o0, high[0], spacing[0], cells[0], 0, GATHER_REACH, x, cx)
+                  && place((double)positions[stride + p], o1, high[1], spacing[1], cells[1], 0, GATHER_REACH, y, cy))) {
                 result[p] = 0.0;
                 continue;
             }
-            i64 cx = (i64)x, cy = (i64)y;
-            if (cx > lim0) cx = lim0;
-            if (cy > lim1) cy = lim1;
             const i64 patch = (i64)patch_map[(cx >> map_shift) * dim1 + (cy >> map_shift)];
             if (patch < 0) {
                 gather_marker_generic<NDIM, Real, BOUNDED>(
-                    p, positions, stride, num, inverse, origin_a, far, cells,
+                    p, positions, stride, high, spacing, origin_a, far, cells,
                     periodic_a, map_dim, map_shift, patch_map, patch_base,
                     patch_strides, patch_shift, field, result, status);
                 continue;
@@ -243,30 +207,23 @@ void gather_cells(
         return;
     }
     if constexpr (NDIM == 3 && BOUNDED) {
-        const double num0 = num[0], num1 = num[1], num2 = num[2];
-        const double inv0 = inverse[0], inv1 = inverse[1], inv2 = inverse[2];
         const double o0 = origin_a[0], o1 = origin_a[1], o2 = origin_a[2];
-        const i64 lim0 = cells[0] - 1, lim1 = cells[1] - 1, lim2 = cells[2] - 1;
         const i64 dim1 = map_dim[1], dim2 = map_dim[2];
         for (i64 p = first; p < last; ++p) {
-            const double x = ((double)positions[p] - o0) * inv0;
-            const double y = ((double)positions[stride + p] - o1) * inv1;
-            const double z = ((double)positions[2 * stride + p] - o2) * inv2;
-            if (!(x >= 0.0 && x <= num0 && y >= 0.0 && y <= num1 && z >= 0.0 &&
-                  z <= num2)) {
+            double x, y, z;
+            i64 cx, cy, cz;
+            if (!(place((double)positions[p], o0, high[0], spacing[0], cells[0], 0, GATHER_REACH, x, cx)
+                  && place((double)positions[stride + p], o1, high[1], spacing[1], cells[1], 0, GATHER_REACH, y, cy)
+                  && place((double)positions[2 * stride + p], o2, high[2], spacing[2], cells[2], 0, GATHER_REACH, z, cz))) {
                 result[p] = 0.0;
                 continue;
             }
-            i64 cx = (i64)x, cy = (i64)y, cz = (i64)z;
-            if (cx > lim0) cx = lim0;
-            if (cy > lim1) cy = lim1;
-            if (cz > lim2) cz = lim2;
             const i64 patch = (i64)patch_map[
                 ((cx >> map_shift) * dim1 + (cy >> map_shift)) * dim2 +
                 (cz >> map_shift)];
             if (patch < 0) {
                 gather_marker_generic<NDIM, Real, BOUNDED>(
-                    p, positions, stride, num, inverse, origin_a, far, cells,
+                    p, positions, stride, high, spacing, origin_a, far, cells,
                     periodic_a, map_dim, map_shift, patch_map, patch_base,
                     patch_strides, patch_shift, field, result, status);
                 continue;
@@ -300,7 +257,7 @@ void gather_cells(
     }
     for (i64 p = first; p < last; ++p) {
         gather_marker_generic<NDIM, Real, BOUNDED>(
-            p, positions, stride, num, inverse, origin_a, far, cells,
+            p, positions, stride, high, spacing, origin_a, far, cells,
             periodic_a, map_dim, map_shift, patch_map, patch_base,
             patch_strides, patch_shift, field, result, status);
     }

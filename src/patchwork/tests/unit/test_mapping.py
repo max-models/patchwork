@@ -13,11 +13,12 @@ from patchwork import (
     AMRHierarchy,
     CellOperator,
     CompositeEdges,
+    CompositeFaces,
     CompositeNodes,
     Dirichlet,
     NodalPoisson,
 )
-from patchwork.mesh.mapping import AnnulusMap, CoordinateMap, IdentityMap
+from patchwork.mesh.mapping import AnnulusMap, CoordinateMap, IdentityMap, TokamakMap
 
 GROUNDED = {
     face: Dirichlet(0.0) for face in ("x_lower", "x_upper", "y_lower", "y_upper")
@@ -589,3 +590,172 @@ def test_the_core_disc_metric_is_finite_at_the_corner_nodes() -> None:
     np.testing.assert_allclose(
         mapping.jacobian(wall), mapping.jacobian(inside), atol=1e-7
     )
+
+
+# The D-shaped tokamak section -------------------------------------------------------#
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("triangularity", [0.0, 0.4, -0.3, 0.7])
+def test_the_tokamak_jacobian_det_and_inverse(ndim: int, triangularity: float) -> None:
+    mapping = TokamakMap(
+        ndim,
+        major_radius=1.7,
+        minor_radius=0.5,
+        elongation=1.8,
+        triangularity=triangularity,
+        core=0.4,
+        half_side=0.4,
+    )
+    rng = np.random.default_rng(3)
+    points = tuple(rng.uniform(0.01, 0.99, 2000) for _ in range(2))
+    away = np.ones(2000, dtype=bool)  # from the kinks, where DF jumps
+    for axis in range(2):
+        for line in mapping.kinks[axis]:
+            away &= np.abs(points[axis] - line) > 1e-5
+    points = tuple(values[away] for values in points)
+    if ndim == 3:
+        points += (rng.uniform(0.0, 2.0 * np.pi, points[0].size),)
+    jacobian = mapping.jacobian(points)
+    step = 1e-6
+    for axis in range(ndim):
+        ahead, behind = list(points), list(points)
+        ahead[axis] = ahead[axis] + step
+        behind[axis] = behind[axis] - step
+        difference = np.array(mapping.physical(tuple(ahead))) - np.array(
+            mapping.physical(tuple(behind))
+        )
+        np.testing.assert_allclose(
+            jacobian[:, axis], difference / (2.0 * step), atol=1e-7
+        )
+    determinant = mapping.det(points)
+    assert np.all(determinant > 0.0)
+    np.testing.assert_allclose(
+        determinant, np.linalg.det(np.moveaxis(jacobian, (0, 1), (-2, -1))), rtol=1e-10
+    )
+    back = mapping.inverse(mapping.physical(points))
+    np.testing.assert_allclose(np.array(back), np.array(points), atol=1e-10)
+
+
+def test_the_tokamak_boundary_has_the_given_shape() -> None:
+    major, minor, kappa, delta = 1.7, 0.5, 1.8, 0.4
+    mapping = TokamakMap(2, major, minor, kappa, delta)
+    t = np.linspace(0.0, 1.0, 4001)
+    edges = ((t, 0 * t), (t, 0 * t + 1), (0 * t, t), (0 * t + 1, t))
+    radius, height = np.concatenate(
+        [np.array(mapping.physical(edge)) for edge in edges], axis=1
+    )
+    assert radius.max() == pytest.approx(major + minor, abs=1e-6)
+    assert radius.min() == pytest.approx(major - minor, abs=1e-6)
+    assert height.max() == pytest.approx(kappa * minor, abs=1e-6)
+    assert height.min() == pytest.approx(-kappa * minor, abs=1e-6)
+    top = radius[np.argmax(height)]
+    assert top == pytest.approx(major - delta * minor, abs=1e-3)
+
+
+def test_the_tokamak_volumes_are_those_of_the_section_and_the_torus() -> None:
+    n, major, minor, kappa, delta = 24, 1.7, 0.5, 1.8, 0.4
+    unit = (0.0, 1.0)
+    plane = AMRHierarchy(
+        (n, n), (unit, unit), map=TokamakMap(2, major, minor, kappa, delta)
+    )
+    area = kappa * np.pi * minor**2
+    cells = np.arange(n)
+    volumes = plane.cell_volumes(0, *np.ix_(cells, cells))
+    assert volumes.sum() == pytest.approx(area, rel=1e-3)
+    torus = AMRHierarchy(
+        (n, n, 4),
+        (unit, unit, (0.0, 2.0 * np.pi)),
+        periodic=(False, False, True),
+        map=TokamakMap(3, major, minor, kappa, delta),
+    )
+    volumes = torus.cell_volumes(0, *np.ix_(cells, cells, np.arange(4)))
+    # Pappus: the centroid of the D lies at R0 - delta a / 4
+    centroid = major - 0.25 * delta * minor
+    assert volumes.sum() == pytest.approx(2.0 * np.pi * centroid * area, rel=1e-3)
+
+
+def test_the_tokamak_map_refuses_what_is_no_tokamak() -> None:
+    with pytest.raises(ValueError, match="2D or the 3D"):
+        TokamakMap(1)
+    with pytest.raises(ValueError, match="positive"):
+        TokamakMap(minor_radius=0.0)
+    with pytest.raises(ValueError, match="positive"):
+        TokamakMap(elongation=-1.0)
+    with pytest.raises(ValueError, match="triangularity"):
+        TokamakMap(triangularity=1.0)
+    with pytest.raises(ValueError, match="R = 0"):
+        TokamakMap(major_radius=1.0, minor_radius=1.0)
+    # delta > 1/2: the innermost point is off the midplane, further in than R0 - a
+    with pytest.raises(ValueError, match="R = 0"):
+        TokamakMap(major_radius=1.1, minor_radius=1.0, triangularity=0.9)
+    with pytest.raises(ValueError, match="not a cell face"):
+        AMRHierarchy((20, 20), ((0.0, 1.0), (0.0, 1.0)), map="tokamak")
+
+
+@pytest.mark.parametrize("refined", [False, True])
+def test_the_grad_shafranov_solve_with_an_x_point_is_second_order(
+    refined: bool,
+) -> None:
+    r"""$-\nabla\cdot(R^{-1}\nabla\psi)$ with a flux that has an X-point inside the D."""
+
+    z_x = 0.6  # O-point at (1, 0), X-point at (1, -z_x)
+
+    def flux(radius, height):
+        return (radius**2 - 1.0) ** 2 / 8.0 + height**2 / 2.0 + height**3 / (3.0 * z_x)
+
+    mapping = TokamakMap(2, 1.0, 0.5, 1.8, 0.4)
+    faces = {
+        name: Dirichlet(flux) for name in ("x_lower", "x_upper", "y_lower", "y_upper")
+    }
+    errors = []
+    for n in (12, 24, 48):
+        mesh = AMRHierarchy((n, n), ((0.0, 1.0), (0.0, 1.0)), map=mapping)
+        if refined:  # the X-point is at (0.67, 0.20) of the logical square
+            mesh.add_patch(1, ((n, 5 * n // 3), (n // 6, 2 * n // 3)))
+            xi, eta = mapping.inverse((np.array([1.0]), np.array([-z_x])))
+            assert 0.5 < xi[0] < 5.0 / 6.0 and 1.0 / 12.0 < eta[0] < 1.0 / 3.0
+        nodes = CompositeNodes(mesh)
+        radius, height = nodes.coordinates.T
+        solver = NodalPoisson(
+            mesh,
+            faces=faces,
+            backend="lu",
+            mass="consistent",
+            coefficient=1.0 / radius[nodes.cell_corners].mean(axis=1),
+        )
+        source = -(radius**2 + 1.0 + 2.0 * height / z_x) / radius
+        psi = solver.solve(source=source)
+        errors.append(np.sqrt(np.mean((psi - flux(radius, height)) ** 2)))
+    assert errors[0] / errors[1] > 3.5 and errors[1] / errors[2] > 3.5
+
+
+def test_the_torus_keeps_the_de_rham_complex_and_solves_at_second_order() -> None:
+
+    def exact(x, y, z):
+        return x * x + y * z - 0.5 * z * z  # its Laplacian is one
+
+    faces = {
+        name: Dirichlet(exact) for name in ("x_lower", "x_upper", "y_lower", "y_upper")
+    }
+    errors = []
+    for n in (6, 12):
+        mesh = AMRHierarchy(
+            (n, n, 2 * n),
+            ((0.0, 1.0), (0.0, 1.0), (0.0, 2.0 * np.pi)),
+            periodic=(False, False, True),
+            map=TokamakMap(3),
+        )
+        nodes = CompositeNodes(mesh)
+        if n == 6:
+            edges = CompositeEdges(nodes)
+            fluxes = CompositeFaces(edges)
+            rng = np.random.default_rng(0)
+            gradient = edges.gradient @ rng.random(nodes.num_nodes)
+            curl = fluxes.curl @ rng.random(edges.gradient.shape[0])
+            assert np.abs(gradient).max() > 0.1 and np.abs(curl).max() > 0.1
+            np.testing.assert_allclose(fluxes.curl @ gradient, 0.0, atol=1e-13)
+            np.testing.assert_allclose(fluxes.divergence @ curl, 0.0, atol=1e-13)
+        solver = NodalPoisson(mesh, faces=faces, backend="lu", mass="consistent")
+        potential = solver.solve(source=-np.ones(nodes.num_nodes))
+        difference = potential - exact(*nodes.coordinates.T)
+        errors.append(np.sqrt(np.mean(difference**2)))
+    assert errors[0] / errors[1] > 3.4

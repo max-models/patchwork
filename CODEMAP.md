@@ -23,12 +23,13 @@ src/patchwork/
     schedules.py         flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
+    polar_map.py         PolarSplineMap: the disc, D, column or torus of the polar splines
     accumulate.py        Accumulation: summing a deposit's halo and duplicate nodes
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
     embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes, box_surface_measures/quadrature
     grading.py           graded_nodes: base nodes of a non-uniform axis
     line.py              Line: a 1D mesh of sorted nodes; graded_toward, from_tags
-    mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap and CoreDiscMap: F, DF, det, metric
+    mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap, CoreDiscMap and TokamakMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
   time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
                          fill_patch, FluxRegister refluxing and a regrid hook
@@ -37,6 +38,8 @@ src/patchwork/
     edges.py             CompositeEdges (H(curl), Whitney edges), gradient, mass
     faces.py             CompositeFaces (H(div), Raviart-Thomas), curl, divergence
     cells.py             CompositeCells (L2, Q0), cell_body, deposit/gather (Q0, cut_cells=)
+    polar.py             PolarSplines: splines on a disc-like domain with an axis, deposit and gather
+    polar_integrals.py   PolarIntegrals: mass matrices and loads of the polar splines
     projections.py       interpolate (de Rham interpolants), project (L2 projection)
     cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, interface measures/quadrature, markers
     transfer.py          StaggeredTransfer: edge and face values to and from patch fields
@@ -86,7 +89,8 @@ Mesh (`src/patchwork/mesh/`):
   `exchange_halos`, `restrict`, `regrid` (returns a new hierarchy), `rebalance`,
   `integral`, `gather`, geometry helpers (`spacing`, `cell_volumes`, `face_areas`,
   `to_physical`, `to_logical`, `node_positions`), markers (`locate`, `owner`,
-  `migrate`, `deposit`, `interpolate`, `accumulate_halos`, `wrap`).
+  `migrate`, `deposit`, `interpolate`, `accumulate_halos`, `wrap`; physical positions, or
+  logical ones of a mapped hierarchy with `logical=True`).
 - `Patch` (`mesh/hierarchy.py`): dataclass with `level`, `box`, `ranks`, `comm`;
   `field(name)` gives the patch's mpiarray array (only where `is_local`).
 - `IndexBox`: type alias, half-open integer cell bounds per axis on the patch's level.
@@ -140,6 +144,10 @@ the leaf cells (cells not covered by a finer patch):
   `fetch`, `face_sum`.
 - `interpolate(space, f)`, `project(space, f, lumped=, metric=)`
   (`spaces/projections.py`): given fields onto any of the four spaces.
+- `PolarSplines` (`spaces/polar.py`), not on a hierarchy: `num_dofs`, `extraction(form)`, `gradient`,
+  `curl`, `divergence`; `extend`/`restrict` to and from the tensor grid; markers with `deposit`,
+  `evaluate`, `gather`, `gather_gradient`; `evaluation`, `edge_evaluation` (matrices at logical points).
+  `PolarIntegrals` (`spaces/polar_integrals.py`): `mass(form)`, `volumes`, `load(f)` and their factors.
 - `CompositeCells` (`spaces/cells.py`): leaf cells, volumes, `faces(axis)`,
   `boundary(axis)`, `face_metric`, `locate`, `evaluate`, `from_patches`,
   `to_patches`, `deposit` / `gather` (Q0 markers, with `cut_cells=` and MPI `comm`);
@@ -183,6 +191,8 @@ Solvers (`src/patchwork/solvers/`):
   `energy_balance`, `set_reaction`, `set_diffusion`, `set_conditions`, `group_values`,
   `group_to_cells`, `gradient`, `floating_values`; mapped/cylindrical hierarchies and
   disconnected fluid pieces in a cell are refused.
+- `PolarPoisson` (`solvers/polar_poisson.py`): `-div(eps grad phi) = rho` on `PolarSplines`, a sparse LU per
+  mode of the third axis; `wall` a `Dirichlet` or `Neumann()`; `solve(source | charge=)`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
   `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
   (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.
@@ -360,7 +370,9 @@ Kernel folders (46 in the catalog, plus 2 host-only): `gather_/scatter_` x `line
 C++, Pyccel, NumPy, CUDA) and `gather_patches_1d/2d/3d` (its transpose, reading the same
 arrays); `*_line_1d` (node and
 edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometry`); and the host-only
-`scatter_rows_2d` (C, Pyccel, NumPy) and `scatter_rows_3d` (C++, NumPy), not in the catalog.
+`scatter_rows_2d` (C, Pyccel, NumPy) and `scatter_rows_3d` (C++, NumPy), not in the catalog. Nor is
+`push_polar_covectors` (C++, NumPy, CUDA), which turns the logical field at the markers of `PolarSplines`
+into the physical one.
 
 ### Fields objects
 

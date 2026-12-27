@@ -28,6 +28,7 @@ from patchwork.mesh.mapping import (
     CoordinateMap,
     CoreDiscMap,
     IdentityMap,
+    TokamakMap,
 )
 from patchwork.mesh.plotting import plot_patches
 from patchwork.mesh.reflux import FluxRegister
@@ -62,6 +63,7 @@ __all__ = [
     "IndexBox",
     "Line",
     "Patch",
+    "TokamakMap",
     "box_costs",
     "cluster",
     "curve_ranks",

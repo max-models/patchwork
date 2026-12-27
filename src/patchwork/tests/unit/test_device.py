@@ -203,7 +203,11 @@ def test_many_points_are_located_a_part_at_a_time(name: str, monkeypatch) -> Non
     cells = mesh._cells
     monkeypatch.setattr(hierarchy, "LOCATE_CHUNK", 7)
     monkeypatch.setattr(
-        mesh, "_cells", lambda points: (sizes.append(points[0].size), cells(points))[1]
+        mesh,
+        "_cells",
+        lambda points, logical: (sizes.append(points[0].size), cells(points, logical))[
+            1
+        ],
     )
     found = mesh.locate(*coordinates)
     assert np.array_equal(found, whole)

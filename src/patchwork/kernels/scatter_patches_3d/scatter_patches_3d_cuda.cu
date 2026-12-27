@@ -4,6 +4,7 @@
 // template parameter and the arithmetic is double.
 #include "cunumpy/array_view.cuh"
 #include "cunumpy/atomic.cuh"
+#include "patchwork/kernels/patch_cell.cuh"
 
 namespace {
 
@@ -47,10 +48,9 @@ __global__ void scatter_patches_3d(
     if (point >= values.shape[0]) return;
     const long long num_x = cells(0), num_y = cells(1), num_z = cells(2);
     const long long map_y = num_y >> map_shift, map_z = num_z >> map_shift;
-    const double nx = (double)num_x, ny = (double)num_y, nz = (double)num_z;
-    const double inverse_x = 1.0 / spacing(0);
-    const double inverse_y = 1.0 / spacing(1);
-    const double inverse_z = 1.0 / spacing(2);
+    const double spacing_x = spacing(0);
+    const double spacing_y = spacing(1);
+    const double spacing_z = spacing(2);
     const double origin_x = origin(0), origin_y = origin(1), origin_z = origin(2);
     const double far_x = fabs(origin_x) / spacing(0);
     const double far_y = fabs(origin_y) / spacing(1);
@@ -58,47 +58,11 @@ __global__ void scatter_patches_3d(
     const int periodic_x = periodic(0) == 1;
     const int periodic_y = periodic(1) == 1;
     const int periodic_z = periodic(2) == 1;
-    const double position_x = ((double)points(0, point) - origin_x) * inverse_x;
-    const double position_y = ((double)points(1, point) - origin_y) * inverse_y;
-    const double position_z = ((double)points(2, point) - origin_z) * inverse_z;
-    if (!(position_x > -1.0e300 && position_x < 1.0e300)) return;
-    if (!(position_y > -1.0e300 && position_y < 1.0e300)) return;
-    if (!(position_z > -1.0e300 && position_z < 1.0e300)) return;
-    double local_x = position_x, local_y = position_y, local_z = position_z;
+    double local_x, local_y, local_z;
     long long cell_x, cell_y, cell_z;
-    if (periodic_x) {
-        if (!(position_x >= 0.0 && position_x < nx))
-            local_x = position_x - nx * floor(position_x / nx);
-        cell_x = (long long)floor(local_x);
-        if (cell_x > num_x - 1) cell_x = num_x - 1;
-        if (cell_x < 0) cell_x = 0;
-    } else {
-        if (position_x < 0.0 || position_x > nx) return;
-        cell_x = (long long)position_x;
-    }
-    if (cell_x > num_x - 1) cell_x = num_x - 1;
-    if (periodic_y) {
-        if (!(position_y >= 0.0 && position_y < ny))
-            local_y = position_y - ny * floor(position_y / ny);
-        cell_y = (long long)floor(local_y);
-        if (cell_y > num_y - 1) cell_y = num_y - 1;
-        if (cell_y < 0) cell_y = 0;
-    } else {
-        if (position_y < 0.0 || position_y > ny) return;
-        cell_y = (long long)position_y;
-    }
-    if (cell_y > num_y - 1) cell_y = num_y - 1;
-    if (periodic_z) {
-        if (!(position_z >= 0.0 && position_z < nz))
-            local_z = position_z - nz * floor(position_z / nz);
-        cell_z = (long long)floor(local_z);
-        if (cell_z > num_z - 1) cell_z = num_z - 1;
-        if (cell_z < 0) cell_z = 0;
-    } else {
-        if (position_z < 0.0 || position_z > nz) return;
-        cell_z = (long long)position_z;
-    }
-    if (cell_z > num_z - 1) cell_z = num_z - 1;
+    if (!patch_place((double)points(0, point), origin_x, origin(3), spacing_x, num_x, periodic_x, 1.0e300, local_x, cell_x)) return;
+    if (!patch_place((double)points(1, point), origin_y, origin(4), spacing_y, num_y, periodic_y, 1.0e300, local_y, cell_y)) return;
+    if (!patch_place((double)points(2, point), origin_z, origin(5), spacing_z, num_z, periodic_z, 1.0e300, local_z, cell_z)) return;
     long long patch = (long long)patch_map(((cell_x >> map_shift) * map_y + (cell_y >> map_shift)) * map_z + (cell_z >> map_shift));
     if (patch < 0) {
         if (patch == -2) {
