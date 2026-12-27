@@ -185,7 +185,7 @@ def _scatter_linear_2d(
     """LINEAR's 2D deposit: the compiled kernel on the grid.
 
     One component of a C-contiguous field on the host goes to ``scatter_rows_2d`` when its
-    C version is built (the markers' rows contiguous, no periodic branch in the cell),
+    C++ version is built (the markers' rows contiguous, no periodic branch in the cell),
     or to its Metal version for float32 markers after ``cunumpy.kernels.use_metal()``
     (from ``MIN_MARKERS`` markers on, on grids of at most ``SHARED_NODES`` nodes);
     otherwise to ``scatter_linear_2d``. Float32 markers go to the kernels as they are
@@ -202,7 +202,7 @@ def _scatter_linear_2d(
     if one_row and positions.dtype == np.float32 and xp.kernels.metal_in_use():
         from patchwork.kernels.scatter_rows_2d import scatter_rows_2d_metal
 
-        # a launch costs more than the C deposit of fewer markers, and a grid beyond
+        # a launch costs more than the C++ deposit of fewer markers, and a grid beyond
         # the threadgroup memory takes atomics on the device, slow for crowded markers
         if (
             positions.shape[-1] >= scatter_rows_2d_metal.MIN_MARKERS
@@ -216,7 +216,7 @@ def _scatter_linear_2d(
             )
             return
     positions, values = _same_element_type(positions, values)
-    if one_row and scatter_rows_2d.selected() == "c":
+    if one_row and scatter_rows_2d.selected() == "cpp":
         scatter_rows_2d(
             *(np.ascontiguousarray(row) for row in positions),
             np.ascontiguousarray(values[0]),

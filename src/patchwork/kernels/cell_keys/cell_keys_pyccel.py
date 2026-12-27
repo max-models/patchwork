@@ -1,6 +1,6 @@
 """The compiled cell key of markers: finest patch and finest-lattice cell in one integer.
 
-The Pyccel version (CPU) of the ``cell_keys`` kernel; the C, NumPy and CUDA
+The Pyccel version (CPU) of the ``cell_keys`` kernel; the C++, NumPy and CUDA
 versions next to this file take the same arguments. A marker's key is
 ``(((patch * cells[0] + fine[0]) * cells[1] + fine[1]) * cells[2] + fine[2])``
 with the finest-lattice cell ``fine`` and ``-1`` outside the domain (or

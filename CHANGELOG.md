@@ -90,9 +90,14 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the same speed; its Pyccel version is gone and the NumPy one runs without a compiler. A marker
   with a value at a NaN position gives NaN on nodes of the grid, as in `scatter_linear_3d`, where it
   went to the last node.
+- The eight remaining C host kernels (`cell_keys`, `deposit_nodes`, `diagonal_solve`, `locate_points`,
+  `owner_masks`, `owner_points`, `scatter_linear_1d`, `scatter_rows_2d`) are C++, with the same results to the
+  last bit.
 
 ### Fixed
 
+- The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any
+  map with `kinks`. A cell corner on a kink took the Jacobian of one side for the cells of both, which made it first order.
 - Options of the solvers inside a PETSc preconditioner (`PetscBackend(options={"pc_type": "asm", "sub_pc_type": "lu"})`)
   take effect; they were deleted before PETSc read them.
 - The PETSc backend checks the true residual of its solution. With a strongly anisotropic coefficient its fallback

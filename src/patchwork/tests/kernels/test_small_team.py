@@ -20,7 +20,7 @@ from patchwork.kernels.catalog import KERNEL_NAMES
 from patchwork.tests.kernels import (
     test_cpp_kernels,
     test_gather_patches,
-    test_scatter_linear_1d_c,
+    test_scatter_linear_1d_cpp,
     test_scatter_patches,
     test_scatter_rows,
     test_scatter_rows_2d,
@@ -61,7 +61,7 @@ def _case(name, count):
     if "_line_" in name:
         return tests._line_cases(True, np.float64, count)[name]
     if name == "scatter_linear_1d":
-        x, values, num, tail = test_scatter_linear_1d_c._case(count, 1)
+        x, values, num, tail = test_scatter_linear_1d_cpp._case(count, 1)
         return [x, values, np.full(num, 0.5), *tail]
     if name.startswith("scatter_rows"):
         rows = test_scatter_rows_2d if name.endswith("2d") else test_scatter_rows
