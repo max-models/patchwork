@@ -80,6 +80,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Options of the solvers inside a PETSc preconditioner (`PetscBackend(options={"pc_type": "asm", "sub_pc_type": "lu"})`)
+  take effect; they were deleted before PETSc read them.
+- The PETSc backend checks the true residual of its solution. With a strongly anisotropic coefficient its fallback
+  solver could stop at a wrong solution whose preconditioned residual was small, and return it.
 - `CompositeCells.locate` finds the cells of physical points on a mapped hierarchy with a periodic angle;
   it gave -1 for about half of them. Single-precision points on a wall of a mapped hierarchy are inside.
 - `AMRHierarchy.deposit` and `interpolate` choose the cell of a marker by the rule of `locate` and `owner`, to the
