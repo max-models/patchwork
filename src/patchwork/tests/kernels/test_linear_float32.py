@@ -90,7 +90,7 @@ def test_the_float32_deposit_is_the_float64_one_to_float32_rounding(n, ndim, per
 
 @pytest.mark.parametrize(("ndim", "periodic"), CASES)
 def test_the_one_component_deposit_on_float32_markers(ndim, periodic):
-    """One component goes to the rows kernels (2D, 3D) where their C version is built."""
+    """One component goes to the rows kernels (2D, 3D) where their C++ version is built."""
     positions, values = _markers(ndim, periodic, n=30000)
     single = np.zeros((*SHAPES[ndim], 1))
     LINEAR.scatter_block(

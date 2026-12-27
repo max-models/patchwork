@@ -34,6 +34,9 @@ from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
 
+#: How far the true residual may lie above the tolerance on the preconditioned one.
+RESIDUAL_FACTOR = 1.0e3
+
 #: Options of the fallback solve, after the first one diverged.
 FALLBACK = {
     "ksp_type": "gmres",
@@ -82,6 +85,7 @@ def _has_package(PETSc: Any, name: str) -> bool:  # noqa: N803
     assumptions=(
         "each rank assembles the rows of the unknowns it owns, contiguous in the global numbering, into an `MPIAIJ` matrix",
         "the previous solution is the initial guess (`reset()` zeroes it); the residual norm is PETSc's default for the method",
+        r"a solution is accepted only if its true residual is below $10^3\,(\texttt{rtol}\,\|b\| + \epsilon\,\|A\|_\infty \|x\|)$; otherwise the fallback, then an error",
         "options in code override the command line, which overrides the defaults; the solution is scattered to every rank (`solve`) or kept on its rows (`solve_local`)",
     ),
     references=(
@@ -118,14 +122,19 @@ class PetscSystem:
             if key in options or not database.hasName(name):
                 database.setValue(name, value)
                 added.append(name)
-        ksp = PETSc.KSP().create(comm=self.comm)
-        ksp.setOptionsPrefix(self._prefix)
-        ksp.setOperators(self.matrix)
-        ksp.setFromOptions()
-        for name in added:
-            database.delValue(name)
-        ksp.setInitialGuessNonzero(True)
-        ksp.setUp()
+        try:
+            ksp = PETSc.KSP().create(comm=self.comm)
+            ksp.setOptionsPrefix(self._prefix)
+            ksp.setOperators(self.matrix)
+            ksp.setFromOptions()
+            ksp.setInitialGuessNonzero(True)
+            # the solvers inside the preconditioner (sub_, mg_levels_, ...) read their
+            # options only here
+            ksp.setUp()
+            ksp.setUpOnBlocks()
+        finally:
+            for name in added:
+                database.delValue(name)
         return ksp
 
     @sp.profile("patchwork.petsc_setup", tags=PROFILE_TAGS)
@@ -179,11 +188,27 @@ class PetscSystem:
         }
         if defaults["pc_type"] == "hypre":
             defaults["pc_hypre_type"] = "boomeramg"
-        self._rtol = rtol
+        self._rtol = float(dict(options or {}).get("ksp_rtol", rtol))
+        self._matrix_norm = self.matrix.norm(PETSc.NormType.NORM_INFINITY)
         self._prefix = prefix
         self.ksp = self._solver(defaults, dict(options or {}))
         self.iterations = 0
         self.fell_back = False
+
+    def _solved(self) -> bool:
+        """Whether the true residual confirms the solution, which the Krylov method does not.
+
+        PETSc stops on the preconditioned residual, and with a poor preconditioner that is
+        small for a wrong solution. The bound is loose: a residual `RESIDUAL_FACTOR` times
+        the tolerance, or the round-off of the product of the matrix and the solution.
+        """
+        residual = self._b.duplicate()
+        self.matrix.mult(self._x, residual)
+        residual.axpy(-1.0, self._b)
+        roundoff = np.finfo(float).eps * self._matrix_norm * self._x.norm()
+        bound = RESIDUAL_FACTOR * (self._rtol * self._b.norm() + roundoff)
+        # `<=` is false for a solution with NaN
+        return bool(residual.norm() <= bound)
 
     def reset(self) -> None:
         """Start the next solve from zero instead of the previous solution."""
@@ -198,22 +223,34 @@ class PetscSystem:
         """
         b = self._b.getArray()
         b[...] = np.asarray(right_hand_side, dtype=float)
+        self._b.stateIncrease()  # PETSc keeps the norm of a vector written like this
         self.fell_back = False
         self.ksp.solve(self._b, self._x)
-        if self.ksp.getConvergedReason() < 0:
+        reason = self.ksp.getConvergedReason()
+        iterations = self.ksp.getIterationNumber()
+        solved = reason > 0 and self._solved()
+        if reason > 0 and not solved:
+            # often only somewhat above the bound (strong anisotropy): go on from there
+            self.ksp.setTolerances(rtol=1.0e-2 * self._rtol)
+            self.ksp.solve(self._b, self._x)
+            self.ksp.setTolerances(rtol=self._rtol)
+            iterations += self.ksp.getIterationNumber()
+            solved = self._solved()
+        if not solved:
             self.fell_back = True
-            reason = self.ksp.getConvergedReason()
             fallback = self._solver({**FALLBACK, "ksp_rtol": self._rtol}, {})
             self._x.set(0.0)
             fallback.solve(self._b, self._x)
-            if fallback.getConvergedReason() < 0:
+            second = fallback.getConvergedReason()
+            if second < 0 or not self._solved():
                 raise RuntimeError(
-                    f"PETSc did not converge (reason {reason}, then "
-                    f"{fallback.getConvergedReason()} with GMRES and block Jacobi)"
+                    f"PETSc did not converge (reason {reason}, then {second} with "
+                    "GMRES and block Jacobi; a positive reason is a small preconditioned "
+                    "residual that the true one does not confirm)"
                 )
             self.iterations = fallback.getIterationNumber()
         else:
-            self.iterations = self.ksp.getIterationNumber()
+            self.iterations = iterations
         return self._x.getArray().copy()
 
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:

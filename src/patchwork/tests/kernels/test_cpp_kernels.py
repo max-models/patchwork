@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import scipy.sparse as sparse
+from cunumpy.kernel_testing import emulation_compiler
 from threadpoolctl import threadpool_limits
 
 import patchwork.kernels
@@ -119,7 +120,7 @@ axes = pytest.mark.parametrize("periodic", AXES)
 def test_scatter_and_gather(weights, components, periodic, ndim, count, dtype):
     for kind in ("scatter", "gather"):
         name = f"{kind}_{weights}_{ndim}d"
-        if name == "scatter_linear_1d":  # has a C version
+        if name == "scatter_linear_1d":  # has its own test
             continue
         args = _marker_case(name, ndim, periodic, dtype, count, components)
         _compare(name, args, _tolerance(dtype, count))
@@ -517,5 +518,17 @@ def test_every_pyccel_kernel_has_a_compiled_version():
     names = [source.parent.name for source in folder.glob("*/*_pyccel.py")]
     assert names
     for name in names:
-        compiled = [folder / name / f"{name}{end}" for end in ("_cpp.cpp", "_c.c")]
-        assert any(path.is_file() for path in compiled), name
+        assert (folder / name / f"{name}_cpp.cpp").is_file(), name
+
+
+def test_every_cpp_kernel_builds_where_there_is_a_compiler():
+    """The tests of a version skip when it is not available: a failed build fails here."""
+    if emulation_compiler() is None:
+        pytest.skip("no C++ compiler here")
+    folder = Path(patchwork.kernels.__file__).parent
+    names = [source.parent.name for source in folder.glob("*/*_cpp.cpp")]
+    assert names
+    for name in names:
+        module = importlib.import_module(f"patchwork.kernels.{name}")
+        host = module.kernel.host_kernel.kernel
+        assert host.available("cpp"), (name, host.errors)

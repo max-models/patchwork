@@ -8,7 +8,8 @@ $G/\sqrt{\det G}$ (up to the degree-of-freedom normalisation by the logical
 edge length or face area), and the 0-form one $\sqrt{\det G}$. The integrals
 are Gauss–Legendre quadrature over the reference cell, exact for the annulus
 with three points per axis; the lumped masses use the vertex quadrature, as the
-Cartesian blocks do.
+Cartesian blocks do. Where $DF$ jumps (the ``kinks`` of a map, which are faces of
+cells) a vertex takes the value on the side of its cell.
 
 The degrees of freedom stay the Cartesian-style integrals of the r–z metric:
 node values, line integrals along the edges, fluxes through the faces and
@@ -23,7 +24,17 @@ from typing import Any
 import numpy as np
 
 from patchwork.mesh.mapping import CoordinateMap, quadrature
-from patchwork.spaces.mass import corner_bits, edge_corners
+from patchwork.spaces.mass import (
+    center_gradient,
+    corner_bits,
+    edge_corners,
+    smallest_eigenvalue,
+)
+
+#: How far inside a cell a corner is evaluated on a map with kinks, relative to the cell.
+#: The maps choose the side of a kink with a tolerance of 1e-12, which this has to exceed
+#: for the smallest cell: about 1e-6 of the logical domain.
+KINK_MARGIN = 1.0e-6
 
 
 def logical_cells(nodes: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -62,6 +73,9 @@ def _at(
     differ only in the points.
     """
     count, ndim = lower.shape
+    if any(len(lines) for lines in getattr(mapping, "kinks", ())):
+        # DF jumps at a kink, which is a face of cells: take the side of the cell
+        points = np.clip(points, KINK_MARGIN, 1.0 - KINK_MARGIN)
     logical = lower[:, None, :] + span[:, None, :] * points[None, :, :]
     flat = logical.reshape(-1, ndim)
     coordinates = tuple(flat[:, axis] for axis in range(ndim))
@@ -211,6 +225,39 @@ def stiffness_blocks(
             gradients[axis * per_axis + k, start] = -1.0
             gradients[axis * per_axis + k, end] = 1.0
     return np.einsum("ei,mef,fj->mij", gradients, edges, gradients)
+
+
+def centered_stiffness_blocks(
+    mapping: CoordinateMap,
+    lower: np.ndarray,
+    span: np.ndarray,
+    tensor: np.ndarray,
+) -> np.ndarray:
+    r"""The stiffness of every mapped cell from the gradient at its centre, ``(m, 2**d, 2**d)``.
+
+    ``tensor`` ``(m, d, d)`` is the coefficient $\mathsf{K}$ in physical
+    components at the image of the logical centre (``cell_centers`` of the
+    nodes), symmetric and positive definite. In logical coordinates it is
+    $\det(DF)\, DF^{-1}\, \mathsf{K}\, DF^{-\top}$. As in
+    `patchwork.spaces.mass.centered_stiffness_blocks`, its isotropic part goes
+    through the consistent `stiffness_blocks`, which sees a checkerboard. (The lumped
+    ones take the metric at the cell corners, where the disc and tokamak maps are
+    singular, and are first order there.)
+    """
+    ndim = lower.shape[1]
+    centers = lower + 0.5 * span
+    coordinates = tuple(centers[:, axis] for axis in range(ndim))
+    # (m, d, d), the physical component first
+    jacobian = np.moveaxis(np.asarray(mapping.jacobian(coordinates)), 2, 0)
+    inverse = np.linalg.inv(jacobian) / span[:, :, None]
+    isotropic = smallest_eigenvalue(tensor)
+    weight = inverse @ (tensor - isotropic[:, None, None] * np.eye(ndim))
+    weight = weight @ np.swapaxes(inverse, 1, 2)
+    volume = np.asarray(mapping.det(coordinates)) * np.prod(span, axis=1)
+    gradient = center_gradient(ndim)
+    blocks = gradient.T @ (weight * volume[:, None, None]) @ gradient
+    laplacian = stiffness_blocks(mapping, lower, span, lumped=False)
+    return blocks + isotropic[:, None, None] * laplacian
 
 
 def cell_volumes(

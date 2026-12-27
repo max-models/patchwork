@@ -27,7 +27,7 @@ def _float64_field(positions, values, args):
     return field
 
 
-@pytest.mark.parametrize("version", ["pyccel", "c"])
+@pytest.mark.parametrize("version", ["pyccel", "cpp"])
 @pytest.mark.parametrize("periodic", [0, 1])
 def test_the_host_versions_deposit_float32_markers_as_their_float64_values(
     version, periodic

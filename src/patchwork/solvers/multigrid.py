@@ -1623,6 +1623,12 @@ class MultigridBackend(Backend):
                 "geometric multigrid on mapped patches is not built yet: "
                 "use backend='lu', 'petsc' or 'amg'"
             )
+        if system.mass == "centered":
+            return (
+                "geometric multigrid with point smoothing does not converge for the "
+                "strongly anisotropic coefficients of mass='centered': "
+                "use backend='lu' (or 'petsc' up to a ratio of about 1e4)"
+            )
         return None
 
     def setup(self, system: LinearSystem) -> CompositeMultigrid:

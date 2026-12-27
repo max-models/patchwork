@@ -7,6 +7,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
+  `mass="centered"` on any, together with a tensor coefficient. The nodes behind the surface get mirrored
+  values (`patchwork.spaces.ghosts`). It is second order in `TokamakMap`, also where a patch ends on the
+  surface (volume-weighted L2 error). At a conductivity ratio of 1e3, for 100 random places of a circle, the error was at
+  most 1.7 times that of the mesh without a body in `TokamakMap` and 3.1 times on a Cartesian mesh. From about 1e4 a few
+  percent of the places have errors 5 to 100 times larger.
 - `PolarPoisson`: a direct solver of $-\nabla\cdot(\varepsilon\nabla\phi) = \rho$ on `PolarSplines`, 4th order with cubic
   splines, with a given potential or no flux at the wall. On a column or a torus it solves mode by mode along the
   third axis. It solves on the host, the whole system on every rank. `PolarIntegrals` has the mass matrices of the 0- and
@@ -24,6 +30,22 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `TokamakMap` (`map="tokamak"`): a D-shaped cross-section given by its major and minor radius, elongation
   and triangularity, on the logical square of `CoreDiscMap`, so without a singular axis; in 3D the full
   torus with a periodic toroidal angle. The boundary is the D, but the mesh inside does not follow flux surfaces.
+- `NodalPoisson(mass="centered")` for strongly anisotropic coefficients, such as heat conduction along a
+  magnetic field: the tensor acts on the gradient at the cell centre. At $k_\parallel/k_\perp = 10^9$ around an
+  X-point the numerical diffusion across the field is 0.7 % of $k_\perp$ with 256 x 256 cells, where the lumped
+  and consistent schemes have 1e4 times $k_\perp$. It takes tensors on mapped hierarchies, in physical
+  components, which the other two still refuse. LU solves it up to a ratio of 1e9, PETSc to about 1e4 on
+  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc;
+  on several ranks a 2D mesh at a strong anisotropy gets PETSc with an LU on every rank.
+- `JoinedPoisson`: one 2D nodal Poisson problem on several hierarchies whose nodes coincide along joined faces, with a
+  coefficient, conditions and bodies per block. One side of a join can be refined. It is second order, and the flux
+  through a join is the same from both sides to round-off. `SquareRingMap` (`map="square_ring"`) is a ring
+  between two squares with a circle in the middle, to join a round core to Cartesian meshes. Tutorial 27.
+- `FluxSurfaceMap`: a mesh whose angular lines lie on the flux surfaces of an axisymmetric equilibrium, in the
+  poloidal plane or as the full torus, with a small hole at the magnetic axis. It is made from a table of points
+  of the surfaces, joined by cubic splines, or with `FluxSurfaceMap.from_polarfeec` from an equilibrium of
+  `polarfeec`, which is not a dependency. Points beyond the last surface or in the hole are found
+  outside the domain. Section "Flux surfaces" of the tutorial "Mapped domains".
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
@@ -40,6 +62,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `NodalPoisson` refuses a coefficient that is not positive (a tensor that is not positive definite), not finite or
+  complex, and checks the symmetry of a tensor relative to its size, also for entries as small as a permittivity.
 - `accumulate_halos` on the GPU with several ranks adds the copies of a node on the device and sends
   only the values owned by other ranks. It copied every moving node through the host, with
   its patch and node numbers, at each call.
@@ -79,9 +103,21 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the same speed; its Pyccel version is gone and the NumPy one runs without a compiler. A marker
   with a value at a NaN position gives NaN on nodes of the grid, as in `scatter_linear_3d`, where it
   went to the last node.
+- The eight remaining C host kernels (`cell_keys`, `deposit_nodes`, `diagonal_solve`, `locate_points`,
+  `owner_masks`, `owner_points`, `scatter_linear_1d`, `scatter_rows_2d`) are C++, with the same results to the
+  last bit.
 
 ### Fixed
 
+- `CompositeNodes.deposit(..., logical=True)` takes float32 points on a mapped hierarchy: they reached the host kernel
+  unconverted, which raised a `TypeError`.
+- The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any
+  map with `kinks`. A cell corner on a kink took the Jacobian of one side for the cells of both, which made it first order.
+- Options of the solvers inside a PETSc preconditioner (`PetscBackend(options={"pc_type": "asm", "sub_pc_type": "lu"})`)
+  take effect; they were deleted before PETSc read them.
+- The PETSc backend checks the true residual of its solution. With a strongly anisotropic coefficient its fallback
+  solver could stop at a wrong solution whose preconditioned residual was small, and return it.
+  Where the true residual is too large it goes on from the solution it has, before the fallback solver.
 - `CompositeCells.locate` finds the cells of physical points on a mapped hierarchy with a periodic angle;
   it gave -1 for about half of them. Single-precision points on a wall of a mapped hierarchy are inside.
 - `AMRHierarchy.deposit` and `interpolate` choose the cell of a marker by the rule of `locate` and `owner`, to the
