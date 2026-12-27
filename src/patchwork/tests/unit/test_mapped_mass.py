@@ -488,3 +488,50 @@ def test_mapped_edge_and_face_fields_go_to_the_patches() -> None:
     np.testing.assert_allclose(
         faces.from_patches(("x-face", "y-face", "z-face")), face_values, rtol=1e-12
     )
+
+
+@pytest.mark.parametrize("name", ["core_disc", "tokamak"])
+@pytest.mark.parametrize("mass", ["lumped", "consistent"])
+def test_the_maps_with_kinks_converge_at_second_order(name: str, mass: str) -> None:
+    """A corner on a kink takes the Jacobian of its own cell, not of the neighbour's."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(3.0 * x + y + 1.0) * np.cos(2.0 * y - x)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        cross = np.cos(3.0 * x + y + 1.0) * np.sin(2.0 * y - x)
+        return 15.0 * exact(x, y) - 2.0 * cross
+
+    errors = []
+    for n in (48, 96):
+        mesh = AMRHierarchy((n, n), ((0.0, 1.0),) * 2, map=name)
+        faces = {
+            f"{axis}_{end}": Dirichlet(exact)
+            for axis in "xy"
+            for end in ("lower", "upper")
+        }
+        solver = NodalPoisson(mesh, faces=faces, mass=mass)
+        points = solver.nodes.coordinates.T
+        difference = solver.solve(source(*points)) - exact(*points)
+        errors.append(np.sqrt((solver.volumes * difference**2).sum()))
+    assert np.log2(errors[0] / errors[1]) > 1.9
+
+
+@pytest.mark.parametrize(
+    "blocks", [node_mass_blocks, edge_mass_blocks, face_mass_blocks]
+)
+def test_a_lumped_block_takes_the_side_of_its_cell_at_a_kink(blocks) -> None:
+    """A cell that ends on a kink has the block of one that ends just before it."""
+    from patchwork import CoreDiscMap
+
+    mapping = CoreDiscMap(2)
+    lower, span = np.array([[0.25, 0.5]]), np.array([[1.0 / 3.0 - 0.25, 0.1]])
+    short = span - np.array([[1.0e-7, 0.0]])
+    on_kink = blocks(mapping, lower, span, lumped=True)
+    before = blocks(mapping, lower, short, lumped=True)
+    np.testing.assert_allclose(on_kink, before, rtol=1.0e-5, atol=1.0e-9)
+    # and one that starts on it, of one that starts just after
+    lower, span = np.array([[1.0 / 3.0, 0.5]]), np.array([[0.1, 0.1]])
+    on_kink = blocks(mapping, lower, span, lumped=True)
+    after = blocks(mapping, lower + np.array([[1.0e-7, 0.0]]), span, lumped=True)
+    np.testing.assert_allclose(on_kink, after, rtol=1.0e-5, atol=1.0e-9)
