@@ -25,12 +25,13 @@ src/patchwork/
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
     polar_map.py         PolarSplineMap: the disc, D, column or torus of the polar splines
+    flux_surface_map.py  FluxSurfaceMap: nested flux surfaces from a table of points or a polarfeec equilibrium
     accumulate.py        Accumulation: summing a deposit's halo and duplicate nodes
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
     embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes, box_surface_measures/quadrature
     grading.py           graded_nodes: base nodes of a non-uniform axis
     line.py              Line: a 1D mesh of sorted nodes; graded_toward, from_tags
-    mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap, CoreDiscMap and TokamakMap: F, DF, det, metric
+    mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap, CoreDiscMap, TokamakMap and SquareRingMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
   time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
                          fill_patch, FluxRegister refluxing and a regrid hook
@@ -44,11 +45,15 @@ src/patchwork/
     projections.py       interpolate (de Rham interpolants), project (L2 projection)
     cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, interface measures/quadrature, markers
     transfer.py          StaggeredTransfer: edge and face values to and from patch fields
+    leaf_lattice.py      LeafLattice: leaf cells, nodes, hanging nodes and interpolation at any lattice points, from the patch boxes
+    distributed_nodes.py DistributedNodes: the nodes and leaf cells of a rank's patches and halos
     owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
+    ghosts.py            ghost_extension: values behind a body's surface (mapped or centered)
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
+    joined_poisson.py    JoinedPoisson: several hierarchies joined at shared nodes
     cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells;
                          CellMultigrid, CellMultigridBackend, CellAutoBackend (backend="auto");
                          cut_cells=/cut_boundary= delegate to CutCellOperator
@@ -165,8 +170,8 @@ Solvers (`src/patchwork/solvers/`):
 
 - `NodalPoisson` (`solvers/nodal_poisson.py`): `-div(K grad phi) (+ reaction) = f`
   on `CompositeNodes`. Options `faces`, `embedded`, `cut_cells`/`cut_boundary`,
-  `backend`, `mass` (`lumped`/`consistent`), `coefficient` (scalar or tensor per
-  leaf cell), `metric` (`cartesian`/`cylindrical`). Methods
+  `backend`, `mass` (`lumped`/`consistent`/`centered`, the last for strongly
+  anisotropic tensors), `coefficient` (scalar or tensor per leaf cell), `metric` (`cartesian`/`cylindrical`). Methods
   `solve(source | charge=...)`, `set_coefficient`, `set_reaction`, `set_conditions`,
   `solve_reduced`. `solve_nodal_poisson` is the one-call wrapper.
 - `CellOperator` (`solvers/cell_operator.py`): `-div(a grad u) + c u = f` per leaf
@@ -192,6 +197,9 @@ Solvers (`src/patchwork/solvers/`):
   `energy_balance`, `set_reaction`, `set_diffusion`, `set_conditions`, `group_values`,
   `group_to_cells`, `gradient`, `floating_values`; mapped/cylindrical hierarchies and
   disconnected fluid pieces in a cell are refused.
+- `JoinedPoisson` (`solvers/joined_poisson.py`): one 2D problem on several hierarchies, each a `NodalPoisson`
+  that only assembles; `joins` are pairs of `(block, face or faces)`; a sparse LU of the joint matrix; `solve`,
+  `set_coefficient`, `flux`.
 - `PolarPoisson` (`solvers/polar_poisson.py`): `-div(eps grad phi) = rho` on `PolarSplines`, a sparse LU per
   mode of the third axis; `wall` a `Dirichlet` or `Neumann()`; `solve(source | charge=)`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
@@ -255,15 +263,15 @@ the base level; prolongations come from `CompositeNodes.evaluation`, coarse oper
 are Galerkin products; Chebyshev or Gauss-Seidel smoothing, LU on the coarsest level;
 the V-cycle preconditions CG (GMRES with embedded bodies). The cycle itself can run as
 the `multigrid_vcycle` kernel. `solvers/distributed_multigrid.py` splits the levels above
-`GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, `_Level` per level, ghosts by
+`GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, each rank's box of every level
+from `LeafLattice` without any `CompositeNodes`, `_Level` per level, ghosts by
 persistent messages in `_Halo`, `scipy.sparse` single-precision Chebyshev by default or kernels
 `csr_relax` and `csr_apply` for Gauss--Seidel) and runs the levels below on every rank
 (`VCycle`).
 
 Kernels (`src/patchwork/kernels/`): each folder has `__init__.py` defining
 `kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=...)`, plus
-`<name>_cpp.cpp`, `<name>_pyccel.py`, `<name>_numpy.py` and `<name>_cuda.cu` (`deposit_nodes` and
-`locate_points` also have a C file, `<name>_c.c`, used for C-contiguous arrays). cunumpy picks CUDA for CuPy
+`<name>_cpp.cpp`, `<name>_pyccel.py`, `<name>_numpy.py` and `<name>_cuda.cu`. cunumpy picks CUDA for CuPy
 arrays, else the C++ build, or the Pyccel one (compiled on first call, cached under
 `PATCHWORK_KERNEL_CACHE`, default `~/.cache/patchwork/kernels`), else NumPy. Callers
 import the kernel lazily inside the method: `AMRHierarchy.locate`, `.deposit`,
@@ -343,7 +351,7 @@ src/patchwork/fields/
     __init__.py          KERNEL_PACKAGE = cunumpy.kernels.KernelPackage("patchwork")
     catalog.py           KERNEL_NAMES, KERNELS (KernelCatalog), METAL_KERNEL_NAMES, metal_kernel()
     <name>/              one folder per kernel: __init__.py, <name>_cpp.cpp, <name>_pyccel.py,
-                         <name>_numpy.py, <name>_cuda.cu, and for some <name>_metal.py or <name>_c.c
+                         <name>_numpy.py, <name>_cuda.cu, and for some <name>_metal.py
     linear_cell*.{py,cuh}, quadratic_cell.{py,cuh}, spline_cell*.{py,cuh},
     spline_edges*.{py,cuh}, whitney_cell*.{py,cuh}, line_cell*.{py,cuh}, spline_forms.py
                          shared per-axis cell/weight arithmetic: *_pyccel.py inlined into the
@@ -419,11 +427,11 @@ into the physical one.
 5. **Kernel dispatch.** Each kernel folder's `__init__.py` is
    `kernel = KERNEL_PACKAGE.from_folder(__name__)` (a `cunumpy.kernels.Kernel`). It runs the
    CUDA source for CuPy arrays and the C++ version for NumPy ones (compiled on first call,
-   cached), else the Pyccel version, or the NumPy version without a compiler or when selected. A `<name>_c.c` (cunumpy's
-   C host kernels) is taken for C-contiguous arrays where built. `weighting.py` wraps some
+   cached), else the Pyccel version, or the NumPy version without a compiler or when selected.
+   The C++ kernels that are not templates (`extern "C"`) take C-contiguous arrays only. `weighting.py` wraps some
    kernels: `_scatter_linear_1d` loops over components (GPU: shared-memory grid, NumPy fallback
    when it does not fit), `_scatter_linear_2d`/`_scatter_linear_3d` route one-component host
-   deposits to `scatter_rows_2d` (C)/`scatter_rows_3d` (C++) when that version is selected, and the
+   deposits to `scatter_rows_2d`/`scatter_rows_3d` (C++) when that version is selected, and the
    3D linear kernels take the field as rows `(nx*ny*nz, ncomp)` (`_rows`). The linear kernels
    take float32 markers as they are (`_marker_dtype`); the others get float64 copies. Metal versions are
    not dispatched automatically: get them with `catalog.metal_kernel(name)`.
@@ -451,8 +459,7 @@ into the physical one.
   `kernels/grid_cells.hpp`, `linear_cell_pyccel.py`, `linear_cell.cuh`, `linear_cell.py` (and
   `quadratic_cell.*`); all must agree, `tests/kernels/test_cpp_kernels.py` and
   `test_cuda_emulated.py` compare them.
-- Optimise one kernel on the CPU: `kernels/<name>/<name>_cpp.cpp` and its header (and `<name>_c.c` for
-  `scatter_linear_1d`, `scatter_rows_2d`).
+- Optimise one kernel on the CPU: `kernels/<name>/<name>_cpp.cpp` and its header.
 - Add a kernel: a new folder `kernels/<name>/` with `__init__.py` and the versions, add the
   name to `KERNEL_NAMES` in `kernels/catalog.py` (and the Metal exclusion list if needed).
 - Add a weighting: `Weighting(name, scatter={...}, gather={...}, halo, degree)` in
@@ -486,7 +493,7 @@ into the physical one.
   evaluate, prescribed, periodic layout, profiling, method cards via
   `methodcard.testing.method_suite`, the PyPI dependency script), `kernels/` (catalog and
   Pyccel builds, CUDA kernels compiled as C++ with stubs and run on the CPU, Metal kernels,
-  threaded scatter, C kernels), `parallel/test_field_mpi.py` (marked `mpi`; run with
+  threaded scatter), `parallel/test_field_mpi.py` (marked `mpi`; run with
   `mpiexec -n 2 python -m pytest --with-mpi`). CI runs serially and under `mpiexec -n 2` and
   `-n 4`, plus `examples/mpi/deposit_on_ranks.py` under MPI.
 - `examples/NN_*.py` (the numbered field scripts): scripts whose first docstring line is the docs title; `make docs-examples`
@@ -524,8 +531,8 @@ into the physical one.
 - Kernel builds: cunumpy compiles the C++ or Pyccel version on the first host call into `PATCHWORK_KERNEL_CACHE`
   (default `~/.cache/patchwork/kernels`); `PATCHWORK_OPENMP=0` builds serial. CUDA headers are
   included as `"patchwork/kernels/<x>.cuh"`, relative to the source root, C++ ones as
-  `"patchwork/kernels/<x>.hpp"`. The wheel ships the `*.hpp`, `*.cuh`, `*.cu`, `*_cpp.cpp` and
-  `*_c.c` sources (`package-data` in `pyproject.toml`).
+  `"patchwork/kernels/<x>.hpp"`. The wheel ships the `*.hpp`, `*.cuh`, `*.cu` and `*_cpp.cpp`
+  sources (`package-data` in `pyproject.toml`).
 - Metal computes in float32 (relative error about 1e-5) and is only for the linear and
   quadratic node kernels.
 - The `*_pyccel.py` inline helpers (`linear_cell_pyccel.py`) have no local variables on
@@ -590,8 +597,8 @@ into the physical one.
   bounding box of an L/T domain.
 - Kernels compile as C++, or with Pyccel (a core dependency), on first call and cache; the
   `*_pyccel.py` files use Pyccel's array annotations and are excluded from pyright. Without
-  a compiler the NumPy kernels run instead. The wheel ships the `.h`, `.hpp`, `.cuh`, `.cu`,
-  `_c.c` and `_cpp.cpp` kernel sources.
+  a compiler the NumPy kernels run instead. The wheel ships the `.h`, `.hpp`, `.cuh`, `.cu`
+  and `_cpp.cpp` kernel sources.
 - Profiling regions are off unless the application enables tag `"patchwork"` in
   scope-profiler.
 - Distribution name is `patchwork-amr` (the PyPI name `patchwork` is another project).

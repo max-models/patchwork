@@ -161,14 +161,14 @@ def test_locate_uses_the_compiled_kernel_when_pyccel_is_installed() -> None:
     if not _pyccel_available():
         pytest.skip("needs Pyccel")
     _meshes()["nested"].locate([0.5], [0.0])
-    assert locate_points.selected() in ("c", "pyccel")
+    assert locate_points.selected() in ("cpp", "pyccel")
 
 
 @pytest.mark.parametrize("name", ["nested", "periodic", "ell", "line"])
-def test_the_c_locate_is_the_pyccel_one(name: str) -> None:
-    """The C version of locate_points: the patches, cells and wrapped points bit for bit."""
+def test_the_cpp_locate_is_the_pyccel_one(name: str) -> None:
+    """The C++ version of locate_points: the patches, cells and wrapped points bit for bit."""
     host = locate_points.host_kernel.kernel
-    for implementation in ("c", "pyccel"):
+    for implementation in ("cpp", "pyccel"):
         if not host.available(implementation):
             pytest.skip(
                 f"no {implementation} version: {host.errors.get(implementation)}"
@@ -185,7 +185,7 @@ def test_the_c_locate_is_the_pyccel_one(name: str) -> None:
         points[axis, 110:120] = lower
     points[:, 120:130] = np.nan
     results = {}
-    for implementation in ("c", "pyccel"):
+    for implementation in ("cpp", "pyccel"):
         outputs = (
             np.empty(2000, dtype=np.int64),
             np.empty((3, 2000), dtype=np.int64),
@@ -193,9 +193,11 @@ def test_the_c_locate_is_the_pyccel_one(name: str) -> None:
         )
         host.get(implementation)(points.copy(), *mesh._locator(), *outputs)
         results[implementation] = outputs
-    assert (results["c"][0] >= 0).any() and (results["c"][0] < 0).any()
-    for c_version, pyccel_version in zip(results["c"], results["pyccel"], strict=True):
-        assert np.array_equal(c_version, pyccel_version, equal_nan=True)
+    assert (results["cpp"][0] >= 0).any() and (results["cpp"][0] < 0).any()
+    for cpp_version, pyccel_version in zip(
+        results["cpp"], results["pyccel"], strict=True
+    ):
+        assert np.array_equal(cpp_version, pyccel_version, equal_nan=True)
 
 
 @pytest.mark.parametrize("name", ["nested", "periodic", "ell", "line"])
@@ -348,15 +350,15 @@ def test_the_deposit_takes_a_single_point_with_any_strides() -> None:
 
 
 @pytest.mark.parametrize("name", ["nested", "periodic", "ell"])
-def test_the_c_deposit_is_the_pyccel_one(name: str) -> None:
-    """The C version of the 2D deposit: the patches of the Pyccel one, the charge to round-off.
+def test_the_cpp_deposit_is_the_pyccel_one(name: str) -> None:
+    """The C++ version of the 2D deposit: the patches of the Pyccel one, the charge to round-off.
 
-    Not bit for bit: a Pyccel build may fuse multiply-adds, the C version does not.
+    Not bit for bit: a Pyccel build may fuse multiply-adds, the C++ version does not.
     """
     from patchwork.kernels.deposit_nodes import kernel
 
     host = kernel.host_kernel.kernel
-    for implementation in ("c", "pyccel"):
+    for implementation in ("cpp", "pyccel"):
         if not host.available(implementation):
             pytest.skip(
                 f"no {implementation} version: {host.errors.get(implementation)}"
@@ -367,25 +369,25 @@ def test_the_c_deposit_is_the_pyccel_one(name: str) -> None:
     charges = np.random.default_rng(5).normal(size=points.shape[1])
     maps = nodes._deposit_maps(on_device=False)
     results = {}
-    for implementation in ("c", "pyccel"):
+    for implementation in ("cpp", "pyccel"):
         patches = np.full(points.shape[1], -2, dtype=np.int64)
         charge = np.zeros(nodes.num_nodes)
         logical = np.ascontiguousarray(nodes._logical(points))
         host.get(implementation)(logical, charges, *maps, patches, charge)
         results[implementation] = charge, patches
-    assert np.allclose(results["c"][0], results["pyccel"][0], rtol=1e-13, atol=1e-13)
-    assert np.array_equal(results["c"][1], results["pyccel"][1])
+    assert np.allclose(results["cpp"][0], results["pyccel"][0], rtol=1e-13, atol=1e-13)
+    assert np.array_equal(results["cpp"][1], results["pyccel"][1])
 
 
-@pytest.mark.parametrize("implementation", [*IMPLEMENTATIONS, "c"])
+@pytest.mark.parametrize("implementation", [*IMPLEMENTATIONS, "cpp"])
 def test_the_diagonal_solve_inverts_its_three_axes(implementation: str) -> None:
     """Every version: the solution of a sum of three 1D operators, from its right side."""
     from patchwork.kernels.diagonal_solve import kernel  # noqa: PLC0415
     from patchwork.solvers.backends import _dense_diagonalization  # noqa: PLC0415
 
     host = kernel.host_kernel.kernel
-    if implementation == "c" and not host.available("c"):
-        pytest.skip(f"no c version: {host.errors.get('c')}")
+    if implementation == "cpp" and not host.available("cpp"):
+        pytest.skip(f"no C++ version: {host.errors.get('cpp')}")
 
     shape = (5, 6, 7)
     kinds = ("dirichlet", "periodic", "neumann")
@@ -409,8 +411,8 @@ def test_the_diagonal_solve_inverts_its_three_axes(implementation: str) -> None:
     solution = np.random.default_rng(4).standard_normal(volumes.size)
     data = volumes * (laplacian @ solution)
 
-    if implementation == "c":
-        host.get("c")(data, *arguments)
+    if implementation == "cpp":
+        host.get("cpp")(data, *arguments)
     else:
         with xp.kernels.use_host_kernel_implementation(implementation):
             kernel(data, *arguments)
@@ -510,7 +512,7 @@ def test_the_compiled_cell_key_matches_locate(name: str) -> None:
     points = _points(mesh)
     expected = _cell_key_reference(mesh, points)
     assert np.array_equal(mesh.cell_key(*points), expected)
-    for implementation in ("numpy", "c", "pyccel"):
+    for implementation in ("numpy", "cpp", "pyccel"):
         if implementation == "pyccel" and not _pyccel_available():
             continue
         if not cell_keys.host_kernel.kernel.available(implementation):
@@ -544,7 +546,7 @@ def test_cell_key_of_a_periodic_line_handles_wrap_huge_and_nonfinite() -> None:
     expected = _cell_key_reference(mesh, [points])
     assert np.array_equal(mesh.cell_key(points), expected)
     assert mesh.cell_key(points)[9] == -1 and mesh.cell_key(points)[10] == -1
-    for implementation in ("numpy", "c", "pyccel"):
+    for implementation in ("numpy", "cpp", "pyccel"):
         if implementation == "pyccel" and not _pyccel_available():
             continue
         if not cell_keys.host_kernel.kernel.available(implementation):
@@ -619,7 +621,7 @@ def test_cell_key_uses_the_compiled_kernel_when_pyccel_is_installed() -> None:
         pytest.skip("needs Pyccel")
     mesh = _meshes()["nested"]
     mesh.cell_key(np.array([0.5]), np.array([0.5]))
-    assert cell_keys.selected() in ("c", "pyccel")
+    assert cell_keys.selected() in ("cpp", "pyccel")
 
 
 @pytest.mark.parametrize("name", ["nested", "periodic", "ell", "line", "box"])
@@ -716,7 +718,7 @@ def test_the_compiled_owners_match_the_general_path(name: str) -> None:
     assert np.array_equal(mesh.owner_mask(*points, name="u"), mine)
     assert np.array_equal(mesh.owner_mask(*points, name="u", rank=rank), mine)
     assert not mesh.owner_mask(*points, name="u", rank=rank + 17).any()
-    for implementation in ("numpy", "c", "pyccel"):
+    for implementation in ("numpy", "cpp", "pyccel"):
         if implementation == "pyccel" and not _pyccel_available():
             continue
         if not owner_points.host_kernel.kernel.available(implementation):
@@ -827,8 +829,8 @@ def test_owner_kernels_use_the_compiled_version_when_pyccel_is_installed() -> No
     points = _points(mesh)
     mesh.owner(*points, name="u")
     mesh.owner_mask(*points, name="u")
-    assert owner_points.selected() in ("c", "pyccel")
-    assert owner_masks.selected() in ("c", "pyccel")
+    assert owner_points.selected() in ("cpp", "pyccel")
+    assert owner_masks.selected() in ("cpp", "pyccel")
 
 
 @pytest.mark.parametrize("name", ["nested", "periodic", "box"])
@@ -846,7 +848,7 @@ def test_owners_accept_non_contiguous_coordinates(name: str) -> None:
     expected_mask = (expected >= 0) & (expected == mesh.comm.Get_rank())
     assert np.array_equal(mesh.owner(*noncontiguous, name="u"), expected)
     assert np.array_equal(mesh.owner_mask(*noncontiguous, name="u"), expected_mask)
-    for implementation in ("numpy", "c", "pyccel"):
+    for implementation in ("numpy", "cpp", "pyccel"):
         if implementation == "pyccel" and not _pyccel_available():
             continue
         if not owner_points.host_kernel.kernel.available(implementation):
@@ -858,7 +860,7 @@ def test_owners_accept_non_contiguous_coordinates(name: str) -> None:
             )
     assert not mesh.owner_mask(*points, name="u", rank=-1).any()
     # the negative rank stays false in every implementation
-    for implementation in ("numpy", "c", "pyccel"):
+    for implementation in ("numpy", "cpp", "pyccel"):
         if implementation == "pyccel" and not _pyccel_available():
             continue
         if not owner_masks.host_kernel.kernel.available(implementation):
@@ -868,7 +870,7 @@ def test_owners_accept_non_contiguous_coordinates(name: str) -> None:
 
 
 @pytest.mark.parametrize("value", [float(np.nextafter(0.0, -1.0)), -1e-310])
-@pytest.mark.parametrize("version", ["numpy", "pyccel", "c", "cuda"])
+@pytest.mark.parametrize("version", ["numpy", "pyccel", "cpp", "cuda"])
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 def test_a_subnormal_position_below_a_periodic_seam_deposits_on_it(
     ndim: int, version: str, value: float
@@ -879,11 +881,11 @@ def test_a_subnormal_position_below_a_periodic_seam_deposits_on_it(
     if version == "cuda":
         if kernel_testing.emulation_compiler() is None:
             pytest.skip("needs a C++ compiler")
-    elif version == "c":
+    elif version == "cpp":
         if ndim != 2:
-            pytest.skip("only the 2D deposit has a C version")
-        if not kernel.host_kernel.kernel.available("c"):
-            pytest.skip("no C compiler")
+            pytest.skip("only the 2D deposit has a C++ version")
+        if not kernel.host_kernel.kernel.available("cpp"):
+            pytest.skip("no C++ compiler")
     elif version == "pyccel" and not _pyccel_available():
         pytest.skip("needs Pyccel")
     # cells of width 1: in cells the position stays subnormal, and its quotient by the
@@ -992,7 +994,7 @@ def _seam_positions(low: float, high: float) -> np.ndarray:
     return np.array(values)
 
 
-@pytest.mark.parametrize("version", ["pyccel", "c", "cuda", "cuda-contracted"])
+@pytest.mark.parametrize("version", ["pyccel", "cpp", "cuda", "cuda-contracted"])
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 @pytest.mark.parametrize(
     "low, high",
@@ -1007,8 +1009,8 @@ def test_the_point_kernels_wrap_the_multiples_of_the_period_alike(
         pytest.skip("needs a C++ compiler")
     if version == "pyccel" and not _pyccel_available():
         pytest.skip("needs Pyccel")
-    if version == "c" and not locate_points.host_kernel.kernel.available("c"):
-        pytest.skip("no C compiler")
+    if version == "cpp" and not locate_points.host_kernel.kernel.available("cpp"):
+        pytest.skip("no C++ compiler")
     options: tuple[str, ...] = ()
     if version == "cuda-contracted":
         cpuinfo = Path("/proc/cpuinfo")

@@ -488,3 +488,97 @@ def test_mapped_edge_and_face_fields_go_to_the_patches() -> None:
     np.testing.assert_allclose(
         faces.from_patches(("x-face", "y-face", "z-face")), face_values, rtol=1e-12
     )
+
+
+@pytest.mark.parametrize("name", ["core_disc", "tokamak"])
+@pytest.mark.parametrize("mass", ["lumped", "consistent"])
+def test_the_maps_with_kinks_converge_at_second_order(name: str, mass: str) -> None:
+    """A corner on a kink takes the Jacobian of its own cell, not of the neighbour's."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(3.0 * x + y + 1.0) * np.cos(2.0 * y - x)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        cross = np.cos(3.0 * x + y + 1.0) * np.sin(2.0 * y - x)
+        return 15.0 * exact(x, y) - 2.0 * cross
+
+    errors = []
+    for n in (48, 96):
+        mesh = AMRHierarchy((n, n), ((0.0, 1.0),) * 2, map=name)
+        faces = {
+            f"{axis}_{end}": Dirichlet(exact)
+            for axis in "xy"
+            for end in ("lower", "upper")
+        }
+        solver = NodalPoisson(mesh, faces=faces, mass=mass)
+        points = solver.nodes.coordinates.T
+        difference = solver.solve(source(*points)) - exact(*points)
+        errors.append(np.sqrt((solver.volumes * difference**2).sum()))
+    assert np.log2(errors[0] / errors[1]) > 1.9
+
+
+@pytest.mark.parametrize(
+    "blocks", [node_mass_blocks, edge_mass_blocks, face_mass_blocks]
+)
+def test_a_lumped_block_takes_the_side_of_its_cell_at_a_kink(blocks) -> None:
+    """A cell that ends on a kink has the block of one that ends just before it."""
+    from patchwork import CoreDiscMap
+
+    mapping = CoreDiscMap(2)
+    lower, span = np.array([[0.25, 0.5]]), np.array([[1.0 / 3.0 - 0.25, 0.1]])
+    short = span - np.array([[1.0e-7, 0.0]])
+    on_kink = blocks(mapping, lower, span, lumped=True)
+    before = blocks(mapping, lower, short, lumped=True)
+    np.testing.assert_allclose(on_kink, before, rtol=1.0e-5, atol=1.0e-9)
+    # and one that starts on it, of one that starts just after
+    lower, span = np.array([[1.0 / 3.0, 0.5]]), np.array([[0.1, 0.1]])
+    on_kink = blocks(mapping, lower, span, lumped=True)
+    after = blocks(mapping, lower + np.array([[1.0e-7, 0.0]]), span, lumped=True)
+    np.testing.assert_allclose(on_kink, after, rtol=1.0e-5, atol=1.0e-9)
+
+
+@pytest.mark.parametrize("size", [1.0e-1, 1.0e-3, 1.0e-6])
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("across", [0.1, 0.5, 0.8])
+def test_the_side_of_a_kink_holds_down_to_the_smallest_cells(
+    size: float, axis: int, across: float
+) -> None:
+    """The corners of a cell of any size have the determinant just beside the kink.
+
+    ``across`` 0.5 is a side of the core, the others are lines between two blocks of
+    the frame, whose block the map chooses with a tolerance.
+    """
+    from patchwork import CoreDiscMap
+
+    mapping = CoreDiscMap(2)
+    kink = 1.0 / 3.0
+
+    def point(along: float) -> np.ndarray:
+        return np.array([along, across] if axis == 0 else [across, along])
+
+    def beside(offset: float) -> float:
+        return float(mapping.det(tuple(point(kink + offset)[:, None]))[0])
+
+    # the two sides differ, or the test would show nothing
+    assert abs(beside(1.0e-10) / beside(-1.0e-10) - 1.0) > 0.05
+    for start, corner, offset in (
+        (kink, [0.0, 0.0], 1.0e-10),
+        (kink - size, [1.0, 0.0] if axis == 0 else [0.0, 1.0], -1.0e-10),
+    ):
+        k = int(np.flatnonzero((corner_bits(2) == corner).all(axis=1))[0])
+        cell = point(start)[None], np.array([[size, size]])
+        found = node_mass_blocks(mapping, *cell, lumped=True)[0, k, k]
+        assert 4.0 * found / size**2 == pytest.approx(beside(offset), rel=2.0e-6)
+
+
+def test_the_kinks_of_a_map_may_be_arrays() -> None:
+    """A map with NumPy arrays as ``kinks`` has the blocks of one with tuples."""
+    from patchwork import CoreDiscMap
+
+    cells = np.array([[1.0 / 3.0, 0.5]]), np.array([[0.1, 0.1]])
+    tuples, arrays = CoreDiscMap(2), CoreDiscMap(2)
+    arrays.kinks = tuple(np.array(lines) for lines in tuples.kinks)
+    np.testing.assert_array_equal(
+        edge_mass_blocks(arrays, *cells, lumped=True),
+        edge_mass_blocks(tuples, *cells, lumped=True),
+    )

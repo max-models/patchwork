@@ -170,7 +170,7 @@ def _coarsen_box(box: IndexBox, ratio: int) -> IndexBox:
     return tuple((lo // ratio, hi // ratio) for lo, hi in box)
 
 
-def _gather_blocks(
+def field_blocks(
     hierarchy: AMRHierarchy, name: str
 ) -> dict[int, tuple[list[tuple[int, IndexBox]], bool]]:
     """Which block of field ``name`` every rank holds, by patch number (collective).
@@ -415,6 +415,23 @@ LOCATE_CHUNK = 2**20
 
 #: Tag of the messages that carry a gathered patch field to another rank.
 _GATHER_TAG = 7311
+
+
+def _limits_in(lower: float, upper: float, dtype: Any) -> tuple[Any, Any, Any]:
+    """``[lower, upper)`` in the type ``dtype`` (float64 for integers): first, end and last.
+
+    The smallest number at or above ``lower``, the smallest at or above ``upper`` and the
+    largest below ``upper``. A bound that float32 does not hold is rounded up, so that a
+    comparison with them gives what one with the bounds in float64 does.
+    """
+    kind = np.dtype(dtype).type if np.issubdtype(dtype, np.floating) else np.float64
+
+    def at_least(bound: float) -> Any:
+        value = kind(bound)
+        return value if float(value) >= bound else np.nextafter(value, kind(np.inf))
+
+    end = at_least(upper)
+    return at_least(lower), end, np.nextafter(end, kind(-np.inf))
 
 
 def _built_in(shape: Any) -> bool:
@@ -3361,7 +3378,9 @@ class AMRHierarchy:
     def wrap(self, points: Any) -> None:
         """Move ``points`` ``(ndim, k)`` beyond a periodic face back into the domain, in place.
 
-        Only the points outside the domain along a periodic axis are touched.
+        Only the points outside the domain along a periodic axis are touched. The result is in
+        ``[lower, upper)`` in the type of ``points``: a point just below ``lower`` whose
+        remainder rounds to ``upper`` gets the largest number below ``upper``.
         """
         module = xp.get_array_module(points)
         for axis, ((lower, upper), periodic) in enumerate(
@@ -3369,9 +3388,14 @@ class AMRHierarchy:
         ):
             if periodic:
                 row = points[axis]
-                out = module.flatnonzero((row < lower) | (row >= upper))
+                first, end, last = _limits_in(lower, upper, row.dtype)
+                out = module.flatnonzero((row < first) | (row >= end))
                 if out.size:
-                    row[out] = lower + module.mod(row[out] - lower, upper - lower)
+                    # in float64, as `locate`: the two agree on the side of the seam
+                    beyond = row[out].astype(float) - lower
+                    inside = lower + module.mod(beyond, upper - lower)
+                    # what rounds to a value outside goes to the one next to it, a NaN stays
+                    row[out] = module.clip(inside, float(first), float(last))
 
     def wrapped(self, points: Any) -> Any:
         """``points`` ``(ndim, k)`` moved into the domain along its periodic axes.
@@ -3384,7 +3408,10 @@ class AMRHierarchy:
             zip(self.bounds, self.periodic, strict=True)
         ):
             row = points[axis]
-            if periodic and bool(((row < lower) | (row >= upper)).any()):
+            if not periodic:
+                continue
+            first, end, _ = _limits_in(lower, upper, row.dtype)
+            if bool(((row < first) | (row >= end)).any()):
                 # a copy in the type of the points (float64 for integers)
                 kept = points.dtype in (np.float32, np.float64)
                 points = module.array(points, dtype=points.dtype if kept else float)
@@ -3398,7 +3425,7 @@ class AMRHierarchy:
         Markers on the device get a device result; those of patches on several ranks
         are placed on the host.
         """
-        blocks = self._schedule("blocks", name, _gather_blocks)
+        blocks = self._schedule("blocks", name, field_blocks)
         patches = self.patches
         # a patch on one rank: that rank, for all its markers at once
         single = np.full(len(patches) + 1, -1, dtype=np.int64)
@@ -3477,7 +3504,7 @@ class AMRHierarchy:
         ):
             self._marker_cache[key] = ()
             return None
-        blocks = self._schedule("blocks", name, _gather_blocks)
+        blocks = self._schedule("blocks", name, field_blocks)
         if any(replicated for _, replicated in blocks.values()):
             self._marker_cache[key] = ()
             return None
@@ -3832,7 +3859,7 @@ class AMRHierarchy:
             and any(
                 replicated
                 for _, replicated in self._schedule(
-                    "blocks", name, _gather_blocks
+                    "blocks", name, field_blocks
                 ).values()
             )
         ):
@@ -3848,7 +3875,7 @@ class AMRHierarchy:
         rank = self.comm.Get_rank()
         blocks = None
         if self.comm.Get_size() > 1:
-            blocks = self._schedule("blocks", name, _gather_blocks)
+            blocks = self._schedule("blocks", name, field_blocks)
         local = [
             (number, patch)
             for number, patch in enumerate(self.patches)

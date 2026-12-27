@@ -45,7 +45,7 @@ a `patchwork.LineGrid`.
 
 Marker arrays are component-major: positions ``(ndim, N)``, gather results and
 scatter values ``(ncomp, N)``. The kernels take float32 or float64 marker arrays (one
-element type for a call; the field is float64): their C++, Pyccel and C versions compute in
+element type for a call; the field is float64): their C++ and Pyccel versions compute in
 double, their CUDA versions are templates whose float instance computes in float. Grid
 fields are ``num_gridpoints + (ncomp,)``; the linear 3D kernels take them flattened to
 ``(nx * ny * nz, ncomp)`` rows.

@@ -759,3 +759,75 @@ def test_the_torus_keeps_the_de_rham_complex_and_solves_at_second_order() -> Non
         difference = potential - exact(*nodes.coordinates.T)
         errors.append(np.sqrt(np.mean(difference**2)))
     assert errors[0] / errors[1] > 3.4
+
+
+# The ring between two squares ------------------------------------------------------#
+def _ring_points(count: int = 400) -> tuple[np.ndarray, np.ndarray]:
+    """Logical points of the ring, away from the kinks."""
+    rng = np.random.default_rng(3)
+    s, t = rng.uniform(0.0, 2.0, count), rng.uniform(0.0, 4.0, count)
+    away = (np.abs(s - 1.0) > 1e-3) & (np.abs(t - np.round(t)) > 1e-3)
+    return s[away], t[away]
+
+
+def test_the_square_ring_jacobian_and_inverse() -> None:
+    """DF is the derivative of F, right-handed, and the inverse finds the logical point."""
+    from patchwork import SquareRingMap
+
+    mapping = SquareRingMap(inner=0.3, radius=0.5, outer=0.65, center=(1.7, -0.2))
+    s, t = _ring_points()
+    step = 1e-6
+    jacobian = mapping.jacobian((s, t))
+    for axis, (ds, dt) in enumerate(((step, 0.0), (0.0, step))):
+        above = np.array(mapping.physical((s + ds, t + dt)))
+        below = np.array(mapping.physical((s - ds, t - dt)))
+        np.testing.assert_allclose(
+            jacobian[:, axis], (above - below) / (2.0 * step), atol=1e-8
+        )
+    assert mapping.det((s, t)).min() > 0.0
+    found = mapping.inverse(mapping.physical((s, t)))
+    np.testing.assert_allclose(found, (s, t), atol=1e-12)
+
+
+def test_the_square_ring_has_squares_and_a_circle() -> None:
+    """Its three lines, equal spacing on the squares, and what lies outside."""
+    from patchwork import SquareRingMap
+
+    mapping = SquareRingMap(inner=0.3, radius=0.5, outer=0.65)
+    t = np.arange(32) / 8.0
+    for s, half in ((0.0, 0.3), (2.0, 0.65)):
+        x, y = mapping.physical((s, t))
+        np.testing.assert_allclose(np.maximum(np.abs(x), np.abs(y)), half, atol=1e-15)
+        steps = np.hypot(np.diff(x), np.diff(y))
+        np.testing.assert_allclose(steps, half / 4.0, atol=1e-15)
+    np.testing.assert_allclose(np.hypot(*mapping.physical((1.0, t))), 0.5)
+    # a point in the hole, one outside, and all points of the circle and the diagonals
+    s, _ = mapping.inverse((np.array([0.0, 0.1, 2.0]), np.array([0.0, -0.2, 1.0])))
+    assert (s[:2] < 0.0).all()
+    assert s[2] > 2.0
+    corners = (np.array([0.0, 0.5, 1.0, 1.5, 2.0]), np.array([0.0, 1.0, 2.0, 3.0, 0.5]))
+    np.testing.assert_allclose(
+        mapping.physical(mapping.inverse(mapping.physical(corners))),
+        mapping.physical(corners),
+        atol=1e-14,
+    )
+
+
+def test_the_square_ring_refuses_a_circle_outside_its_squares() -> None:
+    """The circle must fit between the squares, and the base lattice hold the kinks."""
+    from patchwork import SquareRingMap
+
+    for inner, radius, outer in ((0.4, 0.5, 0.65), (0.3, 0.7, 0.65), (0.0, 0.5, 0.65)):
+        with pytest.raises(ValueError, match="between the squares"):
+            SquareRingMap(inner=inner, radius=radius, outer=outer)
+    for wrong in ({"outer": np.inf}, {"center": (np.nan, 0.0)}):
+        with pytest.raises(ValueError, match="finite"):
+            SquareRingMap(**wrong)
+    with pytest.raises(ValueError, match="2D"):
+        SquareRingMap(3)
+    bounds = ((0.0, 2.0), (0.0, 4.0))
+    with pytest.raises(ValueError, match="kink"):
+        AMRHierarchy((3, 8), bounds, periodic=(False, True), map="square_ring")
+    mesh = AMRHierarchy((8, 64), bounds, periodic=(False, True), map="square_ring")
+    volume = CompositeNodes(mesh).volumes.sum()
+    assert volume == pytest.approx(4.0 - 1.0, rel=1e-6)
