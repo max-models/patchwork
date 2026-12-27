@@ -144,6 +144,9 @@ class _Stops:
     def solve(self, b, x) -> None:
         """Do nothing."""
 
+    def setTolerances(self, rtol: float) -> None:  # noqa: N802 - PETSc's name
+        """Do nothing."""
+
     def getConvergedReason(self) -> int:  # noqa: N802 - PETSc's name
         """A small preconditioned residual."""
         return 2

@@ -448,6 +448,14 @@ def test_petsc_solves_a_moderate_ratio() -> None:
     np.testing.assert_allclose(iterative, direct, atol=1e-6 * np.abs(direct).max())
 
 
+def test_petsc_goes_on_when_the_true_residual_is_too_large() -> None:
+    """From the solution it has, not with the weaker fallback."""
+    pytest.importorskip("petsc4py")
+    _, solver = _solved("petsc", 1e3)
+    assert not solver.solver.fell_back
+    assert solver.solver._solved()
+
+
 @pytest.mark.skipif(
     shutil.which("mpirun") is None
     or importlib.util.find_spec("mpi4py") is None
