@@ -8,16 +8,34 @@ on:
     paths:
       - "verification/**"
       - ".github/workflows/verify_dafny.yml"
+  # any base and any file: the job below looks at the paths, so that the final check always reports
   pull_request:
-    branches:
-      - main
-      - devel
-    paths:
-      - "verification/**"
-      - ".github/workflows/verify_dafny.yml"
 
 jobs:
+  # Tells whether a pull request touches the files this workflow is for; other events always run.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.paths.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2 # the merge commit and its parents: HEAD^1 is the base branch
+
+      - name: Compare with the base branch
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          run=true
+          if [ "$EVENT" = pull_request ] && git diff --quiet HEAD^1 HEAD -- verification .github/workflows/verify_dafny.yml; then
+            run=false
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+
   dafny:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     env:
       DAFNY_VERSION: "4.11.0"
@@ -33,3 +51,20 @@ jobs:
 
       - name: Verify
         run: make verify
+
+  # The one check that a PR into devel requires: it fails unless every job above passed.
+  dafny-ok:
+    if: always()
+    needs: [changes, dafny]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check that every job passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          MAY_SKIP: "dafny"
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e --arg skip "$MAY_SKIP" 'all(to_entries[];
+            .value.result == "success"
+            or (.value.result == "skipped" and (.key | IN($skip | split(" ")[]))))' > /dev/null
