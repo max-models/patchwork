@@ -29,7 +29,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   X-point the numerical diffusion across the field is 0.7 % of $k_\perp$ with 256 x 256 cells, where the lumped
   and consistent schemes have 1e4 times $k_\perp$. It takes tensors on mapped hierarchies, in physical
   components, which the other two still refuse. LU solves it up to a ratio of 1e9, PETSc to about 1e4 on
-  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc.
+  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc;
+  on several ranks a 2D mesh at a strong anisotropy gets PETSc with an LU on every rank.
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default

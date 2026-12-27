@@ -1277,7 +1277,8 @@ class AutoBackend(Backend):
     split over the ranks (`"distributed-multigrid"`). A coefficient with
     ``mass="centered"`` gets the LU where the algebraic multigrids fail: in 2D above
     an anisotropy of `AUTO_LU_ANISOTROPY`, in 3D above `AUTO_LU_ANISOTROPY_3D` up to
-    `AUTO_LU_UNKNOWNS_3D` unknowns; else PETSc. On several ranks the
+    `AUTO_LU_UNKNOWNS_3D` unknowns; else PETSc. On several ranks in 2D, PETSc solves it with
+    an LU of the whole matrix on every rank (``pc_type="redundant"``). On several ranks the
     operator is assembled in the distributed numbering, so it only takes a
     distributed backend: `"distributed-multigrid"` for every system the
     geometric multigrid supports, else PETSc (mapped patches). When PETSc or
@@ -1358,6 +1359,19 @@ class AutoBackend(Backend):
         from patchwork.solvers.distributed import has_petsc  # noqa: PLC0415
 
         if has_petsc():
+            if (
+                size > 1
+                and system.mass == "centered"
+                and system.nodes.ndim == 2
+                and max(comm.allgather(system.anisotropy)) > AUTO_LU_ANISOTROPY
+            ):
+                # an exact solve on every rank: neither the algebraic multigrid nor an
+                # additive Schwarz method keeps its iterations at a strong anisotropy
+                options = {"pc_type": "redundant", "ksp_type": "gmres"}
+                return (
+                    PetscBackend(options=options),
+                    "PETSc with an LU on every rank (strongly anisotropic coefficient)",
+                )
             return PetscBackend(), f"{reason}; auto falls back to PETSc"
         if size == 1:
             try:

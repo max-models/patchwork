@@ -6,7 +6,13 @@ along the field that is 1e9 times the one across it does not leak across.
 
 from __future__ import annotations
 
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -415,3 +421,24 @@ def test_petsc_solves_a_moderate_ratio() -> None:
     direct, _ = _solved("lu", 1e3)
     iterative, _ = _solved("petsc", 1e3)
     np.testing.assert_allclose(iterative, direct, atol=1e-6 * np.abs(direct).max())
+
+
+@pytest.mark.skipif(
+    shutil.which("mpirun") is None
+    or importlib.util.find_spec("mpi4py") is None
+    or importlib.util.find_spec("petsc4py") is None,
+    reason="needs mpirun, mpi4py and petsc4py",
+)
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_auto_solves_a_strong_anisotropy_on_several_ranks(ranks: int) -> None:
+    """At 1e6 the algebraic multigrid stops far from the solution or does not converge."""
+    job = Path(__file__).with_name("_mpi_anisotropic_job.py")
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    mpirun = ["timeout", "-k", "5", "100", "mpirun"]  # stops the ranks too
+    command = [*mpirun, "-n", str(ranks), "--oversubscribe", sys.executable, str(job)]
+    result = subprocess.run(
+        command, capture_output=True, text=True, check=False, env=env
+    )
+    assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-3000:]
