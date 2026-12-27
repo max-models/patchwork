@@ -87,6 +87,16 @@ def test_the_patch_deposit_and_gather_are_the_composite_ones(case, logical) -> N
     assert gathered @ charge == pytest.approx(values @ expected, rel=1e-11)
 
 
+@pytest.mark.parametrize("case", CASES)
+def test_the_composite_deposit_takes_logical_float32_points(case) -> None:
+    mesh = mapped(case)
+    points, charge = markers(mesh)
+    points, charge = points.astype(np.float32), charge.astype(np.float32)
+    nodes = CompositeNodes(mesh)
+    expected = nodes.deposit(points.astype(float), charge.astype(float), logical=True)
+    assert np.array_equal(nodes.deposit(points, charge, logical=True), expected)
+
+
 @pytest.mark.parametrize("degree", [2, 3])
 def test_the_wider_splines_keep_the_charge_and_are_transposes(degree) -> None:
     mesh = mapped("annulus")

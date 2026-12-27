@@ -1487,7 +1487,12 @@ class CompositeNodes:
             # the CUDA kernel reads float32 as well: no float64 copy of the markers
             points, charges = (_real(module.asarray(a)) for a in (points, charges))
         else:
-            points = self.hierarchy.as_points(module.asarray(points))
+            # the host kernels are double; `as_points` keeps float32 for the inverse map only
+            points = (
+                module.asarray(points, dtype=float)
+                if logical
+                else self.hierarchy.as_points(module.asarray(points))
+            )
             charges = module.asarray(charges, dtype=float)
         charges = charges.reshape(-1)
         count = charges.shape[0]

@@ -107,6 +107,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CompositeNodes.deposit(..., logical=True)` takes float32 points on a mapped hierarchy: they reached the host kernel
+  unconverted, which raised a `TypeError`.
 - The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any
   map with `kinks`. A cell corner on a kink took the Jacobian of one side for the cells of both, which made it first order.
 - Options of the solvers inside a PETSc preconditioner (`PetscBackend(options={"pc_type": "asm", "sub_pc_type": "lu"})`)
