@@ -31,7 +31,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   components, which the other two still refuse. LU solves it up to a ratio of 1e9, PETSc to about 1e4 on
   128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc;
   on several ranks a 2D mesh at a strong anisotropy gets PETSc with an LU on every rank.
-  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc.
 - `FluxSurfaceMap`: a mesh whose angular lines lie on the flux surfaces of an axisymmetric equilibrium, in the
   poloidal plane or as the full torus, with a small hole at the magnetic axis. It is made from a table of points
   of the surfaces, joined by cubic splines, or with `FluxSurfaceMap.from_polarfeec` from an equilibrium of
