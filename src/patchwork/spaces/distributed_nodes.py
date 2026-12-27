@@ -335,7 +335,10 @@ class DistributedNodes:
         looked_up = sorted_unique(np.concatenate((outer, halo_corners)))
         masters, rows = leaf.reduction(looked_up)
         keys_sorted = np.sort(
-            np.concatenate((inner, np.union1d(looked_up, masters))), kind="stable"
+            np.concatenate(
+                (inner, sorted_unique(np.concatenate((looked_up, masters))))
+            ),
+            kind="stable",
         )
         coords_sorted = leaf.points(keys_sorted)
         self.local_keys = keys_sorted
