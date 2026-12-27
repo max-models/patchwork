@@ -13,13 +13,10 @@ from patchwork.spaces.edges import CompositeEdges
 from patchwork.spaces.faces import CompositeFaces
 from patchwork.spaces.nodes import CompositeNodes, _deposit_kernel
 
-#: The number of axes with the kernel version: C, which only 2D has, is the default there.
+#: The number of axes with the kernel version.
 CASES = pytest.mark.parametrize(
     ("ndim", "implementation"),
-    [
-        *itertools.product((1, 2, 3), ("numpy", "pyccel")),
-        (2, "c"),
-    ],
+    [*itertools.product((1, 2, 3), ("numpy", "pyccel", "cpp"))],
 )
 
 
@@ -202,7 +199,7 @@ def test_the_compiled_gathers_in_many_boxes(ndim) -> None:
         check_gathers(nodes, wall_points(nodes))
 
 
-@pytest.mark.parametrize("implementation", ["numpy", "pyccel", "c"])
+@pytest.mark.parametrize("implementation", ["numpy", "pyccel", "cpp"])
 @pytest.mark.parametrize("periodic", [False, True])
 def test_a_gap_in_an_annulus(periodic, implementation) -> None:
     """A mapped mesh: the inverse of the map rounds the walls to either side."""

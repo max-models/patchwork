@@ -146,7 +146,7 @@ def test_gpu_headers_of_a_nonfinite_position(tmp_path, version):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("implementation", ["numpy", "pyccel", "c"])
+@pytest.mark.parametrize("implementation", ["numpy", "pyccel", "cpp"])
 def test_deposit(implementation, dtype):
     host = KERNELS["scatter_linear_1d"].host_kernel.kernel
     if not host.available(implementation):

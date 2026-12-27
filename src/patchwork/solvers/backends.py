@@ -25,7 +25,8 @@ give the same answer to round-off (or to the tolerance of an iterative one).
   unknowns), the LU on a refined mesh up to `AUTO_LU_UNKNOWNS` unknowns, else
   ``"distributed-multigrid"`` (PETSc only for mapped patches, where geometric
   multigrid cannot go). With ``mass="centered"`` it is the LU for a strongly
-  anisotropic coefficient, else PETSc.
+  anisotropic coefficient, else PETSc; on several ranks in 2D PETSc with an LU of the
+  whole matrix on every rank, and in 3D PETSc's algebraic multigrid at any ratio.
 - ``"amg"`` (`AMGBackend`): algebraic multigrid (pyamg's classical Ruge--Stueben
   hierarchy) preconditioning CG for a symmetric operator and GMRES otherwise, on every
   rank; the preconditioner can be kept and reused for nearby operators (`AMGSolver`).
@@ -1277,7 +1278,8 @@ class AutoBackend(Backend):
     split over the ranks (`"distributed-multigrid"`). A coefficient with
     ``mass="centered"`` gets the LU where the algebraic multigrids fail: in 2D above
     an anisotropy of `AUTO_LU_ANISOTROPY`, in 3D above `AUTO_LU_ANISOTROPY_3D` up to
-    `AUTO_LU_UNKNOWNS_3D` unknowns; else PETSc. On several ranks the
+    `AUTO_LU_UNKNOWNS_3D` unknowns; else PETSc. On several ranks in 2D, PETSc solves it with
+    an LU of the whole matrix on every rank (``pc_type="redundant"``). On several ranks the
     operator is assembled in the distributed numbering, so it only takes a
     distributed backend: `"distributed-multigrid"` for every system the
     geometric multigrid supports, else PETSc (mapped patches). When PETSc or
@@ -1358,6 +1360,20 @@ class AutoBackend(Backend):
         from patchwork.solvers.distributed import has_petsc  # noqa: PLC0415
 
         if has_petsc():
+            if (
+                size > 1
+                and system.mass == "centered"
+                and system.nodes.ndim == 2
+                and system.anisotropy
+                > AUTO_LU_ANISOTROPY  # of all cells, on every rank
+            ):
+                # an exact solve on every rank: neither the algebraic multigrid nor an
+                # additive Schwarz method keeps its iterations at a strong anisotropy
+                options = {"pc_type": "redundant", "ksp_type": "gmres"}
+                return (
+                    PetscBackend(options=options),
+                    "PETSc with an LU on every rank (strongly anisotropic coefficient)",
+                )
             return PetscBackend(), f"{reason}; auto falls back to PETSc"
         if size == 1:
             try:

@@ -3,7 +3,7 @@
 // The C++ version of the ``gather_nodes`` kernel; the Pyccel and NumPy versions
 // next to this file have the same arguments and results (see
 // ``gather_nodes_pyccel.py``). The leaf lookup and weights are those of
-// ``deposit_nodes_c.c``, read instead of accumulated.
+// ``deposit_nodes_cpp.cpp``, read instead of accumulated.
 
 #include <cmath>
 #include <cstdint>

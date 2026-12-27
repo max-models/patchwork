@@ -423,7 +423,8 @@ class NodalPoisson:
     coefficient or cylindrical metric. The algebraic multigrid behind PETSc and AMG does not
     converge at high ratios: on a mesh of 128 x 128 cells PETSc reaches about 1e4 and AMG less
     than 1e2. LU solves it up to a ratio of 1e9 (round-off adds to the leak from about 1e12), and
-    ``"auto"`` takes it on one rank for a strong anisotropy; a large 3D mesh at a high ratio
+    ``"auto"`` takes it for a strong anisotropy, on several ranks in 2D through PETSc with
+    an LU of the whole matrix on every rank (``pc_type="redundant"``); a large 3D mesh at a high ratio
     is too big for the LU and too hard for PETSc.
 
     Attributes:

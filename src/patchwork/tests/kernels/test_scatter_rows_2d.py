@@ -37,7 +37,7 @@ def _reference(positions, values, geometry):
     return field.reshape(-1)
 
 
-@pytest.mark.parametrize("implementation", ["c", "pyccel", "numpy"])
+@pytest.mark.parametrize("implementation", ["cpp", "pyccel", "numpy"])
 @pytest.mark.parametrize("periodic", [(0, 0), (0, 1), (1, 0), (1, 1)])
 def test_every_version_matches_scatter_linear_2d(implementation, periodic):
     host = scatter_rows_2d.host_kernel.kernel
@@ -67,9 +67,9 @@ def test_linear_takes_the_rows_kernel_and_agrees(components):
 
 
 @pytest.mark.skipif(
-    not scatter_rows_2d.host_kernel.kernel.available("c"), reason="no C compiler"
+    not scatter_rows_2d.host_kernel.kernel.available("cpp"), reason="no C++ compiler"
 )
-def test_the_c_version_on_several_threads():
+def test_the_cpp_version_on_several_threads():
     code = textwrap.dedent(
         """
         import numpy as np
@@ -78,7 +78,7 @@ def test_the_c_version_on_several_threads():
         positions, values, geometry = _case((1, 1), n=60000)
         expected = _reference(positions, values, geometry)
         field = np.full(expected.shape, 0.5)
-        kernel.host_kernel.kernel.get("c")(*positions, values, field, *geometry)
+        kernel.host_kernel.kernel.get("cpp")(*positions, values, field, *geometry)
         np.testing.assert_allclose(field, expected, rtol=1e-12, atol=1e-12)
         """
     )
