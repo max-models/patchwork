@@ -30,6 +30,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and consistent schemes have 1e4 times $k_\perp$. It takes tensors on mapped hierarchies, in physical
   components, which the other two still refuse. LU solves it at every ratio; PETSc converges up to about 1e4.
   `backend="auto"` takes the LU on one rank.
+- `JoinedPoisson`: one 2D nodal Poisson problem on several hierarchies whose nodes coincide along joined faces, with a
+  coefficient, conditions and bodies per block. One side of a join can be refined. It is second order, and the flux
+  through a join is the same from both sides to round-off. `SquareRingMap` (`map="square_ring"`) is a ring
+  between two squares with a circle in the middle, to join a round core to Cartesian meshes. Tutorial 27.
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
@@ -92,7 +96,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   take effect; they were deleted before PETSc read them.
 - The PETSc backend checks the true residual of its solution. With a strongly anisotropic coefficient its fallback
   solver could stop at a wrong solution whose preconditioned residual was small, and return it.
-||||||| b8d63d0
 - The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any
   map with `kinks`. A cell corner on a kink took the Jacobian of one side for the cells of both, which made it first order.
 - `CompositeCells.locate` finds the cells of physical points on a mapped hierarchy with a periodic angle;

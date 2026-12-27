@@ -7,7 +7,9 @@ import pytest
 
 from patchwork import (
     AMRHierarchy,
+    CompositeNodes,
     Dirichlet,
+    EmbeddedDirichlet,
     JoinedPoisson,
     Neumann,
     NodalPoisson,
@@ -57,7 +59,9 @@ def device(n, refine=None):
         # one patch on the outer side of the join, over half of the right side
         edge.add_patch(level=1, box=((2 * hi, 2 * hi + n // 4), (n // 2, n)))
     if refine == "edge4":
-        edge.add_patch(level=2, box=((4 * hi, 4 * hi + n // 4), (5 * n // 4, 7 * n // 4)))
+        edge.add_patch(
+            level=2, box=((4 * hi, 4 * hi + n // 4), (5 * n // 4, 7 * n // 4))
+        )
     if refine == "ring":
         ring.add_patch(level=1, box=((0, n // 4), (0, 4 * n)))
     if refine == "core":
@@ -79,10 +83,12 @@ def solved(n, refine=None, **options):
 
 
 def error(solver, potentials):
-    """The largest error on the nodes of all blocks."""
-    return max(
-        np.abs(u - exact(*block.nodes.coordinates.T)).max()
-        for block, u in zip(solver.blocks, potentials, strict=True)
+    """The root mean square error over all blocks (their volumes add up to 1)."""
+    return np.sqrt(
+        sum(
+            (block.volumes * (u - exact(*block.nodes.coordinates.T)) ** 2).sum()
+            for block, u in zip(solver.blocks, potentials, strict=True)
+        )
     )
 
 
@@ -91,8 +97,8 @@ def error(solver, potentials):
 def test_second_order(mass, refine):
     """The error falls fourfold per halving, also with one side of a join refined."""
     errors = [error(*solved(n, refine, mass=mass)[::2]) for n in (32, 64)]
-    assert errors[1] < 2.0e-3
-    assert np.log2(errors[0] / errors[1]) > 1.7
+    assert errors[1] < 3.0e-4
+    assert np.log2(errors[0] / errors[1]) > 1.9
 
 
 @pytest.mark.parametrize("refine", [None, "edge4", "core"])
@@ -107,3 +113,197 @@ def test_flux_is_conserved(refine):
         for block, source in zip(solver.blocks[1:], sources[1:], strict=True)
     )
     assert -solver.flux(0, potentials, sources)[1] == pytest.approx(inside, rel=1e-10)
+
+
+# Two halves of a rectangle: the same problem as on one mesh --------------------#
+def halves(n=12, cut=0.5, right=None):
+    """The unit square cut at ``x = cut``, ``n`` cells per unit length."""
+    m = round(cut * n)
+    return [
+        AMRHierarchy((m, n), ((0.0, cut), (0.0, 1.0))),
+        AMRHierarchy(right or (n - m, n), ((cut, 1.0), (0.0, 1.0))),
+    ]
+
+
+HALVES = [((0, "x_upper"), (1, "x_lower"))]
+
+
+@pytest.mark.parametrize("mass", ["consistent", "lumped", "centered"])
+@pytest.mark.parametrize("sides", [Dirichlet(exact), Neumann(0.3)])
+def test_two_halves_are_one_mesh(mass, sides):
+    """Joined halves give the potential of the uncut mesh, with an anisotropic coefficient."""
+    if mass == "centered":
+
+        def tensor(x, y):
+            entries = np.array([[3.0 + x, 1.0 + 0.0 * x], [1.0 + 0.0 * x, 2.0 + y]])
+            return entries
+
+    else:
+
+        def tensor(x, y):
+            return 2.0 + x * y
+
+    whole = AMRHierarchy((12, 12), ((0.0, 1.0),) * 2)
+    faces = {"y_lower": sides, "y_upper": sides}
+    ends = {"x_lower": Dirichlet(exact), "x_upper": Neumann(1.0)}
+
+    def cellwise(solver_nodes):
+        return tensor(*solver_nodes.cell_centers.T)
+
+    def coefficient(mesh):
+        values = cellwise(CompositeNodes(mesh))
+        return np.moveaxis(values, -1, 0) if values.ndim == 3 else values
+
+    single = NodalPoisson(
+        whole, faces=faces | ends, coefficient=coefficient(whole), mass=mass
+    )
+    source = np.cos(5.0 * single.nodes.coordinates.sum(axis=1))
+    expected = single.solve(source)
+    meshes = halves()
+    joined = JoinedPoisson(
+        meshes,
+        HALVES,
+        faces=[
+            faces | {"x_lower": ends["x_lower"]},
+            faces | {"x_upper": ends["x_upper"]},
+        ],
+        coefficient=[coefficient(mesh) for mesh in meshes],
+        mass=mass,
+    )
+    assert joined.num_unknowns == single.free.size
+    found = joined.solve(
+        [np.cos(5.0 * block.nodes.coordinates.sum(axis=1)) for block in joined.blocks]
+    )
+    table = {
+        tuple(np.round(point, 9)): value
+        for point, value in zip(single.nodes.coordinates, expected, strict=True)
+    }
+    for block, potential in zip(joined.blocks, found, strict=True):
+        there = [table[tuple(np.round(point, 9))] for point in block.nodes.coordinates]
+        np.testing.assert_allclose(potential, there, atol=1.0e-12)
+    # a new coefficient factorizes again: twice the coefficient, half the response
+    joined.set_coefficient([2.0 * coefficient(mesh) for mesh in meshes])
+    zero = [np.zeros_like(u) for u in found]
+    assert not np.allclose(joined.solve(zero)[0], found[0])
+
+
+def test_the_potential_is_continuous():
+    """A node of one side only has the interpolant of the shared ones, also at the wall."""
+    solver = JoinedPoisson(
+        halves(8, right=(8, 32)),
+        HALVES,
+        faces=[
+            {face: Dirichlet(exact) for face in SQUARE if face != side}
+            for side in ("x_upper", "x_lower")
+        ],
+    )
+    sources = [np.ones(block.nodes.num_nodes) for block in solver.blocks]
+    left, right = solver.solve(sources)
+    lines = []
+    for block, values, face in ((0, left, "x_upper"), (1, right, "x_lower")):
+        nodes = solver.blocks[block].nodes
+        on = nodes.face_nodes(face)
+        on = on[np.argsort(nodes.coordinates[on, 1])]
+        lines.append((nodes.coordinates[on, 1], values[on]))
+    (y, coarse), (fine_y, fine) = lines
+    inside = (fine_y > 0.0) & (fine_y < 1.0)
+    np.testing.assert_allclose(
+        fine[inside], np.interp(fine_y, y, coarse)[inside], atol=1.0e-13
+    )
+
+
+def test_four_blocks_meet_at_a_node():
+    """The corner of four blocks is one unknown."""
+    quarters = [
+        AMRHierarchy((4, 4), ((0.5 * i, 0.5 * i + 0.5), (0.5 * j, 0.5 * j + 0.5)))
+        for j in (0, 1)
+        for i in (0, 1)
+    ]
+    joins = [
+        ((0, "x_upper"), (1, "x_lower")),
+        ((2, "x_upper"), (3, "x_lower")),
+        ((0, "y_upper"), (2, "y_lower")),
+        ((1, "y_upper"), (3, "y_lower")),
+    ]
+    solver = JoinedPoisson(quarters, joins)
+    assert solver.num_unknowns == 7 * 7
+    found = solver.solve([np.ones(25)] * 4)
+    single = NodalPoisson(AMRHierarchy((8, 8), ((0.0, 1.0),) * 2), mass="consistent")
+    assert max(u.max() for u in found) == pytest.approx(single.solve(np.ones(81)).max())
+
+
+@pytest.mark.parametrize(
+    ("center", "radius", "tolerance"),
+    [((0.25, 0.45), 0.15, 1.0e-12), ((0.5, 0.45), 0.2, 5.0e-3)],
+)
+def test_a_body(center, radius, tolerance):
+    """A body gives the potential of the uncut mesh; across the join, nearly.
+
+    The nodes on the join next to its surface have the two-point flux of a
+    boundary node instead of the Shortley-Weller stencil.
+    """
+
+    def inside(points):
+        return np.hypot(points[0] - center[0], points[1] - center[1]) < radius
+
+    body = [EmbeddedDirichlet(inside, 1.0)]
+    single = NodalPoisson(
+        AMRHierarchy((16, 16), ((0.0, 1.0),) * 2), embedded=body, mass="lumped"
+    )
+    solver = JoinedPoisson(halves(16), HALVES, embedded=[body, body], mass="lumped")
+    found = solver.solve([np.zeros(block.nodes.num_nodes) for block in solver.blocks])
+    expected = single.solve(np.zeros(single.nodes.num_nodes))
+    assert found[0].max() == 1.0
+    for block, potential in zip(solver.blocks, found, strict=True):
+        points = np.rint(16.0 * block.nodes.coordinates).astype(int)
+        index = {
+            tuple(point): node
+            for node, point in enumerate(
+                np.rint(16.0 * single.nodes.coordinates).astype(int)
+            )
+        }
+        there = expected[[index[tuple(point)] for point in points]]
+        np.testing.assert_allclose(potential, there, atol=tolerance)
+
+
+# What is refused ----------------------------------------------------------------#
+def test_what_does_not_fit_is_refused():
+    """Every mistake in the blocks or the joins names itself."""
+    good = halves()
+    with pytest.raises(ValueError, match="at least one"):
+        JoinedPoisson([], [])
+    with pytest.raises(NotImplementedError, match="2D"):
+        JoinedPoisson([AMRHierarchy((4, 4, 4), ((0.0, 1.0),) * 3)], [])
+    with pytest.raises(ValueError, match="one entry per block"):
+        JoinedPoisson(good, HALVES, faces=[None])
+    with pytest.raises(ValueError, match="no block 2"):
+        JoinedPoisson(good, [((0, "x_upper"), (2, "x_lower"))])
+    with pytest.raises(ValueError, match="is joined"):
+        JoinedPoisson(good, HALVES, faces=[{"x_upper": Dirichlet(0.0)}, None])
+    with pytest.raises(ValueError, match="no other join"):
+        JoinedPoisson(good, HALVES * 2)
+    with pytest.raises(ValueError, match="no part of its boundary"):
+        JoinedPoisson(good, [((0, "inner"), (1, "x_lower"))])
+    # 12 cells against 9: only every third node of the finer side is shared
+    with pytest.raises(ValueError, match="do not fit"):
+        JoinedPoisson(halves(right=(6, 9)), HALVES)
+    with pytest.raises(ValueError, match="do not fit"):  # the wrong side
+        JoinedPoisson(good, [((0, "x_upper"), (1, "x_upper"))])
+    with pytest.raises(ValueError, match="one block only"):
+        JoinedPoisson(good, HALVES, faces=[{"y_lower": Neumann(0.0)}, None])
+    insulated = [
+        {face: Neumann(0.0) for face in SQUARE if face != side}
+        for side in ("x_upper", "x_lower")
+    ]
+    with pytest.raises(ValueError, match="nothing fixes"):
+        JoinedPoisson(good, HALVES, faces=insulated)
+    free = {face: Neumann(0.0) for face in SQUARE}
+    with pytest.raises(ValueError, match="joined to no other"):
+        JoinedPoisson(good, [], faces=[free, None])
+    solver = JoinedPoisson(good, HALVES)
+    with pytest.raises(ValueError, match="one source per block"):
+        solver.solve([np.zeros(3)])
+    with pytest.raises(ValueError, match="nodes of block 1"):
+        solver.solve([np.zeros(solver.blocks[0].nodes.num_nodes), np.zeros(3)])
+    with pytest.raises(ValueError, match="one entry per block"):
+        solver.set_coefficient([1.0])

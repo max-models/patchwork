@@ -125,7 +125,8 @@ class JoinedPoisson:
     neither listed nor joined is grounded). ``mass`` is that of all blocks:
     ``"consistent"``, ``"lumped"`` or, for a strongly anisotropic coefficient,
     ``"centered"``. With embedded bodies it must be ``"lumped"``; a body on a
-    join has to be given to both blocks.
+    join has to be given to both blocks, and where its surface crosses the join
+    the nodes next to it have the two-point flux of a boundary node.
 
     Example::
 
@@ -144,66 +145,6 @@ class JoinedPoisson:
         matrix: The joint operator on the unknowns.
         num_unknowns: The number of unknowns, a shared node counted once.
     """
-
-    def __init__(
-        self,
-        hierarchies: Sequence[Any],
-        joins: Sequence[tuple[Side, Side]],
-        *,
-        faces: Sequence[Mapping[str, Dirichlet | Neumann] | None] | None = None,
-        coefficient: Sequence[Any] | None = None,
-        embedded: Sequence[Any] | None = None,
-        mass: str = "consistent",
-    ) -> None:
-        """Assemble every block, join their nodes and factorize the joint operator."""
-        count = len(hierarchies)
-        if not count:
-            raise ValueError("a joined problem needs at least one hierarchy")
-        if any(hierarchy.ndim != 2 for hierarchy in hierarchies):
-            raise NotImplementedError("the joins are lines: 2D hierarchies only")
-        if any(hierarchy.cylindrical for hierarchy in hierarchies):
-            raise NotImplementedError("the joined blocks are Cartesian or mapped")
-        self._comm = hierarchies[0].comm
-        ranks = [1 if h.comm is None else h.comm.Get_size() for h in hierarchies]
-        if len(set(ranks)) > 1:
-            raise ValueError(f"the blocks are on different numbers of ranks: {ranks}")
-        if ranks[0] == 1:
-            self._comm = None
-        given = {"faces": faces, "coefficient": coefficient, "embedded": embedded}
-        for name, values in given.items():
-            if values is not None and len(values) != count:
-                raise ValueError(
-                    f"{name} needs one entry per block: expected {count}, got {len(values)}"
-                )
-        self.joins = tuple((a, b) for a, b in joins)
-        conditions = [dict((faces or [None] * count)[b] or {}) for b in range(count)]
-        for side in (side for pair in self.joins for side in pair):
-            block = side[0]
-            if not 0 <= block < count:
-                raise ValueError(f"there is no block {block} among {count}")
-            for face in _faces_of(side):
-                if face in conditions[block]:
-                    raise ValueError(
-                        f"{face} of block {block} is joined: it takes no condition "
-                        "and no other join"
-                    )
-                conditions[block][face] = Neumann(0.0)
-        self.blocks = [
-            NodalPoisson(
-                hierarchy,
-                faces=conditions[b],
-                coefficient=None if coefficient is None else coefficient[b],
-                embedded=() if embedded is None else (embedded[b] or ()),
-                mass=mass,
-                backend=_Part(),
-            )
-            for b, hierarchy in enumerate(hierarchies)
-        ]
-        if any(block._distributed_local for block in self.blocks):
-            raise NotImplementedError("the joined blocks need all nodes on every rank")
-        self._offsets = np.cumsum([0] + [s.nodes.num_nodes for s in self.blocks])
-        self._connect()
-        self._factorize()
 
     # The joins ---------------------------------------------------------------------#
     def _match(
@@ -234,9 +175,11 @@ class JoinedPoisson:
         for column, line in enumerate((first, second)):
             shared = shared[~line[1].hanging[shared[:, column]]]
         hanging = []
+        spans: dict[tuple[int, ...], int] = {}  # the side whose nodes hang from a pair
         for column, (block, nodes, pieces, lengths, on_line) in enumerate(lines):
             common = np.zeros(nodes.num_nodes, dtype=bool)
             common[shared[:, column]] = True
+            row = {int(node): k for k, node in enumerate(shared[:, column])}
             for node in on_line[~common[on_line] & ~nodes.hanging[on_line]]:
                 ends, distances = _along(pieces, lengths, common, int(node))
                 place = nodes.coordinates[node]
@@ -248,12 +191,18 @@ class JoinedPoisson:
                     good = bool(
                         np.linalg.norm((1.0 - t) * a + t * b - place) <= SAGITTA * chord
                     )
+                x, y = place
                 if not good:
-                    x, y = place
                     raise ValueError(
                         f"the two sides of the join {pair} do not fit: the node of block "
                         f"{block} at ({x:g}, {y:g}) lies between no two nodes that both "
                         "sides have"
+                    )
+                span = tuple(sorted(row[end] for end in ends))
+                if spans.setdefault(span, column) != column:
+                    raise ValueError(
+                        f"the two sides of the join {pair} do not fit: near ({x:g}, {y:g}) "
+                        "each has nodes that the other lacks"
                     )
                 offset = int(self._offsets[block])
                 total = sum(distances)
@@ -376,6 +325,66 @@ class JoinedPoisson:
                 comm=None,
             )
         )
+
+    def __init__(
+        self,
+        hierarchies: Sequence[Any],
+        joins: Sequence[tuple[Side, Side]],
+        *,
+        faces: Sequence[Mapping[str, Dirichlet | Neumann] | None] | None = None,
+        coefficient: Sequence[Any] | None = None,
+        embedded: Sequence[Any] | None = None,
+        mass: str = "consistent",
+    ) -> None:
+        """Assemble every block, join their nodes and factorize the joint operator."""
+        count = len(hierarchies)
+        if not count:
+            raise ValueError("a joined problem needs at least one hierarchy")
+        if any(hierarchy.ndim != 2 for hierarchy in hierarchies):
+            raise NotImplementedError("the joins are lines: 2D hierarchies only")
+        if any(hierarchy.cylindrical for hierarchy in hierarchies):
+            raise NotImplementedError("the joined blocks are Cartesian or mapped")
+        self._comm = hierarchies[0].comm
+        ranks = [1 if h.comm is None else h.comm.Get_size() for h in hierarchies]
+        if len(set(ranks)) > 1:
+            raise ValueError(f"the blocks are on different numbers of ranks: {ranks}")
+        if ranks[0] == 1:
+            self._comm = None
+        given = {"faces": faces, "coefficient": coefficient, "embedded": embedded}
+        for name, values in given.items():
+            if values is not None and len(values) != count:
+                raise ValueError(
+                    f"{name} needs one entry per block: expected {count}, got {len(values)}"
+                )
+        self.joins = tuple((a, b) for a, b in joins)
+        conditions = [dict((faces or [None] * count)[b] or {}) for b in range(count)]
+        for side in (side for pair in self.joins for side in pair):
+            block = side[0]
+            if not 0 <= block < count:
+                raise ValueError(f"there is no block {block} among {count}")
+            for face in _faces_of(side):
+                if face in conditions[block]:
+                    raise ValueError(
+                        f"{face} of block {block} is joined: it takes no condition "
+                        "and no other join"
+                    )
+                conditions[block][face] = Neumann(0.0)
+        self.blocks = [
+            NodalPoisson(
+                hierarchy,
+                faces=conditions[b],
+                coefficient=None if coefficient is None else coefficient[b],
+                embedded=() if embedded is None else (embedded[b] or ()),
+                mass=mass,
+                backend=_Part(),
+            )
+            for b, hierarchy in enumerate(hierarchies)
+        ]
+        if any(block._distributed_local for block in self.blocks):
+            raise NotImplementedError("the joined blocks need all nodes on every rank")
+        self._offsets = np.cumsum([0] + [s.nodes.num_nodes for s in self.blocks])
+        self._connect()
+        self._factorize()
 
     # Solving -----------------------------------------------------------------------#
     def set_coefficient(self, coefficient: Sequence[Any]) -> None:

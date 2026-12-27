@@ -29,7 +29,7 @@ src/patchwork/
     embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes, box_surface_measures/quadrature
     grading.py           graded_nodes: base nodes of a non-uniform axis
     line.py              Line: a 1D mesh of sorted nodes; graded_toward, from_tags
-    mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap, CoreDiscMap and TokamakMap: F, DF, det, metric
+    mapping.py           CoordinateMap, IdentityMap, AnnulusMap, ColellaMap, CoreDiscMap, TokamakMap and SquareRingMap: F, DF, det, metric
     plotting.py          plot_patches (matplotlib)
   time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
                          fill_patch, FluxRegister refluxing and a regrid hook
@@ -50,6 +50,7 @@ src/patchwork/
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
+    joined_poisson.py    JoinedPoisson: several hierarchies joined at shared nodes
     cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells;
                          CellMultigrid, CellMultigridBackend, CellAutoBackend (backend="auto");
                          cut_cells=/cut_boundary= delegate to CutCellOperator
@@ -193,6 +194,9 @@ Solvers (`src/patchwork/solvers/`):
   `energy_balance`, `set_reaction`, `set_diffusion`, `set_conditions`, `group_values`,
   `group_to_cells`, `gradient`, `floating_values`; mapped/cylindrical hierarchies and
   disconnected fluid pieces in a cell are refused.
+- `JoinedPoisson` (`solvers/joined_poisson.py`): one 2D problem on several hierarchies, each a `NodalPoisson`
+  that only assembles; `joins` are pairs of `(block, face or faces)`; a sparse LU of the joint matrix; `solve`,
+  `set_coefficient`, `flux`.
 - `PolarPoisson` (`solvers/polar_poisson.py`): `-div(eps grad phi) = rho` on `PolarSplines`, a sparse LU per
   mode of the third axis; `wall` a `Dirichlet` or `Neumann()`; `solve(source | charge=)`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
