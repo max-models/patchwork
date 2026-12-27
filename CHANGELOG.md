@@ -48,6 +48,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `AMRHierarchy.wrap` and `wrapped` return positions in `[lower, upper)` in the type of the points, on the
+  same side of a periodic seam as `locate`: a position just below the lower face was stored as the upper
+  one, and float32 positions several periods outside could land in another patch than the one located.
 - `AMRHierarchy.save` with an MPI build of h5py: an error on one rank while the file is written
   prints its message and ends the job with `comm.Abort`, instead of leaving the ranks waiting for
   each other in HDF5. An older file of this name stays. With the ordinary h5py an error inside a
