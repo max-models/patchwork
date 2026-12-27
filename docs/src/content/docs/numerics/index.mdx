@@ -63,6 +63,10 @@ module by module; this one shows how they fit together.
    `coarse_fine="symmetric"`, assembled from an energy so that the matrix is symmetric, for conjugate
    gradients or an exact energy balance), with the curl-curl of an azimuthal vector
    potential in $(r, z)$ and fixed or floating bodies.
+   On a mapped hierarchy, and with `mass="centered"`, `NodalPoisson` takes bodies at a fixed
+   potential by ghost values: a node behind the surface is mirrored across the nearest surface
+   point (`spaces/ghosts.py`), which is second order, also with a tensor coefficient
+   ([mapped domains](/patchwork/examples/16-mapped-domains/)).
    **Cut cells.** `CutCellOperator` (`solvers/cut_cell_operator.py`) solves the same
    equation on the fluid part of cut leaf cells from `CutCellGeometry`, with Dirichlet/Neumann
    conditions on the embedded boundary, second-order gradient-corrected curved/cut and

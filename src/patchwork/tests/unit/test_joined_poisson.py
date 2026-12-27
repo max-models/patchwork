@@ -444,6 +444,39 @@ def test_a_body(center, radius, tolerance):
         np.testing.assert_allclose(potential, there, atol=tolerance)
 
 
+@pytest.mark.parametrize("mass", ["lumped", "centered"])
+def test_a_body_across_a_mapped_and_a_cartesian_block(mass):
+    """Its surface crosses the join of the ring with the outer mesh: second order."""
+    center, radius = (0.24, 0.05), 0.08
+
+    def inside(points):
+        return np.hypot(points[0] - center[0], points[1] - center[1]) < radius
+
+    body = [EmbeddedDirichlet(inside, 1.0)]
+
+    def shape(x, y):
+        return 1.0 + (x - center[0]) ** 2 + (y - center[1]) ** 2 - radius**2
+
+    errors = []
+    for n in (32, 128):
+        solver = JoinedPoisson(
+            device(n),
+            JOINS,
+            faces=[{face: Dirichlet(shape) for face in SQUARE}, None, None],
+            embedded=[body, body, body],
+            mass=mass,
+        )
+        total = 0.0
+        blocks = solver.blocks
+        found = solver.solve([np.full(b.nodes.num_nodes, -4.0) for b in blocks])
+        for block, potential in zip(blocks, found, strict=True):
+            points = block.nodes.coordinates.T
+            difference = np.where(inside(points), 0.0, potential - shape(*points))
+            total += (block.volumes * difference**2).sum()
+        errors.append(np.sqrt(total))
+    assert np.log2(errors[0] / errors[1]) / 2.0 > 1.7
+
+
 # What is refused ----------------------------------------------------------------#
 def test_what_does_not_fit_is_refused():
     """Every mistake in the blocks or the joins names itself."""

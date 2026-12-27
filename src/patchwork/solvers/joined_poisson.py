@@ -141,9 +141,9 @@ class JoinedPoisson:
     as `NodalPoisson` takes it (``None``: its default, so a face that is
     neither listed nor joined is grounded). ``mass`` is that of all blocks:
     ``"consistent"``, ``"lumped"`` or, for a strongly anisotropic coefficient,
-    ``"centered"``. With embedded bodies it must be ``"lumped"``; a body on a
-    join has to be given to both blocks, and where its surface crosses the join
-    the nodes next to it have the two-point flux of a boundary node.
+    ``"centered"``. Embedded bodies need ``"lumped"`` or ``"centered"``; a body on a
+    join has to be given to both blocks. With ``"lumped"`` in Cartesian blocks the nodes
+    next to its surface on the join have the two-point flux of a boundary node.
 
     Example::
 

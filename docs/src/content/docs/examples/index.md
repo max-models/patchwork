@@ -46,8 +46,8 @@ Step by step, from a first hierarchy to stencils on patches:
     the compiled face gather at markers, and the curl–curl equation on the rings of an r–z mesh.
 16. [Mapped domains](/patchwork/examples/16-mapped-domains/): the annulus as a coordinate map,
     its grid drawn in the plane, cell volumes, the mass weights of the metric, a vacuum
-    potential solved on it, a mesh on the flux surfaces of a tokamak (`FluxSurfaceMap`), and the
-    identity map that keeps the Cartesian path bit for bit.
+    potential solved on it, a probe in a tokamak mesh, a mesh on the flux surfaces of a tokamak
+    (`FluxSurfaceMap`), and the identity map that keeps the Cartesian path bit for bit.
 17. [Output and restart](/patchwork/examples/17-output-and-restart/): a hierarchy and its fields
     in one HDF5 file, a restart on another number of ranks, and a level or a patch as an
     xarray dataset.
