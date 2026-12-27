@@ -1,14 +1,10 @@
-/* The C version (CPU) of the locate_points kernel: see locate_points_pyccel.py.
- *
- * The same lookups as the Pyccel version, with the arrays read through plain
- * pointers, and the level index of a span that is a power of two by a shift (the
- * fine index is not negative, so the shift is the integer division). Taken for C-contiguous arrays; cunumpy
- * runs the Pyccel version for strided ones.
- */
-#include <math.h>
-#include <stdint.h>
-
-/* no fused multiply-adds: the wrapped coordinates of the Pyccel version, bit for bit */
+// The C++ version (CPU) of the locate_points kernel: see locate_points_pyccel.py.
+//
+// The same lookups as the Pyccel version, with the arrays read through plain
+// pointers, and the level index of a span that is a power of two by a shift (the
+// fine index is not negative, so the shift is the integer division). Taken for
+// C-contiguous arrays; cunumpy runs the Pyccel version for strided ones.
+// no fused multiply-adds: the wrapped coordinates of the Pyccel version, bit for bit
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("fp-contract=off")
 #endif
@@ -16,28 +12,24 @@
 #pragma clang fp contract(off)
 #endif
 
-/* The wrap of every version: fmod is exact and nothing is multiplied, so all of them
- * pick the same side of a seam. A sum that rounds above the upper bound stays on it. */
-static inline double wrap(double x, double low, double high, double length) {
-    if (x >= low && x < high) return x;
-    double rest = fmod(x - low, length);
-    if (rest < 0.0) rest += length;
-    const double wrapped = low + rest;
-    return wrapped > high ? high : wrapped; /* NaN stays NaN */
-}
+#include <cstdint>
 
-void locate_points(double *points, const int64_t *points_shape, double *lower,
-                   const int64_t *lower_shape, double *upper, const int64_t *upper_shape,
-                   int64_t *periodic, const int64_t *periodic_shape,
-                   double *finest_spacing, const int64_t *finest_spacing_shape,
-                   int64_t *finest_cells, const int64_t *finest_cells_shape,
-                   int64_t *span, const int64_t *span_shape, int64_t *table_corner,
-                   const int64_t *table_corner_shape, int64_t *table_shape,
-                   const int64_t *table_shape_shape, int64_t *table_offset,
-                   const int64_t *table_offset_shape, int32_t *tables,
-                   const int64_t *tables_shape, int64_t *found,
-                   const int64_t *found_shape, int64_t *cell, const int64_t *cell_shape,
-                   double *wrapped, const int64_t *wrapped_shape) {
+#include "patchwork/kernels/fine_lattice.hpp"
+
+using patchwork_lattice::wrap;
+
+extern "C" void locate_points(double *points, const int64_t *points_shape, double *lower,
+                              const int64_t *lower_shape, double *upper, const int64_t *upper_shape,
+                              int64_t *periodic, const int64_t *periodic_shape,
+                              double *finest_spacing, const int64_t *finest_spacing_shape,
+                              int64_t *finest_cells, const int64_t *finest_cells_shape,
+                              int64_t *span, const int64_t *span_shape, int64_t *table_corner,
+                              const int64_t *table_corner_shape, int64_t *table_shape,
+                              const int64_t *table_shape_shape, int64_t *table_offset,
+                              const int64_t *table_offset_shape, int32_t *tables,
+                              const int64_t *tables_shape, int64_t *found,
+                              const int64_t *found_shape, int64_t *cell, const int64_t *cell_shape,
+                              double *wrapped, const int64_t *wrapped_shape) {
     (void)lower_shape; (void)upper_shape; (void)periodic_shape;
     (void)finest_spacing_shape; (void)finest_cells_shape; (void)span_shape;
     (void)table_corner_shape; (void)table_shape_shape; (void)tables_shape;
@@ -54,19 +46,19 @@ void locate_points(double *points, const int64_t *points_shape, double *lower,
                  spacing_z = finest_spacing[2];
     const int64_t last_x = finest_cells[0] - 1, last_y = finest_cells[1] - 1,
                   last_z = finest_cells[2] - 1;
-    const double *restrict px = points, *restrict py = points + count,
-                           *restrict pz = points + 2 * count;
-    double *restrict wx = wrapped, *restrict wy = wrapped + count,
-                     *restrict wz = wrapped + 2 * count;
-    int64_t *restrict cx = cell, *restrict cy = cell + count, *restrict cz = cell + 2 * count;
-    /* a span that is a power of two (a refinement ratio of 2 or 4) divides by a shift */
+    const double *__restrict px = points, *__restrict py = points + count,
+                           *__restrict pz = points + 2 * count;
+    double *__restrict wx = wrapped, *__restrict wy = wrapped + count,
+                     *__restrict wz = wrapped + 2 * count;
+    int64_t *__restrict cx = cell, *__restrict cy = cell + count, *__restrict cz = cell + 2 * count;
+    // a span that is a power of two (a refinement ratio of 2 or 4) divides by a shift
     int shift[64];
     for (int level = 0; level < num_levels && level < 64; ++level) {
         const int64_t value = span[level];
         shift[level] = -1;
         if (value > 0 && (value & (value - 1)) == 0) {
             int bits = 0;
-            while ((INT64_C(1) << bits) < value) ++bits;
+            while ((int64_t(1) << bits) < value) ++bits;
             shift[level] = bits;
         }
     }
@@ -80,7 +72,7 @@ void locate_points(double *points, const int64_t *points_shape, double *lower,
         wy[point] = y;
         wz[point] = z;
         int64_t owner_found = -1, index_x = 0, index_y = 0, index_z = 0;
-        /* also false for NaN */
+        // also false for NaN
         if (x >= low_x && x <= high_x && y >= low_y && y <= high_y && z >= low_z &&
             z <= high_z) {
             int64_t fine_x = (int64_t)((x - low_x) / spacing_x);

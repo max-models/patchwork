@@ -89,8 +89,8 @@ patchwork = "patchwork"
 where = [ "src" ]
 
 [tool.setuptools.package-data]
-"*" = [ "py.typed", "*.c", "*.cpp", "*.cu", "*.cuh", "*.h", "*.hpp" ]
-"patchwork.kernels" = [ "*.h", "*.hpp", "*.cuh", "*/*_c.c", "*/*_cpp.cpp", "*/*.cu" ]
+"*" = [ "py.typed", "*.cpp", "*.cu", "*.cuh", "*.h", "*.hpp" ]
+"patchwork.kernels" = [ "*.h", "*.hpp", "*.cuh", "*/*_cpp.cpp", "*/*.cu" ]
 
 [tool.ruff]
 target-version = "py310"
