@@ -8,7 +8,8 @@ $G/\sqrt{\det G}$ (up to the degree-of-freedom normalisation by the logical
 edge length or face area), and the 0-form one $\sqrt{\det G}$. The integrals
 are Gauss–Legendre quadrature over the reference cell, exact for the annulus
 with three points per axis; the lumped masses use the vertex quadrature, as the
-Cartesian blocks do.
+Cartesian blocks do. Where $DF$ jumps (the ``kinks`` of a map, which are faces of
+cells) a vertex takes the value on the side of its cell.
 
 The degrees of freedom stay the Cartesian-style integrals of the r–z metric:
 node values, line integrals along the edges, fluxes through the faces and
@@ -31,7 +32,9 @@ from patchwork.spaces.mass import (
 )
 
 #: How far inside a cell a corner is evaluated on a map with kinks, relative to the cell.
-KINK_MARGIN = 1.0e-9
+#: The maps choose the side of a kink with a tolerance of 1e-12, which this has to exceed
+#: for the smallest cell: about 1e-6 of the logical domain.
+KINK_MARGIN = 1.0e-6
 
 
 def logical_cells(nodes: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -70,7 +73,7 @@ def _at(
     differ only in the points.
     """
     count, ndim = lower.shape
-    if any(getattr(mapping, "kinks", ())):
+    if any(len(lines) for lines in getattr(mapping, "kinks", ())):
         # DF jumps at a kink, which is a face of cells: take the side of the cell
         points = np.clip(points, KINK_MARGIN, 1.0 - KINK_MARGIN)
     logical = lower[:, None, :] + span[:, None, :] * points[None, :, :]
