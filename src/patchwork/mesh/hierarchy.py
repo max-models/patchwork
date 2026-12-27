@@ -1399,6 +1399,43 @@ class AMRHierarchy:
         fraction = (physical - nodes[cell]) / (nodes[cell + 1] - nodes[cell])
         return base[cell] + fraction * (base[cell + 1] - base[cell]) + shift
 
+    def _keep_on_wall(self, logical: list[Any], coordinates: Sequence[Any]) -> None:
+        """Move points outside a wall by no more than their rounding onto it, in place.
+
+        The way back rounds, and single-precision coordinates are rounded already. A point
+        just outside is on the wall if the wall there is at the same physical point, to 16
+        roundings of the type of its coordinates.
+        """
+        walls = [axis for axis, flag in enumerate(self.periodic) if not flag]
+        beside = np.zeros(np.shape(logical[0]), dtype=bool)
+        near = np.ones(np.shape(logical[0]), dtype=bool)
+        moved = [np.asarray(values, dtype=float) for values in logical]
+        for axis in walls:
+            lower, upper = self.bounds[axis]
+            inside = np.clip(moved[axis], lower, upper)  # keeps NaN
+            beside |= inside != moved[axis]
+            near &= np.abs(inside - moved[axis]) < 1e-2 * (upper - lower)
+            moved[axis] = inside
+        chosen = np.flatnonzero(beside & near)
+        if not chosen.size:
+            return
+        given = [np.asarray(values).reshape(-1)[chosen] for values in coordinates]
+        rounding = max(
+            np.finfo(values.dtype if values.dtype.kind == "f" else float).eps
+            for values in given
+        )
+        wall = self.map.physical(  # type: ignore[union-attr]
+            tuple(values.reshape(-1)[chosen] for values in moved)
+        )
+        size = np.max([np.abs(values) for values in given], axis=0).astype(float)
+        on = np.ones(chosen.size, dtype=bool)
+        for values, there in zip(given, wall, strict=True):
+            on &= np.abs(values - there) <= 16.0 * rounding * size
+        for axis in walls:
+            values = np.array(logical[axis], dtype=float)
+            values.reshape(-1)[chosen[on]] = moved[axis].reshape(-1)[chosen[on]]
+            logical[axis] = values
+
     def logical_points(self, coordinates: Sequence[Any]) -> tuple[Any, ...]:
         """The logical coordinates of points given by one physical array per axis.
 
@@ -1411,7 +1448,8 @@ class AMRHierarchy:
                     "a map is inverted on the host: give device markers in logical "
                     "coordinates (logical=True)"
                 )
-            logical = list(self.map.inverse(tuple(coordinates)))  # type: ignore[union-attr]
+            given = tuple(np.asarray(values, dtype=float) for values in coordinates)
+            logical = list(self.map.inverse(given))  # type: ignore[union-attr]
             for axis, flag in enumerate(self.periodic):
                 if flag:
                     lower, upper = self.bounds[axis]
@@ -1419,17 +1457,7 @@ class AMRHierarchy:
                     values = np.asarray(logical[axis], dtype=float)
                     shift = np.floor((values - lower) / period) * period
                     logical[axis] = values - shift
-                else:
-                    # the way back rounds: a point of the wall stays on it
-                    lower, upper = self.bounds[axis]
-                    values = np.asarray(logical[axis], dtype=float)
-                    near = 1e-13 * (upper - lower + abs(lower) + abs(upper))
-                    values = np.where(
-                        (values < lower) & (values > lower - near), lower, values
-                    )
-                    logical[axis] = np.where(
-                        (values > upper) & (values < upper + near), upper, values
-                    )
+            self._keep_on_wall(logical, coordinates)
             return tuple(logical)
         return tuple(
             self.to_logical(axis, values) for axis, values in enumerate(coordinates)
@@ -3166,8 +3194,20 @@ class AMRHierarchy:
             locate_points(points, *locator, found, cell, wrapped)
         return found, tuple(cell[: self.ndim]), tuple(wrapped[: self.ndim])
 
+    def as_points(self, values: Any) -> Any:
+        """Coordinates as a float64 array, or as float32 if they are and the mesh is mapped.
+
+        `logical_points` knows a point of a wall by the rounding of its coordinates, which
+        a conversion to double precision would hide.
+        """
+        module = xp.get_array_module(values)
+        values = module.asarray(values)
+        if self.mapped and values.dtype == np.float32:
+            return values
+        return module.asarray(values, dtype=float)
+
     def _points(self, coordinates: Sequence[Any]) -> tuple[tuple, tuple[int, ...]]:
-        """Flat float arrays of the coordinates of points, and their common shape."""
+        """Flat arrays of the coordinates of points, and their common shape."""
         if len(coordinates) != self.ndim:
             names = ", ".join("xyz"[: self.ndim])
             raise ValueError(
@@ -3175,7 +3215,7 @@ class AMRHierarchy:
                 f"({names}), got {len(coordinates)}"
             )
         module = xp.get_array_module(*coordinates)
-        arrays = [module.asarray(values, dtype=float) for values in coordinates]
+        arrays = [self.as_points(module.asarray(values)) for values in coordinates]
         shape = arrays[0].shape
         if any(array.shape != shape for array in arrays):
             raise ValueError(
