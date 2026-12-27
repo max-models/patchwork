@@ -99,11 +99,17 @@ def test_a_new_coefficient_equals_a_fresh_solver() -> None:
     mesh = AMRHierarchy((32, 32), ((-0.5, 0.5), (-0.5, 0.5)))
     mesh.add_patch(level=1, box=((16, 48),) * 2)
     solver = NodalPoisson(mesh, mass="centered")
-    lumped = NodalPoisson(mesh)
-    assert abs(solver.matrix - lumped.matrix).max() < 1e-13
-    source = np.cos(solver.nodes.coordinates.sum(axis=1))
-    np.testing.assert_allclose(solver.solve(source), lumped.solve(source), rtol=1e-12)
+    # without a coefficient: the consistent operator, the load of the control volumes
+    consistent, lumped = NodalPoisson(mesh, mass="consistent"), NodalPoisson(mesh)
+    assert abs(solver.matrix - consistent.matrix).max() < 1e-13
     np.testing.assert_allclose((solver.load - lumped.load).data, 0.0, atol=1e-15)
+    source = np.cos(solver.nodes.coordinates.sum(axis=1))
+    np.testing.assert_allclose(
+        solver.solve(source), solver.solve_reduced(solver.load @ source), rtol=1e-12
+    )
+    unit = np.tile(np.eye(2), (solver.nodes.cell_size.shape[0], 1, 1))
+    solver.set_coefficient(unit)
+    assert abs(solver.matrix - consistent.matrix).max() < 1e-13
     tensor = _along_contours(X_POINT, solver.nodes.cell_centers.T, 1e6)
     solver.set_coefficient(tensor)
     fresh = NodalPoisson(mesh, mass="centered", coefficient=tensor)
@@ -152,11 +158,11 @@ def test_the_blocks_give_the_energy_of_a_linear_potential(ndim: int) -> None:
     )
     # only a constant has no energy: no checkerboard
     assert np.linalg.eigvalsh(blocks)[:, 1].min() > 1e-2
-    # an isotropic coefficient (no field: b = 0) is the lumped scheme
+    # an isotropic coefficient (no field: b = 0) is the consistent scheme
     np.testing.assert_allclose(
         centered_stiffness_blocks(size, np.tile(3.0 * np.eye(ndim), (4, 1, 1))),
-        3.0 * stiffness_blocks(size, lumped=True),
-        rtol=1e-14,
+        3.0 * stiffness_blocks(size, lumped=False),
+        atol=1e-13,
     )
 
 
@@ -187,10 +193,10 @@ def test_no_checkerboard_survives(
     solver = NodalPoisson(
         mesh, mass="centered", faces=faces, coefficient=tensor, pinned=pinned
     )
-    lumped = NodalPoisson(mesh, faces=faces, pinned=pinned)
+    isotropic = NodalPoisson(mesh, mass="consistent", faces=faces, pinned=pinned)
     lowest = np.linalg.eigvalsh(solver.matrix.toarray())[0]
     # k_perp = 1: at least the isotropic operator
-    assert lowest > 0.99 * np.linalg.eigvalsh(lumped.matrix.toarray())[0]
+    assert lowest > 0.99 * np.linalg.eigvalsh(isotropic.matrix.toarray())[0]
 
 
 def _manufactured(
@@ -223,7 +229,10 @@ def _manufactured(
 
 
 def _mapped_mesh(name: str, n: int, refine: bool) -> AMRHierarchy:
-    if name == "annulus":
+    if name == "tokamak":  # the core of the map is a third of the cells
+        mesh = AMRHierarchy((3 * n, 3 * n), map="tokamak")
+        box = ((n, 5 * n),) * 2
+    elif name == "annulus":
         mesh = AMRHierarchy(
             (n, 4 * n),
             ((1.0, 2.0), (0.0, 2.0 * np.pi)),
@@ -242,14 +251,14 @@ def _mapped_mesh(name: str, n: int, refine: bool) -> AMRHierarchy:
 
 
 @pytest.mark.parametrize("refine", [False, True])
-@pytest.mark.parametrize("name", ["cartesian", "annulus", "colella"])
+@pytest.mark.parametrize("name", ["cartesian", "annulus", "colella", "tokamak"])
 def test_a_manufactured_solution_converges_at_second_order(
     name: str, refine: bool
 ) -> None:
     exact = sympy.sin(2 * X + Y / 2) * sympy.cos(Y - X / 3)
     tensor = [
-        [6 + X * Y / 4, 2 + X / 3],
-        [2 + X / 3, 2 + sympy.sin(X) / 2],
+        [8 + X * Y / 4, 2 + X / 3],
+        [2 + X / 3, 4 + sympy.sin(X) / 2],
     ]
     errors = [
         _manufactured(_mapped_mesh(name, n, refine), exact, tensor) for n in (8, 16, 32)

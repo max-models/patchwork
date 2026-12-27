@@ -98,8 +98,8 @@ if TYPE_CHECKING:
     from patchwork.spaces.edges import CompositeEdges
 
 #: The mass matrices `NodalPoisson` assembles with: the finite-difference
-#: (lumped) or the finite-element (consistent) one, or the lumped one with an
-#: anisotropic coefficient acting on the gradient at the cell centre (centered).
+#: (lumped) or the finite-element (consistent) one, or the latter with the
+#: anisotropic part of a coefficient acting on the gradient at the cell centre (centered).
 MASSES = ("lumped", "consistent", "centered")
 
 #: The metrics of `NodalPoisson`: the plane, or the rings of an r–z hierarchy.
@@ -326,7 +326,7 @@ def _node_box(
         "reduced": r"(T^\top A T)_{FF}\,\phi_F = T^\top V f - (T^\top A T)_{FD}\,\phi_D + T^\top b_N + W U, \qquad V = \mathrm{diag}(V_p)",
         "charge": r"T^\top V f \to T^\top q \quad (\texttt{solve(charge=q)})",
         "consistent": r"A = T^\top G^\top M_1 G\, T, \qquad V \to M_0 \quad \text{(consistent mass: the Q1 elements; lumped } M_1 \text{ and } V \text{: the stencil above)}",
-        "centered": r"A = T^\top \Big(\sum_K |K|\, D_K^\top (\mathsf{K} - k_\perp \mathsf{I})\, D_K + k_\perp G^\top M_1^\mathrm{lumped} G\Big)\, T \quad \text{(centered: } D_K u \text{ the gradient at the centre of cell } K\text{, } k_\perp = \lambda_\min(\mathsf{K})\text{)}",
+        "centered": r"A = T^\top \Big(\sum_K |K|\, D_K^\top (\mathsf{K} - k_\perp \mathsf{I})\, D_K + k_\perp G^\top M_1^\mathrm{consistent} G\Big)\, T \quad \text{(centered: } D_K u \text{ the gradient at the centre of cell } K\text{, } k_\perp = \lambda_\min(\mathsf{K})\text{)}",
         "neumann": r"b_{N,p} \mathrel{+}= \tfrac12 |e|\, g \quad \text{for each end } p \text{ of a boundary edge } e",
         "cut_edge": r"A_{pp} \mathrel{+}= \frac{g}{\theta}, \qquad b_p \mathrel{+}= \frac{g}{\theta}\, U_k, \qquad \theta = \max(\theta_\mathrm{found}, \theta_\mathrm{min})",
         "neumann_body": r"\partial_a\phi(\mathbf{s}) \approx g_k\,\mathbf{n}\cdot\mathbf{e}_a: \quad A_{pp} = V_p\frac{2}{a_o(a_o + 2d)}, \ A_{p,o} = -A_{pp}, \ b_p \mathrel{+}= V_p\frac{2\,g_k\,\mathbf{n}\cdot\mathbf{e}_a}{a_o + 2d} \text{ (the quadratic through } \phi_o, \phi_p, \partial_a\phi(\mathbf{s})\text{)}",
@@ -418,7 +418,7 @@ class NodalPoisson:
     each cell (`patchwork.spaces.mass.centered_stiffness_blocks`), so almost
     nothing of $k_\parallel$ leaks across the field, where the error of the other
     two grows with $k_\parallel / k_\perp$. It has the control volumes and the load of
-    the lumped scheme, and is the lumped scheme for an isotropic coefficient. On
+    the lumped scheme and, for an isotropic coefficient, the operator of the consistent one. On
     mapped patches it is the one that takes a tensor. It takes no bodies, edge
     coefficient or cylindrical metric, and is solved by LU, PETSc or AMG.
 
@@ -778,7 +778,7 @@ class NodalPoisson:
         else:
             blocks = mapped_stiffness_blocks(
                 *cells_of_map,  # type: ignore[arg-type]
-                self.mass != "consistent",
+                self.mass == "lumped",
             )
             if self._tensor is not None:
                 tensor = self._tensor[pick]
@@ -831,8 +831,8 @@ class NodalPoisson:
             place = np.empty(n, dtype=corners.dtype)
             place[used] = np.arange(used.size)
             corners, n = place[corners], used.size
-        # the centered scheme without a coefficient is the lumped one
-        lumped = self.mass != "consistent"
+        # the centered scheme without a coefficient is the consistent one
+        lumped = self.mass == "lumped"
         # the physical cell sizes only where the assembly needs them: a uniform
         # lumped operator sums the per-axis lengths without a (cells, ndim) array
         pick = slice(None) if cells is None else cells

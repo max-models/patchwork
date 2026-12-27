@@ -495,15 +495,15 @@ def center_gradient(ndim: int) -> np.ndarray:
 
 @method(
     equations={
-        "stiffness": r"S_K = |K|\, D^\top (\mathsf{K} - k_\perp \mathsf{I})\, D + k_\perp S_K^\mathrm{lumped}, \qquad k_\perp = \lambda_\min(\mathsf{K})",
+        "stiffness": r"S_K = |K|\, D^\top (\mathsf{K} - k_\perp \mathsf{I})\, D + k_\perp S_K^\mathrm{consistent}, \qquad k_\perp = \lambda_\min(\mathsf{K})",
         "gradient": r"(D u)_a = \frac{1}{2^{d-1} h_a} \sum_{\text{edges } pq \,\parallel\, a} (u_q - u_p)",
-        "leak": r"\mathsf{K} = k_\parallel \mathbf{b}\mathbf{b}^\top + k_\perp(\mathsf{I} - \mathbf{b}\mathbf{b}^\top): \quad u^\top S_K u = |K|\,(k_\parallel - k_\perp)\, (\mathbf{b}\cdot D u)^2 + k_\perp\, u^\top S_K^\mathrm{lumped} u",
+        "leak": r"\mathsf{K} = k_\parallel \mathbf{b}\mathbf{b}^\top + k_\perp(\mathsf{I} - \mathbf{b}\mathbf{b}^\top): \quad u^\top S_K u = |K|\,(k_\parallel - k_\perp)\, (\mathbf{b}\cdot D u)^2 + k_\perp\, u^\top S_K^\mathrm{consistent} u",
     },
     order=2,
     assumptions=(
         r"$\mathsf{K}$ symmetric and positive definite, one value per cell, at the cell's centre",
         r"one gradient per cell, so $k_\parallel$ sees only $\mathbf{b}\cdot\nabla u$ at the centre, which vanishes to second order for $u$ constant along $\mathbf{b}$",
-        r"the gradient at the centre does not see a checkerboard; the isotropic part $k_\perp$ goes through the lumped stiffness, which does, and whose error does not grow with $k_\parallel$",
+        r"the gradient at the centre does not see a checkerboard; the isotropic part $k_\perp$ goes through the consistent stiffness, which does, and whose error does not grow with $k_\parallel$",
     ),
     references=(
         "[Günter, Yu, Krüger and Lackner, J. Comput. Phys. 209, 354 (2005)](https://doi.org/10.1016/j.jcp.2005.03.021): the gradient at the cell centre",
@@ -515,7 +515,7 @@ def centered_stiffness_blocks(size: np.ndarray, tensor: np.ndarray) -> np.ndarra
 
     For strongly anisotropic coefficients: ``tensor`` ``(m, d, d)`` is symmetric
     and positive definite, ``size`` the cells' edge lengths ``(m, d)``. For an
-    isotropic coefficient the blocks are the lumped ones of `stiffness_blocks`.
+    isotropic coefficient the blocks are the consistent ones of `stiffness_blocks`.
     """
     size = np.asarray(size, dtype=float)
     ndim = size.shape[1]
@@ -525,4 +525,4 @@ def centered_stiffness_blocks(size: np.ndarray, tensor: np.ndarray) -> np.ndarra
     weight = weight / (size[:, :, None] * size[:, None, :])
     gradient = center_gradient(ndim)
     blocks = gradient.T @ weight @ gradient
-    return blocks + isotropic[:, None, None] * stiffness_blocks(size, lumped=True)
+    return blocks + isotropic[:, None, None] * stiffness_blocks(size, lumped=False)

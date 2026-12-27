@@ -231,7 +231,9 @@ def centered_stiffness_blocks(
     nodes), symmetric and positive definite. In logical coordinates it is
     $\det(DF)\, DF^{-1}\, \mathsf{K}\, DF^{-\top}$. As in
     `patchwork.spaces.mass.centered_stiffness_blocks`, its isotropic part goes
-    through the lumped `stiffness_blocks`, which sees a checkerboard.
+    through the consistent `stiffness_blocks`, which sees a checkerboard. (The lumped
+    ones take the metric at the cell corners, where the disc and tokamak maps are
+    singular, and are first order there.)
     """
     ndim = lower.shape[1]
     centers = lower + 0.5 * span
@@ -245,8 +247,8 @@ def centered_stiffness_blocks(
     volume = np.asarray(mapping.det(coordinates)) * np.prod(span, axis=1)
     gradient = center_gradient(ndim)
     blocks = gradient.T @ (weight * volume[:, None, None]) @ gradient
-    lumped = stiffness_blocks(mapping, lower, span, lumped=True)
-    return blocks + isotropic[:, None, None] * lumped
+    laplacian = stiffness_blocks(mapping, lower, span, lumped=False)
+    return blocks + isotropic[:, None, None] * laplacian
 
 
 def cell_volumes(
