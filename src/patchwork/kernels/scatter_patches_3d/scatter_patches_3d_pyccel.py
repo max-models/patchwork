@@ -132,9 +132,6 @@ def scatter_patches_3d(
             ]
         )
         if patch < 0:
-            if patch == -2:
-                status[0] = 1
-                continue
             across_x = _across(
                 local_x, cell_x, num_x, periodic[0], origin[0], spacing[0]
             )
@@ -147,15 +144,19 @@ def scatter_patches_3d(
             # the axes to cross, as bits: x, y, z, xy, xz, yz, xyz
             for bits in (1, 2, 4, 3, 5, 6, 7):
                 if patch < 0:
-                    if (bits & 1) == 1 and across_x < 0:
+                    # (Pyccel writes (bits & 2) == 2 to C without the parentheses)
+                    bit_x = bits & 1
+                    bit_y = bits & 2
+                    bit_z = bits & 4
+                    if bit_x != 0 and across_x < 0:
                         continue
-                    if (bits & 2) == 2 and across_y < 0:
+                    if bit_y != 0 and across_y < 0:
                         continue
-                    if (bits & 4) == 4 and across_z < 0:
+                    if bit_z != 0 and across_z < 0:
                         continue
-                    crossed_x = across_x if (bits & 1) == 1 else cell_x
-                    crossed_y = across_y if (bits & 2) == 2 else cell_y
-                    crossed_z = across_z if (bits & 4) == 4 else cell_z
+                    crossed_x = across_x if bit_x != 0 else cell_x
+                    crossed_y = across_y if bit_y != 0 else cell_y
+                    crossed_z = across_z if bit_z != 0 else cell_z
                     q = int(
                         patch_map[
                             (
@@ -168,25 +169,27 @@ def scatter_patches_3d(
                     )
                     if q >= 0:
                         patch = int(q)
-                        if (bits & 1) == 1:
+                        if bit_x != 0:
                             if floor(local_x + 0.5) <= cell_x:
                                 local_x = 1.0 * across_x + 1.0
                             else:
                                 local_x = 1.0 * across_x
                             cell_x = across_x
-                        if (bits & 2) == 2:
+                        if bit_y != 0:
                             if floor(local_y + 0.5) <= cell_y:
                                 local_y = 1.0 * across_y + 1.0
                             else:
                                 local_y = 1.0 * across_y
                             cell_y = across_y
-                        if (bits & 4) == 4:
+                        if bit_z != 0:
                             if floor(local_z + 0.5) <= cell_z:
                                 local_z = 1.0 * across_z + 1.0
                             else:
                                 local_z = 1.0 * across_z
                             cell_z = across_z
             if patch < 0:
+                if patch == -2:
+                    status[0] = 1
                 continue
         shift = patch_shift[patch]
         node_x = cell_x >> shift

@@ -84,16 +84,17 @@ def gather_patches_1d(
                 cell_x = num_x - 1
         patch = int(patch_map[cell_x >> map_shift])
         if patch < 0:
-            if patch == -2:
-                status[0] = 1
-                continue
             across_x = _across(
                 local_x, cell_x, num_x, periodic[0], origin_x, spacing[0]
             )
             if across_x < 0:
+                if patch == -2:
+                    status[0] = 1
                 continue
             found = int(patch_map[across_x >> map_shift])
             if found < 0:
+                if patch == -2:
+                    status[0] = 1
                 continue
             patch = int(found)
             if floor(local_x + 0.5) <= cell_x:

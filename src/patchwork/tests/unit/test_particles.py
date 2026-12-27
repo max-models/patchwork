@@ -3,7 +3,7 @@
 The fast deposit of `AMRHierarchy.deposit` is one ``scatter_patches_*`` call of
 patchwork over the flat blocks of all patches, on the logical coordinates. These
 tests cover its edge classes, the NumPy fallback, the OpenMP builds and the
-refusals it keeps (mapped hierarchies, replicated fields).
+refusals it keeps (replicated fields).
 """
 
 from __future__ import annotations
@@ -426,7 +426,7 @@ def test_gather_empty_one_layouts_and_float32_field() -> None:
 
 
 @SERIAL
-def test_mapped_hierarchy_logical_deposit_still_works_and_hierarchy_refuses() -> None:
+def test_mapped_hierarchy_and_composite_nodes_deposit_the_same() -> None:
     mesh = AMRHierarchy(
         (4, 8),
         ((1.0, 2.0), (0.0, 2.0 * np.pi)),
@@ -436,13 +436,12 @@ def test_mapped_hierarchy_logical_deposit_still_works_and_hierarchy_refuses() ->
     mesh.allocate_field("q", centering="node", halo=1)
     points = np.array([[1.2, 1.5], [0.4, 2.0]])
     charges = np.array([1.0, -0.5])
-    with pytest.raises(NotImplementedError, match="mapped"):
-        mesh.deposit(*points, charges, "q")
-    with pytest.raises(NotImplementedError, match="mapped"):
-        mesh.interpolate(points[0], points[1], "q")
     nodes = CompositeNodes(mesh)
     deposited = nodes.deposit(points, charges, logical=True)
     assert deposited.sum() == pytest.approx(charges.sum(), rel=1e-13)
+    mesh.deposit(*points, charges, "q", logical=True)
+    mesh.accumulate_halos("q")
+    np.testing.assert_allclose(nodes.from_patches("q"), deposited, atol=1e-14)
 
 
 @SERIAL

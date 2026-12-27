@@ -67,10 +67,6 @@ void deposit_bounded(
         i64 patch = (i64)patch_map[
             ((cell_x >> map_shift) * map_y + (cell_y >> map_shift)) * map_z
             + (cell_z >> map_shift)];
-        if (patch == -2) {
-            status[0] = 1;
-            return;
-        }
         if (patch < 0) {
             const i64 ax = across(local_x, cell_x, num_x, 0, far_x);
             const i64 ay = across(local_y, cell_y, num_y, 0, far_y);
@@ -104,7 +100,10 @@ void deposit_bounded(
                     break;
                 }
             }
-            if (patch < 0) return;
+            if (patch < 0) {
+                if (patch == -2) status[0] = 1;
+                return;
+            }
         }
         const i64 shift = (i64)patch_shift[patch];
         const i64 node_x = cell_x >> shift;
@@ -287,10 +286,6 @@ void deposit_generic(
             ((cell_x >> map_shift) * map_y + (cell_y >> map_shift)) * map_z
             + (cell_z >> map_shift)];
         if (patch < 0) {
-            if (patch == -2) {
-                status[0] = 1;
-                continue;
-            }
             const i64 ax = across(local_x, cell_x, num_x, periodic_x, far_x);
             const i64 ay = across(local_y, cell_y, num_y, periodic_y, far_y);
             const i64 az = across(local_z, cell_z, num_z, periodic_z, far_z);
@@ -323,7 +318,10 @@ void deposit_generic(
                     break;
                 }
             }
-            if (patch < 0) continue;
+            if (patch < 0) {
+                if (patch == -2) status[0] = 1;
+                continue;
+            }
         }
         const i64 shift = (i64)patch_shift[patch];
         const i64 node_x = cell_x >> shift;

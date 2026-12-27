@@ -86,7 +86,8 @@ Mesh (`src/patchwork/mesh/`):
   `exchange_halos`, `restrict`, `regrid` (returns a new hierarchy), `rebalance`,
   `integral`, `gather`, geometry helpers (`spacing`, `cell_volumes`, `face_areas`,
   `to_physical`, `to_logical`, `node_positions`), markers (`locate`, `owner`,
-  `migrate`, `deposit`, `interpolate`, `accumulate_halos`, `wrap`).
+  `migrate`, `deposit`, `interpolate`, `accumulate_halos`, `wrap`; physical positions, or
+  logical ones of a mapped hierarchy with `logical=True`).
 - `Patch` (`mesh/hierarchy.py`): dataclass with `level`, `box`, `ranks`, `comm`;
   `field(name)` gives the patch's mpiarray array (only where `is_local`).
 - `IndexBox`: type alias, half-open integer cell bounds per axis on the patch's level.

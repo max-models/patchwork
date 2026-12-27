@@ -101,10 +101,6 @@ __global__ void scatter_patches_3d(
     if (cell_z > num_z - 1) cell_z = num_z - 1;
     long long patch = (long long)patch_map(((cell_x >> map_shift) * map_y + (cell_y >> map_shift)) * map_z + (cell_z >> map_shift));
     if (patch < 0) {
-        if (patch == -2) {
-            cunumpy_atomic_add(&status(0), 1LL);
-            return;
-        }
         const long long ax = sp_across_3d(local_x, cell_x, num_x, periodic_x, far_x);
         const long long ay = sp_across_3d(local_y, cell_y, num_y, periodic_y, far_y);
         const long long az = sp_across_3d(local_z, cell_z, num_z, periodic_z, far_z);
@@ -135,7 +131,10 @@ __global__ void scatter_patches_3d(
                 break;
             }
         }
-        if (patch < 0) return;
+        if (patch < 0) {
+            if (patch == -2) cunumpy_atomic_add(&status(0), 1LL);
+            return;
+        }
     }
     const long long shift = (long long)patch_shift(patch);
     const long long node_x = cell_x >> shift;

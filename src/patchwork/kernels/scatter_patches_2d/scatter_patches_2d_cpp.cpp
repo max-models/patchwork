@@ -85,10 +85,6 @@ void deposit_cells(i64 first, i64 last, const Real* __restrict__ positions, i64 
         }
         i64 patch = (i64)patch_map[(cell_x >> map_shift) * map_y + (cell_y >> map_shift)];
         if (patch < 0) {
-            if (patch == -2) {
-                status[0] = 1;
-                continue;
-            }
             const i64 ax = across(local_x, cell_x, num_x, periodic_x, far_x);
             const i64 ay = across(local_y, cell_y, num_y, periodic_y, far_y);
             int cross_x = 0, cross_y = 0;
@@ -114,7 +110,10 @@ void deposit_cells(i64 first, i64 last, const Real* __restrict__ positions, i64 
                     cross_x = cross_y = 1;
                 }
             }
-            if (found < 0) continue;
+            if (found < 0) {
+                if (patch == -2) status[0] = 1;
+                continue;
+            }
             patch = found;
             if (cross_x) {
                 local_x = plane_of(local_x, cell_x, ax);
@@ -178,10 +177,6 @@ void deposit_bounded(
         if (cell_x > num_x - 1) cell_x = num_x - 1;
         if (cell_y > num_y - 1) cell_y = num_y - 1;
         i64 patch = (i64)patch_map[(cell_x >> map_shift) * map_y + (cell_y >> map_shift)];
-        if (patch == -2) {
-            status[0] = 1;
-            return;
-        }
         if (patch < 0) {
             const i64 ax = across(position_x, cell_x, num_x, 0, far_x);
             const i64 ay = across(position_y, cell_y, num_y, 0, far_y);
@@ -199,7 +194,10 @@ void deposit_bounded(
                 const i64 q = (i64)patch_map[(ax >> map_shift) * map_y + (ay >> map_shift)];
                 if (q >= 0) { found = q; cross_x = cross_y = 1; }
             }
-            if (found < 0) return;
+            if (found < 0) {
+                if (patch == -2) status[0] = 1;
+                return;
+            }
             patch = found;
             if (cross_x) { position_x = plane_of(position_x, cell_x, ax); cell_x = ax; }
             if (cross_y) { position_y = plane_of(position_y, cell_y, ay); cell_y = ay; }

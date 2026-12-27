@@ -78,10 +78,6 @@ inline void gather_marker_generic(
         flat = flat * map_dim[axis] + (cell[axis] >> map_shift);
     i64 patch = (i64)patch_map[flat];
     if (patch < 0) {
-        if (patch == -2) {
-            status[0] = 1;
-            return;
-        }
         i64 across_cells[3];
         for (int axis = 0; axis < NDIM; ++axis)
             across_cells[axis] = across(local[axis], cell[axis], cells[axis],
@@ -116,7 +112,10 @@ inline void gather_marker_generic(
             }
             break;
         }
-        if (patch < 0) return;
+        if (patch < 0) {
+            if (patch == -2) status[0] = 1;
+            return;
+        }
     }
     const i64 shift = (i64)patch_shift[patch];
     const double inv_span = inverse_power_of_two(shift);

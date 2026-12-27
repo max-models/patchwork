@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `AMRHierarchy.deposit` and `interpolate` work on mapped hierarchies (annulus, core disc, tokamak and
+  any `CoordinateMap`), with splines of degree 1 to 3 and under MPI. They take physical positions, or
+  logical ones with `logical=True`, which `locate`, `owner` and `migrate` take as well. Physical positions on
+  the GPU are refused there, since the inverse maps run on the host.
 - `TokamakMap` (`map="tokamak"`): a D-shaped cross-section given by its major and minor radius, elongation
   and triangularity, on the logical square of `CoreDiscMap`, so without a singular axis; in 3D the full
   torus with a periodic toroidal angle. The boundary is the D, but the mesh inside does not follow flux surfaces.
@@ -48,6 +52,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A marker within round-off of the face between the blocks of two ranks is deposited and gathered by the
+  rank that `owner` gives; before, some mesh sizes (12, 24 or 48 cells on [0, 1]) gave the error "markers must
+  be on the rank that owns them".
+- The Pyccel versions of `scatter_patches_3d` and `gather_patches_3d` take a marker on the wall of a gap
+  into the cell across it, as the other versions do; they left it out.
+- `ColellaMap` and `CoreDiscMap` invert every point on its own: the result no longer depends on the other
+  points of the call. A point outside the circle of a `CoreDiscMap` or `TokamakMap` is found outside the domain.
 - `AMRHierarchy.save` with an MPI build of h5py: an error on one rank while the file is written
   prints its message and ends the job with `comm.Abort`, instead of leaving the ranks waiting for
   each other in HDF5. An older file of this name stays. With the ordinary h5py an error inside a

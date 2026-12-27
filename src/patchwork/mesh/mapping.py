@@ -280,6 +280,8 @@ class ColellaMap(CoordinateMap):
             np.asarray(physical[1], dtype=float),
         )
         xi, eta = x / self.lengths[0], y / self.lengths[1]
+        # a converged point stays as it is, so its value does not depend on the others
+        active = np.ones(np.broadcast_shapes(x.shape, y.shape), dtype=bool)
         for _ in range(60):
             bump = self._bump(xi, eta)
             fx, fy = self.lengths[0] * (xi + bump), self.lengths[1] * (eta + bump)
@@ -288,8 +290,9 @@ class ColellaMap(CoordinateMap):
             det = jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
             dxi = (jacobian[1, 1] * rx - jacobian[0, 1] * ry) / det
             deta = (-jacobian[1, 0] * rx + jacobian[0, 0] * ry) / det
-            xi, eta = xi - dxi, eta - deta
-            if np.all(np.abs(dxi) + np.abs(deta) < 1e-15):
+            xi, eta = np.where(active, xi - dxi, xi), np.where(active, eta - deta, eta)
+            active &= np.abs(dxi) + np.abs(deta) >= 1e-15
+            if not active.any():
                 break
         if self.ndim == 2:
             return xi, eta
@@ -485,7 +488,12 @@ class CoreDiscMap(CoordinateMap):
         return jac[0, 0] * jac[1, 1] - jac[0, 1] * jac[1, 0]
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The logical point of a physical one: Newton from the sector's guess."""
+        """The logical point of a physical one: Newton from the sector's guess.
+
+        A point beyond the circle goes beyond the square, on the ray through the
+        logical centre, so that it is found outside the domain. Every point is
+        iterated by itself: its result does not depend on the others in the arrays.
+        """
         x = np.asarray(physical[0], dtype=float)
         y = np.asarray(physical[1], dtype=float)
         a, big, c = self.half_side, self.radius, self.core
@@ -502,8 +510,12 @@ class CoreDiscMap(CoordinateMap):
         cq, sq = np.cos(ang), np.sin(ang)
         target_x = np.cos(-ang) * x - np.sin(-ang) * y
         target_y = np.sin(-ang) * x + np.cos(-ang) * y
+        # beyond the circle (more than round-off) the point of the circle is found first
+        beyond = np.where(radius > big * (1.0 + 1e-12), radius / big, 1.0)
+        target_x, target_y = target_x / beyond, target_y / beyond
         ur, vr = np.clip(u, c, 1.0), np.clip(v, -c, 1.0)
         best = None
+        active = np.ones(np.shape(ur), dtype=bool)
         for scale in (1.0, 0.7, 0.4, 0.15):
             if best is not None:
                 bad = best[2] > 1e-12
@@ -512,6 +524,7 @@ class CoreDiscMap(CoordinateMap):
                 start_u = c + (1.0 - c) * scale * (0.5 + 0.5 * np.sign(ur))
                 ur = np.where(bad, np.clip(start_u, c, 1.0), best[0])
                 vr = np.where(bad, np.clip(vr * scale, -c, 1.0), best[1])
+                active = np.array(bad)
             for _ in range(80):
                 bx, by, fux, fuy, fvx, fvy = self._right(ur, vr)
                 rx, ry = bx - target_x, by - target_y
@@ -519,9 +532,10 @@ class CoreDiscMap(CoordinateMap):
                 det = np.where(np.abs(det) < 1e-300, 1e-300, det)
                 dur = (fvy * rx - fvx * ry) / det
                 dvr = (-fuy * rx + fux * ry) / det
-                ur = np.clip(ur - dur, c, 1.0)
-                vr = np.clip(vr - dvr, -c, 1.0)
-                if np.all(np.abs(dur) + np.abs(dvr) < 1e-15):
+                ur = np.where(active, np.clip(ur - dur, c, 1.0), ur)
+                vr = np.where(active, np.clip(vr - dvr, -c, 1.0), vr)
+                active = active & (np.abs(dur) + np.abs(dvr) >= 1e-15)
+                if not active.any():
                     break
             bx, by = self._right(ur, vr)[:2]
             error = np.hypot(bx - target_x, by - target_y)
@@ -542,6 +556,12 @@ class CoreDiscMap(CoordinateMap):
         u_core, v_core = x * c / a, y * c / a
         u_full = np.where(in_core, u_core, u_full)
         v_full = np.where(in_core, v_core, v_full)
+        # and then moved beyond the square by the same factor
+        u_full, v_full = u_full * beyond, v_full * beyond
+        # the turn back from the sector rounds: a point of the wall stays on it
+        inside = beyond == 1.0
+        u_full = np.where(inside, np.clip(u_full, -1.0, 1.0), u_full)
+        v_full = np.where(inside, np.clip(v_full, -1.0, 1.0), v_full)
         xi, eta = 0.5 * (u_full + 1.0), 0.5 * (v_full + 1.0)
         return (xi, eta) if self.ndim == 2 else (xi, eta, physical[2])
 

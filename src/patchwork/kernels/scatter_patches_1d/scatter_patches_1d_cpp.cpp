@@ -63,14 +63,16 @@ void deposit_cells(i64 first, i64 last, const Real* __restrict__ positions,
         }
         i64 patch = (i64)patch_map[cell_x >> map_shift];
         if (patch < 0) {
-            if (patch == -2) {
-                status[0] = 1;
+            const i64 ax = across(local_x, cell_x, num_x, periodic_x, far_x);
+            if (ax < 0) {
+                if (patch == -2) status[0] = 1;
                 continue;
             }
-            const i64 ax = across(local_x, cell_x, num_x, periodic_x, far_x);
-            if (ax < 0) continue;
             const i64 found = (i64)patch_map[ax >> map_shift];
-            if (found < 0) continue;
+            if (found < 0) {
+                if (patch == -2) status[0] = 1;
+                continue;
+            }
             patch = found;
             local_x = plane_of(local_x, cell_x, ax);
             cell_x = ax;

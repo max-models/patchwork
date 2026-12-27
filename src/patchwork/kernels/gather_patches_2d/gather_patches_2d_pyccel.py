@@ -108,9 +108,6 @@ def gather_patches_2d(
                 cell_y = num_y - 1
         patch = int(patch_map[(cell_x >> map_shift) * map_y + (cell_y >> map_shift)])
         if patch < 0:
-            if patch == -2:
-                status[0] = 1
-                continue
             across_x = _across(
                 local_x, cell_x, num_x, periodic[0], origin_x, spacing[0]
             )
@@ -143,6 +140,8 @@ def gather_patches_2d(
                     cross_x = 1
                     cross_y = 1
             if found < 0:
+                if patch == -2:
+                    status[0] = 1
                 continue
             patch = int(found)
             if cross_x == 1:

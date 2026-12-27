@@ -45,11 +45,11 @@ def cells_across_walls(
     """Move points in the gap onto the wall of the local leaf cell across it, in place.
 
     A point on a lattice plane within 8 eps (cells + |origin|/spacing) of it, from
-    either side, whose lattice cell is in a gap (``leaf == -1``) takes the local
+    either side, whose lattice cell is in a gap (``leaf == -1``) or on another rank
+    (``-2``: `locate_points` rounds a position otherwise) takes the local
     patch across the plane (``patch_map >= 0``) along x, y, z, then two axes,
     then all; its local position becomes the plane and its cell the cell across.
-    The caller sets ``leaf`` of points that are invalid or on another rank to 0
-    so they stay out of this search.
+    The caller sets ``leaf`` of points that are invalid to 0 so they stay out of this search.
     """
     lost = np.flatnonzero(leaf < 0)
     if not lost.size:
@@ -131,7 +131,7 @@ def scatter_patches(
     count = int(np.asarray(values).size)
     points = np.asarray(points, dtype=float)[:, :count]
     values = np.asarray(values, dtype=float)
-    position = (points - origin[:, None]) / spacing[:, None]
+    position = (points - origin[:, None]) * (1.0 / spacing[:, None])
     # NaN, infinite positions and positions more than 1e300 cells out deposit
     # nothing, as in the compiled versions
     valid = ((position > -1.0e300) & (position < 1.0e300)).all(axis=0)
@@ -150,14 +150,12 @@ def scatter_patches(
         cell.append(index)
         local.append(wrapped)
     leaf = patch_map[_map_index(cell, map_cells, map_shift)]
-    wrong = valid & (leaf == -2)
-    if wrong.any():
-        status[0] = 1
-        valid &= ~wrong
     leaf = np.where(valid, leaf, 0)
     cells_across_walls(
         leaf, cell, local, patch_map, origin, spacing, cells, periodic, map_shift
     )
+    if (leaf == -2).any():
+        status[0] = 1
     valid &= leaf >= 0
     if not valid.any():
         return
@@ -217,7 +215,7 @@ def gather_patches(
     patch_shift = np.asarray(patch_shift, dtype=np.int64)
     patch_inv_span = np.asarray(patch_inv_span, dtype=float)
     points = np.asarray(points, dtype=float)[:, :count]
-    position = (points - origin[:, None]) / spacing[:, None]
+    position = (points - origin[:, None]) * (1.0 / spacing[:, None])
     valid = np.isfinite(position).all(axis=0)
     cell, local = [], []
     for axis in range(ndim):
@@ -232,14 +230,12 @@ def gather_patches(
         cell.append(index)
         local.append(wrapped)
     leaf = patch_map[_map_index(cell, map_cells, map_shift)]
-    wrong = valid & (leaf == -2)
-    if wrong.any():
-        status[0] = 1
-        valid &= ~wrong
     leaf = np.where(valid, leaf, 0)
     cells_across_walls(
         leaf, cell, local, patch_map, origin, spacing, cells, periodic, map_shift
     )
+    if (leaf == -2).any():
+        status[0] = 1
     valid &= leaf >= 0
     if not valid.any():
         return

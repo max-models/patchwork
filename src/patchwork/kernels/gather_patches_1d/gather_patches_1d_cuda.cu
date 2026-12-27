@@ -67,14 +67,16 @@ __global__ void gather_patches_1d(
     }
     long long patch = (long long)patch_map(cell_x >> map_shift);
     if (patch < 0) {
-        if (patch == -2) {
-            cunumpy_atomic_add(&status(0), 1LL);
+        const long long across_x = gp_across_1d(local_x, cell_x, num_x, periodic_x, far_x);
+        if (across_x < 0) {
+            if (patch == -2) cunumpy_atomic_add(&status(0), 1LL);
             return;
         }
-        const long long across_x = gp_across_1d(local_x, cell_x, num_x, periodic_x, far_x);
-        if (across_x < 0) return;
         const long long found = (long long)patch_map(across_x >> map_shift);
-        if (found < 0) return;
+        if (found < 0) {
+            if (patch == -2) cunumpy_atomic_add(&status(0), 1LL);
+            return;
+        }
         patch = found;
         local_x = gp_plane_1d(local_x, cell_x, across_x);
         cell_x = across_x;

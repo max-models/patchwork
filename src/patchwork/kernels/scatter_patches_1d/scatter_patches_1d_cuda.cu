@@ -65,15 +65,17 @@ __global__ void scatter_patches_1d(
         if (cell_x > num_x - 1) cell_x = num_x - 1;
     }
     long long patch = (long long)patch_map(cell_x >> map_shift);
-    if (patch == -2) {
-        cunumpy_atomic_add(&status(0), 1LL);
-        return;
-    }
     if (patch < 0) {
         const long long across_x = sp_across_1d(local_x, cell_x, num_x, periodic_x, far_x);
-        if (across_x < 0) return;
+        if (across_x < 0) {
+            if (patch == -2) cunumpy_atomic_add(&status(0), 1LL);
+            return;
+        }
         const long long found = (long long)patch_map(across_x >> map_shift);
-        if (found < 0) return;
+        if (found < 0) {
+            if (patch == -2) cunumpy_atomic_add(&status(0), 1LL);
+            return;
+        }
         patch = found;
         local_x = sp_plane_1d(local_x, cell_x, across_x);
         cell_x = across_x;

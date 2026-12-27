@@ -82,10 +82,6 @@ __global__ void gather_patches_2d(
     }
     long long patch = (long long)patch_map((cell_x >> map_shift) * map_y + (cell_y >> map_shift));
     if (patch < 0) {
-        if (patch == -2) {
-            cunumpy_atomic_add(&status(0), 1LL);
-            return;
-        }
         const long long ax = gp_across_2d(local_x, cell_x, num_x, periodic_x, far_x);
         const long long ay = gp_across_2d(local_y, cell_y, num_y, periodic_y, far_y);
         int cross_x = 0, cross_y = 0;
@@ -111,7 +107,10 @@ __global__ void gather_patches_2d(
                 cross_x = cross_y = 1;
             }
         }
-        if (found < 0) return;
+        if (found < 0) {
+            if (patch == -2) cunumpy_atomic_add(&status(0), 1LL);
+            return;
+        }
         patch = found;
         if (cross_x) {
             local_x = gp_plane_2d(local_x, cell_x, ax);
