@@ -535,3 +535,36 @@ def test_a_lumped_block_takes_the_side_of_its_cell_at_a_kink(blocks) -> None:
     on_kink = blocks(mapping, lower, span, lumped=True)
     after = blocks(mapping, lower + np.array([[1.0e-7, 0.0]]), span, lumped=True)
     np.testing.assert_allclose(on_kink, after, rtol=1.0e-5, atol=1.0e-9)
+
+
+@pytest.mark.parametrize("size", [1.0e-1, 1.0e-3, 1.0e-6])
+def test_the_side_of_a_kink_holds_down_to_the_smallest_cells(size: float) -> None:
+    """The corners of a cell of any size have the determinant just beside the kink."""
+    from patchwork import CoreDiscMap
+
+    mapping = CoreDiscMap(2)
+    kink = 1.0 / 3.0
+    for lower, corner, beside in (
+        (kink, 0, kink + 1.0e-10),
+        (kink - size, 1, kink - 1.0e-10),
+    ):
+        cell = np.array([[lower, 0.5]]), np.array([[size, size]])
+        found = node_mass_blocks(mapping, *cell, lumped=True)[0, corner, corner]
+        expected = mapping.det((np.array([beside]), np.array([0.5])))[0]
+        assert 4.0 * found / size**2 == pytest.approx(expected, rel=1.0e-6)
+    # the two sides differ, or the test would show nothing
+    sides = mapping.det((np.array([kink - 1.0e-10, kink + 1.0e-10]), np.full(2, 0.5)))
+    assert abs(sides[1] / sides[0] - 1.0) > 0.1
+
+
+def test_the_kinks_of_a_map_may_be_arrays() -> None:
+    """A map with NumPy arrays as ``kinks`` has the blocks of one with tuples."""
+    from patchwork import CoreDiscMap
+
+    cells = np.array([[1.0 / 3.0, 0.5]]), np.array([[0.1, 0.1]])
+    tuples, arrays = CoreDiscMap(2), CoreDiscMap(2)
+    arrays.kinks = tuple(np.array(lines) for lines in tuples.kinks)
+    np.testing.assert_array_equal(
+        edge_mass_blocks(arrays, *cells, lumped=True),
+        edge_mass_blocks(tuples, *cells, lumped=True),
+    )
