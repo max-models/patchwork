@@ -261,6 +261,13 @@ def test_a_marker_on_a_wall_is_inside(case, dtype) -> None:
 
 
 VERSIONS = ["numpy", "cpp", "pyccel", "cuda"]
+# some versions write the rule for a cell out per axis: every axis of every dimension
+AXES = [(ndim, axis) for ndim in (1, 2, 3) for axis in range(ndim)]
+
+
+def along(axis: int, ndim: int, value, other) -> tuple:
+    """``value`` on ``axis`` and ``other`` on the rest."""
+    return tuple(value if a == axis else other for a in range(ndim))
 
 
 def patch_kernel(name: str, ndim: int, version: str):
@@ -284,21 +291,22 @@ def use(monkeypatch, ndim: int, version: str) -> None:
 
 
 @pytest.mark.parametrize("version", VERSIONS)
-@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize(("ndim", "axis"), AXES)
 def test_a_marker_on_the_upper_wall_is_kept_for_every_mesh_size(
-    ndim, version, monkeypatch
+    ndim, axis, version, monkeypatch
 ) -> None:
     """The wall is at a rounded number of cells, on some sizes just above the last one."""
     use(monkeypatch, ndim, version)
     sizes = range(4, 200) if ndim == 1 else (12, 49, 98, 103)
     for bounds in ((0.0, 1.0), (1.0, 1.7), (-0.3, 0.4)):
         for size in sizes:
-            shape = (size,) + (4,) * (ndim - 1)
-            mesh = AMRHierarchy(shape, (bounds,) + ((0.0, 1.0),) * (ndim - 1))
+            mesh = AMRHierarchy(
+                along(axis, ndim, size, 4), along(axis, ndim, bounds, (0.0, 1.0))
+            )
             mesh.allocate_field("q", centering="node", halo=1)
             points = np.full((ndim, 4), 0.3)
             low, high = bounds
-            points[0] = high, low, np.nextafter(high, 9.0), np.nextafter(low, -9.0)
+            points[axis] = high, low, np.nextafter(high, 9.0), np.nextafter(low, -9.0)
             assert (mesh.locate(*points) >= 0).tolist() == [True, True, False, False]
             mesh.deposit(*points, np.ones(4), "q")
             total = sum(p.field("q").local.sum() for p in mesh.patches)
@@ -324,10 +332,10 @@ def test_a_marker_on_the_wall_of_an_annulus_is_kept_for_every_mesh_size() -> Non
 
 
 @pytest.mark.parametrize("version", VERSIONS)
-@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize(("ndim", "axis"), AXES)
 @pytest.mark.parametrize("periodic", [False, True])
 def test_the_kernels_and_the_owner_choose_the_same_cell(
-    ndim, version, periodic
+    ndim, axis, version, periodic
 ) -> None:
     """Next to a face too: a kernel that found the other side would refuse the marker.
 
@@ -346,13 +354,15 @@ def test_the_kernels_and_the_owner_choose_the_same_cell(
             )
         for size in (12, 24, 48, 98, 14, 22):
             for lower, upper in ((0.0, 1.0), (1.0, 1.7)):
-                rest = ((0, 4),) * (ndim - 1)
                 half = size // 2
                 mesh = AMRHierarchy(
-                    (size,) + (4,) * (ndim - 1),
-                    ((lower, upper),) + ((0.0, 1.0),) * (ndim - 1),
-                    base_boxes=[((0, half), *rest), ((half, size), *rest)],
-                    periodic=(periodic,) + (False,) * (ndim - 1),
+                    along(axis, ndim, size, 4),
+                    along(axis, ndim, (lower, upper), (0.0, 1.0)),
+                    base_boxes=[
+                        along(axis, ndim, part, (0, 4))
+                        for part in ((0, half), (half, size))
+                    ],
+                    periodic=along(axis, ndim, periodic, False),
                 )
                 mesh.allocate_field("q", centering="node", halo=1)
                 face = lower + 0.5 * (upper - lower)
@@ -368,7 +378,7 @@ def test_the_kernels_and_the_owner_choose_the_same_cell(
                     turn = upper - lower
                     near += [x + n * turn for x in near for n in (-2, -1, 1, 3)]
                 points = np.full((ndim, len(near)), 0.4)
-                points[0] = near
+                points[axis] = near
                 located = mesh.locate(*points)
                 assert set(located) == {0, 1}
                 assert np.array_equal(mesh.owner(*points, "q"), 0 * located)
