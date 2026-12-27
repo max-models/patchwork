@@ -24,7 +24,9 @@ give the same answer to round-off (or to the tolerance of an iterative one).
   where it applies (with bodies on boxes of at least `CAPACITANCE_MIN_UNKNOWNS`
   unknowns), the LU on a refined mesh up to `AUTO_LU_UNKNOWNS` unknowns, else
   ``"distributed-multigrid"`` (PETSc only for mapped patches, where geometric
-  multigrid cannot go).
+  multigrid cannot go). With ``mass="centered"`` it is the LU for a strongly
+  anisotropic coefficient, else PETSc; on several ranks in 2D PETSc with an LU of the
+  whole matrix on every rank, and in 3D PETSc's algebraic multigrid at any ratio.
 - ``"amg"`` (`AMGBackend`): algebraic multigrid (pyamg's classical Ruge--Stueben
   hierarchy) preconditioning CG for a symmetric operator and GMRES otherwise, on every
   rank; the preconditioner can be kept and reused for nearby operators (`AMGSolver`).
@@ -131,8 +133,12 @@ class LinearSystem:
         symmetric: Whether the matrix is symmetric.
         comm: The communicator of the hierarchy.
         mass: The mass the operator was assembled with: ``"lumped"`` (the
-            finite-difference stencil) or ``"consistent"`` (the Q1 elements).
+            finite-difference stencil), ``"consistent"`` (the Q1 elements) or
+            ``"centered"`` (an anisotropic coefficient at the cell centres).
         reaction: Whether the operator has a reaction term (`NodalPoisson.set_reaction`).
+        anisotropy: The largest ratio of a cell's largest to its smallest eigenvalue of the
+            coefficient, with ``mass="centered"`` (from above in 3D, within a factor of 2);
+            1 with the other two.
     """
 
     matrix: sparse.csr_matrix
@@ -146,6 +152,7 @@ class LinearSystem:
     comm: Any
     mass: str = "lumped"
     reaction: bool = False
+    anisotropy: float = 1.0
 
 
 class Backend:
@@ -1254,6 +1261,12 @@ class FFTBackend(Backend):
 
 #: The most unknowns for which ``"auto"`` keeps the direct LU on a refined mesh.
 AUTO_LU_UNKNOWNS = 2000
+#: The anisotropy of a coefficient above which ``"auto"`` takes the LU in 2D.
+AUTO_LU_ANISOTROPY = 10.0
+#: The same in 3D, where the LU fills in and PETSc still converges at 1000 (64^3 cells, 5 s) ...
+AUTO_LU_ANISOTROPY_3D = 1.0e3
+#: ... and the most unknowns of a 3D mesh for which it does (48^3 cells: 60 s and 7 GB).
+AUTO_LU_UNKNOWNS_3D = 40_000
 
 
 class AutoBackend(Backend):
@@ -1262,7 +1275,11 @@ class AutoBackend(Backend):
     On one rank: the tridiagonal LU on a line, the FFT where it applies (with
     its body correction on large boxes), the LU on a refined mesh up to
     `AUTO_LU_UNKNOWNS` unknowns, else the geometric multigrid with its rows
-    split over the ranks (`"distributed-multigrid"`). On several ranks the
+    split over the ranks (`"distributed-multigrid"`). A coefficient with
+    ``mass="centered"`` gets the LU where the algebraic multigrids fail: in 2D above
+    an anisotropy of `AUTO_LU_ANISOTROPY`, in 3D above `AUTO_LU_ANISOTROPY_3D` up to
+    `AUTO_LU_UNKNOWNS_3D` unknowns; else PETSc. On several ranks in 2D, PETSc solves it with
+    an LU of the whole matrix on every rank (``pc_type="redundant"``). On several ranks the
     operator is assembled in the distributed numbering, so it only takes a
     distributed backend: `"distributed-multigrid"` for every system the
     geometric multigrid supports, else PETSc (mapped patches). When PETSc or
@@ -1299,6 +1316,21 @@ class AutoBackend(Backend):
             return None
         if system.nodes.ndim == 1:
             return self.lu, "LU on a line"
+        if system.mass == "centered" and self.lu.unsupported(system) is None:
+            # the algebraic multigrids do not converge for strong anisotropy
+            from patchwork.solvers.distributed import has_petsc  # noqa: PLC0415
+
+            if system.nodes.ndim == 2:
+                strong = system.anisotropy > AUTO_LU_ANISOTROPY
+            else:
+                strong = (
+                    system.anisotropy > AUTO_LU_ANISOTROPY_3D
+                    and system.unknowns.size <= AUTO_LU_UNKNOWNS_3D
+                )
+            if strong:
+                return self.lu, "LU (strongly anisotropic coefficient)"
+            if not has_petsc():
+                return self.lu, "LU (no PETSc for mass='centered')"
         if (
             system.unknowns.size <= AUTO_LU_UNKNOWNS
             and self.lu.unsupported(system) is None
@@ -1328,6 +1360,20 @@ class AutoBackend(Backend):
         from patchwork.solvers.distributed import has_petsc  # noqa: PLC0415
 
         if has_petsc():
+            if (
+                size > 1
+                and system.mass == "centered"
+                and system.nodes.ndim == 2
+                and system.anisotropy
+                > AUTO_LU_ANISOTROPY  # of all cells, on every rank
+            ):
+                # an exact solve on every rank: neither the algebraic multigrid nor an
+                # additive Schwarz method keeps its iterations at a strong anisotropy
+                options = {"pc_type": "redundant", "ksp_type": "gmres"}
+                return (
+                    PetscBackend(options=options),
+                    "PETSc with an LU on every rank (strongly anisotropic coefficient)",
+                )
             return PetscBackend(), f"{reason}; auto falls back to PETSc"
         if size == 1:
             try:

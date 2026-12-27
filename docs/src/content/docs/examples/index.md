@@ -46,8 +46,8 @@ Step by step, from a first hierarchy to stencils on patches:
     the compiled face gather at markers, and the curl–curl equation on the rings of an r–z mesh.
 16. [Mapped domains](/patchwork/examples/16-mapped-domains/): the annulus as a coordinate map,
     its grid drawn in the plane, cell volumes, the mass weights of the metric, a vacuum
-    potential solved on it, a mesh on the flux surfaces of a tokamak (`FluxSurfaceMap`), and the
-    identity map that keeps the Cartesian path bit for bit.
+    potential solved on it, a probe in a tokamak mesh, a mesh on the flux surfaces of a tokamak
+    (`FluxSurfaceMap`), and the identity map that keeps the Cartesian path bit for bit.
 17. [Output and restart](/patchwork/examples/17-output-and-restart/): a hierarchy and its fields
     in one HDF5 file, a restart on another number of ranks, and a level or a patch as an
     xarray dataset.
@@ -75,6 +75,8 @@ Step by step, from a first hierarchy to stencils on patches:
 25. [Cut-cell solvers, conductors and markers](/patchwork/examples/25-cut-cell-solvers-markers/):
     `CellOperator` with cut cells, a floating conductor with its flux source, the LU/GMRES/PETSc
     backends and Q0 marker deposit/gather that keeps charge only in the fluid.
+27. [Joined domains](/patchwork/examples/27-joined-domains/): a round core and a refined Cartesian
+    edge as one problem, the flux through the joins, and heat conduction along circular field lines.
 
 ### Fields on uniform grids
 

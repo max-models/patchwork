@@ -41,15 +41,32 @@ module by module; this one shows how they fit together.
    cells: assembled cell by cell, with the hanging nodes of coarse-fine interfaces eliminated by
    their interpolation, and Shortley-Weller rows at embedded surfaces. With
    `mass="consistent"` the same assembly gives the Q1 finite elements instead of the
-   five-point stencil ([mass matrices](/patchwork/numerics/spaces-mass/)):
+   five-point stencil ([mass matrices](/patchwork/numerics/spaces-mass/)). With
+   `mass="centered"` a strongly anisotropic coefficient, such as heat conduction along a
+   magnetic field, acts on the gradient at the cell centres and hardly leaks across the field, on
+   mapped meshes too. At $k_\parallel/k_\perp = 10^9$, with field lines around an X-point, the leak is
+   8.5 % of $k_\perp$ with 128 cells per direction and 0.7 % with 256. Coarse-fine edges through the
+   X-point raise it to 16 % and 0.8 %, and at 64 base cells from 36 to 184 %, so refine there only a mesh that
+   resolves it. A mesh whose
+   lines bend needs up to twice the cells: around an X-point in the middle of the cross-section of
+   `TokamakMap` the leak is 43 % with 96 cells and 2.2 % with 192:
 
 <MethodCard name="patchwork.solvers.nodal_poisson.NodalPoisson" headingLevel={3} />
+
+   Several hierarchies can share one problem, for example a round core and a Cartesian edge with patches.
+   `JoinedPoisson` joins them where their nodes coincide, second order and with the same flux from both sides:
+
+<MethodCard name="patchwork.solvers.joined_poisson.JoinedPoisson" headingLevel={3} />
 
 5. **[Cell operator](/patchwork/numerics/solvers-cell-operator/).** $-\nabla\cdot(a\nabla u) + c\,u = f$ on the
    leaf cells, conservative face by face and second order next to coarse-fine edges too (or, with
    `coarse_fine="symmetric"`, assembled from an energy so that the matrix is symmetric, for conjugate
    gradients or an exact energy balance), with the curl-curl of an azimuthal vector
    potential in $(r, z)$ and fixed or floating bodies.
+   On a mapped hierarchy, and with `mass="centered"`, `NodalPoisson` takes bodies at a fixed
+   potential by ghost values: a node behind the surface is mirrored across the nearest surface
+   point (`spaces/ghosts.py`), which is second order, also with a tensor coefficient
+   ([mapped domains](/patchwork/examples/16-mapped-domains/)).
    **Cut cells.** `CutCellOperator` (`solvers/cut_cell_operator.py`) solves the same
    equation on the fluid part of cut leaf cells from `CutCellGeometry`, with Dirichlet/Neumann
    conditions on the embedded boundary, second-order gradient-corrected curved/cut and
