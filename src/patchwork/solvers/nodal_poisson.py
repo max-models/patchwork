@@ -159,6 +159,34 @@ def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
     return np.unique(pinned)
 
 
+def _on_own_part(
+    hierarchy: AMRHierarchy,
+    *,
+    backend: Any,
+    nodes: Any = None,
+    mass: str = "lumped",
+    metric: str = "cartesian",
+    coefficient: Any = None,
+    edge_coefficient: Any = None,
+    reaction: Any = None,
+    **_: Any,
+) -> bool:
+    """Whether a `NodalPoisson` with these arguments numbers only this rank's part of the mesh."""
+    return bool(
+        nodes is None
+        and hierarchy.comm.Get_size() > 1
+        and backend_of(backend).distributed
+        and not hierarchy.mapped
+        and not hierarchy.graded
+        and mass == "lumped"
+        and metric == "cartesian"
+        # an array is given in the numbering of the whole mesh
+        and np.ndim(coefficient if coefficient is not None else 0.0) == 0
+        and edge_coefficient is None
+        and np.ndim(reaction if reaction is not None else 0.0) == 0
+    )
+
+
 def _pinned_nodes_distributed(nodes: Any, pinned: Any) -> np.ndarray:
     """``pinned`` of all ranks as int64 global node numbers of non-hanging nodes. Collective."""
     comm = nodes.hierarchy.comm
@@ -1817,7 +1845,10 @@ class NodalPoisson:
         P_local = sparse.csr_matrix(T_local[:, row_local].T)
         with _raised_on_all(nodes.hierarchy.comm, "assemble its rows"):
             operator, wall_local = self._operator_local()
-            reduced = sparse.csr_matrix(P_local @ operator @ T_local)
+            if nodes.local_hanging.any():
+                reduced = sparse.csr_matrix(P_local @ operator @ T_local)
+            else:  # `T_local` is the identity
+                reduced = operator[row_local]
             del operator
         coo = reduced.tocoo()
         column = self._unknown_index_local[coo.col]
@@ -2110,18 +2141,15 @@ class NodalPoisson:
         self.metric = metric
         self.mass = mass
         self.backend = backend_of(backend)
-        self._distributed_local = bool(
-            nodes is None
-            and hierarchy.comm.Get_size() > 1
-            and self.backend.distributed
-            and not hierarchy.mapped
-            and not hierarchy.graded
-            and mass == "lumped"
-            and metric == "cartesian"
-            # an array is given in the numbering of the whole mesh
-            and np.ndim(coefficient if coefficient is not None else 0.0) == 0
-            and edge_coefficient is None
-            and np.ndim(reaction if reaction is not None else 0.0) == 0
+        self._distributed_local = _on_own_part(
+            hierarchy,
+            backend=self.backend,
+            nodes=nodes,
+            mass=mass,
+            metric=metric,
+            coefficient=coefficient,
+            edge_coefficient=edge_coefficient,
+            reaction=reaction,
         )
         self._device = DeviceOperators()  # the maps on the GPU, for CuPy sources
         self._moved: tuple[NodalPoisson, NodeChange] | None = None
@@ -2450,12 +2478,12 @@ class NodalPoisson:
             # the callers' node arrays are in the whole numbering
             if "nodes" not in defaults:
                 defaults["nodes"] = CompositeNodes(hierarchy)
-        new = NodalPoisson(hierarchy, **defaults)
-        if own and not new._distributed_local:
+        if own and not _on_own_part(hierarchy, **defaults):
             raise ValueError(
                 f"the {' and '.join(own)} array is on this rank's part of the mesh and the "
                 "new solver has the whole numbering: pass it again to rebuild"
             )
+        new = NodalPoisson(hierarchy, **defaults)
         if "coefficient" in own:
             new.set_coefficient(own["coefficient"])
         if "reaction" in own:
