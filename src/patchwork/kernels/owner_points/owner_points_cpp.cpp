@@ -1,7 +1,4 @@
-/* The C version (CPU) of the owner_points kernel: see owner_points_pyccel.py. */
-#include <math.h>
-#include <stdint.h>
-
+// The C++ version (CPU) of the owner_points kernel: see owner_points_pyccel.py.
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("fp-contract=off")
 #endif
@@ -9,48 +6,26 @@
 #pragma clang fp contract(off)
 #endif
 
-/* The wrap of every version: fmod is exact and nothing is multiplied, so all of them
- * pick the same side of a seam. A sum that rounds above the upper bound stays on it. */
-static inline double wrap(double x, double low, double high, double length) {
-    if (x >= low && x < high) return x;
-    double rest = fmod(x - low, length);
-    if (rest < 0.0) rest += length;
-    const double wrapped = low + rest;
-    return wrapped > high ? high : wrapped; /* NaN stays NaN */
-}
+#include <cstdint>
 
-/* A binary power-of-two spacing divides exactly by multiplying its reciprocal. */
-static inline double reciprocal(double spacing) {
-    const double inv = 1.0 / spacing;
-    const int64_t whole = (int64_t)inv;
-    if (whole > 0 && (whole & (whole - 1)) == 0 && (double)whole == inv) return inv;
-    return 0.0;
-}
+#include "patchwork/kernels/fine_lattice.hpp"
 
-static inline int64_t fine_index(double value, double low, double high,
-                                 double spacing, double inv, int64_t last,
-                                 int periodic, int64_t* out) {
-    if (periodic) value = wrap(value, low, high, high - low);
-    if (!(value >= low && value <= high)) return -1;
-    int64_t index = inv != 0.0 ? (int64_t)((value - low) * inv)
-                               : (int64_t)((value - low) / spacing);
-    if (index > last) index = last;
-    *out = index;
-    return index;
-}
+using patchwork_lattice::fine_index;
+using patchwork_lattice::reciprocal;
+using patchwork_lattice::wrap;
 
-void owner_points(double *x, const int64_t *x_shape,
-               double *y, const int64_t *y_shape,
-               double *z, const int64_t *z_shape,
-               int64_t ndim,
-               double *lower, const int64_t *lower_shape,
-               double *upper, const int64_t *upper_shape,
-               int64_t *periodic, const int64_t *periodic_shape,
-               double *finest_spacing, const int64_t *finest_spacing_shape,
-               int64_t *finest_cells, const int64_t *finest_cells_shape,
-               int64_t block_shift,
-               int32_t *owner_map, const int64_t *owner_map_shape,
-               int32_t *owners, const int64_t *owners_shape) {
+extern "C" void owner_points(double *x, const int64_t *x_shape,
+                          double *y, const int64_t *y_shape,
+                          double *z, const int64_t *z_shape,
+                          int64_t ndim,
+                          double *lower, const int64_t *lower_shape,
+                          double *upper, const int64_t *upper_shape,
+                          int64_t *periodic, const int64_t *periodic_shape,
+                          double *finest_spacing, const int64_t *finest_spacing_shape,
+                          int64_t *finest_cells, const int64_t *finest_cells_shape,
+                          int64_t block_shift,
+                          int32_t *owner_map, const int64_t *owner_map_shape,
+                          int32_t *owners, const int64_t *owners_shape) {
     (void)y_shape; (void)z_shape; (void)lower_shape; (void)upper_shape;
     (void)periodic_shape; (void)finest_spacing_shape; (void)finest_cells_shape;
     (void)owner_map_shape; (void)owners_shape;
@@ -64,7 +39,7 @@ void owner_points(double *x, const int64_t *x_shape,
     const int64_t map_z = (cells2 >> block_shift) > 0 ? (cells2 >> block_shift) : 1;
     const double low_x = lower[0], high_x = upper[0], low_y = lower[1],
                  high_y = upper[1], low_z = lower[2], high_z = upper[2];
-    const double *restrict px = x, *restrict py = y, *restrict pz = z;
+    const double *__restrict px = x, *__restrict py = y, *__restrict pz = z;
     if (ndim == 2 && inv_x != 0.0 && inv_y != 0.0) {
         const int64_t last_x = cells0 - 1, last_y = cells1 - 1;
         const int per_x0 = periodic[0] == 1, per_y0 = periodic[1] == 1;

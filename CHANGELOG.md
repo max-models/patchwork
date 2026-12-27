@@ -35,7 +35,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   X-point the numerical diffusion across the field is 0.7 % of $k_\perp$ with 256 x 256 cells, where the lumped
   and consistent schemes have 1e4 times $k_\perp$. It takes tensors on mapped hierarchies, in physical
   components, which the other two still refuse. LU solves it up to a ratio of 1e9, PETSc to about 1e4 on
-  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc.
+  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc;
+  on several ranks a 2D mesh at a strong anisotropy gets PETSc with an LU on every rank.
+- `JoinedPoisson`: one 2D nodal Poisson problem on several hierarchies whose nodes coincide along joined faces, with a
+  coefficient, conditions and bodies per block. One side of a join can be refined. It is second order, and the flux
+  through a join is the same from both sides to round-off. `SquareRingMap` (`map="square_ring"`) is a ring
+  between two squares with a circle in the middle, to join a round core to Cartesian meshes. Tutorial 27.
 - `FluxSurfaceMap`: a mesh whose angular lines lie on the flux surfaces of an axisymmetric equilibrium, in the
   poloidal plane or as the full torus, with a small hole at the magnetic axis. It is made from a table of points
   of the surfaces, joined by cubic splines, or with `FluxSurfaceMap.from_polarfeec` from an equilibrium of
@@ -96,6 +101,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the same speed; its Pyccel version is gone and the NumPy one runs without a compiler. A marker
   with a value at a NaN position gives NaN on nodes of the grid, as in `scatter_linear_3d`, where it
   went to the last node.
+- The eight remaining C host kernels (`cell_keys`, `deposit_nodes`, `diagonal_solve`, `locate_points`,
+  `owner_masks`, `owner_points`, `scatter_linear_1d`, `scatter_rows_2d`) are C++, with the same results to the
+  last bit.
 
 ### Fixed
 

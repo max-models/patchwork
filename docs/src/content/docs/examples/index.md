@@ -75,6 +75,8 @@ Step by step, from a first hierarchy to stencils on patches:
 25. [Cut-cell solvers, conductors and markers](/patchwork/examples/25-cut-cell-solvers-markers/):
     `CellOperator` with cut cells, a floating conductor with its flux source, the LU/GMRES/PETSc
     backends and Q0 marker deposit/gather that keeps charge only in the fluid.
+27. [Joined domains](/patchwork/examples/27-joined-domains/): a round core and a refined Cartesian
+    edge as one problem, the flux through the joins, and heat conduction along circular field lines.
 
 ### Fields on uniform grids
 

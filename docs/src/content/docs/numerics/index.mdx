@@ -53,6 +53,11 @@ module by module; this one shows how they fit together.
 
 <MethodCard name="patchwork.solvers.nodal_poisson.NodalPoisson" headingLevel={3} />
 
+   Several hierarchies can share one problem, for example a round core and a Cartesian edge with patches.
+   `JoinedPoisson` joins them where their nodes coincide, second order and with the same flux from both sides:
+
+<MethodCard name="patchwork.solvers.joined_poisson.JoinedPoisson" headingLevel={3} />
+
 5. **[Cell operator](/patchwork/numerics/solvers-cell-operator/).** $-\nabla\cdot(a\nabla u) + c\,u = f$ on the
    leaf cells, conservative face by face and second order next to coarse-fine edges too (or, with
    `coarse_fine="symmetric"`, assembled from an energy so that the matrix is symmetric, for conjugate

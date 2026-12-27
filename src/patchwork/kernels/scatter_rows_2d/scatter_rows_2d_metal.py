@@ -30,7 +30,7 @@ __all__ = ["MIN_MARKERS", "SHARED_NODES", "scatter_rows_2d"]
 SHARED_NODES = 8192
 
 #: The fewest markers worth a launch: each costs about 0.35 ms (MLX dispatch and the
-#: wait), against about 6 ns a marker for the C version on one core (2026-12-10,
+#: wait), against about 6 ns a marker for the C++ version on one core (2026-12-10,
 #: Apple-silicon MacBook: 0.6 against 0.3 ms at 50k markers, 0.74 against 1.18 at 200k).
 MIN_MARKERS = 150_000
 
