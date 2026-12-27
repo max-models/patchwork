@@ -319,7 +319,7 @@ class CompositeCells:
         upper faces of the domain to the last cell. Non-finite points (NaN or
         infinity) are outside and give -1.
         """
-        points = np.asarray(points, dtype=float)
+        points = self.hierarchy.as_points(np.asarray(points))
         if points.ndim != 2 or points.shape[0] != self.hierarchy.ndim:
             raise ValueError(
                 f"points must be ({self.hierarchy.ndim}, k), got {points.shape}"
@@ -328,7 +328,11 @@ class CompositeCells:
         result = np.full(points.shape[1], -1, dtype=np.int64)
         if not np.any(finite):
             return result
-        selected = self.hierarchy.wrapped(points[:, finite])
+        selected = points[:, finite]
+        if (
+            not self.hierarchy.mapped
+        ):  # a map's periodic axes are logical: wrapped below
+            selected = self.hierarchy.wrapped(selected)
         selected = np.array(self.hierarchy.logical_points(tuple(selected)), dtype=float)
         lower = np.asarray(self.hierarchy.lower_bound, dtype=float)
         shape = np.asarray(self.owner.shape)
@@ -368,7 +372,7 @@ class CompositeCells:
         outside the domain). ``comm``, if given, sums the deposits of all
         ranks into the same global cell field (collective).
         """
-        points = np.asarray(points, dtype=float)
+        points = self.hierarchy.as_points(np.asarray(points))
         if points.ndim != 2 or points.shape[0] != self.hierarchy.ndim:
             raise ValueError(
                 f"points must be ({self.hierarchy.ndim}, k), got {points.shape}"
@@ -412,7 +416,7 @@ class CompositeCells:
         (closed rule), gives zero; a point in a fluid leaf cell gives that
         cell's value with weight one.
         """
-        points = np.asarray(points, dtype=float)
+        points = self.hierarchy.as_points(np.asarray(points))
         if points.ndim != 2 or points.shape[0] != self.hierarchy.ndim:
             raise ValueError(
                 f"points must be ({self.hierarchy.ndim}, k), got {points.shape}"

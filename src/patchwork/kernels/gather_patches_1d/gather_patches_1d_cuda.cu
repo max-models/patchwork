@@ -4,6 +4,7 @@
 // and the arithmetic is double.
 #include "cunumpy/array_view.cuh"
 #include "cunumpy/atomic.cuh"
+#include "patchwork/kernels/patch_cell.cuh"
 
 namespace {
 
@@ -47,24 +48,13 @@ __global__ void gather_patches_1d(
     if (point >= result.shape[0]) return;
     result(point) = 0.0;
     const long long num_x = cells(0);
-    const double inverse_x = 1.0 / spacing(0);
+    const double spacing_x = spacing(0);
     const double origin_x = origin(0);
     const double far_x = fabs(origin_x) / spacing(0);
     const int periodic_x = periodic(0) == 1;
-    double local_x = ((double)points(0, point) - origin_x) * inverse_x;
-    if (!isfinite(local_x)) return;
+    double local_x;
     long long cell_x;
-    if (periodic_x) {
-        if (!(local_x >= 0.0 && local_x < (double)num_x))
-            local_x = local_x - (double)num_x * floor(local_x / (double)num_x);
-        cell_x = (long long)floor(local_x);
-        if (cell_x > num_x - 1) cell_x = num_x - 1;
-        if (cell_x < 0) cell_x = 0;
-    } else {
-        if (local_x < 0.0 || local_x > (double)num_x) return;
-        cell_x = (long long)local_x;
-        if (cell_x > num_x - 1) cell_x = num_x - 1;
-    }
+    if (!patch_place((double)points(0, point), origin_x, origin(1), spacing_x, num_x, periodic_x, 1.7976931348623157e308, local_x, cell_x)) return;
     long long patch = (long long)patch_map(cell_x >> map_shift);
     if (patch < 0) {
         if (patch == -2) {

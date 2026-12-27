@@ -11,8 +11,6 @@ the wall as the end of its cell. The map gives the local patch (``-1`` in a gap,
 from math import floor
 from typing import TypeVar
 
-import numpy as np
-
 S = TypeVar("S", "float32", "float64")
 
 #: The spacing of float64 at 1.
@@ -62,60 +60,46 @@ def scatter_patches_2d(
     num_x = cells[0]
     num_y = cells[1]
     map_y = num_y >> map_shift
-    nx = 1.0 * num_x
-    ny = 1.0 * num_y
-    inverse_x = 1.0 / spacing[0]
-    inverse_y = 1.0 / spacing[1]
-    origin_x = origin[0]
-    origin_y = origin[1]
+    low_x = origin[0]
+    high_x = origin[2]
+    low_y = origin[1]
+    high_y = origin[3]
     for point in range(values.shape[0]):
-        position_x = (float(points[0, point]) - origin_x) * inverse_x
-        position_y = (float(points[1, point]) - origin_y) * inverse_y
-        if not (position_x > -1.0e300 and position_x < 1.0e300):
-            continue
-        if not (position_y > -1.0e300 and position_y < 1.0e300):
-            continue
-        local_x = position_x
-        local_y = position_y
-        if periodic[0] == 1:
-            if not (position_x >= 0.0 and position_x < nx):
-                local_x = position_x - nx * np.floor(position_x / nx)
-            cell_x = int(np.floor(local_x))
-            if cell_x > num_x - 1:
-                cell_x = num_x - 1
-            if cell_x < 0:
-                cell_x = 0
-        else:
-            if position_x < 0.0 or position_x > nx:
+        x = float(points[0, point])
+        if periodic[0] == 1 and not (x >= low_x and x < high_x):
+            if not (abs((x - low_x) / spacing[0]) < 1.0e300):
                 continue
-            cell_x = int(position_x)
-            if cell_x > num_x - 1:
-                cell_x = num_x - 1
-        if periodic[1] == 1:
-            if not (position_y >= 0.0 and position_y < ny):
-                local_y = position_y - ny * np.floor(position_y / ny)
-            cell_y = int(np.floor(local_y))
-            if cell_y > num_y - 1:
-                cell_y = num_y - 1
-            if cell_y < 0:
-                cell_y = 0
-        else:
-            if position_y < 0.0 or position_y > ny:
+            x = low_x + (x - low_x) % (high_x - low_x)
+            if x > high_x:
+                x = high_x
+        # also False for NaN
+        if not (x >= low_x and x <= high_x):
+            continue
+        local_x = (x - low_x) / spacing[0]
+        cell_x = int(local_x)
+        if cell_x > num_x - 1:
+            cell_x = num_x - 1
+        y = float(points[1, point])
+        if periodic[1] == 1 and not (y >= low_y and y < high_y):
+            if not (abs((y - low_y) / spacing[1]) < 1.0e300):
                 continue
-            cell_y = int(position_y)
-            if cell_y > num_y - 1:
-                cell_y = num_y - 1
+            y = low_y + (y - low_y) % (high_y - low_y)
+            if y > high_y:
+                y = high_y
+        # also False for NaN
+        if not (y >= low_y and y <= high_y):
+            continue
+        local_y = (y - low_y) / spacing[1]
+        cell_y = int(local_y)
+        if cell_y > num_y - 1:
+            cell_y = num_y - 1
         patch = int(patch_map[(cell_x >> map_shift) * map_y + (cell_y >> map_shift)])
         if patch < 0:
             if patch == -2:
                 status[0] = 1
                 continue
-            across_x = _across(
-                local_x, cell_x, num_x, periodic[0], origin_x, spacing[0]
-            )
-            across_y = _across(
-                local_y, cell_y, num_y, periodic[1], origin_y, spacing[1]
-            )
+            across_x = _across(local_x, cell_x, num_x, periodic[0], low_x, spacing[0])
+            across_y = _across(local_y, cell_y, num_y, periodic[1], low_y, spacing[1])
             cross_x = 0
             cross_y = 0
             found = -1

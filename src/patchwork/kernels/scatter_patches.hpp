@@ -45,6 +45,31 @@ inline double plane_of(double local, i64 cell, i64 across) {
     return std::floor(local + 0.5) <= (double)cell ? (double)across + 1.0 : (double)across;
 }
 
+// The position of a marker in finest cells and its cell; false outside the domain or for
+// NaN, and on a periodic axis `reach` or more cells away. The rule of the locate_points and
+// owner_points kernels to the last bit (the same wrap, bounds and division), so that the
+// cell a marker deposits into is the one its owner was chosen by, and a marker on the upper
+// wall is in the last cell.
+inline bool place(double x, double low, double high, double spacing, i64 cells,
+                  int periodic, double reach, double& local, i64& cell) {
+    if (periodic && !(x >= low && x < high)) {
+        const double length = high - low;
+        if (!(std::fabs((x - low) / spacing) < reach)) return false;
+        double rest = std::fmod(x - low, length);
+        if (rest < 0.0) rest += length;
+        x = low + rest;
+        if (x > high) x = high;
+    }
+    if (!(x >= low && x <= high)) return false;
+    local = (x - low) / spacing;
+    cell = (i64)local;
+    if (cell > cells - 1) cell = cells - 1;
+    return true;
+}
+
+// A deposit leaves out what is farther away; a gather takes every finite position.
+constexpr double DEPOSIT_REACH = 1.0e300, GATHER_REACH = HUGE_VAL;
+
 // 1 / 2^shift exactly, for the power-of-two cell spans of the fast path.
 inline double inverse_power_of_two(i64 shift) {
     const std::uint64_t bits = ((std::uint64_t)(1023 - shift)) << 52;

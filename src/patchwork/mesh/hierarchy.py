@@ -1399,6 +1399,43 @@ class AMRHierarchy:
         fraction = (physical - nodes[cell]) / (nodes[cell + 1] - nodes[cell])
         return base[cell] + fraction * (base[cell + 1] - base[cell]) + shift
 
+    def _keep_on_wall(self, logical: list[Any], coordinates: Sequence[Any]) -> None:
+        """Move points outside a wall by no more than their rounding onto it, in place.
+
+        The way back rounds, and single-precision coordinates are rounded already. A point
+        just outside is on the wall if the wall there is at the same physical point, to 16
+        roundings of the type of its coordinates.
+        """
+        walls = [axis for axis, flag in enumerate(self.periodic) if not flag]
+        beside = np.zeros(np.shape(logical[0]), dtype=bool)
+        near = np.ones(np.shape(logical[0]), dtype=bool)
+        moved = [np.asarray(values, dtype=float) for values in logical]
+        for axis in walls:
+            lower, upper = self.bounds[axis]
+            inside = np.clip(moved[axis], lower, upper)  # keeps NaN
+            beside |= inside != moved[axis]
+            near &= np.abs(inside - moved[axis]) < 1e-2 * (upper - lower)
+            moved[axis] = inside
+        chosen = np.flatnonzero(beside & near)
+        if not chosen.size:
+            return
+        given = [np.asarray(values).reshape(-1)[chosen] for values in coordinates]
+        rounding = max(
+            np.finfo(values.dtype if values.dtype.kind == "f" else float).eps
+            for values in given
+        )
+        wall = self.map.physical(  # type: ignore[union-attr]
+            tuple(values.reshape(-1)[chosen] for values in moved)
+        )
+        size = np.max([np.abs(values) for values in given], axis=0).astype(float)
+        on = np.ones(chosen.size, dtype=bool)
+        for values, there in zip(given, wall, strict=True):
+            on &= np.abs(values - there) <= 16.0 * rounding * size
+        for axis in walls:
+            values = np.array(logical[axis], dtype=float)
+            values.reshape(-1)[chosen[on]] = moved[axis].reshape(-1)[chosen[on]]
+            logical[axis] = values
+
     def logical_points(self, coordinates: Sequence[Any]) -> tuple[Any, ...]:
         """The logical coordinates of points given by one physical array per axis.
 
@@ -1406,7 +1443,13 @@ class AMRHierarchy:
         on a periodic axis the point is moved whole periods into the domain).
         """
         if self.mapped:
-            logical = list(self.map.inverse(tuple(coordinates)))  # type: ignore[union-attr]
+            if any(map(xp.is_gpu, coordinates)):
+                raise NotImplementedError(
+                    "a map is inverted on the host: give device markers in logical "
+                    "coordinates (logical=True)"
+                )
+            given = tuple(np.asarray(values, dtype=float) for values in coordinates)
+            logical = list(self.map.inverse(given))  # type: ignore[union-attr]
             for axis, flag in enumerate(self.periodic):
                 if flag:
                     lower, upper = self.bounds[axis]
@@ -1414,6 +1457,7 @@ class AMRHierarchy:
                     values = np.asarray(logical[axis], dtype=float)
                     shift = np.floor((values - lower) / period) * period
                     logical[axis] = values - shift
+            self._keep_on_wall(logical, coordinates)
             return tuple(logical)
         return tuple(
             self.to_logical(axis, values) for axis, values in enumerate(coordinates)
@@ -3116,7 +3160,9 @@ class AMRHierarchy:
             )
         return self._locators
 
-    def _cells(self, coordinates: Sequence[Any]) -> tuple[Any, tuple[Any, ...], tuple]:
+    def _cells(
+        self, coordinates: Sequence[Any], logical: bool = False
+    ) -> tuple[Any, tuple[Any, ...], tuple]:
         """Where flat arrays of points are: patch, cell and wrapped coordinates.
 
         ``coordinates`` holds one flat array per axis. Returns, for each point,
@@ -3125,7 +3171,7 @@ class AMRHierarchy:
         axis), and the coordinates wrapped into the domain on periodic axes.
         One pass of the compiled ``locate_points`` kernel. On a graded axis the
         wrapped coordinates are logical (`to_logical`), as the kernels of the patch
-        blocks (`node_grid`) take them.
+        blocks (`node_grid`) take them; ``logical`` says the coordinates are so already.
         """
         from patchwork.kernels.locate_points import kernel as locate_points
 
@@ -3134,7 +3180,9 @@ class AMRHierarchy:
         on_gpu = any(map(xp.is_gpu, (*coordinates,)))
         size = coordinates[0].size
         points = module.zeros((3, size))
-        for axis, values in enumerate(self.logical_points(coordinates)):
+        if not logical:
+            coordinates = self.logical_points(coordinates)
+        for axis, values in enumerate(coordinates):
             points[axis] = values
         found = module.empty(size, dtype=np.int64)
         cell = module.empty((3, size), dtype=np.int64)
@@ -3146,8 +3194,20 @@ class AMRHierarchy:
             locate_points(points, *locator, found, cell, wrapped)
         return found, tuple(cell[: self.ndim]), tuple(wrapped[: self.ndim])
 
+    def as_points(self, values: Any) -> Any:
+        """Coordinates as a float64 array, or as float32 if they are and the mesh is mapped.
+
+        `logical_points` knows a point of a wall by the rounding of its coordinates, which
+        a conversion to double precision would hide.
+        """
+        module = xp.get_array_module(values)
+        values = module.asarray(values)
+        if self.mapped and values.dtype == np.float32:
+            return values
+        return module.asarray(values, dtype=float)
+
     def _points(self, coordinates: Sequence[Any]) -> tuple[tuple, tuple[int, ...]]:
-        """Flat float arrays of the coordinates of points, and their common shape."""
+        """Flat arrays of the coordinates of points, and their common shape."""
         if len(coordinates) != self.ndim:
             names = ", ".join("xyz"[: self.ndim])
             raise ValueError(
@@ -3155,7 +3215,7 @@ class AMRHierarchy:
                 f"({names}), got {len(coordinates)}"
             )
         module = xp.get_array_module(*coordinates)
-        arrays = [module.asarray(values, dtype=float) for values in coordinates]
+        arrays = [self.as_points(module.asarray(values)) for values in coordinates]
         shape = arrays[0].shape
         if any(array.shape != shape for array in arrays):
             raise ValueError(
@@ -3165,7 +3225,7 @@ class AMRHierarchy:
         return tuple(array.reshape(-1) for array in arrays), shape
 
     @sp.profile("patchwork.locate", tags=PROFILE_TAGS, work=markers, work_unit="point")
-    def locate(self, *coordinates: Any) -> Any:
+    def locate(self, *coordinates: Any, logical: bool = False) -> Any:
         """The finest patch that holds each point: its index in `patches`.
 
         ``locate(x)`` in 1D, ``locate(x, y)`` in 2D, ``locate(x, y, z)`` in 3D: arrays of the same shape
@@ -3176,19 +3236,23 @@ class AMRHierarchy:
         cell. On a periodic axis a point outside the domain is wrapped back into
         it first. Local to every rank (every rank holds the whole hierarchy); no
         communication.
+
+        With ``logical`` the positions are in the hierarchy's logical coordinate (as in
+        `CompositeNodes.deposit`), which skips the inversion of a map or graded axis.
         """
         arrays = [xp.get_array_module(*coordinates).asarray(c) for c in coordinates]
         size = arrays[0].size
         if size <= LOCATE_CHUNK or any(a.shape != (size,) for a in arrays):
             points, shape = self._points(coordinates)
-            return self._cells(points)[0].reshape(shape)
+            return self._cells(points, logical)[0].reshape(shape)
         # a part at a time: the float64 points, cells and wrapped coordinates of a part take
         # about 100 bytes per point, several times what the points themselves do
         module = xp.get_array_module(*arrays)
         found = module.empty(size, dtype=np.int64)
         for start in range(0, size, LOCATE_CHUNK):
             part = slice(start, start + LOCATE_CHUNK)
-            found[part] = self._cells(self._points([a[part] for a in arrays])[0])[0]
+            points, _ = self._points([a[part] for a in arrays])
+            found[part] = self._cells(points, logical)[0]
         return found
 
     def _key_tables(self) -> tuple[Any, ...]:
@@ -3469,7 +3533,9 @@ class AMRHierarchy:
         self._marker_cache[key] = result
         return result
 
-    def owner(self, *points: Any, name: str | None = None) -> Any:
+    def owner(
+        self, *points: Any, name: str | None = None, logical: bool = False
+    ) -> Any:
         """The rank that should hold each marker: -1 outside the domain.
 
         ``owner(x, name)`` in 1D, ``owner(x, y, name)`` in 2D. A marker belongs
@@ -3481,6 +3547,9 @@ class AMRHierarchy:
         cell ``(i, j)`` starts at node ``(i, j)``. Collective the first time for
         a field (until a patch is added), as the ranks tell each other their
         blocks; the same result on every rank for the same points.
+
+        With ``logical`` the positions are in the hierarchy's logical coordinate (as in
+        `CompositeNodes.deposit`), which skips the inversion of a map or graded axis.
         """
         coordinates, _, name = self._split(points, name, 0, "owner")
         flat, shape = self._points(coordinates)
@@ -3497,13 +3566,13 @@ class AMRHierarchy:
                 for start in range(0, size, LOCATE_CHUNK):
                     stop = min(start + LOCATE_CHUNK, size)
                     part = slice(start, stop)
-                    logical = self.logical_points(tuple(a[part] for a in flat))
-                    x = logical[0]
-                    y = logical[1] if self.ndim > 1 else x
-                    z = logical[2] if self.ndim > 2 else x
+                    at = self.logical_points(tuple(a[part] for a in flat))
+                    x = at[0]
+                    y = at[1] if self.ndim > 1 else x
+                    z = at[2] if self.ndim > 2 else x
                     owner_points(x, y, z, self.ndim, *tables, owners[part])
             return owners.reshape(shape)
-        found, cell, _ = self._cells(flat)
+        found, cell, _ = self._cells(flat, logical)
         return self._owners(found, cell, name).reshape(shape)
 
     def owner_mask(
@@ -3577,7 +3646,11 @@ class AMRHierarchy:
         "patchwork.migrate", tags=PROFILE_TAGS, work=markers, work_unit="marker"
     )
     def migrate(
-        self, *points_and_arrays: Any, name: str, outside: str = "error"
+        self,
+        *points_and_arrays: Any,
+        name: str,
+        outside: str = "error",
+        logical: bool = False,
     ) -> tuple[Any, ...]:
         """Send markers to the ranks that hold their patches; returns what this rank gets.
 
@@ -3593,6 +3666,10 @@ class AMRHierarchy:
 
         A marker outside the domain raises ``ValueError`` on every rank with
         ``outside="error"``, or is dropped with ``outside="drop"``. Collective.
+
+        With ``logical`` the positions are in the hierarchy's logical coordinate (as in
+        `CompositeNodes.deposit`), which skips the inversion of a map or graded axis.
+        The positions returned are the ones given, logical or physical.
         """
         import numpy as np
 
@@ -3609,7 +3686,7 @@ class AMRHierarchy:
                     f"an array of shape {np.shape(array)} does not have one row per "
                     f"marker ({shape[0]})"
                 )
-        found, cell, _ = self._cells(flat)
+        found, cell, _ = self._cells(flat, logical)
         destinations = self._owners(found, cell, name)
         lost = destinations < 0
         total = int(self.comm.allreduce(int(lost.sum()), op=MPI.SUM))
@@ -3738,7 +3815,7 @@ class AMRHierarchy:
         span. ``patch_map`` covers blocks of ``2**block_shift`` finest cells,
         as large as all patch and rank-block boundaries allow, so a marker's
         patch is one lookup; its cell and corner are computed in the kernel.
-        None when the fast path does not apply: a mapped hierarchy, a
+        None when the fast path does not apply: a
         refinement ratio that is not a power of two, too many local patches,
         another field dtype, or a replicated field over several ranks. Cached
         until a patch is added.
@@ -3749,8 +3826,7 @@ class AMRHierarchy:
             return cached if cached != () else None
         ratio = int(self.refinement_ratio)
         if (
-            self.mapped
-            or ratio < 2
+            ratio < 2
             or ratio & (ratio - 1)
             or self.comm.Get_size() > 1
             and any(
@@ -3859,7 +3935,8 @@ class AMRHierarchy:
                         )
                     )
                 patch_map[tuple(inside)] = lid
-        origin = np.asarray(self.lower_bound, dtype=float)
+        # the lower bounds, then the upper ones
+        origin = np.asarray([*self.lower_bound, *self.upper_bound], dtype=float)
         spacing = np.asarray(self.spacing(finest), dtype=float)
         periodic = np.asarray(self.periodic, dtype=np.int64)
         result = (
@@ -4137,6 +4214,7 @@ class AMRHierarchy:
         reset: bool = True,
         splines: Any = 1,
         times: dict | None = None,
+        logical: bool = False,
     ) -> None:
         """Deposit the charge of markers on the node-centered field ``name``, patch by patch.
 
@@ -4174,12 +4252,13 @@ class AMRHierarchy:
         Markers and charges on the device (CuPy, with the fields allocated on the
         CuPy backend) are deposited there: the compiled pass runs the CUDA version of
         ``scatter_blocks``.
+
+        On a mapped hierarchy the weights are the ones of the logical cell. A charge is
+        the same number in both coordinates, so the map's Jacobian does not enter: it
+        does in the density, the charge over the mapped `CompositeNodes.volumes`.
+        With ``logical`` the positions are in the hierarchy's logical coordinate (as in
+        `CompositeNodes.deposit`), which skips the inversion of a map or graded axis.
         """
-        if self.mapped:
-            raise NotImplementedError(
-                "the marker deposit on a mapped hierarchy is not built yet: the "
-                "map's Jacobian enters the weights"
-            )
         coordinates, (charge,), name = self._split(arguments, name, 1, "deposit")
         spec = self._field_specs.get(name)
         if spec is None:
@@ -4236,7 +4315,7 @@ class AMRHierarchy:
                     flat_data.data[...] = 0.0
                 status = np.zeros(1, dtype=np.int64)
                 if size:
-                    if self.graded:
+                    if (self.graded or self.mapped) and not logical:
                         points = self._point_matrix(self.logical_points(tuple(flat)))
                     else:
                         points = self._point_matrix(flat)
@@ -4266,7 +4345,7 @@ class AMRHierarchy:
                         "(see owner and migrate)"
                     )
                 return
-        found, cell, wrapped = self._cells(flat)
+        found, cell, wrapped = self._cells(flat, logical)
         wrong = (found >= 0) & (self._owners(found, cell, name) != self.comm.Get_rank())
         if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):
             raise ValueError(
@@ -4330,6 +4409,7 @@ class AMRHierarchy:
         name: str | None = None,
         splines: Any = 1,
         times: dict | None = None,
+        logical: bool = False,
     ) -> Any:
         """Interpolate the node-centered field ``name`` at markers, each in its own patch.
 
@@ -4353,12 +4433,13 @@ class AMRHierarchy:
 
         ``times`` collects the seconds spent per patch, as in `deposit`. Markers on
         the device are interpolated there (the CUDA version of ``gather_blocks``).
+
+        On a mapped hierarchy the value at the logical point is returned, the transpose
+        of `deposit`. That is right for a scalar and for the physical (Cartesian)
+        components of a vector; components along the logical axes are not transformed.
+        With ``logical`` the positions are in the hierarchy's logical coordinate (as in
+        `CompositeNodes.deposit`), which skips the inversion of a map or graded axis.
         """
-        if self.mapped:
-            raise NotImplementedError(
-                "the marker gather on a mapped hierarchy is not built yet: the "
-                "map's Jacobian enters the weights"
-            )
         coordinates, _, name = self._split(arguments, name, 0, "interpolate")
         if self.centering(name) != "node":
             raise ValueError("interpolate is for node-centered fields")
@@ -4407,7 +4488,7 @@ class AMRHierarchy:
                 values = np.empty(size)
                 status = np.zeros(1, dtype=np.int64)
                 if size:
-                    if self.graded:
+                    if (self.graded or self.mapped) and not logical:
                         points = self._point_matrix(self.logical_points(tuple(flat)))
                     else:
                         points = self._point_matrix(flat)
@@ -4436,7 +4517,7 @@ class AMRHierarchy:
                         "(see owner and migrate)"
                     )
                 return values.reshape(shape)
-        found, cell, wrapped = self._cells(flat)
+        found, cell, wrapped = self._cells(flat, logical)
         wrong = (found >= 0) & (self._owners(found, cell, name) != self.comm.Get_rank())
         if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):
             raise ValueError(
