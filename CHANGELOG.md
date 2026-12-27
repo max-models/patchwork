@@ -24,6 +24,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `TokamakMap` (`map="tokamak"`): a D-shaped cross-section given by its major and minor radius, elongation
   and triangularity, on the logical square of `CoreDiscMap`, so without a singular axis; in 3D the full
   torus with a periodic toroidal angle. The boundary is the D, but the mesh inside does not follow flux surfaces.
+- `FluxSurfaceMap`: a mesh whose angular lines lie on the flux surfaces of an axisymmetric equilibrium, in the
+  poloidal plane or as the full torus, with a small hole at the magnetic axis. It is made from a table of points
+  of the surfaces, joined by cubic splines, or with `FluxSurfaceMap.from_polarfeec` from an equilibrium of
+  `polarfeec`, which is not a dependency. Points beyond the last surface or in the hole are found
+  outside the domain. Section "Flux surfaces" of the tutorial "Mapped domains".
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
@@ -82,6 +87,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any
   map with `kinks`. A cell corner on a kink took the Jacobian of one side for the cells of both, which made it first order.
+- Options of the solvers inside a PETSc preconditioner (`PetscBackend(options={"pc_type": "asm", "sub_pc_type": "lu"})`)
+  take effect; they were deleted before PETSc read them.
+- The PETSc backend checks the true residual of its solution. With a strongly anisotropic coefficient its fallback
+  solver could stop at a wrong solution whose preconditioned residual was small, and return it.
 - `CompositeCells.locate` finds the cells of physical points on a mapped hierarchy with a periodic angle;
   it gave -1 for about half of them. Single-precision points on a wall of a mapped hierarchy are inside.
 - `AMRHierarchy.deposit` and `interpolate` choose the cell of a marker by the rule of `locate` and `owner`, to the
