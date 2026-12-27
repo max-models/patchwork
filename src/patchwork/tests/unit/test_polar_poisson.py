@@ -1,0 +1,351 @@
+"""Mass matrices and Poisson's equation on polar splines, and one particle cycle."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import cunumpy as xp
+import numpy as np
+import pytest
+from maybempi import MPI
+from scipy.sparse.linalg import eigsh
+from scipy.special import jn_zeros
+
+from patchwork import Dirichlet, Neumann, PolarIntegrals, PolarPoisson, PolarSplines
+
+TURN = 2.0 * np.pi
+pytestmark = pytest.mark.skipif(
+    MPI.COMM_WORLD.Get_size() > 1,
+    reason="the job of test_the_cycle_* runs under mpirun",
+)
+
+SHAPES = {
+    "disc": (2, {}),
+    "section": (2, {"major_radius": 3.0, "elongation": 1.6, "triangularity": 0.4}),
+    "column": (3, {"length": 2.0, "minor_radius": 0.7, "elongation": 1.3}),
+    "torus": (3, {"major_radius": 3.0, "triangularity": -0.3, "toroidal": True}),
+}
+
+
+def space(name: str, cells=(4, 8, 5), degree: int = 3) -> PolarSplines:
+    """The polar splines of one of the shapes."""
+    ndim, shape = SHAPES[name]
+    return PolarSplines(cells[:ndim], degree, **shape)
+
+
+def inside(splines: PolarSplines, count: int = 1000) -> list[np.ndarray]:
+    """Random logical points of the domain."""
+    rng = np.random.default_rng(0)
+    points = [np.sqrt(rng.uniform(0.0, 1.0, count))]
+    return points + [rng.uniform(0.0, TURN, count) for _ in range(splines.ndim - 1)]
+
+
+def solution(name: str):
+    """A smooth potential, and its -laplacian, as functions of the physical point."""
+    if name == "column":
+        wave = TURN / 2.0
+
+        def plane(x, y):
+            return np.exp(0.6 * x) * np.cos(1.1 * y - 0.3)
+
+        def potential(x, y, z):
+            return plane(x, y) * (2.0 + np.sin(wave * z))
+
+        def source(x, y, z):
+            shape = (1.1**2 - 0.6**2) * (2.0 + np.sin(wave * z))
+            return plane(x, y) * (shape + wave**2 * np.sin(wave * z))
+
+        return potential, source
+    k = (0.6, 1.1, -0.4)
+
+    def phase(*x):
+        return sum(a * b for a, b in zip(k, x, strict=False)) + 0.2
+
+    return (
+        lambda *x: np.sin(phase(*x)),
+        lambda *x: sum(a * a for a in k[: len(x)]) * np.sin(phase(*x)),
+    )
+
+
+def stiffness(integrals: PolarIntegrals, coefficient=1.0):
+    """The whole stiffness matrix, not split into modes."""
+    gradient = integrals.splines.gradient()
+    return (gradient.T @ integrals.mass(1, coefficient) @ gradient).tocsr()
+
+
+# The matrices ---------------------------------------------------------------------#
+@pytest.mark.parametrize("degree", [2, 3])
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_the_masses_are_symmetric_and_positive(name, degree) -> None:
+    splines = space(name, (2, 5, 3), degree)
+    integrals = PolarIntegrals(splines)
+    for form in (0, 1):
+        mass = integrals.mass(form).toarray()
+        assert mass.shape == (splines.num_dofs[form],) * 2
+        assert np.abs(mass - mass.T).max() < 1e-14 * np.abs(mass).max()
+        assert np.linalg.eigvalsh(mass)[0] > 0.0
+    values = np.linalg.eigvalsh(stiffness(integrals).toarray())
+    assert abs(values[0]) < 1e-12 * values[-1] < values[1]  # the constants only
+    with pytest.raises(ValueError, match="0- and 1-forms"):
+        integrals.mass(2)
+
+
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_the_masses_measure_the_volume_and_a_field(name) -> None:
+    """The integrals of 1 and of the energy of the potential x, against the exact ones."""
+    splines = space(name, (6, 24, 24))
+    integrals = PolarIntegrals(splines)
+    given = splines.map
+    area = np.pi * given.minor_radius**2 * given.elongation
+    volume = {
+        "disc": area,
+        "section": area,
+        "column": 2.0 * area,
+        # Pappus: the centre of the area lies at R0 - a delta / 4
+        "torus": TURN * area * (3.0 + 0.3 / 4.0),
+    }[name]
+    one = np.ones(splines.num_dofs[0])
+    assert integrals.volumes().sum() == pytest.approx(volume, rel=3e-5)
+    np.testing.assert_allclose(
+        integrals.mass(0) @ one, integrals.volumes(), rtol=1e-12, atol=1e-15
+    )
+    coordinate = integrals.load(lambda *x: x[0])
+    x = np.linalg.solve(integrals.mass(0).toarray(), coordinate)
+    assert x @ stiffness(integrals) @ x == pytest.approx(volume, rel=1e-4)
+
+
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_the_matrices_do_not_depend_on_the_quadrature(name) -> None:
+    """No term with 1/s is lost: the default order is within 1e-6, two more are exact."""
+    splines = space(name)
+    found = []
+    for order in (11, None, 7):
+        integrals = PolarIntegrals(splines, order)
+        found.append((integrals.mass(0), integrals.mass(1), stiffness(integrals)))
+    for matrices, tolerance in zip(found[1:], (1e-6, 1e-9), strict=True):
+        for low, high in zip(matrices, found[0], strict=True):
+            assert abs(low - high).max() < tolerance * abs(high).max()
+
+
+def test_the_coefficient_and_the_quadrature_are_checked() -> None:
+    splines = space("torus")
+    with pytest.raises(ValueError, match="order"):
+        PolarIntegrals(splines, 0)
+    with pytest.raises(TypeError, match="third axis"):
+        PolarPoisson(splines, lambda r, z, angle: 1.0 + 0.0 * angle)
+    with pytest.raises(ValueError, match="shape"):
+        PolarPoisson(splines, lambda r, z: np.ones(3))
+    for bad in (0.0, -1.0, np.nan, np.inf, lambda r, z: r - 3.0):
+        with pytest.raises(ValueError, match="positive"):
+            PolarPoisson(splines, bad)
+    with pytest.raises(ValueError, match="third axis"):
+        PolarIntegrals(space("disc")).axial_masses()
+
+
+# The solver -----------------------------------------------------------------------#
+@pytest.mark.parametrize(("degree", "order"), [(2, 3.0), (3, 4.0)])
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_a_known_potential_converges(name, degree, order) -> None:
+    potential, source = solution(name)
+    axial = 16 if name == "torus" else 8
+    errors = []
+    for fine in (1, 2):
+        splines = space(name, (4 * fine, 8 * fine, axial * fine), degree)
+        found = PolarPoisson(splines, wall=Dirichlet(potential)).solve(source)
+        logical = inside(splines)
+        exact = potential(*splines.physical_points(*logical))
+        errors.append(
+            np.abs(splines.evaluate(found, *logical, logical=True) - exact).max()
+        )
+    assert np.log2(errors[0] / errors[1]) > order - 0.2
+    assert errors[1] < 2e-2
+
+
+@pytest.mark.parametrize("degree", [2, 3])
+def test_the_first_eigenvalue_of_the_disc(degree) -> None:
+    """The square of the first zero of J0, at order 4 (the wall's distance to the circle)."""
+    errors = []
+    for cells in ((4, 8), (8, 16)):
+        splines = PolarSplines(cells, degree)
+        integrals = PolarIntegrals(splines)
+        free = splines.num_dofs[0] - cells[1]
+        value = eigsh(
+            stiffness(integrals)[:free, :free].tocsc(),
+            k=1,
+            M=integrals.mass(0)[:free, :free].tocsc(),
+            sigma=0.0,
+        )[0][0]
+        errors.append(abs(value / jn_zeros(0, 1)[0] ** 2 - 1.0))
+    assert errors[1] < 2e-4
+    assert np.log2(errors[0] / errors[1]) > 3.8
+
+
+@pytest.mark.parametrize("axial", [1, 2, 5, 6])
+@pytest.mark.parametrize("name", ["column", "torus"])
+@pytest.mark.parametrize("held", [True, False])
+def test_the_modes_solve_the_whole_system(name, axial, held) -> None:
+    """The residual of the unsplit matrix, for odd and even numbers of axial cells."""
+    splines = space(name, (3, 6, axial))
+
+    def coefficient(r, z):
+        return 1.0 + 0.3 * r * r + 0.1 * z
+
+    load = np.random.default_rng(axial).normal(size=splines.num_dofs[0])
+    wall = Dirichlet(lambda *x: x[0] * x[-1] + 1.0) if held else Neumann()
+    solver = PolarPoisson(splines, coefficient, wall)
+    if not held:
+        volumes = solver.integrals.volumes()
+        load -= load.sum() * volumes / volumes.sum()
+    found = solver.solve(charge=load)
+    residual = stiffness(solver.integrals, coefficient) @ found - load
+    free = splines.num_dofs[0] - (6 * axial if held else 0)
+    assert np.abs(residual[:free]).max() < 1e-11 * np.abs(load).max() * free
+    if held:
+        ring = [
+            a.ravel()
+            for a in np.meshgrid(
+                splines.cell_size[1] * np.arange(6),
+                splines.cell_size[2] * np.arange(axial),
+                indexing="ij",
+            )
+        ]
+        x = splines.physical_points(np.ones(6 * axial), *ring)
+        values = splines.evaluate(found, np.ones(6 * axial), *ring, logical=True)
+        np.testing.assert_allclose(values, x[0] * x[-1] + 1.0, atol=1e-11)
+    else:
+        assert abs(volumes @ found) < 1e-11
+
+
+def test_a_constant_wall_shifts_the_potential() -> None:
+    splines = space("torus")
+    load = splines.deposit(*inside(splines), charges=1e-3, logical=True)
+    zero = PolarPoisson(splines).solve(charge=load)
+    lifted = PolarPoisson(splines, wall=Dirichlet(2.5)).solve(charge=load)
+    np.testing.assert_allclose(lifted, zero + 2.5, atol=1e-12)
+    assert not PolarPoisson(splines).solve(0.0).any()
+
+
+def test_a_natural_wall_with_a_neutral_source() -> None:
+    """cos(pi z) on a column has no flux through the wall."""
+    errors = []
+    for axial in (6, 12):
+        splines = space("column", (3, 6, axial))
+        found = PolarPoisson(splines, wall=Neumann()).solve(
+            lambda x, y, z: np.pi**2 * np.cos(np.pi * z)
+        )
+        logical = inside(splines)
+        logical[2] = np.mod(logical[2], 2.0)
+        values = splines.evaluate(found, *logical, logical=True)
+        errors.append(np.abs(values - np.cos(np.pi * logical[2])).max())
+    assert errors[1] < 1e-3 and np.log2(errors[0] / errors[1]) > 3.8
+
+
+def test_a_natural_wall_refuses_a_net_charge() -> None:
+    splines = space("disc")
+    solver = PolarPoisson(splines, wall=Neumann())
+    with pytest.raises(ValueError, match="net charge"):
+        solver.solve(1.0)
+    with pytest.raises(ValueError, match="net charge"):
+        solver.solve(charge=splines.deposit(0.1, 0.2, charges=1.0))
+    pair = splines.deposit([0.1, -0.4], [0.2, 0.0], charges=[1.0, -1.0])
+    assert np.abs(solver.solve(charge=pair)).max() > 0.0
+    assert not solver.solve(charge=np.zeros(splines.num_dofs[0])).any()
+
+
+def test_what_the_solver_does_not_take(monkeypatch) -> None:
+    splines = space("disc")
+    solver = PolarPoisson(splines)
+    with pytest.raises(ValueError, match="either"):
+        solver.solve()
+    with pytest.raises(ValueError, match="either"):
+        solver.solve(1.0, charge=np.zeros(splines.num_dofs[0]))
+    with pytest.raises(ValueError, match="0-forms"):
+        solver.solve(charge=np.zeros(3))
+    with pytest.raises(ValueError, match="finite"):
+        solver.solve(np.nan)
+    with pytest.raises(NotImplementedError, match="natural"):
+        PolarPoisson(splines, wall=Neumann(1.0))
+    with pytest.raises(TypeError, match="Dirichlet or Neumann"):
+        PolarPoisson(splines, wall=0.0)
+    for value in (np.nan, lambda x, y: x / 0.0 * np.inf):
+        with np.errstate(all="ignore"), pytest.raises(ValueError, match="finite"):
+            PolarPoisson(splines, wall=Dirichlet(value)).solve(1.0)
+    monkeypatch.setattr(type(splines.map), "axisymmetric", False)
+    with pytest.raises(NotImplementedError, match="vary"):
+        PolarPoisson(splines)
+
+
+# Particles --------------------------------------------------------------------------#
+def test_one_cycle_gives_the_field_of_a_charge_density() -> None:
+    r"""Markers of $\rho = 8 - 16 r^2$ on the unit disc: $\phi = (1 - r^2)^2$, $E = -\nabla\phi$."""
+    # a low-discrepancy set, uniform over the disc: its noise is below the mesh's error
+    count = 20_000
+    index = np.arange(count) + 0.5
+    radius, angle = np.sqrt(index / count), TURN * np.mod(index * 0.6180339887498949, 1)
+    x, y = radius * np.cos(angle), radius * np.sin(angle)
+    charges = np.pi / count * (8.0 - 16.0 * radius**2)
+    exact = 4.0 * (1.0 - radius**2) * np.stack([x, y])
+    errors = []
+    for cells in ((4, 12), (8, 24)):
+        splines = PolarSplines(cells)
+        kept = splines.logical_points(x, y)[0] <= 1.0
+        load = splines.deposit(x, y, charges=charges)
+        assert load.sum() == pytest.approx(charges[kept].sum(), abs=1e-12)
+        potential = PolarPoisson(splines).solve(charge=load)
+        field = -splines.gather_gradient(potential, x, y)
+        errors.append(np.sqrt(np.mean((field - exact)[:, kept] ** 2)))
+    assert errors[1] < 3e-4
+    assert np.log2(errors[0] / errors[1]) > 2.7
+
+
+def test_the_particles_energy_is_the_fields() -> None:
+    """sum q phi = the integral of |E|^2, exactly in the discrete spaces."""
+    splines = space("torus")
+    solver = PolarPoisson(splines)
+    markers = inside(splines)
+    charges = np.random.default_rng(1).normal(size=1000)
+    phi = solver.solve(charge=splines.deposit(*markers, charges=charges, logical=True))
+    edges = splines.gradient_values(phi)
+    energy = edges @ solver.integrals.mass(1) @ edges
+    particles = charges @ splines.evaluate(phi, *markers, logical=True)
+    assert particles == pytest.approx(energy, rel=1e-11)
+
+
+def test_without_a_compiler_the_cycle_is_the_same() -> None:
+    splines = space("torus")
+    solver = PolarPoisson(splines)
+    markers = inside(splines)
+
+    def cycle():
+        load = splines.deposit(*markers, charges=1e-3, logical=True)
+        return splines.gather_gradient(
+            solver.solve(charge=load), *markers, logical=True
+        )
+
+    compiled = cycle()
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        np.testing.assert_allclose(cycle(), compiled, atol=1e-12)
+
+
+@pytest.mark.parametrize("ranks", [1, 2, 4])
+def test_the_cycle_on_ranks_gives_that_of_one(ranks) -> None:
+    pytest.importorskip("mpi4py")
+    if shutil.which("mpirun") is None:
+        pytest.skip("needs mpirun")
+    job = Path(__file__).with_name("_mpi_polar_poisson_job.py")
+    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    done = subprocess.run(
+        ["mpirun", "--oversubscribe", "-n", str(ranks), sys.executable, str(job)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        check=False,
+    )
+    assert "MPI_JOB_OK" in done.stdout, done.stdout[-2000:] + done.stderr[-3000:]

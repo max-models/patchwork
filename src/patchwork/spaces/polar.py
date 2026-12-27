@@ -557,6 +557,24 @@ class PolarSplines:
             self._component(points, (False,) * self.ndim) @ self.extraction(0)
         ).tocsr()
 
+    def edge_evaluation(self, *points: Any) -> tuple[Any, ...]:
+        r"""The matrices from the 1-forms to their logical components at logical points.
+
+        One ``(N, num_dofs[1])`` matrix per logical axis: the components along $s$, $\theta$
+        and the third axis, not yet the physical vector of `gather`.
+        """
+        self._check_axes(points)
+        points = tuple(np.atleast_1d(np.asarray(p, dtype=float)) for p in points)
+        extraction = self.extraction(1)
+        matrices, start = [], 0
+        for axis in range(self.ndim):
+            flags = tuple(axis == other for other in range(self.ndim))
+            tensor = self._component(points, flags)
+            stop = start + tensor.shape[1]
+            matrices.append((tensor @ extraction[start:stop]).tocsr())
+            start = stop
+        return tuple(matrices)
+
     def __repr__(self) -> str:
         """The cells, the degree and the number of potentials."""
         return (
