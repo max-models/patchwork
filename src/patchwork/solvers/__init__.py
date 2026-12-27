@@ -10,7 +10,8 @@ LU, PETSc, FFT, AMG), `multigrid` (geometric multigrid over the patches),
 `distributed` (the PETSc system distributed by rows) and
 `block_poisson` (`BlockPoisson`: a uniform grid split into blocks over the ranks,
 solved by PETSc, by `block_multigrid` or, for a box without bodies, by the
-distributed transforms of `block_fft`) and
+distributed transforms of `block_fft`), `polar_poisson` (`PolarPoisson`: a direct solve
+on the polar splines of a disc, column or torus) and
 `poisson` (the legacy cell-centred Poisson solve).
 """
 
@@ -38,6 +39,7 @@ from patchwork.solvers.distributed_multigrid import (
 from patchwork.solvers.multigrid import CompositeMultigrid, MultigridBackend
 from patchwork.solvers.nodal_poisson import NodalPoisson, solve_nodal_poisson
 from patchwork.solvers.poisson import solve_poisson
+from patchwork.solvers.polar_poisson import PolarPoisson
 
 __all__ = [
     "AMGBackend",
@@ -62,6 +64,7 @@ __all__ = [
     "NodalPoisson",
     "PetscBackend",
     "PetscSystem",
+    "PolarPoisson",
     "solve_nodal_poisson",
     "solve_poisson",
 ]

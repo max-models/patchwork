@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `PolarPoisson`: a direct solver of $-\nabla\cdot(\varepsilon\nabla\phi) = \rho$ on `PolarSplines`, 4th order with cubic
+  splines, with a given potential or no flux at the wall. On a column or a torus it solves mode by mode along the
+  third axis. It solves on the host, the whole system on every rank. `PolarIntegrals` has the mass matrices of the 0- and
+  1-forms and the loads.
 - `PolarSplines`: B-splines of degree 2 or 3 on a disc, a D-shaped cross-section, a straight column or a
   torus with a singular axis, where the potentials are $C^1$ and the electric fields continuous (the first-order
   construction of arXiv:2611.09292), with their exact sequence (`gradient`, `curl`, `divergence`).
