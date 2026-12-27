@@ -68,7 +68,6 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The version of the format is 2; files of version 1 are refused. The ranks send rank 0 runs of 4 MB
   instead of one patch at a time.
 - `AMRHierarchy.load` names the file when it is cut short or its header is damaged.
-||||||| 598c7b3
 - `NodalPoisson` refuses a coefficient that is not positive (a tensor that is not positive definite), not finite or
   complex, and checks the symmetry of a tensor relative to its size, also for entries as small as a permittivity.
 - `accumulate_halos` on the GPU with several ranks adds the copies of a node on the device and sends
