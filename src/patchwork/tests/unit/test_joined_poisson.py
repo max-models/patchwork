@@ -55,15 +55,17 @@ def device(n, refine=None):
         map=SquareRingMap(inner=INNER, radius=0.2, outer=OUTER),
     )
     core = AMRHierarchy((n // 2, n // 2), ((-INNER, INNER),) * 2)
-    if refine in ("edge", "edge4"):
+    if refine in ("edge", "edge4", "both"):
         # one patch on the outer side of the join, over half of the right side
         edge.add_patch(level=1, box=((2 * hi, 2 * hi + n // 4), (n // 2, n)))
     if refine == "edge4":
         edge.add_patch(
             level=2, box=((4 * hi, 4 * hi + n // 4), (5 * n // 4, 7 * n // 4))
         )
-    if refine == "ring":
+    if refine in ("ring", "ring4", "both"):
         ring.add_patch(level=1, box=((0, n // 4), (0, 4 * n)))
+    if refine == "ring4":
+        ring.add_patch(level=2, box=((0, n // 2), (0, 8 * n)))
     if refine == "core":
         core.add_patch(level=1, box=((0, n // 2), (0, n)))
     return [edge, ring, core]
@@ -93,7 +95,9 @@ def error(solver, potentials):
 
 
 @pytest.mark.parametrize("mass", ["consistent", "lumped", "centered"])
-@pytest.mark.parametrize("refine", [None, "edge", "edge4", "ring", "core"])
+@pytest.mark.parametrize(
+    "refine", [None, "edge", "edge4", "ring", "ring4", "core", "both"]
+)
 def test_second_order(mass, refine):
     """The error falls fourfold per halving, also with one side of a join refined."""
     errors = [error(*solved(n, refine, mass=mass)[::2]) for n in (32, 64)]
@@ -113,6 +117,77 @@ def test_flux_is_conserved(refine):
         for block, source in zip(solver.blocks[1:], sources[1:], strict=True)
     )
     assert -solver.flux(0, potentials, sources)[1] == pytest.approx(inside, rel=1e-10)
+
+
+@pytest.mark.parametrize("cells", [1, 2])
+def test_a_core_of_a_few_cells(cells):
+    """A core of one cell or four, in a ring of two cells across: conservative, no error."""
+    core = AMRHierarchy((cells, cells), ((-INNER, INNER),) * 2)
+    ring = AMRHierarchy(
+        (2, 4 * cells),
+        ((0.0, 2.0), (0.0, 4.0)),
+        periodic=(False, True),
+        map=SquareRingMap(inner=INNER, radius=0.2, outer=OUTER),
+    )
+    solver = JoinedPoisson([core, ring], [((0, SQUARE), (1, "x_lower"))])
+    sources = [np.ones(block.nodes.num_nodes) for block in solver.blocks]
+    potentials = solver.solve(sources)
+    # the potential in the middle of a square of side 1/2 is 0.0737 / 4
+    assert potentials[0].max() == pytest.approx(0.0184, rel=0.5)
+    first, second = solver.flux(0, potentials, sources)
+    assert -first == pytest.approx((2.0 * INNER) ** 2, rel=1.0e-12)
+    assert first + second == pytest.approx(0.0, abs=1.0e-15)
+
+
+def test_little_heat_leaks_across_the_field_at_the_joins():
+    """Flux surfaces with an X-point that cross both joins, at 1e6 times the conductivity.
+
+    The leak is the excess of the source's power on the exact temperature over
+    that on the computed one, in units of the conductivity across the field.
+    """
+
+    def temperature(x, y):
+        return np.cos(2.0 * np.pi * (x + 0.07)) * np.cos(2.0 * np.pi * (y - 0.03))
+
+    def tensor(x, y):
+        x, y = x + 0.07, y - 0.03
+        slope = (
+            2.0
+            * np.pi
+            * np.array(
+                [
+                    -np.sin(2.0 * np.pi * x) * np.cos(2.0 * np.pi * y),
+                    -np.cos(2.0 * np.pi * x) * np.sin(2.0 * np.pi * y),
+                ]
+            )
+        )
+        along = np.array([slope[1], -slope[0]]) / np.maximum(np.hypot(*slope), 1.0e-30)
+        cells = 1.0e6 * np.einsum("in,jn->nij", along, along)
+        return cells + np.eye(2)
+
+    def leak(n):
+        blocks = device(n)
+        fixed = {face: Dirichlet(temperature) for face in SQUARE}
+        solver = JoinedPoisson(
+            blocks,
+            JOINS,
+            faces=[fixed, None, None],
+            coefficient=[tensor(*CompositeNodes(h).cell_centers.T) for h in blocks],
+            mass="centered",
+        )
+        given = [temperature(*b.nodes.coordinates.T) for b in solver.blocks]
+        sources = [8.0 * np.pi**2 * value for value in given]
+        found = solver.solve(sources)
+        power = [b.volumes * s for b, s in zip(solver.blocks, sources, strict=True)]
+        exactly = sum((p * u).sum() for p, u in zip(power, given, strict=True))
+        return (
+            exactly / sum((p * u).sum() for p, u in zip(power, found, strict=True))
+            - 1.0
+        )
+
+    leaks = [leak(n) for n in (64, 128)]
+    assert abs(leaks[0]) < 0.05
+    assert abs(leaks[1]) < 0.005
 
 
 # Two halves of a rectangle: the same problem as on one mesh --------------------#
@@ -212,6 +287,26 @@ def test_the_potential_is_continuous():
     )
 
 
+def test_a_linear_potential_is_exact():
+    """Also where nodes of the finer side hang from a node with a prescribed value."""
+
+    def linear(x, y):
+        return 1.0 + 2.0 * x - 3.0 * y
+
+    solver = JoinedPoisson(
+        halves(8, right=(8, 32)),
+        HALVES,
+        faces=[
+            {face: Dirichlet(linear) for face in SQUARE if face != side}
+            for side in ("x_upper", "x_lower")
+        ],
+    )
+    found = solver.solve([np.zeros(b.nodes.num_nodes) for b in solver.blocks])
+    for block, potential in zip(solver.blocks, found, strict=True):
+        expected = linear(*block.nodes.coordinates.T)
+        np.testing.assert_allclose(potential, expected, atol=1.0e-12)
+
+
 def test_four_blocks_meet_at_a_node():
     """The corner of four blocks is one unknown."""
     quarters = [
@@ -289,6 +384,9 @@ def test_what_does_not_fit_is_refused():
         JoinedPoisson(halves(right=(6, 9)), HALVES)
     with pytest.raises(ValueError, match="do not fit"):  # the wrong side
         JoinedPoisson(good, [((0, "x_upper"), (1, "x_upper"))])
+    _, ring, core = device(16)
+    with pytest.raises(ValueError, match="do not fit"):  # one side of the four
+        JoinedPoisson([ring, core], [((0, "x_lower"), (1, "x_lower"))])
     with pytest.raises(ValueError, match="one block only"):
         JoinedPoisson(good, HALVES, faces=[{"y_lower": Neumann(0.0)}, None])
     insulated = [
@@ -305,5 +403,35 @@ def test_what_does_not_fit_is_refused():
         solver.solve([np.zeros(3)])
     with pytest.raises(ValueError, match="nodes of block 1"):
         solver.solve([np.zeros(solver.blocks[0].nodes.num_nodes), np.zeros(3)])
+    with pytest.raises(TypeError, match="block 1 is complex"):
+        solver.solve(
+            [
+                np.zeros(b.nodes.num_nodes, t)
+                for b, t in zip(solver.blocks, (float, complex), strict=True)
+            ]
+        )
     with pytest.raises(ValueError, match="one entry per block"):
         solver.set_coefficient([1.0])
+    good[0].add_patch(level=1, box=((2, 6), (2, 6)))  # the mesh changed since
+    with pytest.raises((ValueError, RuntimeError), match="hierarchy"):
+        solver.solve([np.zeros(block.nodes.num_nodes) for block in solver.blocks])
+
+
+def test_one_block_and_other_units():
+    """Without joins it is `NodalPoisson`; lengths of any size and an offset match."""
+    mesh = AMRHierarchy((8, 8), ((0.0, 1.0),) * 2)
+    single = NodalPoisson(mesh, mass="consistent")
+    source = np.arange(81.0)
+    found = JoinedPoisson([mesh], []).solve([source])[0]
+    np.testing.assert_allclose(found, single.solve(source), atol=1.0e-13)
+    for size, offset in ((1.0e-7, 0.0), (1.0e6, 0.0), (1.0, 1.0e3)):
+        half = [
+            AMRHierarchy((4, 8), ((offset + a * size, offset + b * size), (0.0, size)))
+            for a, b in ((0.0, 0.5), (0.5, 1.0))
+        ]
+        potentials = JoinedPoisson(half, HALVES).solve([np.ones(45), np.ones(45)])
+        np.testing.assert_allclose(
+            max(u.max() for u in potentials) / size**2,
+            single.solve(np.ones(81)).max(),
+            rtol=1.0e-9,
+        )

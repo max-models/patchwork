@@ -406,6 +406,8 @@ class JoinedPoisson:
             )
         sides = []
         for b, (block, source) in enumerate(zip(self.blocks, sources, strict=True)):
+            if np.iscomplexobj(source):
+                raise TypeError(f"the source of block {b} is complex")
             values = np.asarray(source, dtype=float)
             if values.shape != (block.nodes.num_nodes,):
                 raise ValueError(
