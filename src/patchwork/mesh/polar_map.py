@@ -27,6 +27,14 @@ def _in_turn(module: Any, angle: Any) -> Any:
     return module.where(angle >= TURN, 0.0, angle)
 
 
+def real_values(module: Any, values: Any) -> Any:
+    """``values`` as a float64 array; complex ones are refused, not cut to their real part."""
+    values = module.asarray(values)
+    if values.dtype.kind == "c":
+        raise TypeError("the values must be real, got complex ones")
+    return values.astype(float, copy=False)
+
+
 @method(
     equations={
         "circle": r"v_c(\theta) = \lambda \sum_j \cos\theta_j\, N_j(\theta), \qquad v_s(\theta) = \lambda \sum_j \sin\theta_j\, N_j(\theta), \qquad v_c(\theta_j) = \cos\theta_j",
@@ -168,12 +176,13 @@ class PolarSplineMap(CoordinateMap):
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The physical points of the logical ones, one array per axis."""
         module = xp.get_array_module(*logical)
-        s = module.asarray(logical[0], dtype=float)
+        logical = tuple(real_values(module, values) for values in logical)
+        s = logical[0]
         vc, vs, _, _ = self._circle(logical[1])
         radius, height = self._shape(s * vc, s * vs)
         if self.ndim == 2:
             return radius, height
-        third = module.asarray(logical[2], dtype=float)
+        third = logical[2]
         if not self.toroidal:
             return tuple(module.broadcast_arrays(radius, height, third))
         x, y = radius * module.cos(third), -radius * module.sin(third)
@@ -181,8 +190,9 @@ class PolarSplineMap(CoordinateMap):
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$DF$ at the logical points: ``(ndim, ndim) + shape``; singular at $s = 0$."""
-        s = np.asarray(logical[0], dtype=float)
-        vc, vs, dc, ds = self._circle(np.asarray(logical[1], dtype=float))
+        logical = tuple(real_values(np, values) for values in logical)
+        s = logical[0]
+        vc, vs, dc, ds = self._circle(logical[1])
         shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
         a, q = self.minor_radius, s * vs
         poloidal = np.zeros((2, 2) + shape)
@@ -207,8 +217,9 @@ class PolarSplineMap(CoordinateMap):
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$\det DF$: 0 at the axis, positive everywhere else."""
-        s = np.asarray(logical[0], dtype=float)
-        vc, vs, dc, ds = self._circle(np.asarray(logical[1], dtype=float))
+        logical = tuple(real_values(np, values) for values in logical)
+        s = logical[0]
+        vc, vs, dc, ds = self._circle(logical[1])
         value = self.elongation * self.minor_radius**2 * s * (vc * ds - vs * dc)
         if self.toroidal:
             value = value * self._shape(s * vc, s * vs)[0]
@@ -223,7 +234,7 @@ class PolarSplineMap(CoordinateMap):
         $[0, 2\pi)$; the axis itself gets $\theta = 0$.
         """
         module = xp.get_array_module(*physical)
-        points = [module.asarray(values, dtype=float) for values in physical]
+        points = [real_values(module, values) for values in physical]
         if self.toroidal:
             radius, height = module.hypot(points[0], points[1]), points[2]
         else:

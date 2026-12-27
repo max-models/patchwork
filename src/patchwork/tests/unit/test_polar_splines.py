@@ -412,9 +412,11 @@ def test_a_physical_point_of_the_wall_is_inside(name, offset, dtype) -> None:
     load = splines.deposit(*physical, charges=1.0)
     assert load.sum() == pytest.approx(5000.0, rel=1e-13)
     # one coordinate of single precision is enough to round the point
-    physical[1] = physical[1].astype(np.float64)
-    load = splines.deposit(*physical, charges=1.0)
-    assert load.sum() == pytest.approx(5000.0, rel=1e-13)
+    for axis in (0, 1):
+        mixed = list(physical)
+        mixed[axis] = mixed[axis].astype(np.float64)
+        load = splines.deposit(*mixed, charges=1.0)
+        assert load.sum() == pytest.approx(5000.0, rel=1e-13)
 
 
 @pytest.mark.parametrize(("dtype", "beyond"), [(np.float64, 1e-12), (np.float32, 1e-4)])
@@ -495,6 +497,20 @@ def test_complex_numbers_are_refused() -> None:
     ):
         with pytest.raises(TypeError, match="real"):
             call()
+
+
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_complex_positions_are_refused(name) -> None:
+    splines = space(name)
+    for axis in range(splines.ndim):
+        given = [np.array([0.1, 0.2])] * splines.ndim
+        given[axis] = given[axis] + 1j
+        for points_of in (splines.logical_points, splines.physical_points):
+            with pytest.raises(TypeError, match="real"):
+                points_of(*given)
+        for name_of in ("inverse", "physical", "jacobian", "det"):
+            with pytest.raises(TypeError, match="real"):
+                getattr(splines.map, name_of)(tuple(given))
 
 
 def test_the_markers_are_not_changed_and_may_be_none_or_one() -> None:
