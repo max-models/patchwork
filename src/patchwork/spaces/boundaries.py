@@ -73,7 +73,9 @@ class EmbeddedDirichlet:
     periodic face ``inside`` is then the node's image beyond the face), and the
     equation of the outside node uses the distance to the surface instead of
     the mesh spacing: the Shortley-Weller stencil at nodes with four equal
-    cells around them, a two-point flux to the surface elsewhere.
+    cells around them, a two-point flux to the surface elsewhere. On a mapped
+    hierarchy and with ``NodalPoisson(mass="centered")`` the nodes inside next to
+    the surface are extrapolated through it instead (`patchwork.spaces.ghosts`).
     """
 
     inside: Callable[[np.ndarray], Any]

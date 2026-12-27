@@ -48,6 +48,7 @@ src/patchwork/
     owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
+    ghosts.py            ghost_extension: values behind a body's surface (mapped or centered)
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
     cell_operator.py     CellOperator: -div(a grad u) + c u = f on leaf cells;

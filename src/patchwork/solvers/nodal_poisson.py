@@ -66,6 +66,7 @@ from patchwork.spaces.boundaries import (
     faces_of,
 )
 from patchwork.spaces.distributed_nodes import DistributedNodes
+from patchwork.spaces.ghosts import ghost_extension
 from patchwork.spaces.mapped import (
     centered_stiffness_blocks as mapped_centered_stiffness_blocks,
 )
@@ -329,6 +330,7 @@ def _node_box(
         "centered": r"A = T^\top \Big(\sum_K |K|\, D_K^\top (\mathsf{K} - k_\perp \mathsf{I})\, D_K + k_\perp G^\top M_1^\mathrm{consistent} G\Big)\, T \quad \text{(centered: } D_K u \text{ the gradient at the centre of cell } K\text{, } k_\perp = \lambda_\min(\mathsf{K})\text{)}",
         "neumann": r"b_{N,p} \mathrel{+}= \tfrac12 |e|\, g \quad \text{for each end } p \text{ of a boundary edge } e",
         "cut_edge": r"A_{pp} \mathrel{+}= \frac{g}{\theta}, \qquad b_p \mathrel{+}= \frac{g}{\theta}\, U_k, \qquad \theta = \max(\theta_\mathrm{found}, \theta_\mathrm{min})",
+        "ghost": r"\phi_g = 2U_k - \phi_h(2\mathbf{s} - \mathbf{x}_g) \ \text{(on a map or centered: every node } g \text{ in body } k \text{ that shares a cell with one outside, } \mathbf{s} \text{ the nearest surface point)}",
         "neumann_body": r"\partial_a\phi(\mathbf{s}) \approx g_k\,\mathbf{n}\cdot\mathbf{e}_a: \quad A_{pp} = V_p\frac{2}{a_o(a_o + 2d)}, \ A_{p,o} = -A_{pp}, \ b_p \mathrel{+}= V_p\frac{2\,g_k\,\mathbf{n}\cdot\mathbf{e}_a}{a_o + 2d} \text{ (the quadratic through } \phi_o, \phi_p, \partial_a\phi(\mathbf{s})\text{)}",
         "shortley_weller": r"A_{pp} = h_x h_y \sum_\mathrm{axes} \Big(\frac{2}{a_-(a_- + a_+)} + \frac{2}{a_+(a_- + a_+)}\Big), \qquad A_{p,\pm} = -\,h_x h_y\,\frac{2}{a_\pm(a_- + a_+)}",
         "cylindrical": r"g = 2\pi\,\bar r\,\frac{h_\perp}{2 h_a}, \quad \bar r = \tfrac12(r_e + r_K), \qquad V_p = \sum_{K \ni p} 2\pi\,\tfrac12(r_p + r_K)\,\frac{|K|}{4}, \qquad A_{p,r\pm} = -V_p\Big(\frac{2}{a_\pm(a_- + a_+)} \pm \frac{1}{r_p (a_- + a_+)}\Big)",
@@ -354,6 +356,7 @@ def _node_box(
         "patchwork.spaces.mass.edge_mass_blocks",
         "patchwork.spaces.mass.centered_stiffness_blocks",
         "patchwork.spaces.nodes.CompositeNodes.mass",
+        "patchwork.spaces.ghosts.ghost_extension",
     ),
     symbolic=_nodal_rules,
     problem=_nodal_problem,
@@ -371,7 +374,11 @@ class NodalPoisson:
     the rectangle's faces, and ``"inner"`` is the rest: the edges inside the
     rectangle. ``embedded`` are bodies at fixed potentials
     (`EmbeddedDirichlet`) or with a prescribed normal derivative
-    (`EmbeddedNeumann`); where they overlap the last one listed wins.
+    (`EmbeddedNeumann`); where they overlap the last one listed wins. On a mapped
+    hierarchy and with ``mass="centered"`` they are bodies at fixed potentials, whose
+    nodes next to the surface get values extrapolated through it
+    (`patchwork.spaces.ghosts`) in place of the cut edges: second order also with a
+    tensor.
 
     ``backend`` solves the assembled operator (`patchwork.solvers.backends`): a
     `Backend` or its name. ``"lu"`` (the default)
@@ -410,8 +417,8 @@ class NodalPoisson:
     ``T^T M0`` of the consistent node mass (`CompositeNodes.mass`). Both are
     assembled from the same per-cell blocks (`patchwork.spaces.mass`). The
     consistent scheme is exact for bilinear potentials, also across
-    coarse–fine interfaces, takes no embedded bodies (their cut edges are
-    finite differences), and is solved by LU or PETSc (``"auto"`` takes the
+    coarse–fine interfaces, takes no embedded bodies (its load would take
+    the source inside them), and is solved by LU or PETSc (``"auto"`` takes the
     LU): the FFT diagonalizes only the five-point stencil. ``"centered"`` is
     for strongly anisotropic coefficients, such as heat conduction or diffusion
     along a magnetic field: the coefficient acts on the gradient at the centre of
@@ -419,7 +426,7 @@ class NodalPoisson:
     nothing of $k_\parallel$ leaks across the field, where the error of the other
     two grows with $k_\parallel / k_\perp$. It has the control volumes and the load of
     the lumped scheme and, for an isotropic coefficient, the operator of the consistent one. On
-    mapped patches it is the one that takes a tensor. It takes no bodies, edge
+    mapped patches it is the one that takes a tensor. It takes no edge
     coefficient or cylindrical metric. The algebraic multigrid behind PETSc and AMG does not
     converge at high ratios: on a mesh of 128 x 128 cells PETSc reaches about 1e4 and AMG less
     than 1e2. LU solves it up to a ratio of 1e9 (round-off adds to the leak from about 1e12), and
@@ -458,6 +465,31 @@ class NodalPoisson:
         #: Whether each body prescribes a normal derivative (`EmbeddedNeumann`).
         self._neumann_body = np.array(
             [isinstance(body, EmbeddedNeumann) for body in self._embedded] + [False]
+        )
+
+    @property
+    def _extrapolates(self) -> bool:
+        """Whether the bodies enter through ghost values (`ghosts`), not through cut edges."""
+        mapped = self.nodes.hierarchy.mapped
+        return bool(self._embedded) and (mapped or self.mass == "centered")
+
+    def _extend(self) -> None:
+        """The node values the cells see, from the unknowns and from the bodies' potentials."""
+        nodes = cast(CompositeNodes, self.nodes)
+        self._extension, self._extension_walls = nodes.reduction, None
+        if not self._extrapolates:
+            return
+        if self._neumann_body.any():
+            raise NotImplementedError(
+                "a mapped hierarchy and mass='centered' take bodies at a potential "
+                "(EmbeddedDirichlet) only, no EmbeddedNeumann"
+            )
+        assert self._owner is not None
+        self._extension, self._extension_walls = ghost_extension(
+            nodes,
+            self._owner,
+            cast("tuple[EmbeddedDirichlet, ...]", self._embedded),
+            self._min_fraction,
         )
 
     def _fractions(self, outside: np.ndarray, inside: np.ndarray) -> np.ndarray:
@@ -760,13 +792,13 @@ class NodalPoisson:
         """The operator of a mapped patch, cell by cell (`mapped.stiffness_blocks`).
 
         The nodal stiffness ``G^T M1 G`` with the mapped edge mass: the metric
-        enters every cell's block. Bodies and the per-edge coefficient are not
-        supported on a map yet.
+        enters every cell's block. The per-edge coefficient is not supported on
+        a map yet.
         """
         nodes = cast(CompositeNodes, self.nodes)
-        if self._embedded or self._edge_scale is not None:
+        if self._edge_scale is not None:
             raise NotImplementedError(
-                "a mapped hierarchy takes no embedded bodies or per-edge coefficient"
+                "a mapped hierarchy takes no per-edge coefficient"
             )
         pick = slice(None) if cells is None else cells
         cells_of_map = (
@@ -817,7 +849,8 @@ class NodalPoisson:
         n = nodes.num_nodes
         if self._tensor is not None or self._edge_scale is not None:
             return self._weighted_operator(cells)
-        solid = None if self._owner is None else self._owner >= 0
+        cut = self._owner is not None and not self._extrapolates
+        solid = self._owner >= 0 if cut and self._owner is not None else None
 
         # Every leaf cell's edges (four in 2D, twelve in 3D, itself in 1D), each
         # with its share of the stencil's conductance: the diagonal of the edge
@@ -1082,6 +1115,8 @@ class NodalPoisson:
         """
         assert self._moved is not None
         old, nodes_change = self._moved
+        if self._extrapolates or old._extrapolates:
+            return None  # a ghost may take its value from beyond the cells of a row
         nodes = cast(CompositeNodes, self.nodes)
         cells = np.zeros(nodes.cell_span.size, dtype=bool)
         for new_values, old_values in (
@@ -1160,7 +1195,9 @@ class NodalPoisson:
         change = None if self._moved is None else self._splice_rows(pick)
         if change is None:
             operator, wall = self._operator(self._cells)
-            reduced = sparse.csr_matrix(pick @ operator @ reduction)
+            reduced = sparse.csr_matrix(pick @ operator @ self._extension)
+            if self._extension_walls is not None:
+                wall = -(operator @ self._extension_walls)
             del operator
             self.stiffness = reduced[:, self._unknowns].tocsr()
             self._stiffness_lift = reduced[:, fixed].tocsr()
@@ -1187,6 +1224,7 @@ class NodalPoisson:
         nodes = cast(CompositeNodes, self.nodes)
         n = nodes.num_nodes
         self._classify_bodies()
+        self._extend()
 
         self.fixed = np.zeros(n, dtype=bool)
         for face, condition in self._faces.items():
@@ -1309,10 +1347,11 @@ class NodalPoisson:
         """The tensor per leaf cell and the square roots of the edge coefficient per cell edge."""
         if coefficient is None and edge_coefficient is None:
             return None, None
-        if self._embedded:
+        if self._embedded and not self._extrapolates:
             raise ValueError(
                 "a coefficient takes no embedded bodies: their cut edges and "
-                "Shortley-Weller rows are those of the Laplacian"
+                "Shortley-Weller rows are those of the Laplacian (mass='centered' "
+                "takes both)"
             )
         nodes = cast(CompositeNodes, self.nodes)
         count, ndim = nodes.cell_lower.shape[0], nodes.ndim
@@ -2057,10 +2096,10 @@ class NodalPoisson:
             if mass != "lumped":
                 raise ValueError("metric='cylindrical' takes mass='lumped'")
         self.metric = metric
-        if mass != "lumped" and embedded:
+        if mass == "consistent" and embedded:
             raise ValueError(
-                "the embedded bodies' cut edges are finite differences: "
-                "they take mass='lumped'"
+                "the embedded bodies take mass='lumped' or 'centered': the consistent "
+                "load would take the source inside them"
             )
         self.mass = mass
         self.backend = backend_of(backend)

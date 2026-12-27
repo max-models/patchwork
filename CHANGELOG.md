@@ -7,6 +7,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
+  `mass="centered"` on any, together with a tensor coefficient. The nodes behind the surface get mirrored
+  values (`patchwork.spaces.ghosts`). It is second order in `TokamakMap`, also where a patch ends on the
+  surface. With a conductivity ratio of 1e3 the error is that of the mesh without a body wherever the surface lies
+  between the nodes; at 1e6 as well, but for single places of the surface with up to 3 times the error.
 - `PolarPoisson`: a direct solver of $-\nabla\cdot(\varepsilon\nabla\phi) = \rho$ on `PolarSplines`, 4th order with cubic
   splines, with a given potential or no flux at the wall. On a column or a torus it solves mode by mode along the
   third axis. It solves on the host, the whole system on every rank. `PolarIntegrals` has the mass matrices of the 0- and
