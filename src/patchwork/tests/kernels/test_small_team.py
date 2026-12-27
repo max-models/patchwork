@@ -45,7 +45,7 @@ def _patches_case(name, ndim, count):
     points, values = tests._markers(case, n=count)
     cell = np.floor(points[0] / case["spacing"][0])
     points[0, (cell >= 2) & (cell < 4)] = 0.7 * case["spacing"][0]
-    points[:, -1] = 2.5 * case["spacing"]
+    points[:, -1] = 2.5 * case["spacing"][: len(points)]
     values[-1] = 1.0
     if "scatter" in name:
         return [*tests._args(case, points, values)]

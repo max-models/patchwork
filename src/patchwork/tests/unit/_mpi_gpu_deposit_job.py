@@ -4,7 +4,8 @@ Run under ``mpirun -n N`` (N = 1, 2, 3). `deposit_and_gather`: rank 0 owns the o
 patch; the other ranks have no local patches and still join the collectives.
 `accumulation`: patches of two levels on every rank, the field against the host's
 and the copies between host and device counted. `exchange`: the halo fill and the
-restriction against the host's.
+restriction against the host's. `markers`: deposit and gather with patches of two levels
+on every rank, and a marker on a wrong rank.
 Prints ``MPI_GPU_JOB_OK`` when everything matches.
 """
 
@@ -135,6 +136,68 @@ def fields(mesh: AMRHierarchy) -> list[np.ndarray]:
     ]
 
 
+def markers(case: str, device: bool) -> list[np.ndarray]:
+    """Deposit and gather of this rank's markers in ``case``; one on a wrong rank raises."""
+    mesh = build(case, np.float64, "node")
+    rng = np.random.default_rng(11)
+    x = rng.uniform(0.0, 1.0, (mesh.ndim, 600))
+    x[:, :4] = 0.0, 1.0, 0.5, 0.25
+    q = rng.normal(size=600)
+    owner = mesh.owner(*x, name="q")
+    mine = owner == RANK
+    move = xp.to_cupy if device else np.asarray
+    here = move(np.ascontiguousarray(x[:, mine]))
+    mesh.deposit(*here, move(q[mine]), "q")
+    results = fields(mesh)
+    fill(mesh, 4)
+    results.append(xp.to_numpy(mesh.interpolate(*here, "q")))
+    if SIZE > 1:  # rank 0 gives a marker of the last rank: all ranks must see it
+        wrong = mine.copy()
+        if RANK == 0:
+            wrong[np.flatnonzero(owner == owner.max())[0]] = True
+        there = move(np.ascontiguousarray(x[:, wrong]))
+        for call in (
+            lambda: mesh.deposit(*there, move(q[wrong]), "q"),
+            lambda: mesh.interpolate(*there, "q"),
+        ):
+            try:
+                call()
+            except ValueError as error:
+                assert "rank that owns them" in str(error)
+            else:
+                raise AssertionError("a marker on a wrong rank was taken")
+    return results
+
+
+def compare(host: list, device: list, dtype: Any, tolerance: float, what: Any) -> None:
+    for a, b in zip(host, device, strict=True):
+        for x, y in zip(a, b, strict=True):
+            assert y.dtype == dtype
+            scale = max(float(np.abs(x).max(initial=0.0)), 1.0)
+            np.testing.assert_allclose(
+                y, x, rtol=0, atol=tolerance * scale, err_msg=str(what)
+            )
+
+
+@contextmanager
+def on_device() -> Iterator[None]:
+    with (
+        kernel_testing.fake_cupy_session(),
+        xp.kernels.use_device_kernel_implementation("cuda"),
+    ):
+        xp.mpi.set_mpi_cuda_aware(False)
+        yield
+
+
+def markers_on_the_device() -> None:
+    """The one-pass deposit and gather on the device give the host's values."""
+    for case in ("2d", "3d", "split"):
+        host = markers(case, False)
+        with on_device():
+            device = markers(case, True)
+        compare([host], [device], np.float64, 1e-12, (case, "markers"))
+
+
 def charge(mesh: AMRHierarchy) -> tuple[float, float]:
     """The sum of the field and of its absolute values, without the halos."""
     values = [xp.to_numpy(p.field("q").local) for p in mesh.local_patches]
@@ -227,26 +290,6 @@ def exchanged(case: str, open_box: bool) -> list[list[np.ndarray]]:
     return results
 
 
-def compare(host: list, device: list, dtype: Any, tolerance: float, what: Any) -> None:
-    for a, b in zip(host, device, strict=True):
-        for x, y in zip(a, b, strict=True):
-            assert y.dtype == dtype
-            scale = max(float(np.abs(x).max(initial=0.0)), 1.0)
-            np.testing.assert_allclose(
-                y, x, rtol=0, atol=tolerance * scale, err_msg=str(what)
-            )
-
-
-@contextmanager
-def on_device() -> Iterator[None]:
-    with (
-        kernel_testing.fake_cupy_session(),
-        xp.kernels.use_device_kernel_implementation("cuda"),
-    ):
-        xp.mpi.set_mpi_cuda_aware(False)
-        yield
-
-
 def accumulation() -> None:
     """`accumulate_halos` on the device gives the host's field."""
     for case in CASES:
@@ -274,6 +317,7 @@ def exchange() -> None:
 if __name__ == "__main__":
     accumulation()
     exchange()
+    markers_on_the_device()
     with on_device():
         deposit_and_gather()
     WORLD.Barrier()

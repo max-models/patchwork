@@ -628,3 +628,110 @@ for ndim, periodic, levels in product((1, 2, 3), (False, True), (1, 2)):
 
 def test_a_second_halo_fill_and_restriction_build_and_copy_nothing() -> None:
     kernel_testing.run_in_fake_cupy_subprocess(SCHEDULES_CHECK, timeout=900)
+
+
+MARKERS_CHECK = """
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+from cunumpy.profiling import count_transfers
+
+from patchwork import AMRHierarchy
+from patchwork.mesh import hierarchy
+
+uploads = []
+
+
+def run(ndim, periodic, dtype, device, active="cupy"):
+    mesh = AMRHierarchy(
+        base_shape=(12,) * ndim,
+        base_boxes=[((0, 4),) + ((0, 12),) * (ndim - 1), ((8, 12),) + ((0, 12),) * (ndim - 1)],
+        bounds=((-0.3, 0.7),) * ndim,
+        periodic=(False,) + (periodic,) * (ndim - 1),
+    )
+    mesh.add_patch(level=1, box=((2, 8),) + ((4, 12),) * (ndim - 1))
+    mesh.allocate_field("q", centering="node", halo=1)
+    rng = np.random.default_rng(3)
+    x = rng.uniform(-0.3, 0.7, (ndim, 400))
+    x[:, :12] = np.array(mesh.spacing(1))[:, None] * np.arange(12, 24) - 0.3  # on faces
+    x[0, 12:15] = -0.3, 0.7, 0.2
+    x[-1, 15:20] = np.nan, np.inf, 1.4, 1e30, -1e30  # outside, or around the period
+    x, q = x.astype(dtype), rng.normal(size=400)
+    results = []
+
+    def step(positions, charge):
+        with xp.use_backend(active if device else "numpy"):
+            mesh.deposit(*positions, charge, "q")
+            found = [mesh.interpolate(*positions, "q")]
+        assert all(xp.is_gpu(f) == device for f in found)
+        found += [patch.field("q").local_with_halos for patch in mesh.local_patches]
+        assert all(xp.is_gpu(f) == device for f in found)
+        results.extend(xp.to_numpy(f).copy() for f in found)
+
+    if not device:
+        step(x, q)
+        step(x[:, ::-1], q)
+    else:
+        a, b = xp.asarray(x), xp.asarray(q)
+        turned = xp.asarray(np.ascontiguousarray(x[:, ::-1]))
+        step(a, b)
+        uploads.clear()
+        with count_transfers() as counter:
+            with xp.use_backend(active):
+                mesh.deposit(*turned, b, "q")
+                mesh.interpolate(*turned, "q")
+        assert not uploads and not counter.events, (uploads, counter.events)
+        step(turned, b)
+        # rows further apart than they are long are read in place, others are joined
+        wide = xp.zeros((ndim, 500))
+        wide[:, 50:450] = a
+        rows = tuple(wide[:, 50:450])
+        matrix = mesh._point_matrix(rows)
+        assert matrix.data.ptr == rows[0].data.ptr and matrix.shape == (ndim, 400)
+        joined = mesh._point_matrix(tuple(xp.zeros(5) + k for k in range(ndim)))
+        assert np.array_equal(xp.to_numpy(joined), np.arange(ndim)[:, None] * np.ones(5))
+        nothing = tuple(a[:, :0])
+        assert mesh.interpolate(*nothing, "q").shape == (0,)
+    # a new patch: the tables are made again
+    mesh.add_patch(level=1, box=((16, 20),) + ((4, 12),) * (ndim - 1))
+    step(*((xp.asarray(x), xp.asarray(q)) if device else (x, q)))
+    return results
+
+
+def counted(function):
+    def upload(values, *args, **kwargs):
+        if isinstance(values, np.ndarray):
+            uploads.append(values.nbytes)
+        return function(values, *args, **kwargs)
+    return upload
+
+
+def forbidden(*args, **kwargs):
+    raise AssertionError("the general path ran")
+
+
+for ndim in (1, 2, 3):
+    for periodic in (False, True):
+        for dtype in (np.float64, np.float32):
+            host = run(ndim, periodic, dtype, False)
+            with kernel_testing.fake_cupy_session(), \\
+                    xp.kernels.use_device_kernel_implementation("cuda"):
+                import cupy
+                kept, general = cupy.asarray, hierarchy.AMRHierarchy._linear_corners
+                cupy.asarray = counted(kept)
+                hierarchy.AMRHierarchy._linear_corners = forbidden
+                try:
+                    device = run(ndim, periodic, dtype, True)
+                finally:
+                    cupy.asarray = kept
+                    hierarchy.AMRHierarchy._linear_corners = general
+            assert len(host) == len(device)
+            for a, b in zip(host, device, strict=True):
+                assert np.allclose(b, a, rtol=0, atol=1e-12 * max(abs(a).max(), 1.0)), (
+                    ndim, periodic, dtype)
+"""
+
+
+def test_a_second_deposit_and_gather_copy_nothing() -> None:
+    """One kernel call on the device gives the host's fields and values."""
+    kernel_testing.run_in_fake_cupy_subprocess(MARKERS_CHECK, timeout=900)

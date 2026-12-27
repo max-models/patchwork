@@ -57,7 +57,7 @@ def _case(ndim: int, periodic: tuple[bool, ...] = ()) -> dict:
     # cell 2 is owned by another rank; cells 3 and beyond in the gap stay -1
     sl = (slice(2, 3),) + tuple(slice(None) for _ in range(ndim - 1))
     patch_map[sl] = -2
-    spacing = 1.0 / cells
+    spacing = np.concatenate([1.0 / cells, 1.0 * cells])  # and the inverses
     return {
         "ndim": ndim,
         "cells": cells,
@@ -90,7 +90,7 @@ def _markers(case: dict, n: int = 500, dtype: type = float, seed: int = 1):
     # periodic seam and outside on every axis
     if case["periodic"].any() and n > count + 3:
         points[count : count + 3, 0] = [cells[0] + 0.25, -0.25, 0.0]
-    points = points.T * spacing[:, None]
+    points = points.T * spacing[: case["ndim"], None]
     values = rng.normal(size=n)
     values[::11] = 0.0
     values[1::17] = -2.0
@@ -134,7 +134,7 @@ def _deposited(case: dict, point: np.ndarray, value: float) -> bool:
     """Whether the reference NumPy kernel deposits this marker (nonzero weight)."""
     if value == 0.0 or not np.isfinite(point).all():
         return False
-    pos = (point - case["origin"][: point.size]) / case["spacing"]
+    pos = (point - case["origin"][: point.size]) / case["spacing"][: point.size]
     ndim = case["ndim"]
     cells = case["cells"].astype(float)
     periodic = case["periodic"]
@@ -277,7 +277,7 @@ def test_subnormal_and_huge_periodic_positions(ndim):
     for x, accepted in values:
         cells = [x] + [0.37] * (ndim - 1)
         points = np.ascontiguousarray(
-            (np.array(cells)[:, None] * spacing[:, None]), dtype=float
+            (np.array(cells)[:, None] * spacing[:ndim, None]), dtype=float
         )
         charges = np.array([1.0])
         expected = _args(case, points, charges)
@@ -305,3 +305,83 @@ def test_cuda_emulation_agrees_with_cpp(ndim, dtype):
     _run(name, "cuda", actual)
     np.testing.assert_allclose(actual[12], expected[12], rtol=1e-12, atol=1e-12)
     assert (actual[13][0] > 0) == (expected[13][0] > 0)
+
+
+def _edge_points(case: dict, rng, low, high, spacing) -> np.ndarray:
+    """Markers on every lattice plane and a few roundings beside it, and far outside."""
+    ndim = case["ndim"]
+    plane = low[0] + spacing[0] * np.arange(-1, case["cells"][0] + 2)
+    x = [plane, high[:1], np.array([np.nan, np.inf, -np.inf])]
+    x.append(np.array([1e16, -1e16, 1e250, -1e250, 1e300, -1e300, 1e308]))
+    for direction in (-np.inf, np.inf):
+        beside = np.append(plane, high[0])
+        for _ in range(3):
+            beside = np.nextafter(beside, direction)
+            x.append(beside)
+    x.append(rng.uniform(low[0], high[0], 40))
+    first = np.concatenate(x)
+    points = np.empty((ndim, first.size))
+    points[0] = first
+    for axis in range(1, ndim):  # some on a plane of this axis too
+        inside = rng.uniform(low[axis], high[axis], first.size)
+        number = rng.integers(0, case["cells"][axis] + 1, first.size)
+        plane = np.minimum(low[axis] + spacing[axis] * number, high[axis])
+        points[axis] = np.where(rng.random(first.size) < 0.4, plane, inside)
+    return points
+
+
+@EMULATOR
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_cuda_versions_place_markers_as_the_host_ones(ndim, periodic):
+    """The product with the inverse spacing never moves a marker to another cell.
+
+    Seen by the markers next to a patch, a gap and another rank's cells, on random
+    domains whose spacings are not powers of two.
+    """
+    from patchwork.tests.kernels import test_gather_patches as gather
+
+    rng = np.random.default_rng(ndim + 10 * periodic)
+    for _ in range(12):
+        case = _case(ndim, (periodic,) * ndim)
+        low = rng.uniform(-3.0, 3.0, ndim) * rng.choice([0.0, 1.0, 1e3])
+        high = low + rng.uniform(0.1, 7.0, ndim)
+        spacing = (high - low) / case["cells"]
+        case["origin"] = np.concatenate([low, high])
+        case["spacing"] = np.concatenate([spacing, 1.0 / spacing])
+        points = _edge_points(case, rng, low, high, spacing)
+        values = rng.uniform(0.5, 1.0, points.shape[1])
+
+        # the host versions stop at the first marker of another rank: one at a time
+        def misplaced(kind, version, points):
+            name = f"{kind}_patches_{ndim}d"
+            if kind == "scatter":
+                args = _args(case, points, values[: points.shape[1]])  # noqa: B023
+                _run(name, version, args)
+            else:
+                args = gather._gather_args(case, points)  # noqa: B023
+                gather._run(name, version, args)
+            return int(args[-1][0])
+
+        for kind in ("scatter", "gather"):
+            each = [misplaced(kind, "cpp", p[:, None].copy()) for p in points.T]
+            assert misplaced(kind, "cuda", points) == sum(each) > 0
+        # that rank's cells as part of the gap: every marker counts
+        case["patch_map_flat"] = np.maximum(case["patch_map_flat"], -1)
+        deposits, gathers = {}, {}
+        for version in ("cpp", "cuda"):
+            args = _args(case, points, values)
+            _run(f"scatter_patches_{ndim}d", version, args)
+            deposits[version] = args[-2]
+            field = np.arange(1.0, case["field"].size + 1)
+            args = gather._gather_args(case, points, field)
+            gather._run(f"gather_patches_{ndim}d", version, args)
+            gathers[version] = args[-2]
+        assert np.count_nonzero(gathers["cpp"]) > 40
+        for result in (deposits, gathers):
+            np.testing.assert_allclose(
+                result["cuda"],
+                result["cpp"],
+                rtol=0,
+                atol=2e-11 * np.abs(result["cpp"]).max(),
+            )

@@ -6,27 +6,6 @@
 #include "cunumpy/atomic.cuh"
 #include "patchwork/kernels/patch_cell.cuh"
 
-namespace {
-
-__device__ __forceinline__ long long gp_across_2d(
-    double local, long long cell, long long cells, int periodic, double far
-) {
-    const double near = floor(local + 0.5);
-    if (!(fabs(local - near) <= 8.0 * 2.220446049250313e-16 * ((double)cells + far)))
-        return -1;
-    long long other = (long long)near;
-    if (cell >= other) other -= 1;
-    if (other < 0) return periodic ? cells - 1 : -1;
-    if (other > cells - 1) return periodic ? 0 : -1;
-    return other;
-}
-
-__device__ __forceinline__ double gp_plane_2d(double local, long long cell, long long across) {
-    return floor(local + 0.5) <= (double)cell ? (double)across + 1.0 : (double)across;
-}
-
-}  // namespace
-
 template <typename Real>
 __global__ void gather_patches_2d(
     Array2D<Real> points,
@@ -51,20 +30,19 @@ __global__ void gather_patches_2d(
     const long long map_y = num_y >> map_shift;
     const double spacing_x = spacing(0), spacing_y = spacing(1);
     const double origin_x = origin(0), origin_y = origin(1);
-    const double far_x = fabs(origin_x) / spacing(0), far_y = fabs(origin_y) / spacing(1);
     const int periodic_x = periodic(0) == 1, periodic_y = periodic(1) == 1;
-    double local_x, local_y;
+    double local_x, part_x, local_y, part_y;
     long long cell_x, cell_y;
-    if (!patch_place((double)points(0, point), origin_x, origin(2), spacing_x, num_x, periodic_x, 1.7976931348623157e308, local_x, cell_x)) return;
-    if (!patch_place((double)points(1, point), origin_y, origin(3), spacing_y, num_y, periodic_y, 1.7976931348623157e308, local_y, cell_y)) return;
+    if (!patch_place((double)points(0, point), origin_x, origin(2), spacing_x, spacing(2), num_x, periodic_x, 1.7976931348623157e308, local_x, cell_x, part_x)) return;
+    if (!patch_place((double)points(1, point), origin_y, origin(3), spacing_y, spacing(3), num_y, periodic_y, 1.7976931348623157e308, local_y, cell_y, part_y)) return;
     long long patch = (long long)patch_map((cell_x >> map_shift) * map_y + (cell_y >> map_shift));
     if (patch < 0) {
         if (patch == -2) {
             cunumpy_atomic_add(&status(0), 1LL);
             return;
         }
-        const long long ax = gp_across_2d(local_x, cell_x, num_x, periodic_x, far_x);
-        const long long ay = gp_across_2d(local_y, cell_y, num_y, periodic_y, far_y);
+        const long long ax = patch_across(local_x, cell_x, num_x, periodic_x, origin_x, spacing_x);
+        const long long ay = patch_across(local_y, cell_y, num_y, periodic_y, origin_y, spacing_y);
         int cross_x = 0, cross_y = 0;
         long long found = -1;
         if (ax >= 0) {
@@ -91,27 +69,24 @@ __global__ void gather_patches_2d(
         if (found < 0) return;
         patch = found;
         if (cross_x) {
-            local_x = gp_plane_2d(local_x, cell_x, ax);
+            local_x = patch_plane(local_x, cell_x, ax);
             cell_x = ax;
+            part_x = local_x - (double)cell_x;
         }
         if (cross_y) {
-            local_y = gp_plane_2d(local_y, cell_y, ay);
+            local_y = patch_plane(local_y, cell_y, ay);
             cell_y = ay;
+            part_y = local_y - (double)cell_y;
         }
     }
-    const long long shift = (long long)patch_shift(patch);
+    const int shift = patch_shift(patch);
     const long long node_x = cell_x >> shift, node_y = cell_y >> shift;
-    const long long lower_x = node_x << shift, lower_y = node_y << shift;
     const long long sx = patch_strides(patch, 0), sy = patch_strides(patch, 1);
     const double inverse = patch_inv_span(patch);
-    const double fx = (local_x - (double)lower_x) * inverse;
-    const double fy = (local_y - (double)lower_y) * inverse;
+    const double fx = patch_fraction(part_x, cell_x, node_x, shift, inverse);
+    const double fy = patch_fraction(part_y, cell_y, node_y, shift, inverse);
     const long long base = patch_base(patch) + node_x * sx + node_y * sy;
     const double gx = 1.0 - fx, gy = 1.0 - fy;
-    result(point) = (
-        gx * gy * field(base)
-        + fx * gy * field(base + sx)
-        + gx * fy * field(base + sy)
-        + fx * fy * field(base + sx + sy)
-    );
+    result(point) = gy * (gx * field(base) + fx * field(base + sx))
+        + fy * (gx * field(base + sy) + fx * field(base + sx + sy));
 }
