@@ -14,7 +14,7 @@ import cunumpy as xp
 import numpy as np
 from methodcard import method
 
-from patchwork.mesh.mapping import CoordinateMap
+from patchwork.mesh.mapping import CoordinateMap, torus_jacobian
 
 __all__ = ["PolarSplineMap"]
 
@@ -201,19 +201,12 @@ class PolarSplineMap(CoordinateMap):
             poloidal[1, axis] = self.elongation * a * dq
         if self.ndim == 2:
             return poloidal
-        jacobian = np.zeros((3, 3) + shape)
         if not self.toroidal:
+            jacobian = np.zeros((3, 3) + shape)
             jacobian[:2, :2] = poloidal
             jacobian[2, 2] = 1.0
             return jacobian
-        radius, _ = self._shape(s * vc, q)
-        cosine, sine = np.cos(logical[2]), np.sin(logical[2])
-        jacobian[0, :2] = poloidal[0] * cosine
-        jacobian[1, :2] = -poloidal[0] * sine
-        jacobian[2, :2] = poloidal[1]
-        jacobian[0, 2] = -radius * sine
-        jacobian[1, 2] = -radius * cosine
-        return jacobian
+        return torus_jacobian(poloidal, self._shape(s * vc, q)[0], logical[2])
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$\det DF$: 0 at the axis, positive everywhere else."""
