@@ -411,9 +411,12 @@ potential = solver.solve_owned(charge)  # on nodes.owned
 values = ghosts(potential)  # at nodes_of_my_patches
 ```
 
-The nodes of a distributed solver (`DistributedNodes`) are only the rank's own part, but their
-`deposit`, `deposit_owned`, `fetch` and `node_sum` still build the `CompositeNodes` of the whole
-mesh at the first call. `solve("rho", "phi")` and `solve_owned` do not.
+The nodes of a distributed solver (`DistributedNodes`) are only the rank's own part, and no
+rank builds the `CompositeNodes` of the whole mesh for any of these. Their methods are
+collective: every rank calls them, also one without markers. A marker that has not migrated to the
+rank of its cell yet still counts, at the price of one more message. `deposit`, `evaluation` and
+`reduction` give arrays and matrices of all nodes, so use `deposit_owned` and `fetch` on large
+meshes.
 
 `node_sum(support)` adds values that several ranks hold on the same nodes, hanging ones
 included: each rank names the nodes it has values on (the corners of its cells, a halo), the

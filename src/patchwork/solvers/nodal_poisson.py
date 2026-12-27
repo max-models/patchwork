@@ -26,8 +26,8 @@ across it is the exact flux between the two cells.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -93,6 +93,7 @@ from patchwork.spaces.moves import (
     transposed_rows,
 )
 from patchwork.spaces.nodes import CompositeNodes
+from patchwork.spaces.owned import raised_on_all
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
@@ -114,27 +115,6 @@ def _collective_error(comm: Any, error: str | None) -> None:
         error = next((item for item in errors if item is not None), None)
     if error is not None:
         raise ValueError(error)
-
-
-@contextmanager
-def _raised_on_all(comm: Any, what: str) -> Iterator[None]:
-    """Raise on every rank if the block raises on one; the block does not communicate.
-
-    Each rank assembles its own part, with the caller's functions at its own points: an
-    error on some of them must not leave the others waiting. Collective.
-    """
-    error: Exception | None = None
-    try:
-        yield
-    except Exception as problem:  # noqa: BLE001 - raised again below, on all ranks
-        error = problem
-    if comm.Get_size() > 1:
-        texts = comm.allgather(None if error is None else repr(error))
-        if error is None and any(text is not None for text in texts):
-            rank = next(k for k, text in enumerate(texts) if text is not None)
-            raise RuntimeError(f"rank {rank} could not {what}: {texts[rank]}")
-    if error is not None:
-        raise error
 
 
 def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
@@ -190,7 +170,7 @@ def _on_own_part(
 def _pinned_nodes_distributed(nodes: Any, pinned: Any) -> np.ndarray:
     """``pinned`` of all ranks as int64 global node numbers of non-hanging nodes. Collective."""
     comm = nodes.hierarchy.comm
-    with _raised_on_all(comm, "take its pinned nodes"):
+    with raised_on_all(comm, "take its pinned nodes"):
         pinned = np.asarray(pinned)
         if pinned.size and not np.issubdtype(pinned.dtype, np.integer):
             raise TypeError(f"pinned must be integer node numbers, got {pinned.dtype}")
@@ -1481,10 +1461,10 @@ class NodalPoisson:
         )
 
     def _on_all_ranks(self, what: str) -> AbstractContextManager[None]:
-        """`_raised_on_all` where the ranks set up one solver together."""
+        """`raised_on_all` where the ranks set up one solver together."""
         comm = self.nodes.hierarchy.comm
         together = self.backend.distributed and comm.Get_size() > 1
-        return _raised_on_all(comm, what) if together else nullcontext()
+        return raised_on_all(comm, what) if together else nullcontext()
 
     def _reaction_of(self, reaction: np.ndarray | float | None) -> np.ndarray | None:
         """The reaction coefficient on all nodes, or None."""
@@ -1843,7 +1823,7 @@ class NodalPoisson:
         row_local = self._row_local
         T_local = nodes.local_reduction
         P_local = sparse.csr_matrix(T_local[:, row_local].T)
-        with _raised_on_all(nodes.hierarchy.comm, "assemble its rows"):
+        with raised_on_all(nodes.hierarchy.comm, "assemble its rows"):
             operator, wall_local = self._operator_local()
             if nodes.local_hanging.any():
                 reduced = sparse.csr_matrix(P_local @ operator @ T_local)
@@ -1879,7 +1859,7 @@ class NodalPoisson:
         nodes = cast(DistributedNodes, self.nodes)
         comm = nodes.hierarchy.comm
         L = nodes.local_count
-        with _raised_on_all(comm, "classify its nodes"):
+        with raised_on_all(comm, "classify its nodes"):
             self._classify_bodies_local()
         assert self._owner is not None
         solid = self._owner >= 0
@@ -1952,7 +1932,7 @@ class NodalPoisson:
         coordinates = nodes.local_coordinates.T
         flux_local = np.zeros(L)
         decided = np.zeros(L, dtype=bool)
-        with _raised_on_all(comm, "evaluate its boundary values"):
+        with raised_on_all(comm, "evaluate its boundary values"):
             for face, condition in self._faces.items():
                 if isinstance(condition, Dirichlet):
                     on_face = nodes.face_nodes(face)
