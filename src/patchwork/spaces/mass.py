@@ -495,7 +495,7 @@ def center_gradient(ndim: int) -> np.ndarray:
 
 @method(
     equations={
-        "stiffness": r"S_K = |K|\, D^\top (\mathsf{K} - k_\perp \mathsf{I})\, D + k_\perp S_K^\mathrm{consistent}, \qquad k_\perp = \lambda_\min(\mathsf{K})",
+        "stiffness": r"S_K = |K|\, D^\top (\mathsf{K} - k_\perp \mathsf{I})\, D + k_\perp S_K^\mathrm{consistent}, \qquad k_\perp = \lambda_{\min}(\mathsf{K})",
         "gradient": r"(D u)_a = \frac{1}{2^{d-1} h_a} \sum_{\text{edges } pq \,\parallel\, a} (u_q - u_p)",
         "leak": r"\mathsf{K} = k_\parallel \mathbf{b}\mathbf{b}^\top + k_\perp(\mathsf{I} - \mathbf{b}\mathbf{b}^\top): \quad u^\top S_K u = |K|\,(k_\parallel - k_\perp)\, (\mathbf{b}\cdot D u)^2 + k_\perp\, u^\top S_K^\mathrm{consistent} u",
     },
