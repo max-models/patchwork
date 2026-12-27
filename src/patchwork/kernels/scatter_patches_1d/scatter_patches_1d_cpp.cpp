@@ -18,6 +18,8 @@ namespace {
 
 using i64 = int64_t;
 using patchwork_patches::across;
+using patchwork_patches::DEPOSIT_REACH;
+using patchwork_patches::place;
 using patchwork_patches::plane_of;
 
 /* Fewest markers worth the per-thread buffers. */
@@ -35,32 +37,15 @@ void deposit_cells(i64 first, i64 last, const Real* __restrict__ positions,
              const double* __restrict__ patch_inv_span,
              double* __restrict__ field, i64* __restrict__ status) {
     const i64 num_x = cells[0];
-    const double inverse_x = 1.0 / spacing[0];
+    const double spacing_x = spacing[0];
     const double origin_x = origin[0];
+    const double high_x = origin[1];
     const double far_x = std::fabs(origin_x) / spacing[0];
     const int periodic_x = periodic[0] == 1;
     for (i64 p = first; p < last; ++p) {
-        const double position_x = ((double)positions[p] - origin_x) * inverse_x;
-        if (!(position_x > -1.0e300 && position_x < 1.0e300)) continue;
-        double local_x = position_x;
+        double local_x;
         i64 cell_x;
-        if constexpr (BOUNDED) {
-            if (!(position_x >= 0.0 && position_x <= (double)num_x)) continue;
-            cell_x = (i64)position_x;
-            if (cell_x > num_x - 1) cell_x = num_x - 1;
-        } else {
-            if (periodic_x) {
-                if (!(position_x >= 0.0 && position_x < (double)num_x))
-                    local_x = position_x - (double)num_x * std::floor(position_x / (double)num_x);
-                cell_x = (i64)std::floor(local_x);
-                if (cell_x > num_x - 1) cell_x = num_x - 1;
-                if (cell_x < 0) cell_x = 0;
-            } else {
-                if (position_x < 0.0 || position_x > (double)num_x) continue;
-                cell_x = (i64)position_x;
-            }
-            if (cell_x > num_x - 1) cell_x = num_x - 1;
-        }
+        if (!place((double)positions[p], origin_x, high_x, spacing_x, num_x, BOUNDED ? 0 : periodic_x, DEPOSIT_REACH, local_x, cell_x)) continue;
         i64 patch = (i64)patch_map[cell_x >> map_shift];
         if (patch < 0) {
             if (patch == -2) {

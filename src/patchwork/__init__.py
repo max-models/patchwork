@@ -51,6 +51,7 @@ from patchwork.mesh import (
     plot_patches,
     quadtree_boxes,
 )
+from patchwork.mesh.polar_map import PolarSplineMap
 from patchwork.solvers import (
     AMGBackend,
     AMGSolver,
@@ -74,6 +75,7 @@ from patchwork.solvers import (
     NodalPoisson,
     PetscBackend,
     PetscSystem,
+    PolarPoisson,
     solve_nodal_poisson,
     solve_poisson,
 )
@@ -88,6 +90,8 @@ from patchwork.spaces import (
     EmbeddedFloating,
     EmbeddedNeumann,
     Neumann,
+    PolarIntegrals,
+    PolarSplines,
     cell_body,
     interpolate,
     project,
@@ -148,6 +152,10 @@ __all__ = [
     "TokamakMap",
     "PetscBackend",
     "PetscSystem",
+    "PolarIntegrals",
+    "PolarPoisson",
+    "PolarSplineMap",
+    "PolarSplines",
     "CLAMPED_SPLINES",
     "CUBIC",
     "CUBIC_EDGES",

@@ -59,7 +59,7 @@ def _case(ndim: int, periodic: tuple[bool, ...] = ()) -> dict:
         "ndim": ndim,
         "cells": cells,
         "periodic": np.array([int(p) for p in periodic], dtype=np.int64),
-        "origin": np.zeros(ndim),
+        "origin": np.repeat([0.0, 1.0], ndim),  # the lower and the upper bounds
         "spacing": spacing,
         "patch_map": patch_map,
         "patch_map_flat": np.ascontiguousarray(patch_map).reshape(-1),

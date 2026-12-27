@@ -1339,7 +1339,7 @@ class CompositeNodes:
         `NodalPoisson.solve` returns them). A point outside the domain
         gets an empty row: the value zero.
         """
-        points = np.asarray(points, dtype=float)
+        points = self.hierarchy.as_points(np.asarray(points))
         corners, weights = self.cell_weights(points)
         # only the corners with a weight: a point on a lattice line or node of its
         # cell has fewer (one of 2**ndim on a node)
@@ -1487,7 +1487,7 @@ class CompositeNodes:
             # the CUDA kernel reads float32 as well: no float64 copy of the markers
             points, charges = (_real(module.asarray(a)) for a in (points, charges))
         else:
-            points = module.asarray(points, dtype=float)
+            points = self.hierarchy.as_points(module.asarray(points))
             charges = module.asarray(charges, dtype=float)
         charges = charges.reshape(-1)
         count = charges.shape[0]
@@ -1590,7 +1590,7 @@ class CompositeNodes:
             cells_across_walls,
         )
 
-        points = np.asarray(points, dtype=float)
+        points = self.hierarchy.as_points(np.asarray(points))
         ndim = self.ndim
         if points.shape[0] != ndim:
             raise ValueError(
