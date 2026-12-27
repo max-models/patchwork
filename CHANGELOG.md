@@ -62,6 +62,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   On a 3-level 3D mesh of 0.75 million nodes (64^3 base) the largest peak memory of one rank falls
   from 861 to 529 MB on 4 ranks and from 1209 to 913 MB on 2, and the build takes 1.8 instead of
   2.2 s on 4 ranks; with 3.2 million nodes on 4 ranks 1.7 instead of 3.3 GB and 14 instead of 23 s.
+  With thousands of small patches the build takes about as long as with the whole numbering, and the
+  first `solve("rho", "phi")` after a new layout no longer grows with the square of the patches.
 - The compiled halo exchange and restriction kernels run on all OpenMP threads
   (`OMP_NUM_THREADS`) from about 10,000 values on, with the same values to the last bit at every
   thread count. Smaller ones stay on one thread.

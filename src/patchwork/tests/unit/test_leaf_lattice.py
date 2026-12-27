@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pytest
 import scipy.sparse as sparse
@@ -10,7 +12,7 @@ from patchwork import AMRHierarchy
 from patchwork.solvers.multigrid import coarser_hierarchies, prolongation
 from patchwork.spaces import leaf_lattice
 from patchwork.spaces.boundaries import INNER, faces_of
-from patchwork.spaces.leaf_lattice import LeafLattice, unique_places
+from patchwork.spaces.leaf_lattice import LeafLattice, alike, unique_places
 from patchwork.spaces.nodes import CompositeNodes
 
 
@@ -182,3 +184,42 @@ def test_unique_places_is_a_unique_with_the_inverse(width: int, dtype: type) -> 
         assert found.dtype == np.int64
         np.testing.assert_array_equal(found, expected)
         np.testing.assert_array_equal(place, inverse.reshape(-1))
+
+
+@pytest.mark.parametrize("name", MESHES)
+def test_the_patches_that_touch_boxes(name: str) -> None:
+    """Every patch and period by which a box touches it, against all pairs."""
+    mesh = MESHES[name]()
+    leaf = LeafLattice(mesh)
+    rng = np.random.default_rng(3)
+    lower = rng.integers(-2, leaf.cells + 1, (40, leaf.ndim))
+    upper = lower + rng.integers(0, leaf.cells // 2 + 2, lower.shape)
+    # the whole domain too, and a point at its corner
+    lower = np.concatenate((lower, np.zeros((2, leaf.ndim), dtype=np.int64)))
+    upper = np.concatenate((upper, [leaf.cells, 0 * leaf.cells]))
+    for levels in ((0,), range(1, leaf.finest + 1), range(leaf.finest + 1)):
+        periods = [
+            (0, n, -n) if p else (0,)
+            for n, p in zip(leaf.cells, leaf.periodic, strict=True)
+        ]
+        expected = {
+            (box, patch, *shift)
+            for box in range(len(lower))
+            for patch in np.flatnonzero(np.isin(leaf.levels, list(levels)))
+            for shift in itertools.product(*periods)
+            if np.all(leaf.lower[patch] <= upper[box] + shift)
+            and np.all(leaf.upper[patch] >= lower[box] + shift)
+        }
+        box, patch, shift = leaf.touching(lower, upper, levels)
+        found = list(zip(box, patch, *shift.T, strict=True))
+        assert len(found) == len(set(found))
+        assert set(found) == expected
+    nothing = np.zeros((0, leaf.ndim), dtype=np.int64)
+    assert all(len(part) == 0 for part in leaf.touching(nothing, nothing, range(2)))
+
+
+def test_equal_rows_are_found_together() -> None:
+    rows = np.array([[2, 1], [0, 3], [2, 1], [0, 2], [0, 3], [2, 1]])
+    assert [same.tolist() for same in alike(rows)] == [[3], [1, 4], [0, 2, 5]]
+    assert alike(rows[:0]) == []
+    assert [same.tolist() for same in alike(rows[:1])] == [[0]]

@@ -24,9 +24,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 import scipy.sparse as sparse
 
+from patchwork.mesh.box_index import BoxIndex
 from patchwork.spaces.boundaries import INNER, faces_of
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from patchwork.mesh.hierarchy import AMRHierarchy
 
 #: The largest table of patches over the blocks between their bounds; more points are split.
@@ -64,6 +67,15 @@ def sorted_unique(keys: np.ndarray) -> np.ndarray:
     """The distinct values of ``keys``, increasing."""
     keys = np.sort(keys)
     return keys[np.concatenate(([True], keys[1:] != keys[:-1]))] if keys.size else keys
+
+
+def alike(rows: np.ndarray) -> list[np.ndarray]:
+    """The numbers of the equal rows of ``rows`` ``(n, k)``, increasing, in the order of the rows."""
+    if not len(rows):
+        return []
+    order = np.lexsort(rows.T[::-1])
+    changes = np.any(np.diff(rows[order], axis=0) != 0, axis=1)
+    return np.split(order, np.flatnonzero(changes) + 1)
 
 
 def unique_places(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -111,6 +123,7 @@ class LeafLattice:
         #: The patches from the coarsest level up: a finer one covers those before it.
         self._painted = np.argsort(self.levels, kind="stable")
         base = self.levels == 0
+        self._indices: dict[int, BoxIndex] = {}
         volume = np.prod((self.upper - self.lower)[base], axis=1).sum()
         #: Whether the base level fills the rectangle.
         self.filled = int(volume) == int(np.prod(self.cells))
@@ -159,9 +172,20 @@ class LeafLattice:
         table = np.full(shape, -1, dtype=np.int32)
         first = [np.searchsorted(cut, lower[:, a]) + 1 for a, cut in enumerate(cuts)]
         last = [np.searchsorted(cut, upper[:, a]) + 1 for a, cut in enumerate(cuts)]
-        for k, patch in enumerate(patches):
-            box = tuple(slice(i[k], j[k]) for i, j in zip(first, last, strict=True))
-            table[box] = patch
+        # those of one level do not overlap: the many small ones of a shape together
+        first, last = np.column_stack(first), np.column_stack(last)
+        for same in alike(np.column_stack((self.levels[patches], last - first))):
+            if same.size == 1:
+                box = zip(first[same[0]], last[same[0]], strict=True)
+                table[tuple(itertools.starmap(slice, box))] = patches[same[0]]
+                continue
+            blocks = []
+            for axis, count in enumerate((last - first)[same[0]]):
+                shape = [same.size] + [1] * self.ndim
+                shape[axis + 1] = count
+                block = first[same, axis, None] + np.arange(count)
+                blocks.append(block.reshape(shape))
+            table[tuple(blocks)] = patches[same].reshape([-1] + [1] * self.ndim)
         index = []
         for a, cut in enumerate(cuts):
             block = np.searchsorted(cut, np.arange(low[a], high[a]), side="right")
@@ -189,20 +213,74 @@ class LeafLattice:
         cells = points[:, None, :] - 1 + self.corners
         return self.patches_at(cells.reshape(-1, self.ndim)).reshape(cells.shape[:2])
 
-    def _spans_of(self, patches: np.ndarray) -> np.ndarray:
+    def spans_of(self, patches: np.ndarray) -> np.ndarray:
         """The spans of the cells of ``patches``; 0 for -1."""
         return np.append(self.spans, 0)[patches]
 
+    # Patches near boxes ----------------------------------------------------------#
+    def touching(
+        self, lower: np.ndarray, upper: np.ndarray, levels: Iterable[int]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The patches of ``levels`` that touch closed boxes ``lower ... upper`` ``(k, ndim)``.
+
+        One entry per box and patch: the box, the patch and the ``shift`` ``(n, ndim)`` by
+        whole periods with which the box touches it. A box may reach past a periodic face.
+        The cost grows with the boxes and what they touch, not with their product.
+        """
+        box = np.arange(len(lower))
+        shift = np.zeros((len(lower), self.ndim), dtype=np.int64)
+        for axis in np.flatnonzero(self.periodic):
+            n = self.cells[axis]
+            boxes, shifts = [box], [shift]
+            # only a box at the face has an image that touches the domain
+            for period, at in ((n, lower[box, axis] <= 0), (-n, upper[box, axis] >= n)):
+                boxes.append(box[at])
+                shifts.append(shift[at])
+                shifts[-1][:, axis] = period
+            box, shift = np.concatenate(boxes), np.concatenate(shifts)
+        lower, upper = lower[box] + shift, upper[box] + shift
+        # the boxes of the index are half open
+        queries = np.stack((lower, upper + 1), axis=-1).tolist()
+        entry, patch = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.int64)]
+        for level in levels:
+            numbers = np.flatnonzero(self.levels == level)
+            if level not in self._indices:
+                ends = np.stack((self.lower[numbers], self.upper[numbers] + 1), axis=-1)
+                self._indices[level] = BoxIndex(ends.tolist())
+            found = [self._indices[level].candidates(query) for query in queries]
+            entry.append(np.repeat(np.arange(len(found)), [len(f) for f in found]))
+            near = np.fromiter(itertools.chain.from_iterable(found), dtype=np.int64)
+            patch.append(numbers[near])
+        entry, patch = np.concatenate(entry), np.concatenate(patch)
+        touch = np.all(
+            (self.lower[patch] <= upper[entry]) & (self.upper[patch] >= lower[entry]),
+            axis=1,
+        )
+        entry, patch = entry[touch], patch[touch]
+        return box[entry], patch, shift[entry]
+
     # Nodes -----------------------------------------------------------------------#
-    def hanging(self, points: np.ndarray) -> np.ndarray:
-        """Whether each node ``(n, ndim)`` hangs: it is no corner of a leaf cell at it."""
+    def hanging(
+        self, points: np.ndarray, patches: np.ndarray | None = None
+    ) -> np.ndarray:
+        """Whether each node ``(n, ndim)`` hangs: it is no corner of a leaf cell at it.
+
+        ``patches`` is `around` of the points, if it is known.
+        """
         if self.finest == 0 or not len(points):
             return np.zeros(len(points), dtype=bool)
-        return np.any(points % self.largest_spans(points)[:, None] != 0, axis=1)
+        patches = self.around(points) if patches is None else patches
+        largest = self.spans_of(patches).max(axis=1)
+        return np.any(points % largest[:, None] != 0, axis=1)
 
-    def largest_spans(self, points: np.ndarray) -> np.ndarray:
-        """The span of the coarsest leaf cell at each node ``(n, ndim)``."""
-        return self._spans_of(self.around(points)).max(axis=1)
+    def grid_keys(self, axes: list[np.ndarray]) -> np.ndarray:
+        """The keys of grids of points from their coordinates, one ``(k, n)`` per axis."""
+        key = np.zeros((1,) * (self.ndim + 1), dtype=np.int64)
+        for axis, values in enumerate(axes):
+            shape = [len(values)] + [1] * self.ndim
+            shape[axis + 1] = values.shape[1]
+            key = key * (int(self.cells[axis]) + 1) + values.reshape(shape)
+        return key
 
     def refined_boundaries(self, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
         """The keys of the nodes on the boundaries of the refined patches near some boxes.
@@ -210,26 +288,22 @@ class LeafLattice:
         Every node that hangs in one of the closed boxes ``lower ... upper`` ``(k, ndim)``
         is among them. A box may reach past a periodic face.
         """
-        near = np.ones((self.spans.size, len(lower)), dtype=bool)
-        for axis in range(self.ndim):
-            shifts = [0, self.cells[axis], -self.cells[axis]]
-            touch = np.zeros_like(near)
-            for shift in shifts if self.periodic[axis] else shifts[:1]:
-                touch |= (self.lower[:, axis, None] + shift <= upper[:, axis]) & (
-                    self.upper[:, axis, None] + shift >= lower[:, axis]
-                )
-            near &= touch
         keys = [np.zeros(0, dtype=np.int64)]
-        for number in np.flatnonzero(near.any(axis=1) & (self.levels > 0)):
-            axes = [
-                np.arange(lo, hi + 1, self.spans[number])
-                for lo, hi in zip(self.lower[number], self.upper[number], strict=True)
-            ]
+        near = np.unique(self.touching(lower, upper, range(1, self.finest + 1))[1])
+        counts = (self.upper - self.lower)[near] // self.spans[near, None]
+        for same in alike(np.column_stack((self.levels[near], counts))):
+            patches = near[same]
+            span = self.spans[patches[0]]
+            axes = []
+            for axis, n in enumerate(counts[same[0]]):
+                values = self.lower[patches, axis, None] + np.arange(n + 1) * span
+                if self.periodic[axis]:
+                    values %= self.cells[axis]
+                axes.append(values)
             for axis in range(self.ndim):
                 face = list(axes)
-                face[axis] = axes[axis][[0, -1]]
-                grid = np.stack(np.meshgrid(*face, indexing="ij"), axis=-1)
-                keys.append(self.keys(self.wrap(grid.reshape(-1, self.ndim))))
+                face[axis] = axes[axis][:, [0, -1]]
+                keys.append(self.grid_keys(face).reshape(-1))
         return sorted_unique(np.concatenate(keys))
 
     def nodes(
@@ -253,24 +327,19 @@ class LeafLattice:
         if not near.size:
             return np.zeros((0, self.ndim), dtype=np.int64), np.zeros(0, dtype=bool)
         counts = (self.upper - self.lower)[near] // self.spans[near, None]
-        shapes = np.column_stack((counts, self.levels[near]))
-        kinds, kind = np.unique(shapes, axis=0, return_inverse=True)
-        order = np.argsort(kind.reshape(-1), kind="stable")
-        ends = np.cumsum(np.bincount(kind.reshape(-1), minlength=len(kinds)))
-        for (*count, level), alike in zip(
-            kinds, np.split(near[order], ends[:-1]), strict=True
-        ):
-            span = self.spans[alike[0]]
-            key = np.zeros((alike.size,) + (1,) * self.ndim, dtype=np.int64)
+        for same in alike(np.column_stack((counts, self.levels[near]))):
+            count, patches = counts[same[0]], near[same]
+            span, level = self.spans[patches[0]], self.levels[patches[0]]
+            key = np.zeros((patches.size,) + (1,) * self.ndim, dtype=np.int64)
             edge = np.zeros(key.shape, dtype=bool)
             inside = np.ones(key.shape, dtype=bool)
             for axis, n in enumerate(count):
-                values = self.lower[alike, axis, None] + np.arange(n + 1) * span
+                values = self.lower[patches, axis, None] + np.arange(n + 1) * span
                 if self.periodic[axis]:
                     values %= self.cells[axis]
                 chosen = (values >= low[axis]) & (values <= high[axis])
                 used = np.flatnonzero(chosen.any(axis=0))
-                shape = [alike.size] + [1] * self.ndim
+                shape = [patches.size] + [1] * self.ndim
                 shape[axis + 1] = used.size
                 key = key * (int(self.cells[axis]) + 1) + values[:, used].reshape(shape)
                 inside = inside & chosen[:, used].reshape(shape)
@@ -337,7 +406,7 @@ class LeafLattice:
             ones = (np.ones(count), column, np.arange(count + 1))
             return found, sparse.csr_matrix(ones, shape=(count, found.size))
         points = points[hangs]
-        spans = self._spans_of(self.around(points))
+        spans = self.spans_of(self.around(points))
         coarsest = spans.argmax(axis=1)
         span = spans[np.arange(hangs.size), coarsest]
         lower = (points - 1 + self.corners[coarsest]) // span[:, None] * span[:, None]
@@ -393,7 +462,7 @@ class LeafLattice:
             tried = cell[missing] - step
             patch[missing] = self.patches_at(tried)
             lower[missing] = tried
-        span = self._spans_of(patch)
+        span = self.spans_of(patch)
         if not span.all():
             raise RuntimeError("a point to interpolate to is outside the domain")
         lower = lower // span[:, None] * span[:, None]
