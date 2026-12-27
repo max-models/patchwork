@@ -28,8 +28,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   magnetic field: the tensor acts on the gradient at the cell centre. At $k_\parallel/k_\perp = 10^9$ around an
   X-point the numerical diffusion across the field is 0.7 % of $k_\perp$ with 256 x 256 cells, where the lumped
   and consistent schemes have 1e4 times $k_\perp$. It takes tensors on mapped hierarchies, in physical
-  components, which the other two still refuse. LU solves it at every ratio; PETSc converges up to about 1e4.
-  `backend="auto"` takes the LU on one rank.
+  components, which the other two still refuse. LU solves it up to a ratio of 1e9, PETSc to about 1e4 on
+  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc.
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default

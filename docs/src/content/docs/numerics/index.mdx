@@ -48,7 +48,8 @@ module by module; this one shows how they fit together.
    8.5 % of $k_\perp$ with 128 cells per direction and 0.7 % with 256. Coarse-fine edges through the
    X-point raise it to 16 % and 0.8 %, and at 64 base cells from 36 to 184 %, so refine there only a mesh that
    resolves it. A mesh whose
-   lines bend needs about 1.5 times the cells: on the tokamak map the leak is 43 % with 96 cells and 2.2 % with 192:
+   lines bend needs up to twice the cells: around an X-point in the middle of the cross-section of
+   `TokamakMap` the leak is 43 % with 96 cells and 2.2 % with 192:
 
 <MethodCard name="patchwork.solvers.nodal_poisson.NodalPoisson" headingLevel={3} />
 
