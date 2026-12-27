@@ -280,6 +280,8 @@ class ColellaMap(CoordinateMap):
             np.asarray(physical[1], dtype=float),
         )
         xi, eta = x / self.lengths[0], y / self.lengths[1]
+        # a converged point stays as it is, so its value does not depend on the others
+        active = np.ones(np.broadcast_shapes(x.shape, y.shape), dtype=bool)
         for _ in range(60):
             bump = self._bump(xi, eta)
             fx, fy = self.lengths[0] * (xi + bump), self.lengths[1] * (eta + bump)
@@ -288,8 +290,9 @@ class ColellaMap(CoordinateMap):
             det = jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
             dxi = (jacobian[1, 1] * rx - jacobian[0, 1] * ry) / det
             deta = (-jacobian[1, 0] * rx + jacobian[0, 0] * ry) / det
-            xi, eta = xi - dxi, eta - deta
-            if np.all(np.abs(dxi) + np.abs(deta) < 1e-15):
+            xi, eta = np.where(active, xi - dxi, xi), np.where(active, eta - deta, eta)
+            active &= np.abs(dxi) + np.abs(deta) >= 1e-15
+            if not active.any():
                 break
         if self.ndim == 2:
             return xi, eta
@@ -485,7 +488,12 @@ class CoreDiscMap(CoordinateMap):
         return jac[0, 0] * jac[1, 1] - jac[0, 1] * jac[1, 0]
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The logical point of a physical one: Newton from the sector's guess."""
+        """The logical point of a physical one: Newton from the sector's guess.
+
+        A point beyond the circle goes beyond the square, on the ray through the
+        logical centre, so that it is found outside the domain. Every point is
+        iterated by itself: its result does not depend on the others in the arrays.
+        """
         x = np.asarray(physical[0], dtype=float)
         y = np.asarray(physical[1], dtype=float)
         a, big, c = self.half_side, self.radius, self.core
@@ -502,8 +510,12 @@ class CoreDiscMap(CoordinateMap):
         cq, sq = np.cos(ang), np.sin(ang)
         target_x = np.cos(-ang) * x - np.sin(-ang) * y
         target_y = np.sin(-ang) * x + np.cos(-ang) * y
+        # beyond the circle (more than round-off) the point of the circle is found first
+        beyond = np.where(radius > big * (1.0 + 1e-12), radius / big, 1.0)
+        target_x, target_y = target_x / beyond, target_y / beyond
         ur, vr = np.clip(u, c, 1.0), np.clip(v, -c, 1.0)
         best = None
+        active = np.ones(np.shape(ur), dtype=bool)
         for scale in (1.0, 0.7, 0.4, 0.15):
             if best is not None:
                 bad = best[2] > 1e-12
@@ -512,6 +524,7 @@ class CoreDiscMap(CoordinateMap):
                 start_u = c + (1.0 - c) * scale * (0.5 + 0.5 * np.sign(ur))
                 ur = np.where(bad, np.clip(start_u, c, 1.0), best[0])
                 vr = np.where(bad, np.clip(vr * scale, -c, 1.0), best[1])
+                active = np.array(bad)
             for _ in range(80):
                 bx, by, fux, fuy, fvx, fvy = self._right(ur, vr)
                 rx, ry = bx - target_x, by - target_y
@@ -519,9 +532,10 @@ class CoreDiscMap(CoordinateMap):
                 det = np.where(np.abs(det) < 1e-300, 1e-300, det)
                 dur = (fvy * rx - fvx * ry) / det
                 dvr = (-fuy * rx + fux * ry) / det
-                ur = np.clip(ur - dur, c, 1.0)
-                vr = np.clip(vr - dvr, -c, 1.0)
-                if np.all(np.abs(dur) + np.abs(dvr) < 1e-15):
+                ur = np.where(active, np.clip(ur - dur, c, 1.0), ur)
+                vr = np.where(active, np.clip(vr - dvr, -c, 1.0), vr)
+                active = active & (np.abs(dur) + np.abs(dvr) >= 1e-15)
+                if not active.any():
                     break
             bx, by = self._right(ur, vr)[:2]
             error = np.hypot(bx - target_x, by - target_y)
@@ -542,8 +556,151 @@ class CoreDiscMap(CoordinateMap):
         u_core, v_core = x * c / a, y * c / a
         u_full = np.where(in_core, u_core, u_full)
         v_full = np.where(in_core, v_core, v_full)
+        # and then moved beyond the square by the same factor
+        u_full, v_full = u_full * beyond, v_full * beyond
+        # the turn back from the sector rounds: a point of the wall stays on it
+        inside = beyond == 1.0
+        u_full = np.where(inside, np.clip(u_full, -1.0, 1.0), u_full)
+        v_full = np.where(inside, np.clip(v_full, -1.0, 1.0), v_full)
         xi, eta = 0.5 * (u_full + 1.0), 0.5 * (v_full + 1.0)
         return (xi, eta) if self.ndim == 2 else (xi, eta, physical[2])
+
+
+class TokamakMap(CoordinateMap):
+    r"""A D-shaped tokamak cross-section on one logical square, without an axis singularity.
+
+    A point $(p, q)$ of the unit disc of a `CoreDiscMap` goes to the poloidal plane by
+
+    $$
+    R = R_0 + a\,(p - \delta q^2), \qquad Z = \kappa a\, q,
+    $$
+
+    with the major radius $R_0$, the minor radius $a$, the elongation $\kappa$ and the
+    triangularity $\delta$. The circle $(\cos\theta, \sin\theta)$ becomes the usual D: its
+    top and bottom lie at $R = R_0 - \delta a$, $Z = \pm\kappa a$. It is Miller's boundary
+    $R = R_0 + a\cos(\theta + \delta\sin\theta)$ to first order in $\delta$. The shaping has the
+    constant determinant $\kappa a^2$ and an analytic inverse, for either sign of $\delta$.
+
+    In 2D the physical axes are $(R, Z)$ and the measure is $dR\,dZ$: the weight $R$ of
+    the torus is the caller's, as a coefficient of the solver. In 3D the third logical
+    axis is the toroidal angle $\varphi$, periodic on $[0, 2\pi]$, and the map is the full torus
+
+    $$
+    F(\xi, \eta, \varphi) = (R\cos\varphi, -R\sin\varphi, Z),
+    $$
+
+    right-handed because $\varphi$ runs clockwise seen from above.
+
+    The boundary of the domain is the D, but the logical lines inside do not follow
+    flux surfaces, and the magnetic axis is an ordinary point of the core. The kinks and the four
+    degenerate cells at the boundary are those of the `CoreDiscMap`: the lines of its core
+    must be cell faces of the base lattice.
+    """
+
+    singular_corners = True
+
+    def __init__(
+        self,
+        ndim: int = 2,
+        major_radius: float = 3.0,
+        minor_radius: float = 1.0,
+        elongation: float = 1.7,
+        triangularity: float = 0.33,
+        core: float = 1.0 / 3.0,
+        half_side: float = 0.45,
+    ) -> None:
+        """The D of the given shape; ``core`` and ``half_side`` are those of the unit disc."""
+        if int(ndim) not in (2, 3):
+            raise ValueError("the tokamak map is the 2D or the 3D one")
+        if not minor_radius > 0.0 or not elongation > 0.0:
+            raise ValueError("the minor radius and the elongation must be positive")
+        if not -1.0 < triangularity < 1.0:
+            raise ValueError("the triangularity must be in (-1, 1)")
+        # the innermost point of the boundary: cos(theta) - delta sin(theta)^2 is
+        # smallest at theta = pi, or off the midplane for delta > 1/2
+        reach = 1.0
+        if triangularity > 0.5:
+            reach = triangularity + 0.25 / triangularity
+        if not major_radius > reach * minor_radius:
+            raise ValueError("the cross-section must not reach the axis R = 0")
+        self.ndim = int(ndim)
+        self.major_radius = float(major_radius)
+        self.minor_radius = float(minor_radius)
+        self.elongation = float(elongation)
+        self.triangularity = float(triangularity)
+        self._disc = CoreDiscMap(2, core=core, half_side=half_side)
+        self.core = self._disc.core
+        self.half_side = self._disc.half_side
+        self.periodic = (False, False) + ((True,) if self.ndim == 3 else ())
+        self.kinks = self._disc.kinks + (((),) if self.ndim == 3 else ())
+
+    def _shape(self, p: Any, q: Any) -> tuple[Any, Any]:
+        """The point $(R, Z)$ of a point of the unit disc."""
+        a = self.minor_radius
+        return (
+            self.major_radius + a * (p - self.triangularity * q * q),
+            self.elongation * a * q,
+        )
+
+    def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        r"""$(R, Z)$ in 2D, $(R\cos\varphi, -R\sin\varphi, Z)$ in 3D."""
+        radius, height = self._shape(*self._disc.physical(tuple(logical[:2])))
+        if self.ndim == 2:
+            return radius, height
+        angle = logical[2]
+        x = radius * np.cos(angle)
+        return x, -radius * np.sin(angle), np.broadcast_to(height, np.shape(x))
+
+    def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
+        """The disc's Jacobian times that of the shaping (and of the rotation in 3D)."""
+        in_plane = tuple(logical[:2])
+        p, q = self._disc.physical(in_plane)
+        disc = self._disc.jacobian(in_plane)
+        a = self.minor_radius
+        poloidal = np.stack(
+            [
+                a * (disc[0] - 2.0 * self.triangularity * q * disc[1]),
+                self.elongation * a * disc[1],
+            ]
+        )
+        if self.ndim == 2:
+            return poloidal
+        radius, _ = self._shape(p, q)
+        cosine, sine = np.cos(logical[2]), np.sin(logical[2])
+        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
+        jacobian = np.zeros((3, 3) + shape)
+        for axis in range(2):
+            jacobian[0, axis] = poloidal[0, axis] * cosine
+            jacobian[1, axis] = -poloidal[0, axis] * sine
+            jacobian[2, axis] = poloidal[1, axis]
+        jacobian[0, 2] = -radius * sine
+        jacobian[1, 2] = -radius * cosine
+        return jacobian
+
+    def det(self, logical: tuple[Any, ...]) -> np.ndarray:
+        r"""$\kappa a^2$ times the disc's determinant, and times $R$ in 3D."""
+        in_plane = tuple(logical[:2])
+        determinant = self.elongation * self.minor_radius**2 * self._disc.det(in_plane)
+        if self.ndim == 2:
+            return determinant
+        radius, _ = self._shape(*self._disc.physical(in_plane))
+        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
+        return np.broadcast_to(determinant * radius, shape)
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The logical point: the shaping inverted analytically, then the disc's inverse."""
+        if self.ndim == 2:
+            radius, height = physical[0], physical[1]
+        else:
+            radius, height = np.hypot(physical[0], physical[1]), physical[2]
+        q = np.asarray(height, dtype=float) / (self.elongation * self.minor_radius)
+        p = (radius - self.major_radius) / self.minor_radius
+        p = p + self.triangularity * q * q
+        logical = self._disc.inverse((p, q))
+        if self.ndim == 2:
+            return logical
+        angle = np.mod(np.arctan2(-np.asarray(physical[1]), physical[0]), 2.0 * np.pi)
+        return (*logical, angle)
 
 
 #: The maps a hierarchy accepts by name.
@@ -552,6 +709,7 @@ MAPS = {
     "annulus": AnnulusMap,
     "colella": ColellaMap,
     "core_disc": CoreDiscMap,
+    "tokamak": TokamakMap,
 }
 
 

@@ -7,6 +7,23 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `PolarPoisson`: a direct solver of $-\nabla\cdot(\varepsilon\nabla\phi) = \rho$ on `PolarSplines`, 4th order with cubic
+  splines, with a given potential or no flux at the wall. On a column or a torus it solves mode by mode along the
+  third axis. It solves on the host, the whole system on every rank. `PolarIntegrals` has the mass matrices of the 0- and
+  1-forms and the loads.
+- `PolarSplines`: B-splines of degree 2 or 3 on a disc, a D-shaped cross-section, a straight column or a
+  torus with a singular axis, where the potentials are $C^1$ and the electric fields continuous (the first-order
+  construction of arXiv:2611.09292), with their exact sequence (`gradient`, `curl`, `divergence`).
+  `deposit` and `evaluate` take markers on the potentials, `gather` and `gather_gradient` give the physical field, on
+  the CPU and the GPU. It is one block on its own, without refinement; under MPI every rank holds all
+  coefficients. `PolarSplineMap` is its map.
+- `AMRHierarchy.deposit` and `interpolate` work on mapped hierarchies (annulus, core disc, tokamak and
+  any `CoordinateMap`), with splines of degree 1 to 3 and under MPI. They take physical positions, or
+  logical ones with `logical=True`, which `locate`, `owner` and `migrate` take as well. Physical positions on
+  the GPU are refused there, since the inverse maps run on the host.
+- `TokamakMap` (`map="tokamak"`): a D-shaped cross-section given by its major and minor radius, elongation
+  and triangularity, on the logical square of `CoreDiscMap`, so without a singular axis; in 3D the full
+  torus with a periodic toroidal angle. The boundary is the D, but the mesh inside does not follow flux surfaces.
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
@@ -57,6 +74,21 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CompositeCells.locate` finds the cells of physical points on a mapped hierarchy with a periodic angle;
+  it gave -1 for about half of them. Single-precision points on a wall of a mapped hierarchy are inside.
+- `AMRHierarchy.deposit` and `interpolate` choose the cell of a marker by the rule of `locate` and `owner`, to the
+  last bit. A marker on the upper wall keeps its charge for every mesh size (49 or 98 cells on [0, 1] lost it), and
+  one within round-off of a face of blocks or refinement levels gives the same nodal values on any number of
+  ranks; some mesh sizes gave the error "markers must be on the rank that owns them".
+- The Pyccel versions of `scatter_patches_3d` and `gather_patches_3d` take a marker on the wall of a gap
+  into the cell across it, as the other versions do; they left it out.
+- `ColellaMap` and `CoreDiscMap` invert every point on its own: the result no longer depends on the other
+  points of the call. A point outside the circle of a `CoreDiscMap` or `TokamakMap` is found outside the domain.
+- `AMRHierarchy.save` with an MPI build of h5py: an error on one rank while the file is written
+  prints its message and ends the job with `comm.Abort`, instead of leaving the ranks waiting for
+  each other in HDF5. An older file of this name stays. With the ordinary h5py an error inside a
+  gather to rank 0 ends the job too, and a partial file that cannot be removed no longer leaves
+  the ranks waiting.
 - `NodalPoisson` with `"distributed-multigrid"` and the Chebyshev smoother kept smoothing with
   the old operator after a new reaction or coefficient that left the sparsity as it was.
 - `NodalPoisson.rebuild` with `"distributed-multigrid"` on an unchanged layout shared the levels
@@ -68,6 +100,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   a distributed solver (`"petsc"`) in the numbering of its nodes.
 - An invalid `pinned`, reaction or condition on one rank is raised on all ranks of a distributed
   solve; the others waited for ever.
+- `AMRHierarchy.attrs` keeps strings of any length in a file; those above 15,000 characters were
+  refused.
 - The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
   "Factor is exactly singular" or takes hundreds of iterations for some embedded bodies. Coarse
   nodes inside a body could reach the same single free fine node, so the coarse operator was
