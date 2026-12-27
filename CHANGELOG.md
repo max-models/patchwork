@@ -24,6 +24,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `TokamakMap` (`map="tokamak"`): a D-shaped cross-section given by its major and minor radius, elongation
   and triangularity, on the logical square of `CoreDiscMap`, so without a singular axis; in 3D the full
   torus with a periodic toroidal angle. The boundary is the D, but the mesh inside does not follow flux surfaces.
+- `NodalPoisson(mass="centered")` for strongly anisotropic coefficients, such as heat conduction along a
+  magnetic field: the tensor acts on the gradient at the cell centre. At $k_\parallel/k_\perp = 10^9$ around an
+  X-point the numerical diffusion across the field is 0.6 % of $k_\perp$ with 256 x 256 cells, where the lumped
+  and consistent schemes have 1e4 times $k_\perp$. It takes tensors on mapped hierarchies, in physical
+  components, which the other two still refuse. LU, PETSc and AMG solve it.
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default
@@ -40,6 +45,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `NodalPoisson` refuses a coefficient that is not positive (a tensor that is not positive definite) or not finite.
 - `accumulate_halos` on the GPU with several ranks adds the copies of a node on the device and sends
   only the values owned by other ranks. It copied every moving node through the host, with
   its patch and node numbers, at each call.

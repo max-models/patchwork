@@ -131,7 +131,8 @@ class LinearSystem:
         symmetric: Whether the matrix is symmetric.
         comm: The communicator of the hierarchy.
         mass: The mass the operator was assembled with: ``"lumped"`` (the
-            finite-difference stencil) or ``"consistent"`` (the Q1 elements).
+            finite-difference stencil), ``"consistent"`` (the Q1 elements) or
+            ``"centered"`` (an anisotropic coefficient at the cell centres).
         reaction: Whether the operator has a reaction term (`NodalPoisson.set_reaction`).
     """
 

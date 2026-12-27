@@ -1,0 +1,307 @@
+"""The centered scheme of `NodalPoisson`: strongly anisotropic coefficients.
+
+The coefficient acts on the gradient at the cell centre, so a conductivity
+along the field that is 1e9 times the one across it does not leak across.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import numpy as np
+import pytest
+import sympy
+
+from patchwork import (
+    AMRHierarchy,
+    ColellaMap,
+    CompositeEdges,
+    Dirichlet,
+    EmbeddedDirichlet,
+    Neumann,
+    NodalPoisson,
+)
+from patchwork.spaces.mass import (
+    centered_stiffness_blocks,
+    smallest_eigenvalue,
+    stiffness_blocks,
+)
+
+X, Y = sympy.symbols("x y")
+
+
+def _function(expression: sympy.Expr) -> Callable[..., np.ndarray]:
+    function = sympy.lambdify((X, Y), expression, "numpy")
+    return lambda x, y: np.broadcast_to(function(x, y), np.shape(x)).astype(float)
+
+
+def _along_contours(
+    temperature: sympy.Expr, points: np.ndarray, ratio: float
+) -> np.ndarray:
+    """``ratio b b + (I - b b)`` with ``b`` along the contours; the identity where they have none."""
+    gx, gy = (_function(sympy.diff(temperature, s))(*points) for s in (X, Y))
+    square = gx**2 + gy**2
+    square = np.where(square == 0.0, 1.0, square)
+    along = np.stack((-gy, gx), axis=1)
+    return (
+        np.eye(2)
+        + (ratio - 1.0)
+        * along[:, :, None]
+        * along[:, None, :]
+        / (square[:, None, None])
+    )
+
+
+#: a saddle at (0.02, 0.11), off the grid lines, between two O-points; zero on the boundary
+X_POINT = (
+    sympy.cos(sympy.pi * X)
+    * sympy.cos(sympy.pi * Y)
+    * (1 + 15 * (Y - sympy.Rational(7, 100)) ** 2)
+    * (1 + X / 5)
+)
+
+
+def _leak(n: int, ratio: float, refine: bool = False, mass: str = "centered") -> float:
+    """The numerical diffusion across the field, relative to the physical one."""
+    mesh = AMRHierarchy((n, n), ((-0.5, 0.5), (-0.5, 0.5)))
+    if refine:
+        mesh.add_patch(level=1, box=((n // 2, 3 * n // 2),) * 2)
+    solver = NodalPoisson(mesh, mass=mass)
+    nodes = solver.nodes
+    solver = NodalPoisson(
+        mesh,
+        mass=mass,
+        nodes=nodes,
+        coefficient=_along_contours(X_POINT, nodes.cell_centers.T, ratio),
+    )
+    source = _function(-sympy.diff(X_POINT, X, 2) - sympy.diff(X_POINT, Y, 2))(
+        *nodes.coordinates.T
+    )
+    exact = _function(X_POINT)(*nodes.coordinates.T)
+    weight = nodes.volumes * source
+    return float(weight @ exact / (weight @ solver.solve(source)) - 1.0)
+
+
+def test_little_leaks_across_the_field_at_an_x_point() -> None:
+    """The limits of 128 and 256 cells; the lumped scheme leaks 1e5 times more."""
+    assert abs(_leak(128, 1e9)) < 0.1
+    assert abs(_leak(256, 1e9)) < 0.01
+    assert _leak(64, 1e9, mass="lumped") > 1e5
+
+
+def test_the_leak_across_a_refined_x_point() -> None:
+    """Coarse-fine edges cost accuracy on coarse meshes only."""
+    assert abs(_leak(128, 1e9, refine=True)) < 0.2
+    assert abs(_leak(256, 1e9, refine=True)) < 0.01
+
+
+def test_a_new_coefficient_equals_a_fresh_solver() -> None:
+    mesh = AMRHierarchy((32, 32), ((-0.5, 0.5), (-0.5, 0.5)))
+    mesh.add_patch(level=1, box=((16, 48),) * 2)
+    solver = NodalPoisson(mesh, mass="centered")
+    lumped = NodalPoisson(mesh)
+    assert abs(solver.matrix - lumped.matrix).max() < 1e-13
+    source = np.cos(solver.nodes.coordinates.sum(axis=1))
+    np.testing.assert_allclose(solver.solve(source), lumped.solve(source), rtol=1e-12)
+    np.testing.assert_allclose((solver.load - lumped.load).data, 0.0, atol=1e-15)
+    tensor = _along_contours(X_POINT, solver.nodes.cell_centers.T, 1e6)
+    solver.set_coefficient(tensor)
+    fresh = NodalPoisson(mesh, mass="centered", coefficient=tensor)
+    assert abs(solver.matrix - fresh.matrix).max() == 0.0
+    np.testing.assert_allclose(solver.solve(source), fresh.solve(source), rtol=1e-5)
+
+
+def _moved(first: int) -> AMRHierarchy:
+    mesh = AMRHierarchy((32, 32), ((-0.5, 0.5), (-0.5, 0.5)))
+    for corner in (first, 40):
+        mesh.add_patch(level=1, box=((corner, corner + 8),) * 2)
+    return mesh
+
+
+def test_a_rebuild_after_a_move_equals_a_fresh_solver() -> None:
+    def tensor(mesh: AMRHierarchy) -> np.ndarray:
+        centers = NodalPoisson(mesh).nodes.cell_centers.T
+        return _along_contours(X_POINT, centers, 1e6)
+
+    old, new = _moved(8), _moved(16)
+    solver = NodalPoisson(old, mass="centered", coefficient=tensor(old))
+    rebuilt = solver.rebuild(new, coefficient=tensor(new))
+    fresh = NodalPoisson(new, mass="centered", coefficient=tensor(new))
+    assert rebuilt.mass == "centered"
+    assert rebuilt.assembled_rows < fresh.assembled_rows
+    assert abs(rebuilt.matrix - fresh.matrix).max() < 1e-12 * abs(fresh.matrix).max()
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_the_blocks_give_the_energy_of_a_linear_potential(ndim: int) -> None:
+    rng = np.random.default_rng(3)
+    size = 0.5 + rng.random((4, ndim))
+    root = rng.standard_normal((4, ndim, ndim))
+    tensor = root @ np.swapaxes(root, 1, 2) + np.eye(ndim)
+    slope = rng.standard_normal(ndim)
+    corners = np.array(
+        [[(k >> axis) & 1 for axis in range(ndim)] for k in range(2**ndim)]
+    )
+    values = (corners[None] * size[:, None, :]) @ slope
+    blocks = centered_stiffness_blocks(size, tensor)
+    energy = np.einsum("mi,mij,mj->m", values, blocks, values)
+    exact = np.prod(size, axis=1) * np.einsum("i,mij,j->m", slope, tensor, slope)
+    np.testing.assert_allclose(energy, exact, rtol=1e-12)
+    np.testing.assert_allclose(
+        smallest_eigenvalue(tensor), np.linalg.eigvalsh(tensor)[:, 0]
+    )
+    # only a constant has no energy: no checkerboard
+    assert np.linalg.eigvalsh(blocks)[:, 1].min() > 1e-2
+    # an isotropic coefficient (no field: b = 0) is the lumped scheme
+    np.testing.assert_allclose(
+        centered_stiffness_blocks(size, np.tile(3.0 * np.eye(ndim), (4, 1, 1))),
+        3.0 * stiffness_blocks(size, lumped=True),
+        rtol=1e-14,
+    )
+
+
+@pytest.mark.parametrize(
+    ("ndim", "periodic"),
+    [(2, (True, True)), (2, (False, False)), (3, (False, True, True))],
+)
+@pytest.mark.parametrize("mapped", [False, True])
+def test_no_checkerboard_survives(
+    ndim: int, periodic: tuple[bool, ...], mapped: bool
+) -> None:
+    """Without Dirichlet faces around, only the constant has no energy."""
+    mesh = AMRHierarchy(
+        (6,) * ndim, periodic=periodic, map=ColellaMap(ndim, 0.05) if mapped else None
+    )
+    field = np.arange(1.0, ndim + 1.0) / np.linalg.norm(np.arange(1.0, ndim + 1.0))
+    tensor = np.eye(ndim) + 1e6 * np.outer(field, field)
+    tensor = np.tile(tensor, (6**ndim, 1, 1))
+    faces = {
+        f"{'xyz'[axis]}_{side}": Neumann(0.0)
+        for axis in range(2)
+        for side in ("lower", "upper")
+        if not periodic[axis]
+    }
+    pinned = [0]
+    if ndim == 3:  # one axis fixed: a checkerboard of the other two would stay
+        faces, pinned = {"x_upper": Neumann(0.0)}, []
+    solver = NodalPoisson(
+        mesh, mass="centered", faces=faces, coefficient=tensor, pinned=pinned
+    )
+    lumped = NodalPoisson(mesh, faces=faces, pinned=pinned)
+    lowest = np.linalg.eigvalsh(solver.matrix.toarray())[0]
+    # k_perp = 1: at least the isotropic operator
+    assert lowest > 0.99 * np.linalg.eigvalsh(lumped.matrix.toarray())[0]
+
+
+def _manufactured(
+    mesh: AMRHierarchy, exact: sympy.Expr, tensor: list[list[sympy.Expr]]
+) -> float:
+    """The L2 error for ``-div(K grad u) = f`` with a tensor in physical components."""
+    potential = _function(exact)
+    slope = [sympy.diff(exact, s) for s in (X, Y)]
+    flux = [sum(tensor[i][j] * slope[j] for j in range(2)) for i in range(2)]
+    source = _function(-(sympy.diff(flux[0], X) + sympy.diff(flux[1], Y)))
+    faces = {
+        f"{'xy'[axis]}_{side}": Dirichlet(potential)
+        for axis in range(2)
+        for side in ("lower", "upper")
+        if not mesh.periodic[axis]
+    }
+    nodes = NodalPoisson(mesh, faces=faces).nodes
+    centers = nodes.cell_centers.T
+    values = np.array([[_function(k)(*centers) for k in row] for row in tensor])
+    solver = NodalPoisson(
+        mesh,
+        faces=faces,
+        nodes=nodes,
+        mass="centered",
+        coefficient=np.moveaxis(values, 2, 0),
+    )
+    points = nodes.coordinates.T
+    error = solver.solve(source(*points)) - potential(*points)
+    return float(np.sqrt(np.sum(error**2 * nodes.volumes)))
+
+
+def _mapped_mesh(name: str, n: int, refine: bool) -> AMRHierarchy:
+    if name == "annulus":
+        mesh = AMRHierarchy(
+            (n, 4 * n),
+            ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+            periodic=(False, True),
+            map="annulus",
+        )
+        box = ((n // 2, 3 * n // 2), (n, 4 * n))
+    else:
+        mesh = AMRHierarchy(
+            (2 * n, 2 * n), map=ColellaMap(2, 0.08) if name == "colella" else None
+        )
+        box = ((n, 3 * n),) * 2
+    if refine:
+        mesh.add_patch(level=1, box=box)
+    return mesh
+
+
+@pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.parametrize("name", ["cartesian", "annulus", "colella"])
+def test_a_manufactured_solution_converges_at_second_order(
+    name: str, refine: bool
+) -> None:
+    exact = sympy.sin(2 * X + Y / 2) * sympy.cos(Y - X / 3)
+    tensor = [
+        [6 + X * Y / 4, 2 + X / 3],
+        [2 + X / 3, 2 + sympy.sin(X) / 2],
+    ]
+    errors = [
+        _manufactured(_mapped_mesh(name, n, refine), exact, tensor) for n in (8, 16, 32)
+    ]
+    orders = np.log2(np.divide(errors[:-1], errors[1:]))
+    assert orders.min() > 1.85, (errors, orders)
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_an_identity_map_gives_the_cartesian_operator(ndim: int) -> None:
+    def mesh(**kwargs: object) -> AMRHierarchy:
+        box = AMRHierarchy((8,) * ndim, **kwargs)  # type: ignore[arg-type]
+        box.add_patch(level=1, box=((4, 12),) * ndim)
+        return box
+
+    plain, mapped = mesh(), mesh(map=ColellaMap(ndim, 0.0))
+    count = NodalPoisson(plain).nodes.cell_size.shape[0]
+    root = np.random.default_rng(5).standard_normal((count, ndim, ndim))
+    tensor = np.eye(ndim) + root @ np.swapaxes(root, 1, 2)
+    first, second = (
+        NodalPoisson(one, mass="centered", coefficient=tensor)
+        for one in (plain, mapped)
+    )
+    assert second.nodes.mapped
+    difference = abs(first.matrix - second.matrix).max()
+    assert difference < 1e-12 * abs(first.matrix).max()
+
+
+def test_what_the_scheme_refuses() -> None:
+    mesh = AMRHierarchy((8, 8))
+    count = 64
+    solver = NodalPoisson(mesh, mass="centered")
+    indefinite = np.tile([[1.0, 2.0], [2.0, 1.0]], (count, 1, 1))
+    skew = np.tile([[2.0, 1.0], [0.0, 2.0]], (count, 1, 1))
+    for mass in ("lumped", "consistent", "centered"):
+        one = NodalPoisson(mesh, mass=mass)
+        for bad in (indefinite, -1.0, 0.0, np.full((count, 2), -1.0)):
+            with pytest.raises(ValueError, match="positive"):
+                one.set_coefficient(bad)
+        with pytest.raises(ValueError, match="symmetric"):
+            one.set_coefficient(skew)
+        with pytest.raises(ValueError, match="finite"):
+            one.set_coefficient(np.nan)
+    edges = CompositeEdges(solver.nodes)
+    with pytest.raises(ValueError, match="not per edge"):
+        solver.set_coefficient(edge_coefficient=np.ones(edges.num_edges))
+    body = EmbeddedDirichlet(lambda points: points[0] > 0.9, 1.0)
+    with pytest.raises(ValueError, match="mass='lumped'"):
+        NodalPoisson(mesh, mass="centered", embedded=(body,))
+    for backend in ("fft", "multigrid", "distributed-multigrid"):
+        with pytest.raises(ValueError, match="stencil|anisotropic"):
+            NodalPoisson(mesh, mass="centered", backend=backend)
+    mapped = NodalPoisson(AMRHierarchy((8, 8), map=ColellaMap(2, 0.05)))
+    with pytest.raises(NotImplementedError, match="mass='centered'"):
+        mapped.set_coefficient(np.tile([[2.0, 1.0], [1.0, 2.0]], (count, 1, 1)))

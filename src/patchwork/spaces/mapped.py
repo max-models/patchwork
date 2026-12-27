@@ -23,7 +23,12 @@ from typing import Any
 import numpy as np
 
 from patchwork.mesh.mapping import CoordinateMap, quadrature
-from patchwork.spaces.mass import corner_bits, edge_corners
+from patchwork.spaces.mass import (
+    center_gradient,
+    corner_bits,
+    edge_corners,
+    smallest_eigenvalue,
+)
 
 
 def logical_cells(nodes: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -211,6 +216,37 @@ def stiffness_blocks(
             gradients[axis * per_axis + k, start] = -1.0
             gradients[axis * per_axis + k, end] = 1.0
     return np.einsum("ei,mef,fj->mij", gradients, edges, gradients)
+
+
+def centered_stiffness_blocks(
+    mapping: CoordinateMap,
+    lower: np.ndarray,
+    span: np.ndarray,
+    tensor: np.ndarray,
+) -> np.ndarray:
+    r"""The stiffness of every mapped cell from the gradient at its centre, ``(m, 2**d, 2**d)``.
+
+    ``tensor`` ``(m, d, d)`` is the coefficient $\mathsf{K}$ in physical
+    components at the image of the logical centre (``cell_centers`` of the
+    nodes), symmetric and positive definite. In logical coordinates it is
+    $\det(DF)\, DF^{-1}\, \mathsf{K}\, DF^{-\top}$. As in
+    `patchwork.spaces.mass.centered_stiffness_blocks`, its isotropic part goes
+    through the lumped `stiffness_blocks`, which sees a checkerboard.
+    """
+    ndim = lower.shape[1]
+    centers = lower + 0.5 * span
+    coordinates = tuple(centers[:, axis] for axis in range(ndim))
+    # (m, d, d), the physical component first
+    jacobian = np.moveaxis(np.asarray(mapping.jacobian(coordinates)), 2, 0)
+    inverse = np.linalg.inv(jacobian) / span[:, :, None]
+    isotropic = smallest_eigenvalue(tensor)
+    weight = inverse @ (tensor - isotropic[:, None, None] * np.eye(ndim))
+    weight = weight @ np.swapaxes(inverse, 1, 2)
+    volume = np.asarray(mapping.det(coordinates)) * np.prod(span, axis=1)
+    gradient = center_gradient(ndim)
+    blocks = gradient.T @ (weight * volume[:, None, None]) @ gradient
+    lumped = stiffness_blocks(mapping, lower, span, lumped=True)
+    return blocks + isotropic[:, None, None] * lumped
 
 
 def cell_volumes(

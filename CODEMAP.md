@@ -166,8 +166,8 @@ Solvers (`src/patchwork/solvers/`):
 
 - `NodalPoisson` (`solvers/nodal_poisson.py`): `-div(K grad phi) (+ reaction) = f`
   on `CompositeNodes`. Options `faces`, `embedded`, `cut_cells`/`cut_boundary`,
-  `backend`, `mass` (`lumped`/`consistent`), `coefficient` (scalar or tensor per
-  leaf cell), `metric` (`cartesian`/`cylindrical`). Methods
+  `backend`, `mass` (`lumped`/`consistent`/`centered`, the last for strongly
+  anisotropic tensors), `coefficient` (scalar or tensor per leaf cell), `metric` (`cartesian`/`cylindrical`). Methods
   `solve(source | charge=...)`, `set_coefficient`, `set_reaction`, `set_conditions`,
   `solve_reduced`. `solve_nodal_poisson` is the one-call wrapper.
 - `CellOperator` (`solvers/cell_operator.py`): `-div(a grad u) + c u = f` per leaf

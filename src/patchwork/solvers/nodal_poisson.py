@@ -66,13 +66,18 @@ from patchwork.spaces.boundaries import (
     faces_of,
 )
 from patchwork.spaces.distributed_nodes import DistributedNodes
+from patchwork.spaces.mapped import (
+    centered_stiffness_blocks as mapped_centered_stiffness_blocks,
+)
 from patchwork.spaces.mapped import stiffness_blocks as mapped_stiffness_blocks
 from patchwork.spaces.mass import (
     BlockScatter,
+    centered_stiffness_blocks,
     edge_corners,
     edge_mass_blocks,
     index_type,
     scatter_blocks,
+    smallest_eigenvalue,
     stiffness_blocks,
 )
 from patchwork.spaces.moves import (
@@ -93,8 +98,9 @@ if TYPE_CHECKING:
     from patchwork.spaces.edges import CompositeEdges
 
 #: The mass matrices `NodalPoisson` assembles with: the finite-difference
-#: (lumped) or the finite-element (consistent) one.
-MASSES = ("lumped", "consistent")
+#: (lumped) or the finite-element (consistent) one, or the lumped one with an
+#: anisotropic coefficient acting on the gradient at the cell centre (centered).
+MASSES = ("lumped", "consistent", "centered")
 
 #: The metrics of `NodalPoisson`: the plane, or the rings of an r–z hierarchy.
 METRICS = ("cartesian", "cylindrical")
@@ -320,6 +326,7 @@ def _node_box(
         "reduced": r"(T^\top A T)_{FF}\,\phi_F = T^\top V f - (T^\top A T)_{FD}\,\phi_D + T^\top b_N + W U, \qquad V = \mathrm{diag}(V_p)",
         "charge": r"T^\top V f \to T^\top q \quad (\texttt{solve(charge=q)})",
         "consistent": r"A = T^\top G^\top M_1 G\, T, \qquad V \to M_0 \quad \text{(consistent mass: the Q1 elements; lumped } M_1 \text{ and } V \text{: the stencil above)}",
+        "centered": r"A = T^\top \Big(\sum_K |K|\, D_K^\top (\mathsf{K} - k_\perp \mathsf{I})\, D_K + k_\perp G^\top M_1^\mathrm{lumped} G\Big)\, T \quad \text{(centered: } D_K u \text{ the gradient at the centre of cell } K\text{, } k_\perp = \lambda_\min(\mathsf{K})\text{)}",
         "neumann": r"b_{N,p} \mathrel{+}= \tfrac12 |e|\, g \quad \text{for each end } p \text{ of a boundary edge } e",
         "cut_edge": r"A_{pp} \mathrel{+}= \frac{g}{\theta}, \qquad b_p \mathrel{+}= \frac{g}{\theta}\, U_k, \qquad \theta = \max(\theta_\mathrm{found}, \theta_\mathrm{min})",
         "neumann_body": r"\partial_a\phi(\mathbf{s}) \approx g_k\,\mathbf{n}\cdot\mathbf{e}_a: \quad A_{pp} = V_p\frac{2}{a_o(a_o + 2d)}, \ A_{p,o} = -A_{pp}, \ b_p \mathrel{+}= V_p\frac{2\,g_k\,\mathbf{n}\cdot\mathbf{e}_a}{a_o + 2d} \text{ (the quadratic through } \phi_o, \phi_p, \partial_a\phi(\mathbf{s})\text{)}",
@@ -345,6 +352,7 @@ def _node_box(
     components=(
         CompositeNodes,
         "patchwork.spaces.mass.edge_mass_blocks",
+        "patchwork.spaces.mass.centered_stiffness_blocks",
         "patchwork.spaces.nodes.CompositeNodes.mass",
     ),
     symbolic=_nodal_rules,
@@ -404,7 +412,15 @@ class NodalPoisson:
     consistent scheme is exact for bilinear potentials, also across
     coarse–fine interfaces, takes no embedded bodies (their cut edges are
     finite differences), and is solved by LU or PETSc (``"auto"`` takes the
-    LU): the FFT diagonalizes only the five-point stencil.
+    LU): the FFT diagonalizes only the five-point stencil. ``"centered"`` is
+    for strongly anisotropic coefficients, such as heat conduction or diffusion
+    along a magnetic field: the coefficient acts on the gradient at the centre of
+    each cell (`patchwork.spaces.mass.centered_stiffness_blocks`), so almost
+    nothing of $k_\parallel$ leaks across the field, where the error of the other
+    two grows with $k_\parallel / k_\perp$. It has the control volumes and the load of
+    the lumped scheme, and is the lumped scheme for an isotropic coefficient. On
+    mapped patches it is the one that takes a tensor. It takes no bodies, edge
+    coefficient or cylindrical metric, and is solved by LU, PETSc or AMG.
 
     Attributes:
         nodes: The `CompositeNodes` of the hierarchy.
@@ -416,7 +432,7 @@ class NodalPoisson:
         matrix: This rank's rows of the operator, over the columns of the
             unknowns (in `free` order, or in the distributed order).
         backend: The `Backend`.
-        mass: ``"lumped"`` or ``"consistent"``.
+        mass: ``"lumped"``, ``"consistent"`` or ``"centered"``.
         system: The `LinearSystem` it solves.
         solver: What the backend set up (an LU factorization, a
             `PetscSystem`, an `FFTSolver`),
@@ -702,7 +718,10 @@ class NodalPoisson:
     def _weighted_operator(
         self, cells: np.ndarray | None
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
-        """The operator with a coefficient, cell by cell (`stiffness_blocks`); no bodies."""
+        """The operator with a coefficient, cell by cell; no bodies.
+
+        `stiffness_blocks`, or `centered_stiffness_blocks` with the centered scheme.
+        """
         nodes = self.nodes
         n = nodes.num_nodes
         pick = slice(None) if cells is None else cells
@@ -718,12 +737,14 @@ class NodalPoisson:
             edge_radius = 0.5 * (radius[:, ends[:, 0]] + radius[:, ends[:, 1]])
             ring = np.sqrt(np.pi * (edge_radius + nodes.cell_centers[pick, 0, None]))
             edge_scale = ring if edge_scale is None else edge_scale * ring
-        blocks = stiffness_blocks(
-            nodes.cell_size[pick],
-            self.mass == "lumped",
-            None if self._tensor is None else self._tensor[pick],
-            edge_scale,
-        )
+        tensor = None if self._tensor is None else self._tensor[pick]
+        if self.mass == "centered":
+            assert tensor is not None
+            blocks = centered_stiffness_blocks(nodes.cell_size[pick], tensor)
+        else:
+            blocks = stiffness_blocks(
+                nodes.cell_size[pick], self.mass == "lumped", tensor, edge_scale
+            )
         # the pattern stays while the mesh does (`_assemble` forgets it)
         if self._weighted_scatter is None:
             self._weighted_scatter = BlockScatter(corners, corners, (n, n))
@@ -744,20 +765,29 @@ class NodalPoisson:
                 "a mapped hierarchy takes no embedded bodies or per-edge coefficient"
             )
         pick = slice(None) if cells is None else cells
-        blocks = mapped_stiffness_blocks(
-            nodes.hierarchy.map,  # type: ignore[arg-type]
+        cells_of_map = (
+            nodes.hierarchy.map,
             nodes.logical_lower[pick],
             nodes.logical_span[pick],
-            self.mass == "lumped",
         )
-        if self._tensor is not None:
-            ndim = nodes.ndim
-            tensor = self._tensor[pick]
-            if not np.allclose(tensor, tensor[:, :1, :1] * np.eye(ndim)):
-                raise NotImplementedError(
-                    "a mapped hierarchy takes a scalar (isotropic) coefficient"
-                )
-            blocks = blocks * tensor[:, 0, 0][:, None, None]
+        if self.mass == "centered" and self._tensor is not None:
+            blocks = mapped_centered_stiffness_blocks(
+                *cells_of_map,  # type: ignore[arg-type]
+                self._tensor[pick],
+            )
+        else:
+            blocks = mapped_stiffness_blocks(
+                *cells_of_map,  # type: ignore[arg-type]
+                self.mass != "consistent",
+            )
+            if self._tensor is not None:
+                tensor = self._tensor[pick]
+                if not np.allclose(tensor, tensor[:, :1, :1] * np.eye(nodes.ndim)):
+                    raise NotImplementedError(
+                        "a mapped hierarchy takes an anisotropic coefficient with "
+                        f"mass='centered' only, not with mass={self.mass!r}"
+                    )
+                blocks = blocks * tensor[:, 0, 0][:, None, None]
         operator = scatter_blocks(
             blocks,
             nodes.cell_corners[pick],
@@ -801,7 +831,8 @@ class NodalPoisson:
             place = np.empty(n, dtype=corners.dtype)
             place[used] = np.arange(used.size)
             corners, n = place[corners], used.size
-        lumped = self.mass == "lumped"
+        # the centered scheme without a coefficient is the lumped one
+        lumped = self.mass != "consistent"
         # the physical cell sizes only where the assembly needs them: a uniform
         # lumped operator sums the per-axis lengths without a (cells, ndim) array
         pick = slice(None) if cells is None else cells
@@ -1268,6 +1299,8 @@ class NodalPoisson:
         tensor = None
         if coefficient is not None:
             value = np.asarray(coefficient, dtype=float)
+            if not np.isfinite(value).all():
+                raise ValueError("the coefficient must be finite")
             if value.ndim == 0:
                 value = np.full(count, float(value))
             if value.shape == (count,):
@@ -1289,8 +1322,14 @@ class NodalPoisson:
                     f"expected a coefficient per leaf cell: a number, ({count},), "
                     f"({count}, {ndim}) or ({count}, {ndim}, {ndim}); got {value.shape}"
                 )
+            if not (smallest_eigenvalue(tensor) > 0.0).all():
+                raise ValueError("the coefficient must be positive (definite)")
         scale = None
         if edge_coefficient is not None:
+            if self.mass == "centered":
+                raise ValueError(
+                    "mass='centered' takes a coefficient per cell, not per edge"
+                )
             value = np.asarray(edge_coefficient, dtype=float)
             if ndim == 1:  # the edges are the cells
                 cell_edges = np.arange(count)[:, None]
@@ -1877,7 +1916,8 @@ class NodalPoisson:
         an embedded surface: a surface closer than that (through the node, up to
         round-off) is moved there, which bounds the size of that node's row.
         ``mass`` is ``"lumped"`` (the finite-difference scheme) or
-        ``"consistent"`` (the Q1 finite elements; no embedded bodies).
+        ``"consistent"`` (the Q1 finite elements; no embedded bodies) or
+        ``"centered"`` (for strongly anisotropic coefficients; no embedded bodies).
         ``coefficient`` and ``edge_coefficient`` make the operator
         $-\nabla\cdot(\mathsf{K}\nabla\phi)$ (see `set_coefficient`; no
         embedded bodies); ``edges`` is the `CompositeEdges` of ``nodes``
@@ -1988,7 +2028,7 @@ class NodalPoisson:
             if mass != "lumped":
                 raise ValueError("metric='cylindrical' takes mass='lumped'")
         self.metric = metric
-        if mass == "consistent" and embedded:
+        if mass != "lumped" and embedded:
             raise ValueError(
                 "the embedded bodies' cut edges are finite differences: "
                 "they take mass='lumped'"
@@ -2200,7 +2240,10 @@ class NodalPoisson:
         `nodes`, which on several ranks holds the rank's own and the ones around them): a number, an array ``(m,)`` (isotropic), ``(m, d)`` (a
         diagonal tensor) or ``(m, d, d)`` (a symmetric tensor, whose
         off-diagonal entries couple the edges of different axes, a nine-point
-        stencil in 2D). ``edge_coefficient`` ``(n1,)`` is a factor per edge of
+        stencil in 2D), positive (definite) in every cell. The components are the
+        physical ones, also on a mapped hierarchy; evaluate a coefficient that varies
+        at ``nodes.cell_centers``. For $k_\parallel \gg k_\perp$ take
+        ``mass="centered"``. ``edge_coefficient`` ``(n1,)`` is a factor per edge of
         `CompositeEdges` (per leaf cell in 1D), e.g. a susceptibility
         deposited on the edges: it multiplies the edge's conductance (rows and
         columns of the edge mass by its square root). Given both, they
@@ -2399,7 +2442,7 @@ class NodalPoisson:
     def load(self) -> sparse.csr_matrix:
         """Map from a source on all nodes to the right-hand side of this rank's `rows`."""
         if self._load is None:
-            if self.mass == "lumped":
+            if self.mass != "consistent":
                 self._load = sparse.csr_matrix(
                     self._integral_load @ sparse.diags(self.volumes)
                 )
@@ -2638,7 +2681,7 @@ class NodalPoisson:
                     )
         _collective_error(comm, error)
         assert values is not None
-        if charge is None and self.mass == "lumped":
+        if charge is None and self.mass != "consistent":
             # load == integral_load @ diag(volumes): multiply the source instead
             # of keeping a second sparse matrix of the same pattern
             if xp.is_gpu(values):
