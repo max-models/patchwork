@@ -18,6 +18,7 @@ import numpy as np
 from maybempi import MPI
 
 from patchwork import AMRHierarchy
+from patchwork.mesh import output
 
 WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
@@ -132,7 +133,7 @@ def fail_at(place: str, rank: int) -> None:
         "dataset": (h5py.Group, "create_dataset"),
         "block": (h5py.Dataset, "__setitem__"),
         "close": (h5py.File, "close"),
-        "gather": (AMRHierarchy, "gather"),
+        "gather": (output, "_own_blocks"),
     }[place]
     open_file, real = h5py.File.__init__, getattr(owner, method)
     # not `File.driver`, which is collective; the check before has a file in memory

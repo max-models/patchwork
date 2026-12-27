@@ -40,6 +40,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The file of `AMRHierarchy.save` holds one dataset per field (`fields/<name>`, with the start of every
+  patch in `offsets/<name>`), not one per patch and field. With five fields on
+  4160 patches of 8 x 8 cells a save takes 0.055 s instead of 0.89 s and a load 0.33 s instead of 1.4 s.
+  The version of the format is 2; files of version 1 are refused. The ranks send rank 0 runs of 4 MB
+  instead of one patch at a time.
+- `AMRHierarchy.load` names the file when it is cut short or its header is damaged.
 - The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
   on 4949 patches over a 256 x 256 base): the leaf cells are found level by level instead of patch
   against patch.

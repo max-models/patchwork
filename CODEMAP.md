@@ -21,6 +21,7 @@ src/patchwork/
     box_index.py         BoxIndex: which boxes of a set may overlap a box, in bins
     halos.py             HaloExchange, Restriction, coarse-to-fine interpolation
     schedules.py         flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
+    output.py            save and load (one HDF5 file, restart on any number of ranks), to_xarray
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
     polar_map.py         PolarSplineMap: the disc, D, column or torus of the polar splines
