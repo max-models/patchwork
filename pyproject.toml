@@ -117,6 +117,7 @@ exclude = [
   "src/patchwork/kernels/*/*_pyccel.py",
   "src/patchwork/kernels/*_pyccel.py",
   "src/patchwork/kernels/scatter_rows_3d/scatter_rows_3d_numpy.py",
+  "src/patchwork/kernels/push_polar_covectors/push_polar_covectors_numpy.py",
 ]
 pythonVersion = "3.10"
 typeCheckingMode = "standard"

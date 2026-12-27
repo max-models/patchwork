@@ -7,6 +7,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `PolarSplines`: B-splines of degree 2 or 3 on a disc, a D-shaped cross-section, a straight column or a
+  torus with a singular axis, where the potentials are $C^1$ and the electric fields continuous (the first-order
+  construction of arXiv:2611.09292), with their exact sequence (`gradient`, `curl`, `divergence`).
+  `deposit` and `evaluate` take markers on the potentials, `gather` and `gather_gradient` give the physical field, on
+  the CPU and the GPU. It is one block on its own, without refinement; under MPI every rank holds all
+  coefficients. `PolarSplineMap` is its map.
 - `AMRHierarchy.deposit` and `interpolate` work on mapped hierarchies (annulus, core disc, tokamak and
   any `CoordinateMap`), with splines of degree 1 to 3 and under MPI. They take physical positions, or
   logical ones with `logical=True`, which `locate`, `owner` and `migrate` take as well. Physical positions on
