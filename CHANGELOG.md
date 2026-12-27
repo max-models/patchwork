@@ -62,6 +62,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CompositeCells.locate` finds the cells of physical points on a mapped hierarchy with a periodic angle;
+  it gave -1 for about half of them. Single-precision points on a wall of a mapped hierarchy are inside.
 - `AMRHierarchy.deposit` and `interpolate` choose the cell of a marker by the rule of `locate` and `owner`, to the
   last bit. A marker on the upper wall keeps its charge for every mesh size (49 or 98 cells on [0, 1] lost it), and
   one within round-off of a face of blocks or refinement levels gives the same nodal values on any number of
