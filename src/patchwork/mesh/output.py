@@ -19,10 +19,12 @@ The file::
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
-from typing import TYPE_CHECKING, Any
+import sys
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import cunumpy as xp
 import numpy as np
@@ -59,7 +61,8 @@ def _dataset_name(field: str) -> str:
     return name.replace(".", "%2E") if set(name) == {"."} else name
 
 
-#: The largest attribute, in bytes: HDF5 keeps attributes in a header of 64 kB.
+#: The largest array as an attribute, in bytes: HDF5 keeps it in a header of 64 kB (a string
+#: is kept elsewhere, at any length).
 _ATTRIBUTE_BYTES = 60_000
 
 
@@ -76,7 +79,7 @@ def _checked_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
                 f"attrs[{key!r}] = {value!r} is not a number, a string or an array "
                 "of them, which is what the file can keep"
             )
-        if array.nbytes > _ATTRIBUTE_BYTES:
+        if array.dtype.kind != "U" and array.nbytes > _ATTRIBUTE_BYTES:
             raise ValueError(
                 f"attrs[{key!r}] has {array.nbytes} bytes, and an attribute of an HDF5 "
                 f"file at most {_ATTRIBUTE_BYTES}: allocate a field or write a file of "
@@ -181,14 +184,57 @@ def _dataset_path(number: int, name: str) -> str:
     return f"patches/{number:06d}/{_dataset_name(name)}"
 
 
+def _abort(comm: Any, error: Exception, path: str) -> NoReturn:
+    """End the job on all ranks, with the ``error`` of this one.
+
+    HDF5's collective calls, its close too, and a gather do not return on the other ranks
+    once one of them has failed, so there is no way to raise the error there.
+    """
+    print(
+        f"[rank {comm.Get_rank()}] saving the hierarchy to {path} failed, and the other "
+        f"ranks cannot go on: {type(error).__name__}: {error}",
+        file=sys.stderr,
+        flush=True,
+    )
+    with contextlib.suppress(OSError):
+        os.remove(path)
+    comm.Abort(1)
+    raise error  # not reached: Abort does not return
+
+
+def _check_before_parallel(
+    h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
+) -> None:
+    """Raise on every rank what can be found out before the ranks open the file together.
+
+    A missing folder, or a value that HDF5 refuses, then does not end the job.
+    """
+    error = None
+    try:
+        with open(path, "ab"):
+            pass
+        if hierarchy.comm.Get_rank() == 0:
+            # everything but the fields, into a file in memory
+            with h5py.File(path, "w", driver="core", backing_store=False) as handle:
+                _write_mesh(handle, hierarchy, attrs)
+    except Exception as problem:
+        error = problem
+    _raise_together(hierarchy.comm, error, "saving the hierarchy")
+
+
 def _save_parallel(
     h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
 ) -> None:
-    """Every rank writes its own blocks into the file (an MPI-enabled h5py)."""
+    """Every rank writes its own blocks into the file (an MPI-enabled h5py).
+
+    An error on one rank while the file is open ends the job: see `_abort`.
+    """
     comm = hierarchy.comm
     attrs = comm.bcast(attrs, root=0)
-    error = None
-    with h5py.File(path, "w", driver="mpio", comm=comm) as handle:
+    _check_before_parallel(h5py, path, hierarchy, attrs)
+    try:
+        # no `with`: after an error it would close the file, and wait for the other ranks
+        handle = h5py.File(path, "w", driver="mpio", comm=comm)
         _write_mesh(handle, hierarchy, attrs)
         for number, patch in enumerate(hierarchy._patches):
             for name, spec in hierarchy._field_specs.items():
@@ -203,19 +249,21 @@ def _save_parallel(
                 array = patch.field(name)
                 split = array.layout.distributed
                 if split or comm.Get_rank() == patch.ranks[0]:
-                    try:
-                        block = xp.to_numpy(array.local)
-                        if block.size:
-                            dataset[array.layout.global_slices()] = block
-                    except Exception as problem:  # the other ranks go on creating
-                        error = error or problem
-    _raise_together(comm, error, "saving the hierarchy")
+                    block = xp.to_numpy(array.local)
+                    if block.size:
+                        dataset[array.layout.global_slices()] = block
+        handle.close()
+    except Exception as problem:
+        _abort(comm, problem, path)
 
 
 def _save_gathered(
     h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
 ) -> None:
-    """Rank 0 writes the file and receives one field of one patch at a time."""
+    """Rank 0 writes the file and receives one field of one patch at a time.
+
+    An error of the file raises on every rank, one inside a gather ends the job.
+    """
     root = hierarchy.comm.Get_rank() == 0
     handle, error = None, None
     try:
@@ -228,7 +276,12 @@ def _save_gathered(
         _raise_together(hierarchy.comm, error, "saving the hierarchy")
         for number, patch in enumerate(hierarchy._patches):
             for name in hierarchy.field_names:
-                data = hierarchy.gather(patch, name, root=0)
+                try:
+                    data = hierarchy.gather(patch, name, root=0)
+                except Exception as problem:  # no memory, say: the others wait in it
+                    if hierarchy.comm.Get_size() > 1:
+                        _abort(hierarchy.comm, problem, path)
+                    raise
                 if handle is not None and error is None:
                     try:
                         handle[_dataset_path(number, name)] = data
@@ -270,8 +323,10 @@ def save(hierarchy: AMRHierarchy, path: str | os.PathLike[str]) -> None:
             os.replace(partial, path)
     except Exception as problem:
         error = problem
-        if root and os.path.exists(partial):
-            os.remove(partial)
+        if root:
+            # it may be gone, or not ours: the ranks wait for the first error, not this one
+            with contextlib.suppress(OSError):
+                os.remove(partial)
     _raise_together(comm, error, "saving the hierarchy")
 
 

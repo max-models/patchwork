@@ -329,6 +329,22 @@ def test_a_failed_save_keeps_the_older_file(path, monkeypatch) -> None:
         build(COMM).save(path.parent / "missing" / "mesh.h5")
 
 
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_a_partial_file_that_cannot_be_removed(path, monkeypatch, ordinary) -> None:
+    """Every rank raises, not rank 0 alone at the clean-up."""
+    if ordinary:
+        ordinary_h5py(monkeypatch)
+    if RANK == 0:
+        path.with_name("mesh.h5.partial").mkdir()
+    if SIZE > 1:
+        COMM.Barrier()
+    with pytest.raises((OSError, RuntimeError), match="saving|directory|unable"):
+        build(COMM).save(path)
+    if SIZE > 1:
+        COMM.Barrier()
+    assert not path.exists()
+
+
 def test_rank_zero_writes_the_same_file(path, monkeypatch) -> None:
     """Both ways to write give the same datasets (they differ with an MPI h5py)."""
 
@@ -374,24 +390,6 @@ def test_a_write_that_fails_raises_on_every_rank(path, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("rank", range(SIZE))
-def test_a_block_that_fails_raises_on_every_rank(path, monkeypatch, rank) -> None:
-    """One rank cannot write its blocks: with an MPI h5py the others do not wait."""
-    if SIZE == 1 or not h5py.get_config().mpi:
-        pytest.skip("rank 0 writes")
-    write = h5py.Dataset.__setitem__
-
-    def full(self, where, value):
-        if RANK == rank and self.name.endswith("/phi"):
-            raise OSError("No space left on device")
-        write(self, where, value)
-
-    monkeypatch.setattr(h5py.Dataset, "__setitem__", full)
-    with pytest.raises((OSError, RuntimeError), match="No space left"):
-        build(COMM).save(path)
-    assert not path.exists()
-
-
-@pytest.mark.parametrize("rank", range(SIZE))
 def test_a_file_that_one_rank_does_not_see(path, rank: int) -> None:
     """Every rank raises, not that one alone."""
     build(COMM).save(path)
@@ -417,6 +415,32 @@ def test_attributes_that_the_file_cannot_keep(path, value, error, message) -> No
     with pytest.raises(error, match=rf"attrs\['odd'\] .*{message}|.*{message}"):
         mesh.save(path)
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [(["Ar+"] * 5_000, "too large"), ("a\0b", "NULL")],
+)
+def test_attributes_that_hdf5_refuses(path, value, message) -> None:
+    """Every rank raises, also where an error while the file is open ends the job."""
+    mesh = AMRHierarchy((4, 4), comm=COMM)
+    mesh.attrs["odd"] = value
+    with pytest.raises((OSError, RuntimeError, ValueError), match=message):
+        mesh.save(path)
+    if SIZE > 1:
+        COMM.Barrier()
+    assert list(path.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_a_long_string_as_an_attribute(path, monkeypatch, ordinary: bool) -> None:
+    """A parameter file, say: the limit of the arrays is not one for strings."""
+    if ordinary:
+        ordinary_h5py(monkeypatch)
+    mesh = AMRHierarchy((4, 4), comm=COMM)
+    mesh.attrs["parameters"] = "density: 1e18 m⁻³\n" * 20_000
+    mesh.save(path)
+    assert AMRHierarchy.load(path).attrs == mesh.attrs
 
 
 def test_attributes_of_every_type_come_back(path) -> None:
