@@ -102,9 +102,9 @@ class Accumulation:
                 axes.append(index % lattice[axis] if periodic[axis] else index)
             table[np.ix_(*axes)] = number
 
-        from patchwork.mesh.hierarchy import _by_patch, _gather_blocks
+        from patchwork.mesh.hierarchy import _by_patch, field_blocks
 
-        blocks = hierarchy._schedule("blocks", name, _gather_blocks)
+        blocks = hierarchy._schedule("blocks", name, field_blocks)
         # the rank of every patch held by one rank (-1 for several)
         single = np.full(len(patches), -1, dtype=np.int64)
         for number in range(len(patches)):

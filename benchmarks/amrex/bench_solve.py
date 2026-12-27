@@ -24,6 +24,7 @@ import profiled
 from mpi4py import MPI
 
 from patchwork import AMRHierarchy, CellOperator, CompositeCells, NodalPoisson
+from patchwork.spaces.distributed_nodes import DistributedNodes
 
 S = 0.1
 
@@ -179,29 +180,22 @@ def peak_mb() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
 
-def setup(args: argparse.Namespace, mesh: AMRHierarchy) -> tuple:
-    """The solver of ``--mode``, its points and the right-hand sides of the solves."""
-    if args.mode == "nodal":
-        solver = NodalPoisson(mesh, backend=args.backend, mass=args.mass)
-        points = solver.nodes.coordinates.T
-        sources = [
-            -laplacian(points, centre(r, args.repeats)) for r in range(args.repeats + 1)
-        ]
-        return solver, points, sources
-    cells = CompositeCells(mesh)
-    points = cells.centers.T
-    solver = CellOperator(
-        mesh,
-        diffusion=coefficient(points),
-        reaction=1.0,
-        cells=cells,
-        coarse_fine=args.coarse_fine,
-        backend=args.backend,
-    )
-    sources = [
-        cell_source(points, centre(r, args.repeats)) for r in range(args.repeats + 1)
-    ]
-    return solver, points, sources
+def nodal_sources(args: argparse.Namespace, solver: NodalPoisson) -> tuple:
+    """The solve of a nodal solver, its points and the arguments of the solves.
+
+    On several ranks each rank has only the nodes it owns, as in AMReX; with ``--gather``
+    all nodes, and the potential on every rank.
+    """
+    nodes = solver.nodes
+    centres = [centre(r, args.repeats) for r in range(args.repeats + 1)]
+    if args.gather or not isinstance(nodes, DistributedNodes):
+        points = nodes.coordinates.T
+        return solver.solve, points, [-laplacian(points, c) for c in centres]
+    points = nodes.local_coordinates.T
+    # the hanging nodes' share goes to the nodes they hang from
+    share = nodes.local_reduction.T.tocsr()[nodes.owned_nonhanging_local]
+    charges = [share @ (nodes.local_volumes * -laplacian(points, c)) for c in centres]
+    return solver.solve_owned, points[:, nodes.owned_nonhanging_local], charges
 
 
 def run(args: argparse.Namespace, comm) -> dict:
@@ -260,22 +254,33 @@ def run(args: argparse.Namespace, comm) -> dict:
     else:
         start = time.perf_counter()
         with profiled.region("b2.setup", work, "cell"):
-            solver, points, sources = setup(args, mesh)
+            solver = NodalPoisson(mesh, backend=args.backend, mass=args.mass)
             comm.Barrier()
         build = time.perf_counter() - start
+        start = time.perf_counter()
+        solve, points, sources = nodal_sources(args, solver)
+        data += time.perf_counter() - start
         for repeat, source in enumerate(sources):
             start = time.perf_counter()
             with profiled.region(
                 "b2.solve" if repeat else "b2.first_solve", work, "cell"
             ):
-                result = solver.solve(source)
+                result = solve(source)
                 comm.Barrier()
             times.append(time.perf_counter() - start)
     assert result is not None
     if args.mode != "cell":
-        error = float(np.abs(np.real(result) - gaussian(points)).max())
+        if solve == solver.solve_owned:  # the hanging nodes too
+            nodes = solver.nodes
+            owned = np.zeros(nodes._owned_local.size)
+            owned[nodes._owned_slot >= 0] = result
+            result = nodes.local_reduction @ nodes.exchange_owned_field(owned)
+            points = nodes.local_coordinates.T
+        differences = np.abs(np.real(result) - gaussian(points))
+        error = max(comm.allgather(float(differences.max(initial=0.0))))
 
-    peak = comm.allreduce(peak_mb())
+    # as AMReX reports it: the largest peak of one rank, not the sum
+    peaks = comm.allgather(peak_mb())
     return {
         "mode": args.mode,
         "backend": args.backend,
@@ -286,14 +291,17 @@ def run(args: argparse.Namespace, comm) -> dict:
         "nlevels": args.nlevels,
         "ranks": comm.size,
         "placement": args.placement,
-        "points": int(points.shape[1]),
+        "points": solver.nodes.num_nodes
+        if args.mode == "nodal"
+        else int(points.shape[1]),
         "data_s": data,
         "build_s": build,
         "first_solve_s": times[0],
         "solve_s": float(np.median(times[1:])),
         "error": error,
-        "peak_mb": peak,
-        "baseline_mb": baseline * comm.size,
+        "peak_mb": max(peaks),
+        "peak_sum_mb": sum(peaks),
+        "baseline_mb": baseline,
     }
 
 
@@ -309,6 +317,11 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--placement", default="all")
     parser.add_argument("--coarse-fine", default="conservative")
+    parser.add_argument(
+        "--gather",
+        action="store_true",
+        help="nodal: sources and potentials on all nodes on every rank",
+    )
     profiled.add_arguments(parser)
     args = parser.parse_args()
     comm = MPI.COMM_WORLD

@@ -26,7 +26,8 @@ across it is the exact flux between the two cells.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -108,6 +109,27 @@ def _collective_error(comm: Any, error: str | None) -> None:
         raise ValueError(error)
 
 
+@contextmanager
+def _raised_on_all(comm: Any, what: str) -> Iterator[None]:
+    """Raise on every rank if the block raises on one; the block does not communicate.
+
+    Each rank assembles its own part, with the caller's functions at its own points: an
+    error on some of them must not leave the others waiting. Collective.
+    """
+    error: Exception | None = None
+    try:
+        yield
+    except Exception as problem:  # noqa: BLE001 - raised again below, on all ranks
+        error = problem
+    if comm.Get_size() > 1:
+        texts = comm.allgather(None if error is None else repr(error))
+        if error is None and any(text is not None for text in texts):
+            rank = next(k for k, text in enumerate(texts) if text is not None)
+            raise RuntimeError(f"rank {rank} could not {what}: {texts[rank]}")
+    if error is not None:
+        raise error
+
+
 def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
     """``pinned`` as int64 node numbers of nodes that do not hang; raises otherwise."""
     pinned = np.asarray(pinned)
@@ -131,19 +153,20 @@ def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
 
 
 def _pinned_nodes_distributed(nodes: Any, pinned: Any) -> np.ndarray:
-    """``pinned`` as int64 global node numbers of non-hanging nodes."""
-    pinned = np.asarray(pinned)
-    if pinned.size == 0:
-        return np.zeros(0, dtype=np.int64)
-    if not np.issubdtype(pinned.dtype, np.integer):
-        raise TypeError(f"pinned must be integer node numbers, got {pinned.dtype}")
-    pinned = pinned.astype(np.int64).reshape(-1)
-    bad = (pinned < 0) | (pinned >= nodes.total_nodes)
-    if bad.any():
-        raise IndexError(
-            f"pinned node {int(pinned[bad][0])} is not one of the "
-            f"{nodes.total_nodes} nodes"
-        )
+    """``pinned`` of all ranks as int64 global node numbers of non-hanging nodes. Collective."""
+    comm = nodes.hierarchy.comm
+    with _raised_on_all(comm, "take its pinned nodes"):
+        pinned = np.asarray(pinned)
+        if pinned.size and not np.issubdtype(pinned.dtype, np.integer):
+            raise TypeError(f"pinned must be integer node numbers, got {pinned.dtype}")
+        pinned = pinned.astype(np.int64).reshape(-1)
+        bad = (pinned < 0) | (pinned >= nodes.total_nodes)
+        if bad.any():
+            raise IndexError(
+                f"pinned node {int(pinned[bad][0])} is not one of the "
+                f"{nodes.total_nodes} nodes"
+            )
+    pinned = np.unique(np.concatenate(comm.allgather(pinned)))
     owned_hanging = nodes.local_hanging[nodes._owned_local].astype(bool)
     hanging = nodes.query_owned_field(pinned, owned_hanging)
     if hanging.any():
@@ -151,7 +174,7 @@ def _pinned_nodes_distributed(nodes: Any, pinned: Any) -> np.ndarray:
             f"pinned node {int(pinned[hanging][0])} hangs: it is "
             "interpolated, not an unknown"
         )
-    return np.unique(pinned)
+    return pinned
 
 
 def _summed(
@@ -347,14 +370,8 @@ class NodalPoisson:
     assembles the whole operator on every rank and factorizes it there
     (SuperLU; LAPACK's tridiagonal LU on a line). ``"petsc"`` (needs
     petsc4py; ``PetscBackend(rtol=..., options=...)`` for its tolerance and
-    PETSc options) on several ranks numbers and assembles only the local nodes
-    and leaf cells of each rank's patches and their halos
-    (`patchwork.spaces.distributed_nodes.DistributedNodes`): each rank owns
-    contiguous node blocks with global numbers from a prefix sum over the
-    ranks, and builds only the rows of the unknowns it owns
-    (`CompositeNodes.node_ranks`, from where the patches are) from the cells
-    around them. It solves them together with a PETSc Krylov method and an
-    algebraic multigrid preconditioner (see `PetscSystem`). ``"fft"`` solves a uniform mesh without bodies
+    PETSc options) solves it with a PETSc Krylov method and an algebraic
+    multigrid preconditioner (see `PetscSystem`). ``"fft"`` solves a uniform mesh without bodies
     with fast transforms, also when nothing fixes the potential (every axis
     periodic or Neumann: the solution of zero mean); ``"distributed-multigrid"``
     is the geometric multigrid with its rows split over the ranks (Chebyshev
@@ -367,6 +384,16 @@ class NodalPoisson:
     when PETSc or pyamg is missing `AutoBackend.resolve` falls back with its
     `reason`; CuPy arrays with ``"auto"`` solve on the host with a warning).
     All give the potential on all nodes on every rank.
+
+    With a distributed backend (``"petsc"``, ``"distributed-multigrid"``, ``"auto"``) on
+    several ranks a rank numbers and assembles only the nodes and leaf cells of its
+    patches and their halos (`patchwork.spaces.distributed_nodes.DistributedNodes`): it
+    owns a block of nodes, numbered from a prefix sum over the ranks, and builds the rows
+    of the unknowns among them from the cells around them. The nodes are then not in
+    the order of `CompositeNodes`, and the methods of `nodes` that gather are collective.
+    ``nodes=CompositeNodes(hierarchy)`` keeps the whole numbering on every rank; so do
+    graded, mapped and r-z meshes, the consistent mass, an edge coefficient, and a
+    coefficient or reaction given to the constructor as an array.
 
     ``mass`` chooses the scheme: ``"lumped"`` (the default) is the finite
     differences above, the five-point stencil with the control volumes;
@@ -1308,6 +1335,12 @@ class NodalPoisson:
             minlength=nodes.num_nodes,
         )
 
+    def _on_all_ranks(self, what: str) -> AbstractContextManager[None]:
+        """`_raised_on_all` where the ranks set up one solver together."""
+        comm = self.nodes.hierarchy.comm
+        together = self.backend.distributed and comm.Get_size() > 1
+        return _raised_on_all(comm, what) if together else nullcontext()
+
     def _reaction_of(self, reaction: np.ndarray | float | None) -> np.ndarray | None:
         """The reaction coefficient on all nodes, or None."""
         if reaction is None:
@@ -1515,6 +1548,12 @@ class NodalPoisson:
         nodes = cast(DistributedNodes, self.nodes)
         n = nodes.local_count
         ndim = nodes.ndim
+        if self._tensor is not None:
+            corners = nodes.cell_corners
+            blocks = stiffness_blocks(nodes.cell_size, True, self._tensor)
+            if self._weighted_scatter is None:
+                self._weighted_scatter = BlockScatter(corners, corners, (n, n))
+            return self._weighted_scatter(blocks), sparse.csr_matrix((n, 1))
         assert self._owner is not None
         solid = self._owner >= 0
         corners = nodes.cell_corners
@@ -1647,15 +1686,52 @@ class NodalPoisson:
             self.solver = None
         elif callable(update := getattr(self.solver, "update", None)):
             update(self.system)
+            self.solver_updates += 1
         else:
             self.solver = self.backend.setup(self.system)
+            self.solver_setups += 1
+
+    def _reduce_local(self) -> None:
+        """Reduce the local operator to this rank's rows; add the reaction, set up the backend."""
+        nodes = cast(DistributedNodes, self.nodes)
+        row_local = self._row_local
+        T_local = nodes.local_reduction
+        P_local = sparse.csr_matrix(T_local[:, row_local].T)
+        with _raised_on_all(nodes.hierarchy.comm, "assemble its rows"):
+            operator, wall_local = self._operator_local()
+            reduced = sparse.csr_matrix(P_local @ operator @ T_local)
+            del operator
+        coo = reduced.tocoo()
+        column = self._unknown_index_local[coo.col]
+        keep = column >= 0
+        self.stiffness = sparse.csr_matrix(
+            (coo.data[keep], (coo.row[keep], column[keep])),
+            shape=(row_local.size, self._unknowns.size),
+        )
+        self.stiffness.sum_duplicates()
+        self.stiffness.sort_indices()
+        self._P_local = P_local
+        self._wall = sparse.csr_matrix(P_local @ wall_local)
+        # the map to the right-hand side over global node numbers
+        p_coo = P_local.tocoo()
+        self._integral_load = sparse.csr_matrix(
+            (p_coo.data, (p_coo.row, nodes.global_ids[p_coo.col])),
+            shape=(row_local.size, nodes.total_nodes),
+        )
+        self._load = None  # made when asked for
+        self._fixed_local_idx = self._fixed_local
+        self._base_lift_local = sparse.csr_matrix(reduced[:, self._fixed_local])
+        self.assembled_rows = int(row_local.size)
+        self._reduction_rows = None
+        self._react_local()
 
     def _assemble_distributed(self) -> None:
         """Assemble this rank's rows on the local nodes and set up the backend."""
         nodes = cast(DistributedNodes, self.nodes)
         comm = nodes.hierarchy.comm
         L = nodes.local_count
-        self._classify_bodies_local()
+        with _raised_on_all(comm, "classify its nodes"):
+            self._classify_bodies_local()
         assert self._owner is not None
         solid = self._owner >= 0
         fixed_local = np.zeros(L, dtype=bool)
@@ -1708,72 +1784,42 @@ class NodalPoisson:
         self._unknown_index_local = nodes.exchange_owned_field(owned_free_column)
         self._fixed_local = np.flatnonzero(fixed_local)
 
-        operator, wall_local = self._operator_local()
-        T_local = nodes.local_reduction
-        P_local = sparse.csr_matrix(T_local[:, row_local].T)
-        reduced = sparse.csr_matrix(P_local @ operator @ T_local)
-        del operator
-        coo = reduced.tocoo()
-        column = self._unknown_index_local[coo.col]
-        keep = column >= 0
-        self.stiffness = sparse.csr_matrix(
-            (coo.data[keep], (coo.row[keep], column[keep])),
-            shape=(row_local.size, total_unknowns),
-        )
-        self.stiffness.sum_duplicates()
-        self.stiffness.sort_indices()
-        self._P_local = P_local
-        self._wall = sparse.csr_matrix(P_local @ wall_local)
-        # maps to the right-hand side over global node numbers
-        p_coo = P_local.tocoo()
-        global_columns = nodes.global_ids[p_coo.col]
-        self._integral_load = sparse.csr_matrix(
-            (p_coo.data, (p_coo.row, global_columns)),
-            shape=(row_local.size, nodes.total_nodes),
-        )
-        loaded = p_coo.data * nodes.local_volumes[p_coo.col]
-        self._load = sparse.csr_matrix(
-            (loaded, (p_coo.row, global_columns)),
-            shape=(row_local.size, nodes.total_nodes),
-        )
-        fixed_idx = np.flatnonzero(fixed_local)
-        self._fixed_local_idx = fixed_idx
-        self._lift_local = sparse.csr_matrix(reduced[:, fixed_idx])
-        self._base_stiffness = self.stiffness
-        self._base_lift_local = self._lift_local
-        del reduced
-        self._reduction_rows = None
         # charge positions of the rows, for solve_owned
         owned_nonhanging = nodes.owned_nonhanging_local
         self._owned_nonhanging_local = owned_nonhanging
         charge_pos = np.full(L, -1, dtype=np.int64)
         charge_pos[owned_nonhanging] = np.arange(owned_nonhanging.size, dtype=np.int64)
         self._row_charge_pos = charge_pos[row_local]
+        self._weighted_scatter = None
         self.solver = None
-        self._react_local()
+        self._reduce_local()
 
     def _update_values_distributed(self) -> None:
         """Prescribed values and constants of this rank's rows, on local nodes."""
         nodes = cast(DistributedNodes, self.nodes)
         L = nodes.local_count
+        comm = nodes.hierarchy.comm
         values_local = np.zeros(L)
         coordinates = nodes.local_coordinates.T
         flux_local = np.zeros(L)
         decided = np.zeros(L, dtype=bool)
-        for face, condition in self._faces.items():
-            if isinstance(condition, Dirichlet):
-                on_face = nodes.face_nodes(face)
-                on_face = on_face[~decided[on_face]]
-                values_local[on_face] = _evaluate(
-                    condition.value, *coordinates[:, on_face]
-                )
-                decided[on_face] = True
-            else:
-                corners, measure, midpoint = nodes.face_pieces(face)
-                share = corners.shape[1]
-                through = measure * _evaluate(condition.gradient, *midpoint.T) / share
-                shares = np.repeat(through[:, None], share, axis=1)
-                np.add.at(flux_local, corners.reshape(-1), shares.reshape(-1))
+        with _raised_on_all(comm, "evaluate its boundary values"):
+            for face, condition in self._faces.items():
+                if isinstance(condition, Dirichlet):
+                    on_face = nodes.face_nodes(face)
+                    on_face = on_face[~decided[on_face]]
+                    values_local[on_face] = _evaluate(
+                        condition.value, *coordinates[:, on_face]
+                    )
+                    decided[on_face] = True
+                else:
+                    corners, measure, midpoint = nodes.face_pieces(face)
+                    share = corners.shape[1]
+                    through = (
+                        measure * _evaluate(condition.gradient, *midpoint.T) / share
+                    )
+                    shares = np.repeat(through[:, None], share, axis=1)
+                    np.add.at(flux_local, corners.reshape(-1), shares.reshape(-1))
         potentials = np.array(
             [
                 0.0 if isinstance(body, EmbeddedNeumann) else body.value
@@ -1952,14 +1998,15 @@ class NodalPoisson:
         self._distributed_local = bool(
             nodes is None
             and hierarchy.comm.Get_size() > 1
-            and self.backend.name == "petsc"
+            and self.backend.distributed
             and not hierarchy.mapped
             and not hierarchy.graded
             and mass == "lumped"
             and metric == "cartesian"
-            and coefficient is None
+            # an array is given in the numbering of the whole mesh
+            and np.ndim(coefficient if coefficient is not None else 0.0) == 0
             and edge_coefficient is None
-            and reaction is None
+            and np.ndim(reaction if reaction is not None else 0.0) == 0
         )
         self._device = DeviceOperators()  # the maps on the GPU, for CuPy sources
         self._moved: tuple[NodalPoisson, NodeChange] | None = None
@@ -1992,36 +2039,37 @@ class NodalPoisson:
         self._embedded = tuple(embedded)
         self._min_fraction = float(min_fraction)
         self._edges = edges
-        self._tensor, self._edge_scale = self._coefficients(
-            coefficient, edge_coefficient
-        )
+        with self._on_all_ranks("take its coefficients and conditions"):
+            self._tensor, self._edge_scale = self._coefficients(
+                coefficient, edge_coefficient
+            )
+            self._reaction = self._reaction_of(reaction)
+            known = faces_of(hierarchy.ndim)
+            axis_face = metric == "cylindrical" and hierarchy.on_axis
+            if axis_face and isinstance((faces or {}).get("x_lower"), Dirichlet):
+                raise ValueError(
+                    "x_lower is the axis of the cylindrical domain: it takes no "
+                    "Dirichlet condition"
+                )
+            unknown = set(faces or ()) - set(known) - {INNER}
+            if unknown:
+                raise ValueError(
+                    f"unknown faces {sorted(unknown)}; expected {[*known, INNER]}"
+                )
+            self._faces: dict[str, Dirichlet | Neumann] = {}
+            for face, (axis, _) in known.items():
+                if hierarchy.periodic[axis]:
+                    if faces and face in faces:
+                        raise ValueError(
+                            f"{face} is on a periodic axis: it takes no condition"
+                        )
+                    continue
+                if axis_face and face == "x_lower":
+                    continue  # the axis: no flux through it, no condition
+                self._faces[face] = (faces or {}).get(face, Dirichlet(0.0))
+            # after the faces of the rectangle, which decide the nodes they share
+            self._faces[INNER] = (faces or {}).get(INNER, Dirichlet(0.0))
         self.volumes = self._control_volumes()
-        self._reaction = self._reaction_of(reaction)
-        known = faces_of(hierarchy.ndim)
-        axis_face = metric == "cylindrical" and hierarchy.on_axis
-        if axis_face and isinstance((faces or {}).get("x_lower"), Dirichlet):
-            raise ValueError(
-                "x_lower is the axis of the cylindrical domain: it takes no "
-                "Dirichlet condition"
-            )
-        unknown = set(faces or ()) - set(known) - {INNER}
-        if unknown:
-            raise ValueError(
-                f"unknown faces {sorted(unknown)}; expected {[*known, INNER]}"
-            )
-        self._faces: dict[str, Dirichlet | Neumann] = {}
-        for face, (axis, _) in known.items():
-            if hierarchy.periodic[axis]:
-                if faces and face in faces:
-                    raise ValueError(
-                        f"{face} is on a periodic axis: it takes no condition"
-                    )
-                continue
-            if axis_face and face == "x_lower":
-                continue  # the axis: no flux through it, no condition
-            self._faces[face] = (faces or {}).get(face, Dirichlet(0.0))
-        # after the faces of the rectangle, which decide the nodes they share
-        self._faces[INNER] = (faces or {}).get(INNER, Dirichlet(0.0))
         if self._distributed_local:
             self._assemble_distributed()
             self._update_values_distributed()
@@ -2034,17 +2082,38 @@ class NodalPoisson:
         """Raise if the hierarchy changed since the solver was built."""
         require_layout(self.nodes.hierarchy, self._layout, "NodalPoisson")
 
-    def _potential_full_local(self, solution: np.ndarray) -> np.ndarray:
-        """The potential on all nodes on every rank, from the solution on the rows."""
-        nodes = cast(DistributedNodes, self.nodes)
-        base = self._local_values.copy()
-        mask = self._unknown_index_local >= 0
-        base[mask] = solution[self._unknown_index_local[mask]]
-        potential = nodes.local_reduction @ base
-        owned = potential[nodes._owned_local]
-        return nodes.gather_owned_field(owned)
+    def _solve_local(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """The potential on this rank's owned nodes without the hanging ones' values.
 
-    def _solve_reduced_local(self, right_hand_side: np.ndarray) -> np.ndarray:
+        From the right-hand side of its rows; the prescribed values on the fixed nodes.
+        """
+        nodes = cast(DistributedNodes, self.nodes)
+        if self.solver is None and self._unknowns.size:  # released by `close`
+            self._react_local()
+        potential = self._local_values.copy()
+        if self.solver is not None:
+            solve_local = getattr(self.solver, "solve_local", None)
+            if callable(solve_local):
+                solution = solve_local(right_hand_side)
+            else:  # a backend that gives all unknowns, the ranks' one after the other
+                first = self._unknown_offsets[nodes.rank]
+                solution = self.solver.solve(right_hand_side)
+                solution = solution[first : first + self.rows.size]
+            potential[self._row_local] = solution
+        return potential[nodes._owned_local]
+
+    def _warn_of_the_host(self) -> None:
+        """Warn that ``"auto"`` chose a backend that solves device arrays on the host."""
+        if self.backend.name == "auto":
+            reason = getattr(self.backend, "reason", "the chosen backend")
+            warnings.warn(
+                f"backend='auto' solves on the host with {reason}: "
+                "the device arrays are copied to and from the host",
+                RuntimeWarning,
+                stacklevel=4,
+            )
+
+    def _solve_reduced_local(self, right_hand_side: Any) -> Any:
         nodes = cast(DistributedNodes, self.nodes)
         error = None
         shape = getattr(right_hand_side, "shape", None)
@@ -2054,16 +2123,19 @@ class NodalPoisson:
                 f"got {shape}"
             )
         _collective_error(nodes.hierarchy.comm, error)
-        if xp.is_gpu(right_hand_side):
+        on_gpu = xp.is_gpu(right_hand_side)
+        if on_gpu:
+            self._warn_of_the_host()
             right_hand_side = xp.to_numpy(right_hand_side)
-        if self.solver is None:
-            return self._potential_full_local(np.zeros(0))
-        solution = self.solver.solve(right_hand_side)
-        return self._potential_full_local(solution)
+        owned = self._solve_local(right_hand_side)
+        if self._has_hanging:
+            local = nodes.local_reduction @ nodes.exchange_owned_field(owned)
+            owned = local[nodes._owned_local]
+        potential = nodes.gather_owned_field(owned)
+        return xp.to_cupy(potential) if on_gpu else potential
 
     def _solve_owned_local(self, charge: Any) -> np.ndarray:
         nodes = cast(DistributedNodes, self.nodes)
-        comm = nodes.hierarchy.comm
         owned = nodes.owned
         error = None
         values = np.zeros(0, dtype=float)
@@ -2079,17 +2151,9 @@ class NodalPoisson:
                     f"expected a charge on the {owned.size} owned nodes, "
                     f"got {values.size}"
                 )
-        _collective_error(comm, error)
-        potential = self._local_values.copy()
-        if self.solver is not None:
-            right_hand_side = values[self._row_charge_pos] + self._constant
-            solve_local = getattr(self.solver, "solve_local", None)
-            if callable(solve_local):
-                solution = solve_local(right_hand_side)
-            else:
-                solution = self.solver.solve(right_hand_side)
-            potential[self._row_local] = solution
-        return potential[self._owned_nonhanging_local]
+        _collective_error(nodes.hierarchy.comm, error)
+        potential = self._solve_local(values[self._row_charge_pos] + self._constant)
+        return potential[~nodes.local_hanging[nodes._owned_local]]
 
     @sp.profile("patchwork.nodal_poisson_set_reaction", tags=PROFILE_TAGS)
     def set_reaction(self, reaction: np.ndarray | float | None) -> None:
@@ -2104,8 +2168,9 @@ class NodalPoisson:
         nothing is assembled or reduced again.
         """
         self._check_layout()
-        self._reaction_arg = reaction
-        self._reaction = self._reaction_of(reaction)
+        with self._on_all_ranks("take its reaction"):
+            values = self._reaction_of(reaction)
+        self._reaction_arg, self._reaction = reaction, values
         if self._distributed_local:
             self._react_local()
             self._update_values_distributed()
@@ -2132,7 +2197,7 @@ class NodalPoisson:
         r"""Assemble $-\nabla\cdot(\mathsf{K}\nabla\phi)$ for a new coefficient; set the backend up again.
 
         ``coefficient`` is per leaf cell (in the order of the leaf cells of
-        `nodes`): a number, an array ``(m,)`` (isotropic), ``(m, d)`` (a
+        `nodes`, which on several ranks holds the rank's own and the ones around them): a number, an array ``(m,)`` (isotropic), ``(m, d)`` (a
         diagonal tensor) or ``(m, d, d)`` (a symmetric tensor, whose
         off-diagonal entries couple the edges of different axes, a nine-point
         stencil in 2D). ``edge_coefficient`` ``(n1,)`` is a factor per edge of
@@ -2148,24 +2213,29 @@ class NodalPoisson:
         mesh, the conditions and what the backend built from the mesh (the
         multigrid's interpolations) are kept.
         """
-        if self._distributed_local and (
-            coefficient is not None or edge_coefficient is not None
-        ):
-            raise NotImplementedError(
-                "set_coefficient on several ranks is not supported by the local-node solver"
-            )
         self._check_layout()
         shape = coefficient_shape_key(coefficient, edge_coefficient)
-        self._tensor, self._edge_scale = self._coefficients(
-            coefficient, edge_coefficient
-        )
+        if self._distributed_local:
+            if self.nodes.hierarchy.comm.allreduce(int(edge_coefficient is not None)):
+                raise NotImplementedError(
+                    "a rank of a distributed solve holds its own leaf cells, not the edges "
+                    "of the mesh: pass nodes=CompositeNodes(hierarchy) to the solver for "
+                    "an edge coefficient"
+                )
+        with self._on_all_ranks("take its coefficient"):
+            tensor, scale = self._coefficients(coefficient, edge_coefficient)
+        self._tensor, self._edge_scale = tensor, scale
         self._coefficient_arg = coefficient
         self._edge_coefficient_arg = edge_coefficient
         if shape != self._coefficient_shape:
             self.cache_invalidations += 1
         self._coefficient_shape = shape
-        self._assemble_matrix()
-        self._update_values()
+        if self._distributed_local:
+            self._reduce_local()
+            self._update_values_distributed()
+        else:
+            self._assemble_matrix()
+            self._update_values()
 
     def close(self) -> None:
         """Release the cached backend solver; a later solve sets it up again."""
@@ -2188,7 +2258,9 @@ class NodalPoisson:
         interpolations and coarse operators away from them are kept and only the
         rest is built (`assembled_rows`); the result is that of a fresh solver.
         ``pinned`` node numbers and coefficient or reaction arrays belong to the
-        old layout: they must be given again in ``options``.
+        old layout: they must be given again in ``options``, in the numbering the
+        constructor takes. A solver with a `CompositeNodes` on several ranks is
+        followed by one with a `CompositeNodes`.
         A body changed in place takes effect with a changed layout only.
         """
         self._check_layout()
@@ -2225,6 +2297,14 @@ class NodalPoisson:
         }
         if layout != self._layout:
             require_scalars(kept, options)
+        own: dict[str, Any] = {}
+        if self._distributed_local:
+            # arrays in the numbering of this solver's nodes, not in the constructor's
+            comm = self.nodes.hierarchy.comm
+            for name in ("coefficient", "reaction"):
+                here = name not in options and np.ndim(kept[name]) > 0
+                if comm.allreduce(int(here)):
+                    own[name], kept[name] = kept[name], None
         defaults: dict[str, Any] = {
             "faces": dict(self._faces),
             "embedded": self._embedded,
@@ -2247,7 +2327,21 @@ class NodalPoisson:
             move = PatchMove.between(self._layout, layout)
             if move is not None:
                 defaults["_moved"] = (self, move)
-        return NodalPoisson(hierarchy, **defaults)
+        if not self._distributed_local and "_moved" not in defaults:
+            # the callers' node arrays are in the whole numbering
+            if "nodes" not in defaults:
+                defaults["nodes"] = CompositeNodes(hierarchy)
+        new = NodalPoisson(hierarchy, **defaults)
+        if own and not new._distributed_local:
+            raise ValueError(
+                f"the {' and '.join(own)} array is on this rank's part of the mesh and the "
+                "new solver has the whole numbering: pass it again to rebuild"
+            )
+        if "coefficient" in own:
+            new.set_coefficient(own["coefficient"])
+        if "reaction" in own:
+            new.set_reaction(own["reaction"])
+        return new
 
     def set_conditions(
         self,
@@ -2269,23 +2363,24 @@ class NodalPoisson:
         """
         self._check_layout()
         kind_changed = False
-        for face, condition in (faces or {}).items():
-            if face not in self._faces:
-                raise ValueError(f"{face} takes no condition")
-            kind_changed |= type(condition) is not type(self._faces[face])
-            self._faces[face] = condition
         embedded_changed = embedded is not None
-        if embedded is not None:
-            self._embedded = tuple(embedded)
-        if body_values is not None:
-            if len(body_values) != len(self._embedded):
-                raise ValueError("one potential per embedded body is needed")
-            self._embedded = tuple(
-                replace(body, gradient=float(value))
-                if isinstance(body, EmbeddedNeumann)
-                else replace(body, value=float(value))
-                for body, value in zip(self._embedded, body_values, strict=True)
-            )
+        with self._on_all_ranks("take its conditions"):
+            bodies = self._embedded if embedded is None else tuple(embedded)
+            for face, condition in (faces or {}).items():
+                if face not in self._faces:
+                    raise ValueError(f"{face} takes no condition")
+                kind_changed |= type(condition) is not type(self._faces[face])
+            if body_values is not None:
+                if len(body_values) != len(bodies):
+                    raise ValueError("one potential per embedded body is needed")
+                bodies = tuple(
+                    replace(body, gradient=float(value))
+                    if isinstance(body, EmbeddedNeumann)
+                    else replace(body, value=float(value))
+                    for body, value in zip(bodies, body_values, strict=True)
+                )
+        self._faces.update(faces or {})
+        self._embedded = bodies
         if kind_changed or embedded_changed:
             self.cache_invalidations += 1
             self._device = DeviceOperators()
@@ -2337,14 +2432,7 @@ class NodalPoisson:
             if self.backend.device or getattr(self.solver, "device", False):
                 solution = self.solver.solve(right_hand_side)
             else:
-                if self.backend.name == "auto":
-                    reason = getattr(self.backend, "reason", "the chosen backend")
-                    warnings.warn(
-                        f"backend='auto' solves on the host with {reason}: "
-                        "the device arrays are copied to and from the host",
-                        RuntimeWarning,
-                        stacklevel=3,
-                    )
+                self._warn_of_the_host()
                 solution = xp.to_cupy(self.solver.solve(xp.to_numpy(right_hand_side)))
             potential[device.array("unknowns", self._unknowns)] = solution
         if self._has_hanging:

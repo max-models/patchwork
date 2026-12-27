@@ -170,7 +170,7 @@ def _coarsen_box(box: IndexBox, ratio: int) -> IndexBox:
     return tuple((lo // ratio, hi // ratio) for lo, hi in box)
 
 
-def _gather_blocks(
+def field_blocks(
     hierarchy: AMRHierarchy, name: str
 ) -> dict[int, tuple[list[tuple[int, IndexBox]], bool]]:
     """Which block of field ``name`` every rank holds, by patch number (collective).
@@ -3425,7 +3425,7 @@ class AMRHierarchy:
         Markers on the device get a device result; those of patches on several ranks
         are placed on the host.
         """
-        blocks = self._schedule("blocks", name, _gather_blocks)
+        blocks = self._schedule("blocks", name, field_blocks)
         patches = self.patches
         # a patch on one rank: that rank, for all its markers at once
         single = np.full(len(patches) + 1, -1, dtype=np.int64)
@@ -3504,7 +3504,7 @@ class AMRHierarchy:
         ):
             self._marker_cache[key] = ()
             return None
-        blocks = self._schedule("blocks", name, _gather_blocks)
+        blocks = self._schedule("blocks", name, field_blocks)
         if any(replicated for _, replicated in blocks.values()):
             self._marker_cache[key] = ()
             return None
@@ -3859,7 +3859,7 @@ class AMRHierarchy:
             and any(
                 replicated
                 for _, replicated in self._schedule(
-                    "blocks", name, _gather_blocks
+                    "blocks", name, field_blocks
                 ).values()
             )
         ):
@@ -3875,7 +3875,7 @@ class AMRHierarchy:
         rank = self.comm.Get_rank()
         blocks = None
         if self.comm.Get_size() > 1:
-            blocks = self._schedule("blocks", name, _gather_blocks)
+            blocks = self._schedule("blocks", name, field_blocks)
         local = [
             (number, patch)
             for number, patch in enumerate(self.patches)

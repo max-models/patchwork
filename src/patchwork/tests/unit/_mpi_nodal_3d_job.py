@@ -99,7 +99,16 @@ def check_solve(
         weights = np.asarray(split.volumes, dtype=float)
         mean = all_sum(values @ weights) / all_sum(weights.sum())
         values = values - mean
-    reference = serial.solve(values)
+    # the split mesh numbers its nodes rank by rank: compare them by lattice point
+    shape = tuple(serial.nodes._cells + 1)
+    here, there = (
+        np.argsort(np.ravel_multi_index(tuple(np.asarray(s.nodes.lattice).T), shape))
+        for s in (split, serial)
+    )
+    source_there = np.empty_like(values)
+    source_there[there] = values[here]
+    reference = np.empty_like(values)
+    reference[here] = serial.solve(source_there)[there]
     found = split.solve(values)
     scale = max(float(np.abs(reference).max()), 1.0)
     error = float(np.abs(found - reference).max())

@@ -56,6 +56,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The compiled cell solver behind `CellOperator(backend="multigrid")` and its kernels run on all
   OpenMP threads (`OMP_NUM_THREADS`) on levels of at least 16384 cells. The iteration counts and
   the tolerance hold at every thread count; the solution differs by round-off between them.
+- The setup of `NodalPoisson` with `"distributed-multigrid"` or `"auto"` on several ranks is
+  distributed: a rank numbers the nodes of its own patches (`DistributedNodes`, before only with
+  `"petsc"`) and finds its part of every split multigrid level from the patch boxes. The
+  nodes of `solver.nodes` are then numbered rank by rank; pass `nodes=CompositeNodes(hierarchy)`
+  for the numbering of the whole mesh on every rank. `set_coefficient` works on several ranks, with
+  a value per leaf cell of the rank's `solver.nodes`, and an error on one rank during the setup
+  is raised on all. `solve("rho", "phi")` reads the field from the rank's own patches.
+  `DistributedNodes.deposit`, `deposit_owned`, `fetch`, `node_sum` and `evaluation` still build
+  the whole numbering at their first call.
+  On a 3-level 3D mesh of 0.75 million nodes (64^3 base) the largest peak memory of one rank falls
+  from 861 to 529 MB on 4 ranks and from 1209 to 913 MB on 2, and the build takes 1.8 instead of
+  2.2 s on 4 ranks; with 3.2 million nodes on 4 ranks 1.7 instead of 3.3 GB and 14 instead of 23 s.
 - The compiled halo exchange and restriction kernels run on all OpenMP threads
   (`OMP_NUM_THREADS`) from about 10,000 values on, with the same values to the last bit at every
   thread count. Smaller ones stay on one thread.
@@ -89,6 +101,17 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   each other in HDF5. An older file of this name stays. With the ordinary h5py an error inside a
   gather to rank 0 ends the job too, and a partial file that cannot be removed no longer leaves
   the ranks waiting.
+- `NodalPoisson` with `"distributed-multigrid"` and the Chebyshev smoother kept smoothing with
+  the old operator after a new reaction or coefficient that left the sparsity as it was.
+- `NodalPoisson.rebuild` with `"distributed-multigrid"` on an unchanged layout shared the levels
+  with the old solver, whose operator then changed with the new one's.
+- `"distributed-multigrid"` no longer fails where a rank has no unknowns on a coarse level, also
+  if it has ghosts there.
+- `"distributed-multigrid"` solves again after a source with a NaN; every later solve failed.
+- `NodalPoisson.rebuild` with new conditions keeps a reaction or coefficient array that was set on
+  a distributed solver (`"petsc"`) in the numbering of its nodes.
+- An invalid `pinned`, reaction or condition on one rank is raised on all ranks of a distributed
+  solve; the others waited for ever.
 - `AMRHierarchy.attrs` keeps strings of any length in a file; those above 15,000 characters were
   refused.
 - The geometric multigrid of `NodalPoisson` (serial and distributed) no longer fails with
