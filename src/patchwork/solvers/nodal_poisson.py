@@ -500,7 +500,6 @@ class NodalPoisson:
             nodes,
             self._owner,
             cast("tuple[EmbeddedDirichlet, ...]", self._embedded),
-            self._min_fraction,
         )
 
     def _fractions(self, outside: np.ndarray, inside: np.ndarray) -> np.ndarray:
@@ -1993,7 +1992,8 @@ class NodalPoisson:
 
         ``min_fraction`` is the smallest fraction of an edge between a node and
         an embedded surface: a surface closer than that (through the node, up to
-        round-off) is moved there, which bounds the size of that node's row.
+        round-off) is moved there, which bounds the size of that node's row. Bodies on a
+        map or with ``mass="centered"`` do not use it (`patchwork.spaces.ghosts`).
         ``mass`` is ``"lumped"`` (the finite-difference scheme) or
         ``"consistent"`` (the Q1 finite elements; no embedded bodies) or
         ``"centered"`` (for strongly anisotropic coefficients).

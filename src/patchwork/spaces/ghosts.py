@@ -14,11 +14,17 @@ with $\phi_h$ the interpolant of the mesh at the image. This is second-order acc
 the surface, and no factor exceeds two, however close the surface is to a node. The line from
 $g$ to a node outside would do for an isotropic operator, but its factor is unbounded where
 the surface comes close to that node, and with a strongly anisotropic coefficient a mirror
-that is not along the normal is unstable. Along the normal, at a ratio of $10^3$ the error in a
-tokamak mesh is that without a body for any place of the surface; at $10^6$ single places have up
-to three times that error. Only where there is no image (outside the
-domain, in a gap narrower than a cell) the ghost takes the line from the node $p$ that
-shares a cell with it, crossed at the fraction $\theta$ from $p$:
+that is not along the normal is unstable.
+
+The matrix is not symmetric, and with a strong anisotropy it is not stable for every place of
+the surface. Of 100 random places of a circle (48 to 144 cells), at a ratio of $10^3$ none had an error
+above 1.7 times that of the mesh without a body in a tokamak mesh, and 3.1 times in a Cartesian
+one. From about $10^4$ a few percent of the places have errors 5 to 100 times larger, more of them
+on finer meshes: compare with a slightly moved mesh or surface there.
+
+Only where there is no image (outside the domain, in a gap narrower than a cell) the ghost takes
+the line from the node $p$ that shares a cell with it, crossed at the fraction $\theta$ from $p$,
+at least one half: with a larger factor than one the centered scheme is not definite.
 
 $$
 \phi_g = U + \frac{1-\theta}{\theta}\,(U - \phi_p).
@@ -42,7 +48,6 @@ from patchwork.spaces.boundaries import (
 )
 from patchwork.spaces.mass import corner_bits
 from patchwork.spaces.moves import any_corner, columns_of, rows_with
-
 
 #: Which of the points ``(ndim, k)`` a body contains.
 Inside = Callable[[np.ndarray], Any]
@@ -185,7 +190,6 @@ def ghost_extension(
     nodes: Any,
     owner: np.ndarray,
     bodies: Sequence[EmbeddedDirichlet],
-    min_fraction: float,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
     r"""The node values that the cells next to the bodies see, from those of the nodes outside.
 
@@ -197,8 +201,6 @@ def ghost_extension(
         The body that every node is inside of, -1 outside all.
     bodies : sequence of EmbeddedDirichlet
         The bodies.
-    min_fraction : float
-        The smallest $\theta$ where there is no image: a closer surface is moved away.
 
     Returns:
     -------
@@ -275,7 +277,7 @@ def ghost_extension(
         mine = mirrored & (edge[ghosts] == at_edge)
         if mine.any():
             mirrored[mine] = ~np.asarray(inside(image[:, mine]), dtype=bool)
-    fraction = np.maximum(fraction, min_fraction)
+    fraction = np.maximum(fraction, 0.5)
     share = np.where(mirrored, 0.0, (1.0 - fraction) / fraction)
     count = np.arange(ghosts.size)
     size = (ghosts.size, n)

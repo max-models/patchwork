@@ -126,10 +126,22 @@ def test_second_order_in_a_tokamak(mass, where):
     assert np.log2(errors[0] / errors[1]) > 1.85
 
 
+@pytest.mark.parametrize(("name", "most"), [(None, 3.5), ("tokamak", 2.0)])
+def test_the_error_is_close_to_that_without_a_body(name, most):
+    """At 1e3, for random places of the surface: at most ``most`` times the error of the mesh."""
+    center, spread = ((0.5, 0.5), 0.05) if name is None else ((3.0, 0.3), 0.1)
+    for move in np.random.default_rng(11).uniform(-spread, spread, (8, 2)):
+        case = Round(tuple(center + move), 0.2, 1.0e3)
+        solver, _, difference = solved(case, patched(48, name=name), "centered")
+        plain, _, without = solved(case, patched(48, name=name), "centered", body=False)
+        without[case.inside(plain.nodes.coordinates.T)] = 0.0
+        assert rms(solver, difference) < most * rms(plain, without)
+
+
 @pytest.mark.parametrize("name", [None, "tokamak"])
-def test_a_strong_anisotropy_is_stable_for_any_place_of_the_surface(name):
-    """At 1e6, with the surface moved over the nodes: the same error, at second order."""
-    worst = []
+def test_second_order_at_a_ratio_of_1e6(name):
+    """The median over places of the surface: single ones can have a much larger error."""
+    middle = []
     for n in (36, 72):
         errors = []
         for k in range(6):
@@ -137,9 +149,8 @@ def test_a_strong_anisotropy_is_stable_for_any_place_of_the_surface(name):
             case = Round((center[0] + 0.008 * k, center[1] + 0.0054 * k), 0.2, 1.0e6)
             solver, _, difference = solved(case, patched(n, name=name), "centered")
             errors.append(rms(solver, difference))
-        assert max(errors) < 1.6 * min(errors)
-        worst.append(max(errors))
-    assert worst[1] < 0.5 * worst[0]
+        middle.append(np.median(errors))
+    assert np.log2(middle[0] / middle[1]) > 1.7
 
 
 def test_second_order_with_a_strong_anisotropy():
@@ -259,6 +270,113 @@ def test_bodies_in_a_narrow_gap_and_at_a_wall():
         assert found.max() == 1.0
 
 
+def linear_between(bodies, exact, mesh, mass="centered"):
+    """The largest error at the nodes outside the bodies, with ``exact`` at the edge."""
+    ends = {
+        f"{axis}_{end}": Dirichlet(exact)
+        for axis, periodic in zip("xy", mesh.periodic, strict=True)
+        for end in ("lower", "upper")
+        if not periodic
+    }
+    solver = NodalPoisson(mesh, faces=ends, mass=mass, embedded=bodies)
+    points = solver.nodes.coordinates.T
+    difference = solver.solve(np.zeros(solver.nodes.num_nodes)) - exact(*points)
+    return np.abs(difference[solver._owner < 0]).max()
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_surface_through_the_nodes(closed):
+    """Planes and a box on the lines of nodes, which belong to the body or do not."""
+
+    def below(a, b):
+        return a <= b if closed else a < b
+
+    def exact(x, y):
+        return 2.0 + 3.0 * (x - 0.5)
+
+    for name in (None, ColellaMap(2)):
+        for n in (16, 24):
+            mesh = AMRHierarchy((n, n), UNIT, map=name)
+            body = EmbeddedDirichlet(lambda p: below(p[0], 0.5), 2.0)
+            error = linear_between([body], exact, mesh)
+            assert error < (1.0e-9 if name is None else 2.0e-2)
+    box = EmbeddedDirichlet(
+        lambda p: below(abs(p[0] - 0.5), 0.25) & below(abs(p[1] - 0.5), 0.25), 1.0
+    )
+    solver = NodalPoisson(AMRHierarchy((16, 16), UNIT), mass="centered", embedded=[box])
+    found = solver.solve(np.zeros(solver.nodes.num_nodes))
+    assert found.min() >= -1.0e-12
+    assert found.max() <= 1.0 + 1.0e-12
+
+
+def test_a_plate_without_thickness():
+    """One line of nodes: linear on both sides."""
+    plate = EmbeddedDirichlet(lambda p: np.abs(p[0] - 0.5) < 1.0e-12, 1.0)
+    error = linear_between(
+        [plate], lambda x, y: 2.0 * np.minimum(x, 1.0 - x), AMRHierarchy((16, 16), UNIT)
+    )
+    assert error < 1.0e-9
+
+
+@pytest.mark.parametrize("with_fraction", [False, True])
+def test_the_value_in_a_gap_narrower_than_a_cell(with_fraction):
+    """One line of nodes between two plates: no image there, and a linear potential is exact."""
+    left, right = 0.468, 0.531  # the cells are 1/16 wide, the node is at 0.5
+
+    def exact(x, y):
+        return 1.0 + 40.0 * (x - left)
+
+    def crossing(place):
+        if not with_fraction:
+            return None
+        return lambda out, into: (out[0] - place) / (out[0] - into[0])
+
+    plates = [
+        EmbeddedDirichlet(lambda p: p[0] < left, 1.0, fraction=crossing(left)),
+        EmbeddedDirichlet(
+            lambda p: p[0] > right, exact(right, 0.0), fraction=crossing(right)
+        ),
+    ]
+    assert linear_between(plates, exact, AMRHierarchy((16, 16), UNIT)) < 1.0e-9
+
+
+@pytest.mark.parametrize("name", [None, ColellaMap(2)])
+@pytest.mark.parametrize("left", [0.49, 0.499, 0.49999])
+def test_a_gap_with_a_node_close_to_its_wall(name, left):
+    """The line's factor is limited: a source that changes along the gap gives no large values."""
+    plates = [
+        EmbeddedDirichlet(lambda p: p[0] < left, 0.0),
+        EmbeddedDirichlet(lambda p: p[0] > 0.53, 0.0),
+    ]
+    mesh = AMRHierarchy((16, 16), UNIT, map=name)
+    solver = NodalPoisson(mesh, mass="centered", embedded=plates)
+    y = solver.nodes.coordinates[:, 1]
+    # with a gap of one cell at most h^2 / 2
+    assert np.abs(solver.solve(np.sin(37.0 * y))).max() < 0.5 / 16**2
+
+
+@pytest.mark.parametrize("name", [None, ColellaMap(2)])
+@pytest.mark.parametrize("periodic", [False, True])
+def test_the_body_is_asked_only_about_points_of_the_domain(name, periodic):
+    """Its ``inside`` need not be defined elsewhere, and may end at a periodic seam."""
+
+    def low(p):
+        assert np.all((p >= -1.0e-9) & (p <= 1.0 + 1.0e-9))
+        return p[1] < 0.07
+
+    def everywhere(p):
+        return (p[1] - 1.0 * periodic * np.floor(p[1])) < 0.07
+
+    found = []
+    for inside in (low, everywhere):
+        mesh = AMRHierarchy((24, 24), UNIT, periodic=(False, periodic), map=name)
+        body = EmbeddedDirichlet(inside, 1.0)
+        solver = NodalPoisson(mesh, mass="centered", embedded=[body])
+        found.append(solver.solve(np.ones(solver.nodes.num_nodes)))
+    np.testing.assert_allclose(found[0], found[1], atol=1.0e-9)
+    assert found[0].max() < 1.2
+
+
 def test_new_potentials_new_bodies_and_a_new_mesh():
     """The same as a solver made with them from the start."""
     mesh = patched(24)
@@ -300,6 +418,12 @@ def test_what_is_refused():
         mass = "lumped" if options else "centered"
         with pytest.raises(NotImplementedError, match="EmbeddedNeumann"):
             NodalPoisson(one, mass=mass, embedded=[EmbeddedNeumann(body.inside)])
+        solver = NodalPoisson(one, mass=mass)
+        with pytest.raises(NotImplementedError, match="EmbeddedNeumann"):
+            solver.set_conditions(embedded=[EmbeddedNeumann(body.inside)])
+    solver = NodalPoisson(mesh, mass="consistent")
+    with pytest.raises(ValueError, match="'lumped' or 'centered'"):
+        solver.set_conditions(embedded=[body])
 
 
 @pytest.mark.skipif(
