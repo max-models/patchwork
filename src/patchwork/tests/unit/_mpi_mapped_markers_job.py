@@ -53,6 +53,64 @@ def hierarchy(name: str, comm, boxed: bool) -> AMRHierarchy:
     return mesh
 
 
+def interfaces() -> None:
+    """Markers within round-off of a face that is one of levels and of ranks.
+
+    The level a marker falls on decides its nodal charges, and what it gathers from a
+    field that jumps at the interface: both must not depend on the number of ranks.
+    """
+    for name, size, fine_is_upper in itertools.product(
+        ("tokamak", None), (6, 12, 24), (False, True)
+    ):
+        half = size // 2
+        side = (size, 2 * size) if fine_is_upper else (0, size)
+        meshes = []
+        for comm in (MPI.COMM_SELF, WORLD):
+            last = comm.Get_size() - 1
+            mesh = AMRHierarchy(
+                (size, size),
+                ((0.0, 1.0),) * 2,
+                map=name,
+                comm=comm,
+                base_boxes=[((0, half), (0, size)), ((half, size), (0, size))],
+                base_ranks=[0, last] if fine_is_upper else [last, 0],
+            )
+            mesh.add_patch(level=1, box=(side, (0, 2 * size)), ranks=last)
+            mesh.allocate_field("q", centering="node", halo=2)
+            meshes.append(mesh)
+        whole, mesh = meshes
+        x = [0.5]
+        for _ in range(3):
+            x = [np.nextafter(x[0], 0.0), *x, np.nextafter(x[-1], 1.0)]
+        points = np.stack([np.array(x), np.full(len(x), 0.75 / size)])
+        mine = slice(RANK, None, SIZE)
+        for n in range(len(x)):
+            one = points[:, n : n + 1]
+            here = mesh.migrate(*one[:, mine], name="q", logical=True)
+            for degree, times in ((1, None), (1, {}), (2, None)):
+                options = {"splines": degree, "logical": True, "times": times}
+                found = []
+                for other, given in ((whole, one), (mesh, here)):
+                    other.deposit(*given, np.ones(given[0].size), "q", **options)
+                    other.accumulate_halos("q")
+                    nodes = CompositeNodes(other)
+                    found.append(nodes.from_patches("q"))
+                    values = np.random.default_rng(6).normal(size=nodes.num_nodes)
+                    nodes.to_patches(values, "q")
+                    other.exchange_halos("q")
+                    gathered = other.interpolate(*given, "q", **options).sum()
+                    found.append(np.array([other.comm.allreduce(gathered)]))
+                case = f"{name} {size} {fine_is_upper} {n} {degree} {times}"
+                for a, b in ((0, 2), (1, 3)):
+                    np.testing.assert_allclose(
+                        found[b], found[a], rtol=0, atol=1e-12, err_msg=case
+                    )
+                if degree == 1 and times is None:
+                    fast = found
+                elif degree == 1:  # the general path takes the same level
+                    np.testing.assert_allclose(found[0], fast[0], rtol=0, atol=1e-12)
+
+
 def main() -> None:
     """Compare every map and degree with a hierarchy on one rank alone."""
     for name in ("annulus", "tokamak", "torus"):
@@ -97,6 +155,7 @@ def main() -> None:
                     rtol=0,
                     atol=1e-12,
                 )
+    interfaces()
     WORLD.Barrier()
     if RANK == 0:
         print("MPI_JOB_OK", flush=True)

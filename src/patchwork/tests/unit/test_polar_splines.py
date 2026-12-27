@@ -380,13 +380,121 @@ def test_markers_outside_or_not_finite_do_nothing() -> None:
 
 
 @pytest.mark.parametrize("name", list(SHAPES))
-def test_a_physical_point_of_the_wall_is_inside(name) -> None:
+def test_a_marker_not_finite_in_any_coordinate_does_nothing(name) -> None:
+    splines = space(name)
+    potential = np.arange(1.0, splines.num_dofs[0] + 1.0)
+    for logical in (True, False):
+        for axis in range(splines.ndim):
+            for bad in (np.nan, np.inf, -np.inf):
+                given = [np.full(2, 0.4) for _ in range(splines.ndim)]
+                if not logical:
+                    given = [np.array(x) for x in splines.physical_points(*given)]
+                given[axis][1] = bad
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    load = splines.deposit(*given, charges=1.0, logical=logical)
+                    field = splines.gather_gradient(potential, *given, logical=logical)
+                assert load.sum() == pytest.approx(1.0, rel=1e-13)
+                assert field[:, 0].any() and not field[:, 1].any()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("offset", [None, 1e3])
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_a_physical_point_of_the_wall_is_inside(name, offset, dtype) -> None:
+    """Also when its coordinates are rounded: in float32, and far from the origin."""
+    ndim, shape = SHAPES[name]
+    if offset is not None:
+        shape = {**shape, "major_radius": offset}
+    splines = PolarSplines((4, 8, 4)[:ndim], **shape)
+    logical = points(splines, 5000)
+    logical[0][:] = 1.0
+    physical = [x.astype(dtype) for x in splines.physical_points(*logical)]
+    load = splines.deposit(*physical, charges=1.0)
+    assert load.sum() == pytest.approx(5000.0, rel=1e-13)
+    # one coordinate of single precision is enough to round the point
+    physical[1] = physical[1].astype(np.float64)
+    load = splines.deposit(*physical, charges=1.0)
+    assert load.sum() == pytest.approx(5000.0, rel=1e-13)
+
+
+@pytest.mark.parametrize(("dtype", "beyond"), [(np.float64, 1e-12), (np.float32, 1e-4)])
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_a_physical_point_beyond_the_wall_is_outside(name, dtype, beyond) -> None:
     splines = space(name)
     logical = points(splines, 2000)
-    logical[0][:] = 1.0
-    physical = splines.physical_points(*logical)
-    load = splines.deposit(*physical, charges=1.0)
-    assert load.sum() == pytest.approx(2000.0, rel=1e-13)
+    logical[0][:] = 1.0 + beyond
+    physical = [x.astype(dtype) for x in splines.physical_points(*logical)]
+    assert not splines.deposit(*physical, charges=1.0).any()
+
+
+@pytest.mark.parametrize("degree", [2, 3])
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_markers_on_the_seam_of_the_angles(name, degree) -> None:
+    """At 0, a turn and beside them a marker is the same one, for every radius."""
+    splines = space(name, degree=degree)
+    potential = np.random.default_rng(6).normal(size=splines.num_dofs[0])
+    turn = np.array([TURN, splines.length])[: splines.ndim - 1]
+    for s in (0.0, 0.1, 0.6, 1.0):
+        for axis in range(1, splines.ndim):
+            size = turn[axis - 1]
+            seam = np.array(
+                [0.0, -5e-324, -1e-17, size, np.nextafter(size, 0.0), -size, 2 * size]
+            )
+            logical = [np.full(seam.size, v) for v in (s, 0.7, 0.3)[: splines.ndim]]
+            logical[axis] = seam
+            matrix = splines.evaluation(*(x[:1] for x in logical)).toarray()[0]
+            for n in range(seam.size):
+                load = splines.deposit(
+                    *(x[n : n + 1] for x in logical), charges=2.0, logical=True
+                )
+                np.testing.assert_allclose(load, 2.0 * matrix, atol=1e-13)
+            values = splines.evaluate(potential, *logical, logical=True)
+            np.testing.assert_allclose(values, matrix @ potential, atol=1e-12)
+            field = splines.gather_gradient(potential, *logical, logical=True)
+            np.testing.assert_allclose(
+                field, np.repeat(field[:, :1], seam.size, axis=1), atol=1e-11
+            )
+
+
+def test_the_angles_of_the_inverse_are_in_one_turn() -> None:
+    splines = space("torus")
+    beside = np.array([0.0, -1e-17, -1e-9, 1e-9, 3.0, -3.0, TURN])
+    half = np.full(beside.size, 0.5)
+    for logical in ((half, beside, half), (half, half, beside)):
+        found = splines.logical_points(*splines.physical_points(*logical))
+        for angle in found[1:]:
+            assert (angle >= 0.0).all() and (angle < TURN).all()
+
+
+def test_the_precision_of_the_results() -> None:
+    """That of logical markers; physical ones are inverted, and answered, in float64."""
+    splines = space("section")
+    potential = np.arange(float(splines.num_dofs[0]))
+    x = np.array([0.4, 0.5], dtype=np.float32)
+    assert splines.evaluate(potential, x, x, logical=True).dtype == np.float32
+    assert splines.gather_gradient(potential, x, x, logical=True).dtype == np.float32
+    assert splines.evaluate(potential, x + 3, x).dtype == np.float64
+    assert splines.gather_gradient(potential, x + 3, x).dtype == np.float64
+
+
+def test_complex_numbers_are_refused() -> None:
+    """Nothing here is complex: dropping the imaginary part would be a wrong answer."""
+    splines = space("disc")
+    x = np.array([0.1, 0.2])
+    potential, edges = (np.ones(n, dtype=complex) for n in splines.num_dofs[:2])
+    for call in (
+        lambda: splines.deposit(x, x, charges=x + 1j),
+        lambda: splines.deposit(x, x, charges=1j),
+        lambda: splines.deposit(x + 1j, x, charges=1.0, logical=True),
+        lambda: splines.deposit(x, x + 1j, charges=1.0),
+        lambda: splines.evaluate(potential, x, x),
+        lambda: splines.gather(edges, x, x),
+        lambda: splines.gather_gradient(potential, x, x),
+        lambda: splines.restrict(np.ones(splines.shape, dtype=complex)),
+        lambda: splines.evaluation(x + 1j, x),
+    ):
+        with pytest.raises(TypeError, match="real"):
+            call()
 
 
 def test_the_markers_are_not_changed_and_may_be_none_or_one() -> None:
@@ -504,6 +612,12 @@ def test_without_a_compiler_the_numpy_kernels_give_the_same() -> None:
         ),
         ((4, 8), 3, {"length": 1.0}, "length"),
         ((4, 8, 2), 3, {"length": 0.0}, "length"),
+        (
+            (4, 8, 2),
+            3,
+            {"toroidal": True, "major_radius": 1.0, "minor_radius": 1.5},
+            "R = 0",
+        ),
         ((4, 8), 3, {"minor_radius": 0.0}, "positive"),
         ((4, 8), 3, {"triangularity": 1.0}, "triangularity"),
     ],
@@ -511,6 +625,21 @@ def test_without_a_compiler_the_numpy_kernels_give_the_same() -> None:
 def test_what_the_splines_do_not_take(cells, degree, shape, message) -> None:
     with pytest.raises(ValueError, match=message):
         PolarSplines(cells, degree, **shape)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize(
+    "parameter",
+    ["minor_radius", "elongation", "triangularity", "major_radius", "length"],
+)
+def test_a_shape_that_is_not_finite_is_refused(parameter, value) -> None:
+    with pytest.raises(ValueError, match="finite|positive"):
+        PolarSplines((4, 8, 2), **{parameter: value})
+
+
+def test_a_fraction_of_a_cell_is_refused() -> None:
+    with pytest.raises(TypeError):
+        PolarSplines((4.7, 8))
 
 
 def test_arrays_of_the_wrong_size_are_refused() -> None:

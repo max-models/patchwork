@@ -62,7 +62,7 @@ def _case(ndim: int, periodic: tuple[bool, ...] = ()) -> dict:
         "ndim": ndim,
         "cells": cells,
         "periodic": np.array([int(p) for p in periodic], dtype=np.int64),
-        "origin": np.zeros(ndim),
+        "origin": np.repeat([0.0, 1.0], ndim),  # the lower and the upper bounds
         "spacing": spacing,
         "patch_map": patch_map,
         "patch_map_flat": np.ascontiguousarray(patch_map).reshape(-1),
@@ -134,7 +134,7 @@ def _deposited(case: dict, point: np.ndarray, value: float) -> bool:
     """Whether the reference NumPy kernel deposits this marker (nonzero weight)."""
     if value == 0.0 or not np.isfinite(point).all():
         return False
-    pos = (point - case["origin"]) / case["spacing"]
+    pos = (point - case["origin"][: point.size]) / case["spacing"]
     ndim = case["ndim"]
     cells = case["cells"].astype(float)
     periodic = case["periodic"]

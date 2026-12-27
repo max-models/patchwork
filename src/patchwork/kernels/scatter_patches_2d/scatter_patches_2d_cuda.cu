@@ -4,6 +4,7 @@
 // template parameter and the arithmetic is double.
 #include "cunumpy/array_view.cuh"
 #include "cunumpy/atomic.cuh"
+#include "patchwork/kernels/patch_cell.cuh"
 
 namespace {
 
@@ -47,41 +48,20 @@ __global__ void scatter_patches_2d(
     if (point >= values.shape[0]) return;
     const long long num_x = cells(0), num_y = cells(1);
     const long long map_y = num_y >> map_shift;
-    const double nx = (double)num_x, ny = (double)num_y;
-    const double inverse_x = 1.0 / spacing(0), inverse_y = 1.0 / spacing(1);
+    const double spacing_x = spacing(0), spacing_y = spacing(1);
     const double origin_x = origin(0), origin_y = origin(1);
     const double far_x = fabs(origin_x) / spacing(0);
     const double far_y = fabs(origin_y) / spacing(1);
     const int periodic_x = periodic(0) == 1, periodic_y = periodic(1) == 1;
-    const double position_x = ((double)points(0, point) - origin_x) * inverse_x;
-    const double position_y = ((double)points(1, point) - origin_y) * inverse_y;
-    if (!(position_x > -1.0e300 && position_x < 1.0e300)) return;
-    if (!(position_y > -1.0e300 && position_y < 1.0e300)) return;
-    double local_x = position_x, local_y = position_y;
+    double local_x, local_y;
     long long cell_x, cell_y;
-    if (periodic_x) {
-        if (!(position_x >= 0.0 && position_x < nx))
-            local_x = position_x - nx * floor(position_x / nx);
-        cell_x = (long long)floor(local_x);
-        if (cell_x > num_x - 1) cell_x = num_x - 1;
-        if (cell_x < 0) cell_x = 0;
-    } else {
-        if (position_x < 0.0 || position_x > nx) return;
-        cell_x = (long long)position_x;
-    }
-    if (cell_x > num_x - 1) cell_x = num_x - 1;
-    if (periodic_y) {
-        if (!(position_y >= 0.0 && position_y < ny))
-            local_y = position_y - ny * floor(position_y / ny);
-        cell_y = (long long)floor(local_y);
-        if (cell_y > num_y - 1) cell_y = num_y - 1;
-        if (cell_y < 0) cell_y = 0;
-    } else {
-        if (position_y < 0.0 || position_y > ny) return;
-        cell_y = (long long)position_y;
-    }
-    if (cell_y > num_y - 1) cell_y = num_y - 1;
+    if (!patch_place((double)points(0, point), origin_x, origin(2), spacing_x, num_x, periodic_x, 1.0e300, local_x, cell_x)) return;
+    if (!patch_place((double)points(1, point), origin_y, origin(3), spacing_y, num_y, periodic_y, 1.0e300, local_y, cell_y)) return;
     long long patch = (long long)patch_map((cell_x >> map_shift) * map_y + (cell_y >> map_shift));
+    if (patch == -2) {
+        cunumpy_atomic_add(&status(0), 1LL);
+        return;
+    }
     if (patch < 0) {
         const long long across_x = sp_across_2d(local_x, cell_x, num_x, periodic_x, far_x);
         const long long across_y = sp_across_2d(local_y, cell_y, num_y, periodic_y, far_y);
@@ -108,10 +88,7 @@ __global__ void scatter_patches_2d(
                 cross_x = cross_y = 1;
             }
         }
-        if (found < 0) {
-            if (patch == -2) cunumpy_atomic_add(&status(0), 1LL);
-            return;
-        }
+        if (found < 0) return;
         patch = found;
         if (cross_x) {
             local_x = sp_plane_2d(local_x, cell_x, across_x);

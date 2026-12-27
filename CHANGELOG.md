@@ -62,9 +62,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- A marker within round-off of the face between the blocks of two ranks is deposited and gathered by the
-  rank that `owner` gives; before, some mesh sizes (12, 24 or 48 cells on [0, 1]) gave the error "markers must
-  be on the rank that owns them".
+- `AMRHierarchy.deposit` and `interpolate` choose the cell of a marker by the rule of `locate` and `owner`, to the
+  last bit. A marker on the upper wall keeps its charge for every mesh size (49 or 98 cells on [0, 1] lost it), and
+  one within round-off of a face of blocks or refinement levels gives the same nodal values on any number of
+  ranks; some mesh sizes gave the error "markers must be on the rank that owns them".
 - The Pyccel versions of `scatter_patches_3d` and `gather_patches_3d` take a marker on the wall of a gap
   into the cell across it, as the other versions do; they left it out.
 - `ColellaMap` and `CoreDiscMap` invert every point on its own: the result no longer depends on the other
