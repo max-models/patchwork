@@ -734,6 +734,8 @@ class SquareRingMap(CoordinateMap):
         """The ring between the squares of half sides ``inner`` and ``outer`` around ``center``."""
         if int(ndim) != 2:
             raise ValueError("the square-ring map is a 2D one")
+        if not np.isfinite([outer, *center]).all():
+            raise ValueError("the outer half side and the center must be finite")
         if not 0.0 < np.sqrt(2.0) * inner < radius < outer:
             raise ValueError(
                 "the circle must lie between the squares: "

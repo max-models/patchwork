@@ -820,6 +820,9 @@ def test_the_square_ring_refuses_a_circle_outside_its_squares() -> None:
     for inner, radius, outer in ((0.4, 0.5, 0.65), (0.3, 0.7, 0.65), (0.0, 0.5, 0.65)):
         with pytest.raises(ValueError, match="between the squares"):
             SquareRingMap(inner=inner, radius=radius, outer=outer)
+    for wrong in ({"outer": np.inf}, {"center": (np.nan, 0.0)}):
+        with pytest.raises(ValueError, match="finite"):
+            SquareRingMap(**wrong)
     with pytest.raises(ValueError, match="2D"):
         SquareRingMap(3)
     bounds = ((0.0, 2.0), (0.0, 4.0))

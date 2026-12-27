@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 from methodcard import method
 from scipy import sparse
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 
 from patchwork.solvers.backends import Backend, LinearSystem, LUBackend
 from patchwork.solvers.nodal_poisson import NodalPoisson
@@ -66,30 +66,46 @@ def _faces_of(side: Side) -> tuple[str, ...]:
 
 
 def _along(
-    pieces: np.ndarray, lengths: np.ndarray, common: np.ndarray, node: int
-) -> tuple[list[int], list[float]]:
-    """The common nodes on both sides of ``node`` along a line, and the distances to them.
+    pieces: np.ndarray,
+    lengths: np.ndarray,
+    middles: np.ndarray,
+    points: np.ndarray,
+    common: np.ndarray,
+    node: int,
+) -> tuple[list[int], list[float], list[np.ndarray]]:
+    """The common nodes on both sides of ``node`` along a line, the distances and ways to them.
 
-    ``pieces`` ``(k, 2)`` are the edges of the line, ``common`` a mask over the nodes.
+    ``pieces`` ``(k, 2)`` are the edges of the line with their ``lengths`` and
+    ``middles``, ``points`` the nodes, ``common`` a mask over them.
     """
     ends: list[int] = []
     distances: list[float] = []
+    ways: list[np.ndarray] = []
     for first in np.flatnonzero((pieces == node).any(axis=1)):
-        here, edge, distance = node, int(first), 0.0
+        here, edge, distance, way = node, int(first), 0.0, np.zeros(points.shape[1])
         while True:
             a, b = pieces[edge]
-            here = int(b if a == here else a)
+            there = int(b if a == here else a)
+            start, end, middle = points[here], points[there], middles[edge]
+            step = end - start
+            if np.linalg.norm(0.5 * (start + end) - middle) > 0.25 * lengths[edge]:
+                # the edge crosses a periodic seam: one end is a period away
+                before, after = middle - start, end - middle
+                near = np.linalg.norm(before) < np.linalg.norm(after)
+                step = 2.0 * (before if near else after)
+            here, way = there, way + step
             distance += float(lengths[edge])
             if common[here]:
                 ends.append(here)
                 distances.append(distance)
+                ways.append(way)
                 break
             following = np.flatnonzero((pieces == here).any(axis=1))
             following = following[following != edge]
             if not following.size:
                 break
             edge = int(following[0])
-    return ends, distances
+    return ends, distances, ways
 
 
 @method(
@@ -155,42 +171,55 @@ class JoinedPoisson:
         for side in pair:
             block = side[0]
             nodes = self.blocks[block].nodes
-            found = [nodes.face_pieces(face)[:2] for face in _faces_of(side)]
-            pieces = np.concatenate([piece for piece, _ in found])
-            lengths = np.concatenate([length for _, length in found])
+            found = [nodes.face_pieces(face) for face in _faces_of(side)]
+            pieces, lengths, middles = (
+                np.concatenate(part) for part in zip(*found, strict=True)
+            )
             if not pieces.shape[0]:
                 raise ValueError(
                     f"{side[1]} of block {block} is no part of its boundary"
                 )
-            lines.append((block, nodes, pieces, lengths, np.unique(pieces)))
+            lines.append((block, nodes, pieces, lengths, np.unique(pieces), middles))
         shortest = min(float(line[3].min()) for line in lines)
         (first, second) = lines
         points = [line[1].coordinates[line[4]] for line in lines]
-        distance, nearest = cKDTree(points[1]).query(points[0])
+        distance, nearest = KDTree(points[1]).query(points[0])
         near = np.asarray(distance) < MATCH * shortest
         shared = np.stack(
             (first[4][near], second[4][np.asarray(nearest)[near]]), axis=1
         )
-        # a node that hangs in one of the blocks has its value from that block
-        for column, line in enumerate((first, second)):
-            shared = shared[~line[1].hanging[shared[:, column]]]
+        # an open line has two ends, a closed one none: the same on both sides
+        ends_of = [
+            np.flatnonzero(np.bincount(line[2].reshape(-1)) == 1) for line in lines
+        ]
+        is_end = [np.isin(shared[:, column], ends_of[column]) for column in (0, 1)]
+        if (is_end[0] != is_end[1]).any() or any(
+            on.sum() != ends.size for on, ends in zip(is_end, ends_of, strict=True)
+        ):
+            raise ValueError(
+                f"the two sides of the join {pair} do not fit: one goes on where the "
+                "other ends (list all faces that make up the line)"
+            )
         hanging = []
         spans: dict[tuple[int, ...], int] = {}  # the side whose nodes hang from a pair
-        for column, (block, nodes, pieces, lengths, on_line) in enumerate(lines):
+        for column, (block, nodes, pieces, lengths, on_line, middles) in enumerate(
+            lines
+        ):
             common = np.zeros(nodes.num_nodes, dtype=bool)
             common[shared[:, column]] = True
             row = {int(node): k for k, node in enumerate(shared[:, column])}
-            for node in on_line[~common[on_line] & ~nodes.hanging[on_line]]:
-                ends, distances = _along(pieces, lengths, common, int(node))
+            for node in on_line[~common[on_line]]:
+                ends, distances, ways = _along(
+                    pieces, lengths, middles, nodes.coordinates, common, int(node)
+                )
                 place = nodes.coordinates[node]
                 good = len(ends) == 2
                 if good:
-                    a, b = nodes.coordinates[ends]
+                    # the ways lead to both ends: their weighted mean is the sagitta
                     t = distances[0] / sum(distances)
-                    chord = float(np.linalg.norm(b - a))
-                    good = bool(
-                        np.linalg.norm((1.0 - t) * a + t * b - place) <= SAGITTA * chord
-                    )
+                    chord = float(np.linalg.norm(ways[1] - ways[0]))
+                    off = np.linalg.norm((1.0 - t) * ways[0] + t * ways[1])
+                    good = bool(off <= SAGITTA * chord)
                 x, y = place
                 if not good:
                     raise ValueError(
@@ -246,6 +275,15 @@ class JoinedPoisson:
                 "a node of a join has a prescribed value in one block only: give the "
                 "faces that meet at the end of a join the same kind of condition"
             )
+        low, high = np.full(groups, np.inf), np.full(groups, -np.inf)
+        held = linked[~free[linked]]
+        np.minimum.at(low, group[held], values[held])
+        np.maximum.at(high, group[held], values[held])
+        size = np.abs(values[held]).max(initial=0.0)
+        if (high - low > 1.0e-9 * size).any():
+            raise ValueError(
+                "a node of a join has different prescribed values in its blocks"
+            )
         slaves = np.array([node for node, _, _ in hanging], dtype=np.int64)
         if np.unique(slaves).size != slaves.size or np.isin(slaves, linked).any():
             raise ValueError("a node hangs in one join and belongs to another one too")
@@ -270,19 +308,14 @@ class JoinedPoisson:
             (np.concatenate(weights), (np.concatenate(rows), np.concatenate(columns))),
             shape=(total, self.num_unknowns),
         )
-        # of every block: its unknowns from the joint ones, those of this rank's rows,
-        # and the prescribed part of its unknowns
+        # of every block: its unknowns from the joint ones, and their prescribed part.
+        # A block that only assembles (`_Part`) holds all its rows on every rank, so
+        # nothing is summed over the ranks
         self._maps = []
-        self._row_maps = []
         self._prescribed = []
         for offset, block in zip(self._offsets[:-1], self.blocks, strict=True):
             self._maps.append(everywhere[offset + block.unknowns])
-            self._row_maps.append(everywhere[offset + block.rows])
             self._prescribed.append(prescribed[offset + block.unknowns])
-
-    def _sum(self, value: Any) -> Any:
-        """The sum of the ranks' parts, the same on every rank."""
-        return value if self._comm is None else sum(self._comm.allgather(value))
 
     def _factorize(self) -> None:
         """Sum the blocks' operators over the joint unknowns and factorize."""
@@ -293,13 +326,9 @@ class JoinedPoisson:
                 "nothing fixes the potential: give a face of a block a Dirichlet condition"
             )
         self.matrix = sparse.csr_matrix(
-            self._sum(
-                sum(
-                    rows.T @ block.matrix @ share
-                    for rows, share, block in zip(
-                        self._row_maps, self._maps, self.blocks, strict=True
-                    )
-                )
+            sum(
+                share.T @ block.matrix @ share
+                for share, block in zip(self._maps, self.blocks, strict=True)
             )
         )
         parts, labels = sparse.csgraph.connected_components(self.matrix, directed=False)
@@ -344,12 +373,9 @@ class JoinedPoisson:
             raise NotImplementedError("the joins are lines: 2D hierarchies only")
         if any(hierarchy.cylindrical for hierarchy in hierarchies):
             raise NotImplementedError("the joined blocks are Cartesian or mapped")
-        self._comm = hierarchies[0].comm
         ranks = [1 if h.comm is None else h.comm.Get_size() for h in hierarchies]
         if len(set(ranks)) > 1:
             raise ValueError(f"the blocks are on different numbers of ranks: {ranks}")
-        if ranks[0] == 1:
-            self._comm = None
         given = {"faces": faces, "coefficient": coefficient, "embedded": embedded}
         for name, values in given.items():
             if values is not None and len(values) != count:
@@ -421,11 +447,11 @@ class JoinedPoisson:
         """The potential on the nodes of every block, for a source on the nodes of each."""
         sides = self._right_hand_sides(sources)
         joint = np.zeros(self.num_unknowns)
-        for rows, block, side, fixed in zip(
-            self._row_maps, self.blocks, sides, self._prescribed, strict=True
+        for share, block, side, fixed in zip(
+            self._maps, self.blocks, sides, self._prescribed, strict=True
         ):
-            joint += rows.T @ (side - block.matrix @ fixed)
-        solution = self.solver.solve(self._sum(joint))
+            joint += share.T @ (side - block.matrix @ fixed)
+        solution = self.solver.solve(joint)
         potentials = []
         for share, block, side, fixed in zip(
             self._maps, self.blocks, sides, self._prescribed, strict=True
@@ -442,7 +468,7 @@ class JoinedPoisson:
 
         ``potentials`` is what `solve` gave for ``sources``. The normal points out
         of each side's block, so the two numbers are opposite: their sum is
-        zero to round-off, unless the join ends at a node of a third block. The ends
+        zero to round-off (of the largest conductivity), unless the join ends at a node of a third block. The ends
         on a face with a prescribed value are left out.
         """
         sides = self._right_hand_sides(sources)
@@ -452,6 +478,6 @@ class JoinedPoisson:
             potential = np.asarray(potentials[side[0]], dtype=float)
             residual = block.matrix @ potential[block.unknowns] - sides[side[0]]
             line = [block.nodes.face_nodes(face) for face in _faces_of(side)]
-            on_join = np.isin(block.rows, np.concatenate(line))
-            found.append(float(self._sum(residual[on_join].sum())))
+            on_join = np.isin(block.unknowns, np.concatenate(line))
+            found.append(float(residual[on_join].sum()))
         return found[0], found[1]

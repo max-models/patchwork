@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -105,7 +112,7 @@ def test_second_order(mass, refine):
     assert np.log2(errors[0] / errors[1]) > 1.9
 
 
-@pytest.mark.parametrize("refine", [None, "edge4", "core"])
+@pytest.mark.parametrize("refine", [None, "edge4", "ring4", "core"])
 def test_flux_is_conserved(refine):
     """What leaves one block enters the other, and it is the source inside."""
     solver, sources, potentials = solved(32, refine)
@@ -307,6 +314,26 @@ def test_a_linear_potential_is_exact():
         np.testing.assert_allclose(potential, expected, atol=1.0e-12)
 
 
+@pytest.mark.parametrize("cells", [1, 2, 8])
+@pytest.mark.parametrize("ratio", [1, 2, 4])
+@pytest.mark.parametrize("finer", [0, 1])
+def test_a_join_along_a_periodic_axis(cells, ratio, finer):
+    """One side may be finer up to the seam; a potential of x alone is exact."""
+    counts = [cells, cells]
+    counts[finer] *= ratio
+    blocks = [
+        AMRHierarchy(
+            (4, n), ((0.5 * i, 0.5 * i + 0.5), (0.0, 1.0)), periodic=(False, True)
+        )
+        for i, n in enumerate(counts)
+    ]
+    solver = JoinedPoisson(blocks, HALVES)
+    found = solver.solve([np.ones(block.nodes.num_nodes) for block in solver.blocks])
+    for block, potential in zip(solver.blocks, found, strict=True):
+        x = block.nodes.coordinates[:, 0]
+        np.testing.assert_allclose(potential, 0.5 * x * (1.0 - x), atol=1.0e-13)
+
+
 def test_four_blocks_meet_at_a_node():
     """The corner of four blocks is one unknown."""
     quarters = [
@@ -387,6 +414,15 @@ def test_what_does_not_fit_is_refused():
     _, ring, core = device(16)
     with pytest.raises(ValueError, match="do not fit"):  # one side of the four
         JoinedPoisson([ring, core], [((0, "x_lower"), (1, "x_lower"))])
+    # three of the four: the fourth would hang from its two corners
+    with pytest.raises(ValueError, match="where the other ends"):
+        JoinedPoisson(
+            [ring, core],
+            [((0, "x_lower"), (1, SQUARE[:3]))],
+            faces=[None, {"y_upper": Neumann(0.0)}],
+        )
+    with pytest.raises(ValueError, match="different prescribed values"):
+        JoinedPoisson(good, HALVES, faces=[{"y_lower": Dirichlet(1.0)}, None])
     with pytest.raises(ValueError, match="one block only"):
         JoinedPoisson(good, HALVES, faces=[{"y_lower": Neumann(0.0)}, None])
     insulated = [
@@ -435,3 +471,21 @@ def test_one_block_and_other_units():
             single.solve(np.ones(81)).max(),
             rtol=1.0e-9,
         )
+
+
+@pytest.mark.skipif(
+    shutil.which("mpirun") is None or importlib.util.find_spec("mpi4py") is None,
+    reason="needs mpirun and mpi4py",
+)
+def test_several_ranks_give_what_one_rank_gives():
+    """The potential, the flux through the join and the matrix, on three ranks."""
+    job = Path(__file__).with_name("_mpi_joined_poisson_job.py")
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    mpirun = ["timeout", "-k", "5", "100", "mpirun"]  # stops the ranks too
+    command = [*mpirun, "-n", "3", "--oversubscribe", sys.executable, str(job)]
+    result = subprocess.run(
+        command, capture_output=True, text=True, check=False, env=env
+    )
+    assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-3000:]
