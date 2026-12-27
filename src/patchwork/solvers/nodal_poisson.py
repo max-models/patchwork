@@ -420,7 +420,9 @@ class NodalPoisson:
     two grows with $k_\parallel / k_\perp$. It has the control volumes and the load of
     the lumped scheme and, for an isotropic coefficient, the operator of the consistent one. On
     mapped patches it is the one that takes a tensor. It takes no bodies, edge
-    coefficient or cylindrical metric, and is solved by LU, PETSc or AMG.
+    coefficient or cylindrical metric. LU solves it at every ratio, and is what ``"auto"``
+    takes on one rank. The algebraic multigrid behind PETSc and AMG does not converge at high
+    ratios: on a mesh of 128 x 128 cells PETSc reaches about 1e4 and AMG less than 1e2.
 
     Attributes:
         nodes: The `CompositeNodes` of the hierarchy.
@@ -782,7 +784,10 @@ class NodalPoisson:
             )
             if self._tensor is not None:
                 tensor = self._tensor[pick]
-                if not np.allclose(tensor, tensor[:, :1, :1] * np.eye(nodes.ndim)):
+                anisotropic = tensor - tensor[:, :1, :1] * np.eye(nodes.ndim)
+                # relative to the tensor: a permittivity in SI units is of order 1e-11
+                largest = np.abs(tensor).max(axis=(1, 2), keepdims=True)
+                if (np.abs(anisotropic) > 1.0e-12 * largest).any():
                     raise NotImplementedError(
                         "a mapped hierarchy takes an anisotropic coefficient with "
                         f"mass='centered' only, not with mass={self.mass!r}"
@@ -1298,7 +1303,10 @@ class NodalPoisson:
         count, ndim = nodes.cell_lower.shape[0], nodes.ndim
         tensor = None
         if coefficient is not None:
-            value = np.asarray(coefficient, dtype=float)
+            given = np.asarray(coefficient)
+            if np.iscomplexobj(given):
+                raise TypeError("the coefficient must be real, got a complex one")
+            value = given.astype(float)
             if not np.isfinite(value).all():
                 raise ValueError("the coefficient must be finite")
             if value.ndim == 0:
@@ -1308,9 +1316,14 @@ class NodalPoisson:
             elif value.shape == (count, ndim):
                 tensor = value[:, :, None] * np.eye(ndim)
             elif value.shape == (count, ndim, ndim):
-                tensor = value.copy()
-                if not np.allclose(tensor, np.swapaxes(tensor, 1, 2)):
+                transposed = np.swapaxes(value, 1, 2)
+                # round-off of the input's type, relative to the largest entry of the cell
+                single = given.dtype in (np.float16, np.float32)
+                largest = np.abs(value).max(axis=(1, 2), keepdims=True)
+                allowed = (1.0e-5 if single else 1.0e-12) * largest
+                if (np.abs(value - transposed) > allowed).any():
                     raise ValueError("the coefficient tensor must be symmetric")
+                tensor = 0.5 * (value + transposed)
                 if self.metric == "cylindrical" and np.any(
                     tensor * (1.0 - np.eye(ndim))
                 ):

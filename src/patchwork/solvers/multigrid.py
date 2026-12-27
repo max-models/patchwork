@@ -1627,7 +1627,7 @@ class MultigridBackend(Backend):
             return (
                 "geometric multigrid with point smoothing does not converge for the "
                 "strongly anisotropic coefficients of mass='centered': "
-                "use backend='lu', 'petsc' or 'amg'"
+                "use backend='lu' (or 'petsc' up to a ratio of about 1e4)"
             )
         return None
 

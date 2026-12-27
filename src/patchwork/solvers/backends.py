@@ -1300,6 +1300,9 @@ class AutoBackend(Backend):
             return None
         if system.nodes.ndim == 1:
             return self.lu, "LU on a line"
+        if system.mass == "centered" and self.lu.unsupported(system) is None:
+            # the algebraic multigrids do not converge for strong anisotropy
+            return self.lu, "LU (strongly anisotropic coefficient)"
         if (
             system.unknowns.size <= AUTO_LU_UNKNOWNS
             and self.lu.unsupported(system) is None

@@ -314,3 +314,55 @@ def test_what_the_scheme_refuses() -> None:
     mapped = NodalPoisson(AMRHierarchy((8, 8), map=ColellaMap(2, 0.05)))
     with pytest.raises(NotImplementedError, match="mass='centered'"):
         mapped.set_coefficient(np.tile([[2.0, 1.0], [1.0, 2.0]], (count, 1, 1)))
+
+
+@pytest.mark.parametrize("scale", [1.0, 8.85e-12])
+@pytest.mark.parametrize("mass", ["lumped", "consistent", "centered"])
+def test_the_checks_are_relative_to_the_size_of_the_tensor(
+    mass: str, scale: float
+) -> None:
+    mesh = AMRHierarchy((8, 8))
+    solver = NodalPoisson(mesh, mass=mass)
+    skew = np.tile([[2.0, 1.0], [0.0, 2.0]], (64, 1, 1))
+    slightly = np.tile([[1e9, 1.0], [0.0, 1.0]], (64, 1, 1))
+    for bad in (skew, slightly):
+        with pytest.raises(ValueError, match="symmetric"):
+            solver.set_coefficient(scale * bad)
+    with pytest.raises(ValueError, match="positive"):
+        solver.set_coefficient(scale * np.array([[1.0, 2.0]] * 64) * [1.0, -1.0])
+    # round-off in the symmetry is fine, also that of single precision
+    good = np.tile([[2.0, 0.7], [0.7, 1.0]], (64, 1, 1))
+    good[:, 0, 1] *= 1.0 + 1e-15
+    solver.set_coefficient(scale * good)
+    good[:, 0, 1] *= 1.0 + 1e-7
+    solver.set_coefficient((scale * good).astype(np.float32))
+    with pytest.raises(TypeError, match="complex"):
+        solver.set_coefficient(scale * (1.0 + 1.0j))
+    if mass != "centered":
+        mapped = NodalPoisson(AMRHierarchy((8, 8), map=ColellaMap(2, 0.05)), mass=mass)
+        with pytest.raises(NotImplementedError, match="mass='centered'"):
+            mapped.set_coefficient(scale * np.tile([1.0, 50.0], (64, 1)))
+        mapped.set_coefficient(scale * np.full((64, 2), 3.0))
+
+
+def _solved(backend: str, ratio: float) -> tuple[np.ndarray, NodalPoisson]:
+    mesh = AMRHierarchy((64, 64), ((-0.5, 0.5), (-0.5, 0.5)))
+    solver = NodalPoisson(mesh, mass="centered", backend=backend)
+    solver.set_coefficient(_along_contours(X_POINT, solver.nodes.cell_centers.T, ratio))
+    return solver.solve(np.cos(solver.nodes.coordinates.sum(axis=1))), solver
+
+
+def test_auto_takes_the_lu_at_any_ratio() -> None:
+    """Above the size where it takes a multigrid otherwise, which does not converge here."""
+    direct, _ = _solved("lu", 1e9)
+    auto, solver = _solved("auto", 1e9)
+    assert solver.free.size > 2000
+    assert "LU" in solver.backend.reason
+    np.testing.assert_allclose(auto, direct, rtol=1e-6, atol=1e-9)
+
+
+def test_petsc_solves_a_moderate_ratio() -> None:
+    pytest.importorskip("petsc4py")
+    direct, _ = _solved("lu", 1e3)
+    iterative, _ = _solved("petsc", 1e3)
+    np.testing.assert_allclose(iterative, direct, atol=1e-6 * np.abs(direct).max())
