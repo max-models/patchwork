@@ -8,7 +8,7 @@
 #include <cunumpy/index.cuh>
 
 __device__ __forceinline__ double patchwork_wrap(double x, double low, double high, double length) {
-    // as the C version: fmod is exact and nothing is multiplied
+    // as the C++ version: fmod is exact and nothing is multiplied
     double rest = fmod(x - low, length);
     if (rest < 0.0) rest += length;
     double wrapped = low + rest;

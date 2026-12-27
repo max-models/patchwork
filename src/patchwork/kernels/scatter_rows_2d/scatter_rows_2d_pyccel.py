@@ -1,7 +1,7 @@
 """The one-component bilinear deposit on contiguous rows, serial.
 
-The Pyccel version (CPU) of the ``scatter_rows_2d`` kernel, the reference of the C version
-``scatter_rows_2d_c.c`` (which runs on OpenMP threads, each into its own grid). Same nodes,
+The Pyccel version (CPU) of the ``scatter_rows_2d`` kernel, the reference of the C++ version
+``scatter_rows_2d_cpp.cpp`` (which runs on OpenMP threads, each into its own grid). Same nodes,
 weights and operations as the one-component loop of ``scatter_linear_2d``: a marker with a
 zero value deposits nothing, whatever its position. The markers' rows and values are
 float32 or float64 (one compiled version each); the field and the arithmetic are float64.
