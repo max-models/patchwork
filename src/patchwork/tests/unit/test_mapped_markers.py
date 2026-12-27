@@ -222,6 +222,24 @@ def test_the_ranks_give_what_one_rank_gives(ranks) -> None:
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-3000:]
 
 
+@pytest.mark.parametrize("case", list(CASES))
+def test_a_marker_on_a_wall_is_inside(case) -> None:
+    """The way back to logical coordinates rounds; the charge on the wall is kept."""
+    mesh = mapped(case)
+    rng = np.random.default_rng(8)
+    bounds = np.array(mesh.bounds)
+    for axis, periodic in enumerate(mesh.periodic):
+        for side in () if periodic else (0, 1):
+            points = rng.uniform(bounds[:, :1], bounds[:, 1:], (mesh.ndim, 400))
+            points[axis] = bounds[axis, side]
+            physical = mesh.physical_points(tuple(points))
+            assert (mesh.locate(*physical) >= 0).all()
+            mesh.deposit(*physical, np.ones(400), "q")
+            mesh.accumulate_halos("q")
+            total = CompositeNodes(mesh).from_patches("q").sum()
+            assert total == pytest.approx(400.0, rel=1e-12)
+
+
 @pytest.mark.parametrize("version", ["numpy", "cpp", "pyccel", "cuda"])
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 def test_a_marker_on_the_face_of_another_rank_s_block_is_deposited(

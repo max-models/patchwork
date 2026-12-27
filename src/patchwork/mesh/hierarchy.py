@@ -1419,6 +1419,17 @@ class AMRHierarchy:
                     values = np.asarray(logical[axis], dtype=float)
                     shift = np.floor((values - lower) / period) * period
                     logical[axis] = values - shift
+                else:
+                    # the way back rounds: a point of the wall stays on it
+                    lower, upper = self.bounds[axis]
+                    values = np.asarray(logical[axis], dtype=float)
+                    near = 1e-13 * (upper - lower + abs(lower) + abs(upper))
+                    values = np.where(
+                        (values < lower) & (values > lower - near), lower, values
+                    )
+                    logical[axis] = np.where(
+                        (values > upper) & (values < upper + near), upper, values
+                    )
             return tuple(logical)
         return tuple(
             self.to_logical(axis, values) for axis, values in enumerate(coordinates)
