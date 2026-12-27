@@ -88,6 +88,7 @@ jobs:
             src/patchwork/tests/unit/test_centered_scheme.py \
             src/patchwork/tests/unit/test_block_poisson.py \
             src/patchwork/tests/unit/test_mpi.py \
+            src/patchwork/tests/unit/test_mapped_bodies.py \
             src/patchwork/tests/unit/test_curl_curl.py \
             src/patchwork/tests/unit/test_reuse.py \
             src/patchwork/tests/unit/test_distributed_nodal_3d.py \
