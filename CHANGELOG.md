@@ -28,8 +28,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   magnetic field: the tensor acts on the gradient at the cell centre. At $k_\parallel/k_\perp = 10^9$ around an
   X-point the numerical diffusion across the field is 0.7 % of $k_\perp$ with 256 x 256 cells, where the lumped
   and consistent schemes have 1e4 times $k_\perp$. It takes tensors on mapped hierarchies, in physical
-  components, which the other two still refuse. LU solves it at every ratio; PETSc converges up to about 1e4.
-  `backend="auto"` takes the LU on one rank.
+  components, which the other two still refuse. LU solves it up to a ratio of 1e9, PETSc to about 1e4 on
+  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc.
 - `JoinedPoisson`: one 2D nodal Poisson problem on several hierarchies whose nodes coincide along joined faces, with a
   coefficient, conditions and bodies per block. One side of a join can be refined. It is second order, and the flux
   through a join is the same from both sides to round-off. `SquareRingMap` (`map="square_ring"`) is a ring

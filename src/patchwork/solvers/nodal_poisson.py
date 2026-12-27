@@ -420,9 +420,11 @@ class NodalPoisson:
     two grows with $k_\parallel / k_\perp$. It has the control volumes and the load of
     the lumped scheme and, for an isotropic coefficient, the operator of the consistent one. On
     mapped patches it is the one that takes a tensor. It takes no bodies, edge
-    coefficient or cylindrical metric. LU solves it at every ratio, and is what ``"auto"``
-    takes on one rank. The algebraic multigrid behind PETSc and AMG does not converge at high
-    ratios: on a mesh of 128 x 128 cells PETSc reaches about 1e4 and AMG less than 1e2.
+    coefficient or cylindrical metric. The algebraic multigrid behind PETSc and AMG does not
+    converge at high ratios: on a mesh of 128 x 128 cells PETSc reaches about 1e4 and AMG less
+    than 1e2. LU solves it up to a ratio of 1e9 (round-off adds to the leak from about 1e12), and
+    ``"auto"`` takes it on one rank for a strong anisotropy; a large 3D mesh at a high ratio
+    is too big for the LU and too hard for PETSc.
 
     Attributes:
         nodes: The `CompositeNodes` of the hierarchy.
@@ -1007,6 +1009,18 @@ class NodalPoisson:
                     return solver
         return self.backend.setup(self.system)
 
+    def _anisotropy(self) -> float:
+        """The largest ratio of the eigenvalues of a cell's tensor (`LinearSystem.anisotropy`).
+
+        The largest eigenvalue from the trace: exact in 2D and for one large eigenvalue.
+        """
+        if self.mass != "centered" or self._tensor is None or not self._tensor.size:
+            return 1.0
+        smallest = smallest_eigenvalue(self._tensor)
+        trace = np.trace(self._tensor, axis1=1, axis2=2)
+        others = (self._tensor.shape[1] - 1) * smallest
+        return float(((trace - others) / smallest).max())
+
     def _react(self, change: SystemChange | None = None) -> None:
         """`matrix` and the lift: `stiffness` plus the reaction, if any; set up the backend.
 
@@ -1040,6 +1054,7 @@ class NodalPoisson:
             comm=self.nodes.hierarchy.comm,
             mass=self.mass,
             reaction=self._reaction is not None,
+            anisotropy=self._anisotropy(),
         )
         reason = self.backend.unsupported(self.system)
         if reason is not None:
@@ -1730,6 +1745,7 @@ class NodalPoisson:
             comm=self.nodes.hierarchy.comm,
             mass=self.mass,
             reaction=self._reaction is not None,
+            anisotropy=self._anisotropy(),
         )
         reason = self.backend.unsupported(self.system)
         if reason is not None:

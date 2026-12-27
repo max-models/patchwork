@@ -18,6 +18,8 @@ from patchwork import (
     CompositeEdges,
     Dirichlet,
     EmbeddedDirichlet,
+    LinearSystem,
+    LUBackend,
     Neumann,
     NodalPoisson,
 )
@@ -325,7 +327,9 @@ def test_the_checks_are_relative_to_the_size_of_the_tensor(
     solver = NodalPoisson(mesh, mass=mass)
     skew = np.tile([[2.0, 1.0], [0.0, 2.0]], (64, 1, 1))
     slightly = np.tile([[1e9, 1.0], [0.0, 1.0]], (64, 1, 1))
-    for bad in (skew, slightly):
+    # a difference far below the entries but far above round-off
+    hidden = np.tile([[5e8 + 1.0, 5e8 + 2e3], [5e8, 5e8 + 1.0]], (64, 1, 1))
+    for bad in (skew, slightly, hidden):
         with pytest.raises(ValueError, match="symmetric"):
             solver.set_coefficient(scale * bad)
     with pytest.raises(ValueError, match="positive"):
@@ -338,6 +342,8 @@ def test_the_checks_are_relative_to_the_size_of_the_tensor(
     solver.set_coefficient((scale * good).astype(np.float32))
     with pytest.raises(TypeError, match="complex"):
         solver.set_coefficient(scale * (1.0 + 1.0j))
+    with pytest.raises(TypeError, match="complex"):  # NumPy only warns for an array
+        solver.set_coefficient(np.full(64, scale * (1.0 + 1.0j)))
     if mass != "centered":
         mapped = NodalPoisson(AMRHierarchy((8, 8), map=ColellaMap(2, 0.05)), mass=mass)
         with pytest.raises(NotImplementedError, match="mass='centered'"):
@@ -359,6 +365,49 @@ def test_auto_takes_the_lu_at_any_ratio() -> None:
     assert solver.free.size > 2000
     assert "LU" in solver.backend.reason
     np.testing.assert_allclose(auto, direct, rtol=1e-6, atol=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("cells", "ratio", "petsc", "backend"),
+    [
+        ((64, 64), 1.0, True, "petsc"),
+        ((64, 64), 100.0, True, "lu"),
+        ((16, 16, 16), 1.0, True, "petsc"),
+        ((16, 16, 16), 100.0, True, "petsc"),
+        ((16, 16, 16), 1.0e6, True, "lu"),
+        ((16, 16, 16), 1.0, False, "lu"),
+        ((40, 40, 40), 1.0e6, True, "petsc"),  # too large for the LU
+    ],
+)
+def test_auto_weighs_the_anisotropy_against_the_size(
+    cells: tuple[int, ...],
+    ratio: float,
+    petsc: bool,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The LU fills in on 3D meshes, where PETSc converges at a moderate ratio."""
+    from patchwork.solvers import distributed
+    from patchwork.solvers.backends import AutoBackend
+
+    class Assembled(LUBackend):
+        """Keeps the system and solves nothing."""
+
+        def setup(self, system: LinearSystem) -> None:  # type: ignore[override]
+            return None
+
+    monkeypatch.setattr(distributed, "has_petsc", lambda: petsc)
+    direction = np.arange(1.0, len(cells) + 1.0)
+    direction /= np.linalg.norm(direction)
+    tensor = np.eye(len(cells)) + (ratio - 1.0) * np.outer(direction, direction)
+    solver = NodalPoisson(
+        AMRHierarchy(cells),
+        mass="centered",
+        coefficient=np.tile(tensor, (int(np.prod(cells)), 1, 1)),
+        backend=Assembled(),
+    )
+    assert solver.system.anisotropy == pytest.approx(ratio, rel=1e-6)
+    assert AutoBackend().resolve(solver.system)[0].name == backend
 
 
 def test_petsc_solves_a_moderate_ratio() -> None:
