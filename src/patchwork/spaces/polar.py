@@ -17,6 +17,7 @@ arXiv:2611.09292, written anew from the paper.
 
 from __future__ import annotations
 
+from operator import index
 from typing import Any
 
 import cunumpy as xp
@@ -38,8 +39,16 @@ __all__ = ["PolarSplines"]
 #: gradient's angular part is of order $s$ and divided by $s$, which 0 does not allow.
 NEAREST = 1e-15
 
-#: Physical points this far outside the wall, as a share of the radius, are on it.
-WALL = 1e-13
+#: Physical points this many roundings of their coordinates outside the wall are on it.
+WALL = 16.0
+
+
+def real_values(module: Any, values: Any) -> Any:
+    """``values`` as a float64 array; complex ones are refused, not cut to their real part."""
+    values = module.asarray(values)
+    if values.dtype.kind == "c":
+        raise TypeError("the values must be real, got complex ones")
+    return values.astype(float, copy=False)
 
 
 @method(
@@ -78,7 +87,9 @@ class PolarSplines:
 
     Markers are given in physical coordinates, one array per axis, or with
     ``logical=True`` as $(s, \theta[, z])$; as NumPy or CuPy arrays, on which the
-    kernels then run. One outside the wall or not finite deposits and gathers nothing.
+    kernels then run. One outside the wall or not finite deposits and gathers nothing; a
+    physical point beyond the wall by no more than the rounding of its coordinates is on it.
+    What is gathered has the precision of logical markers, and float64 for physical ones.
 
     With a communicator every rank passes its own markers to `deposit` and gets
     the coefficients of all of them.
@@ -98,7 +109,7 @@ class PolarSplines:
         comm: Any = None,
     ) -> None:
         """The splines of degree ``degree`` on ``num_cells`` cells of the given shape."""
-        cells = tuple(int(n) for n in num_cells)
+        cells = tuple(index(n) for n in num_cells)
         if len(cells) not in (2, 3) or min(cells) < 1:
             raise ValueError(
                 f"polar splines take (radial, angular[, axial]) cells, got {num_cells}"
@@ -170,7 +181,7 @@ class PolarSplines:
     def _checked(self, values: Any, form: int) -> Any:
         """``values`` as float coefficients of the k-forms, refusing another number."""
         module = xp.get_array_module(values)
-        values = module.asarray(values, dtype=float)
+        values = real_values(module, values)
         if values.shape != (self.num_dofs[form],):
             raise ValueError(
                 f"the {form}-forms have {self.num_dofs[form]} coefficients, got an array "
@@ -196,7 +207,7 @@ class PolarSplines:
     def restrict(self, tensor: Any) -> Any:
         r"""$E_0^\top$ of an array of shape ``shape``: a tensor deposit on the polar splines."""
         module = xp.get_array_module(tensor)
-        tensor = module.asarray(tensor, dtype=float)
+        tensor = real_values(module, tensor)
         if tensor.shape != self.shape:
             raise ValueError(
                 f"the tensor grid has the shape {self.shape}, got {tensor.shape}"
@@ -417,10 +428,20 @@ class PolarSplines:
             raise ValueError(
                 "the coordinates of the markers must be 1D and of one length"
             )
+        if any(p.dtype.kind == "c" for p in points):
+            raise TypeError("the coordinates of the markers must be real")
         if not logical:
+            # the coordinates are rounded, by more the farther the domain is from 0: a
+            # point of the wall stays on it
+            rounding = max(
+                float(np.finfo(p.dtype).eps) if p.dtype.kind == "f" else 0.0
+                for p in points
+            )
+            rounding = max(rounding, float(np.finfo(float).eps))
+            offset = abs(self.map.major_radius) / self.map.minor_radius
+            near = 1.0 + WALL * rounding * (1.0 + offset)
             s, *others = self.map.inverse(points)
-            # the way back rounds: a point of the wall stays on it
-            points = (module.where((s > 1.0) & (s < 1.0 + WALL), 1.0, s), *others)
+            points = (module.where((s > 1.0) & (s < near), 1.0, s), *others)
         dtype = np.dtype(module.result_type(*points))
         if dtype not in (np.float32, np.float64):
             dtype = np.dtype(np.float64)
@@ -441,7 +462,7 @@ class PolarSplines:
 
     # Markers --------------------------------------------------------------------#
     def deposit(self, *points: Any, charges: Any, logical: bool = False) -> Any:
-        """The charge of each potential's function: the load vector of `PolarPoisson`.
+        """The charge of each potential's function: the right-hand side of Poisson's equation.
 
         ``charges`` is one number per marker or one for all. The result sums to the
         charge of the markers inside, on all ranks. It is where the markers are.
@@ -449,7 +470,7 @@ class PolarSplines:
         positions, inside = self._positions(points, logical)
         module = xp.get_array_module(positions)
         count = positions.shape[1]
-        charges = module.asarray(charges, dtype=positions.dtype)
+        charges = real_values(module, charges).astype(positions.dtype)
         if charges.shape not in ((), (count,)):
             raise ValueError(
                 f"{count} markers need one charge or {count}, got {charges.shape}"
@@ -552,7 +573,7 @@ class PolarSplines:
     def evaluation(self, *points: Any) -> Any:
         """The matrix from the potentials to their values at logical points, ``(N, num_dofs[0])``."""
         self._check_axes(points)
-        points = tuple(np.atleast_1d(np.asarray(p, dtype=float)) for p in points)
+        points = tuple(np.atleast_1d(real_values(np, p)) for p in points)
         return (
             self._component(points, (False,) * self.ndim) @ self.extraction(0)
         ).tocsr()

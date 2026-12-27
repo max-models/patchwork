@@ -56,7 +56,10 @@ class PolarSplineMap(CoordinateMap):
     """
 
     def _circle(self, angle: Any) -> tuple[Any, Any, Any, Any]:
-        """$v_c$, $v_s$ and their derivatives at the angles."""
+        """$v_c$, $v_s$ and their derivatives at the angles.
+
+        `patchwork.kernels.spline_cell` has the weights too, but for NumPy arrays only.
+        """
         module = xp.get_array_module(angle)
         circle = module.asarray(self.circle)
         num, degree = self.num_angle, self.degree
@@ -113,6 +116,12 @@ class PolarSplineMap(CoordinateMap):
             raise ValueError(
                 f"degree {degree} needs at least {degree + 1} cells around the axis, "
                 f"got {num_angle}"
+            )
+        shape = (minor_radius, elongation, triangularity, major_radius)
+        if not np.isfinite(shape).all():
+            raise ValueError(
+                "the minor radius, elongation, triangularity and major radius must be "
+                f"finite, got {shape}"
             )
         if not minor_radius > 0.0 or not elongation > 0.0:
             raise ValueError("the minor radius and the elongation must be positive")
