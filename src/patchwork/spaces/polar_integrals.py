@@ -9,13 +9,14 @@ Gauss–Legendre points in every cell of the plane, none of them at the axis $s 
 from __future__ import annotations
 
 from collections.abc import Callable
+from inspect import signature
 from typing import Any
 
 import numpy as np
 from methodcard import method
 from scipy import sparse
 
-from patchwork.spaces.polar import PolarSplines
+from patchwork.spaces.polar import PolarSplines, real_values
 
 __all__ = ["PolarIntegrals"]
 
@@ -48,15 +49,19 @@ def _gauss(count: int, cells: int, size: float) -> tuple[np.ndarray, np.ndarray]
 class PolarIntegrals:
     """The quadrature of a `PolarSplines` space and the matrices and vectors from it.
 
-    ``order`` is the number of Gauss points per cell and axis (``degree + 2`` by default).
+    ``order`` is the number of Gauss points per cell and axis (``degree + 2`` by default, at
+    least ``degree + 1``: with too few the matrices are singular).
     ``plane`` is the space of the cross-section.
     """
 
     def __init__(self, splines: PolarSplines, order: int | None = None) -> None:
         """The points, weights and functions at the points."""
         order = splines.degree + 2 if order is None else order
-        if int(order) != order or order < 1:
-            raise ValueError("the quadrature order must be a positive integer")
+        if int(order) != order or order < splines.degree + 1:
+            raise ValueError(
+                f"splines of degree {splines.degree} need a whole number of at least "
+                f"{splines.degree + 1} quadrature points per cell, got {order}"
+            )
         given = splines.map
         self.splines = splines
         self.order = int(order)
@@ -92,15 +97,18 @@ class PolarIntegrals:
         """A coefficient, a number or ``function(R, Z)``, at the points of the plane."""
         if callable(function):
             try:
-                values = function(*self.points)
+                signature(function).bind(*self.points)
+            except ValueError:  # some built-in functions have no signature
+                pass
             except TypeError as error:
                 raise TypeError(
                     "a coefficient is a number or a function of the point (R, Z) of the "
                     "cross-section; it cannot depend on the third axis"
                 ) from error
+            values = function(*self.points)
         else:
             values = function
-        values = np.asarray(values, dtype=float)
+        values = real_values(np, values)
         if values.shape not in ((), self.points[0].shape):
             raise ValueError(
                 f"the coefficient gave an array of shape {values.shape} at "
@@ -174,14 +182,14 @@ class PolarIntegrals:
             return float(function) * self.volumes()
         weights = self._weights * self._stretch
         if self.splines.ndim == 2:
-            values = np.asarray(function(*self.points), dtype=float)
+            values = real_values(np, function(*self.points))
             return self._nodes.T @ (weights * values)
         cells, size = self.splines.num_cells[2], self.splines.cell_size[2]
         third, along = _gauss(self.order, cells, size)
         logical = tuple(a[:, None] for a in self._logical)
         physical = self.splines.map.physical((*logical, third[None, :]))
         values = np.broadcast_to(
-            np.asarray(function(*physical), dtype=float), physical[0].shape
+            real_values(np, function(*physical)), physical[0].shape
         )
         nodes, weight = self.splines._stencil(2, third, False)
         axial = np.zeros((third.size, cells))

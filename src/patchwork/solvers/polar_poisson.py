@@ -16,13 +16,18 @@ from scipy import sparse
 
 from patchwork.solvers.backends import _superlu
 from patchwork.spaces.boundaries import Dirichlet, Neumann
-from patchwork.spaces.polar import PolarSplines
+from patchwork.spaces.polar import PolarSplines, real_values
 from patchwork.spaces.polar_integrals import Function, PolarIntegrals
 
 __all__ = ["PolarPoisson"]
 
-#: The largest net charge a natural wall takes, as a share of the sum of the absolute load.
+#: The largest net charge a natural wall takes, as a share of the sum of the absolute load:
+#: the round-off of a deposit in single precision.
 NEUTRAL = 1e-6
+
+#: A source function may have this many times the distance of the wall to the circle more:
+#: a neutral density is integrated over a domain that is off by that much.
+WALL_ERRORS = 10.0
 
 
 @method(
@@ -34,7 +39,7 @@ NEUTRAL = 1e-6
     },
     assumptions=(
         "an axisymmetric (or straight) map and a coefficient of the cross-section only",
-        "a natural wall takes a neutral charge and gives the potential of zero mean",
+        "a natural wall takes a neutral charge and gives the potential of zero mean; a net charge up to $10^{-6}$ of the absolute one, and for a source function 10 times the relative distance of the wall to the circle more, is spread as a uniform background",
         "every rank solves the whole system on the host, from the summed load: the result is the same on every rank",
     ),
     references=(
@@ -130,7 +135,7 @@ class PolarPoisson:
         ]
         angles = [a.ravel() for a in np.meshgrid(*axes, indexing="ij")]
         points = splines.physical_points(np.ones(angles[0].size), *angles)
-        given = np.asarray(value(*points), dtype=float)
+        given = real_values(np, value(*points))
         given = np.broadcast_to(given, points[0].shape).reshape(shape).copy()
         if not np.isfinite(given).all():
             raise ValueError("the wall's potential must be finite everywhere")
@@ -142,10 +147,18 @@ class PolarPoisson:
             given = np.moveaxis(np.linalg.solve(matrix, moved), 0, axis)
         return given
 
-    def _balanced(self, load: np.ndarray) -> np.ndarray:
-        """A neutral load for a natural wall, or an error for a charged one."""
+    def _balanced(self, load: np.ndarray, sampled: bool) -> np.ndarray:
+        """A neutral load for a natural wall, or an error for a charged one.
+
+        ``sampled``: the load is the integral of a source function, off by the mesh's error.
+        """
         total = load.sum()
-        if abs(total) > NEUTRAL * np.abs(load).sum():
+        limit = NEUTRAL
+        if sampled:
+            angles = np.linspace(0.0, 2.0 * np.pi, 16 * self.splines.num_cells[1])
+            vc, vs, _, _ = self.splines.map._circle(angles)
+            limit += WALL_ERRORS * np.abs(np.hypot(vc, vs) - 1.0).max()
+        if abs(total) > limit * np.abs(load).sum():
             raise ValueError(
                 f"a natural wall takes a neutral charge, got a net charge of {total:.6g}: "
                 "add a background, or hold the wall at a potential"
@@ -169,7 +182,7 @@ class PolarPoisson:
         if not np.isfinite(load).all():
             raise ValueError("the source or charge is not finite")
         if not self._held:
-            load = self._balanced(load)
+            load = self._balanced(load, sampled=source is not None)
         rows = np.fft.rfft(load.reshape(-1, self._axial), axis=1)
         potential = np.zeros_like(rows)
         if self._held:

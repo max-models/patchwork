@@ -133,7 +133,7 @@ def test_the_matrices_do_not_depend_on_the_quadrature(name) -> None:
 
 def test_the_coefficient_and_the_quadrature_are_checked() -> None:
     splines = space("torus")
-    with pytest.raises(ValueError, match="order"):
+    with pytest.raises(ValueError, match="at least 4"):
         PolarIntegrals(splines, 0)
     with pytest.raises(TypeError, match="third axis"):
         PolarPoisson(splines, lambda r, z, angle: 1.0 + 0.0 * angle)
@@ -242,6 +242,155 @@ def test_a_natural_wall_with_a_neutral_source() -> None:
         values = splines.evaluate(found, *logical, logical=True)
         errors.append(np.abs(values - np.cos(np.pi * logical[2])).max())
     assert errors[1] < 1e-3 and np.log2(errors[0] / errors[1]) > 3.8
+
+
+def ring_solution(r):
+    r"""$(1 - r^2)^2$ less its mean over the unit disc: no flux through the wall."""
+    return (1.0 - r * r) ** 2 - 1.0 / 3.0
+
+
+@pytest.mark.parametrize("name", ["disc", "column", "torus"])
+def test_a_natural_wall_takes_a_neutral_source_on_every_mesh(name) -> None:
+    """Neutral as a function; its integral over the mesh is the wall's error away from 0."""
+    shape = {"column": {"length": 2.0}, "disc": {}}.get(
+        name, {"major_radius": 3.0, "toroidal": True}
+    )
+
+    def radius(*x):
+        if name == "torus":
+            return np.hypot(np.hypot(x[0], x[1]) - 3.0, x[2])
+        return np.hypot(x[0], x[1])
+
+    def source(*x):
+        r = radius(*x)
+        plane = 8.0 - 16.0 * r * r
+        if name != "torus":
+            return plane
+        # -1/R d/dR (R d phi/dR) adds -(1/R) d phi/dR = 4 (1 - r^2) (R - R0) / R
+        big = np.hypot(x[0], x[1])
+        return plane + 4.0 * (1.0 - r * r) * (big - 3.0) / big
+
+    errors = []
+    for cells in ((4, 8, 2), (8, 16, 2), (16, 32, 2)):
+        if name == "disc":
+            cells = cells[:2]
+        splines = PolarSplines(cells, **shape)
+        found = PolarPoisson(splines, wall=Neumann()).solve(source)
+        logical = inside(splines)
+        values = splines.evaluate(found, *logical, logical=True)
+        exact = ring_solution(radius(*splines.physical_points(*logical)))
+        # the mean over the torus is another one: compare up to a constant
+        difference = values - exact
+        errors.append(np.ptp(difference))
+        if name != "torus":
+            assert abs(difference).max() < 1e-2
+    assert errors[-1] < 2e-5
+    assert np.log2(errors[0] / errors[1]) > 3.6
+    assert np.log2(errors[1] / errors[2]) > 3.6
+
+
+@pytest.mark.parametrize("cells", [(4, 8), (8, 16), (8, 64)])
+def test_the_net_charge_a_natural_wall_takes(cells) -> None:
+    """For a source up to the mesh's error, for charges to round-off of single precision."""
+    splines = PolarSplines(cells)
+    solver = PolarPoisson(splines, wall=Neumann())
+    volumes = solver.integrals.volumes()
+    neutral = solver.integrals.load(lambda x, y: x)
+    neutral -= neutral.sum() * volumes / volumes.sum()
+    scale = np.abs(neutral).sum()
+    for net, accepted in ((3e-7, True), (3e-6, False), (0.05, False)):
+        load = neutral + net * scale * volumes / volumes.sum()
+        if not accepted:
+            with pytest.raises(ValueError, match="net charge"):
+                solver.solve(charge=load)
+            continue
+        # what is left is spread as a uniform background, not put on one function
+        found = solver.solve(charge=load)
+        residual = stiffness(solver.integrals) @ found - neutral
+        assert np.abs(residual).max() < 1e-12 * scale
+    wall = abs(np.pi - volumes.sum()) / np.pi
+    for net, accepted in ((0.5 * wall, True), (40 * wall + 1e-5, False)):
+        # x has no mean on the disc: the net charge is that of the constant
+        size = net * scale / np.pi
+
+        def source(x, y, size=size):
+            return x + size
+
+        if accepted:
+            solver.solve(source)
+        else:
+            with pytest.raises(ValueError, match="net charge"):
+                solver.solve(source)
+
+
+@pytest.mark.parametrize("name", ["disc", "torus"])
+def test_a_known_potential_with_a_varying_coefficient(name) -> None:
+    r"""$\varepsilon = 1 + r^2$ around the axis, $\phi = (1 - r^2)^2$: neither 1 nor its inverse."""
+    torus = name == "torus"
+    centre = 3.0 if torus else 0.0
+
+    def coefficient(r, z):
+        return 1.0 + (r - centre) ** 2 + z**2
+
+    def source(*x):
+        big = np.hypot(x[0], x[1]) if torus else x[0]
+        square = (big - centre) ** 2 + x[-1] ** 2
+        plane = 8.0 - 24.0 * square**2
+        if not torus:
+            return plane
+        slope = -4.0 * (1.0 - square) * (big - centre)
+        return plane - (1.0 + square) * slope / big
+
+    errors = []
+    for cells in ((4, 8, 2), (8, 16, 2)):
+        splines = PolarSplines(
+            cells if torus else cells[:2], major_radius=centre, toroidal=torus
+        )
+        found = PolarPoisson(splines, coefficient).solve(source)
+        logical = inside(splines)
+        x = splines.physical_points(*logical)
+        big = np.hypot(x[0], x[1]) if torus else x[0]
+        exact = (1.0 - (big - centre) ** 2 - x[-1] ** 2) ** 2
+        values = splines.evaluate(found, *logical, logical=True)
+        errors.append(np.abs(values - exact).max())
+    assert errors[1] < 1e-3
+    assert np.log2(errors[0] / errors[1]) > 3.7
+
+
+@pytest.mark.parametrize("degree", [2, 3])
+def test_too_few_quadrature_points_are_refused(degree) -> None:
+    """With one point per cell the matrix is singular, and the solve gave 1e15."""
+    splines = PolarSplines((4, 8), degree)
+    for order in (0, 1, degree, degree + 1.5):
+        with pytest.raises(ValueError, match=f"at least {degree + 1}"):
+            PolarPoisson(splines, order=order)
+    found = PolarPoisson(splines, order=degree + 1).solve(1.0)
+    centre = splines.evaluate(found, 0.0, 0.0, logical=True)
+    assert centre[0] == pytest.approx(0.25, abs=3e-3)
+
+
+def test_complex_numbers_are_refused() -> None:
+    splines = space("disc")
+    solver = PolarPoisson(splines)
+    for call in (
+        lambda: solver.solve(charge=np.ones(splines.num_dofs[0]) * 1j),
+        lambda: solver.solve(1j),
+        lambda: solver.solve(lambda x, y: x + 1j * y),
+        lambda: PolarPoisson(splines, lambda r, z: 1.0 + 1j * r),
+        lambda: PolarPoisson(splines, 1.0 + 1j),
+        lambda: PolarPoisson(splines, wall=Dirichlet(lambda x, y: 1j * x)).solve(1.0),
+        lambda: PolarPoisson(splines, wall=Dirichlet(1j)).solve(1.0),
+    ):
+        with pytest.raises(TypeError, match="real|complex"):
+            call()
+
+
+def test_an_error_inside_the_coefficient_is_not_hidden() -> None:
+    def broken(r, z):
+        return r + None
+
+    with pytest.raises(TypeError, match="NoneType"):
+        PolarPoisson(space("disc"), broken)
 
 
 def test_a_natural_wall_refuses_a_net_charge() -> None:
