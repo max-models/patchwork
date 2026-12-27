@@ -25,7 +25,8 @@ give the same answer to round-off (or to the tolerance of an iterative one).
   unknowns), the LU on a refined mesh up to `AUTO_LU_UNKNOWNS` unknowns, else
   ``"distributed-multigrid"`` (PETSc only for mapped patches, where geometric
   multigrid cannot go). With ``mass="centered"`` it is the LU for a strongly
-  anisotropic coefficient, else PETSc.
+  anisotropic coefficient, else PETSc; on several ranks in 2D PETSc with an LU of the
+  whole matrix on every rank, and in 3D PETSc's algebraic multigrid at any ratio.
 - ``"amg"`` (`AMGBackend`): algebraic multigrid (pyamg's classical Ruge--Stueben
   hierarchy) preconditioning CG for a symmetric operator and GMRES otherwise, on every
   rank; the preconditioner can be kept and reused for nearby operators (`AMGSolver`).
@@ -1363,7 +1364,8 @@ class AutoBackend(Backend):
                 size > 1
                 and system.mass == "centered"
                 and system.nodes.ndim == 2
-                and max(comm.allgather(system.anisotropy)) > AUTO_LU_ANISOTROPY
+                and system.anisotropy
+                > AUTO_LU_ANISOTROPY  # of all cells, on every rank
             ):
                 # an exact solve on every rank: neither the algebraic multigrid nor an
                 # additive Schwarz method keeps its iterations at a strong anisotropy

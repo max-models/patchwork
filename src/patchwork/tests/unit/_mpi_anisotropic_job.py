@@ -12,12 +12,9 @@ from test_centered_scheme import X_POINT, _along_contours  # isort: skip
 
 def solved(comm, backend, name, ratio):
     """Heat along flux surfaces with an X-point, on a refined or a mapped mesh."""
-    mesh = AMRHierarchy(
-        (64, 64),
-        ((0.0, 1.0),) * 2,
-        map=ColellaMap(2, 0.05) if name == "mapped" else None,
-        comm=comm,
-    )
+    cells = 48 if name == "tokamak" else 64
+    maps = {"mapped": ColellaMap(2, 0.05), "tokamak": "tokamak"}
+    mesh = AMRHierarchy((cells,) * 2, ((0.0, 1.0),) * 2, map=maps.get(name), comm=comm)
     if name == "refined":
         mesh.add_patch(level=1, box=((32, 96), (32, 96)))
     solver = NodalPoisson(mesh, mass="centered", backend=backend)
@@ -30,9 +27,9 @@ def solved(comm, backend, name, ratio):
 
 
 world = MPI.COMM_WORLD
-for name in ("refined", "mapped"):
+for name in ("refined", "mapped", "tokamak"):
     for ratio in (1.0, 1.0e6):
-        expected, _ = solved(None, "lu", name, ratio)
+        expected, _ = solved(MPI.COMM_SELF, "lu", name, ratio)
         found, solver = solved(world, "auto", name, ratio)
         exact = "LU on every rank" in solver.backend.reason
         assert exact == (ratio > 10.0 and world.Get_size() > 1), solver.backend.reason

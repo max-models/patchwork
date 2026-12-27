@@ -361,7 +361,8 @@ setup, for example in a boundary function, is raised on all of them.
 **The geometric multigrid split over the ranks.** `NodalPoisson(backend="distributed-multigrid")`
 solves the same rows without PETSc, and `backend="auto"` takes it for refined meshes above
 `AUTO_LU_UNKNOWNS` on one rank and on every system it supports on several ranks (PETSc only for
-mapped patches; when PETSc or pyamg is missing, `AutoBackend.resolve` returns the distributed path
+mapped patches and `mass="centered"`, in 2D with an LU on every rank for a strongly anisotropic
+coefficient; when PETSc or pyamg is missing, `AutoBackend.resolve` returns the distributed path
 and its `reason` says so). The unknowns are split anew by recursive bisection, so every rank
 smooths about as many of them, whatever ranks the patches and the bodies are on. The default
 smoother is Chebyshev iteration with Jacobi preconditioning on a single-precision copy of each

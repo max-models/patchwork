@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -414,6 +415,30 @@ def test_auto_weighs_the_anisotropy_against_the_size(
     )
     assert solver.system.anisotropy == pytest.approx(ratio, rel=1e-6)
     assert AutoBackend().resolve(solver.system)[0].name == backend
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("ratio", [1.0, 1.0e6])
+def test_what_auto_takes_on_several_ranks(
+    monkeypatch: pytest.MonkeyPatch, ndim: int, ratio: float
+) -> None:
+    """The LU on every rank for a strong anisotropy in 2D only: it is too large in 3D."""
+    from patchwork.solvers.backends import AutoBackend
+
+    class TwoRanks:
+        def Get_size(self) -> int:
+            return 2
+
+    monkeypatch.setattr("patchwork.solvers.distributed.has_petsc", lambda: True)
+    tensor = np.diag([ratio] + [1.0] * (ndim - 1))
+    mesh = AMRHierarchy((6,) * ndim)
+    solver = NodalPoisson(
+        mesh, mass="centered", coefficient=np.tile(tensor, (6**ndim, 1, 1))
+    )
+    system = replace(solver.system, comm=TwoRanks())
+    backend, reason = AutoBackend().resolve(system)
+    assert backend.name == "petsc"
+    assert ("LU on every rank" in reason) == (ndim == 2 and ratio > 10.0)
 
 
 def test_petsc_solves_a_moderate_ratio() -> None:
