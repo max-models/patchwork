@@ -423,9 +423,34 @@ def write_geqdsk(path, num: int = 129) -> None:
         file.write("    0    0\n")
 
 
+def test_a_polarfeec_without_the_tokamak_import_says_so(tmp_path, monkeypatch) -> None:
+    """Its error does not name the format; any other error of polarfeec is passed on."""
+    known = "a GVEC run directory or a DESC file"
+
+    def load(path):
+        raise RuntimeError(f"cannot tell which code wrote {path}: expected {known}")
+
+    fake = types.ModuleType("polarfeec")
+    fake.load_equilibrium = load  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "polarfeec", fake)
+    with pytest.raises(ValueError, match="need its tokamak import"):
+        FluxSurfaceMap.from_polarfeec(tmp_path / "g000001.01000")
+    known += ", an IMAS or a G-EQDSK file"
+    with pytest.raises(RuntimeError, match="cannot tell"):
+        FluxSurfaceMap.from_polarfeec(tmp_path / "g000001.01000")
+
+
 def test_the_map_of_a_geqdsk_file(tmp_path) -> None:
-    """The whole chain, where polarfeec with its G-EQDSK import is installed."""
-    pytest.importorskip("polarfeec")
+    """The whole chain, with a polarfeec that has the tokamak import.
+
+    CI has no polarfeec: run this by hand with one (1 to 2 minutes, Julia included).
+    """
+    polarfeec = pytest.importorskip("polarfeec")
+    (tmp_path / "unknown").write_text("no equilibrium")
+    with pytest.raises(Exception, match="cannot tell") as unknown:
+        polarfeec.load_equilibrium(tmp_path / "unknown")
+    if "IMAS" not in str(unknown.value):  # the formats it knows
+        pytest.skip("this polarfeec has no tokamak import (polarfeec.jl!104)")
     write_geqdsk(tmp_path / "g000001.01000")
     for ndim in (3, 2):
         mapping = FluxSurfaceMap.from_polarfeec(tmp_path / "g000001.01000", ndim)

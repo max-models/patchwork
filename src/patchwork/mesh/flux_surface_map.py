@@ -170,7 +170,8 @@ class FluxSurfaceMap(CoordinateMap):
         the angle is polarfeec's (for a G-EQDSK or IMAS tokamak that of PEST), reversed where it
         runs clockwise. $\rho = 1$ is the last surface of the equilibrium; for a tokamak file
         that is just inside the separatrix ($\psi_N = 0.99$ by default). G-EQDSK and IMAS files
-        need a polarfeec with its tokamak import.
+        need a polarfeec with its tokamak import (the merge request polarfeec.jl!104; its main
+        branch reads GVEC and DESC files only until then).
 
         Along an angular line of the default table $\psi_N$ varies by $7 \cdot 10^{-6}$ at most for
         Solov'ev's equilibrium read from a G-EQDSK file. For a measured equilibrium on a
@@ -195,8 +196,28 @@ class FluxSurfaceMap(CoordinateMap):
                     '"polarfeec @ git+https://gitlab.mpcdf.mpg.de/polarplasma/'
                     'polarfeec.jl#subdirectory=python"'
                 ) from error
-            equilibrium = polarfeec.load_equilibrium(equilibrium)
+            try:
+                equilibrium = polarfeec.load_equilibrium(equilibrium)
+            except Exception as error:
+                # polarfeec lists the formats it knows when it does not know a file
+                if "cannot tell which code" in str(error) and "IMAS" not in str(error):
+                    raise ValueError(
+                        f"this polarfeec cannot read {os.fspath(equilibrium)!r}: G-EQDSK and "
+                        "IMAS files need its tokamak import, which its main branch does not "
+                        "have before the merge request polarfeec.jl!104"
+                    ) from error
+                raise
         rho = np.linspace(0.1, 1.0, 65) if labels is None else real_values(np, labels)
+        if (
+            rho.ndim != 1
+            or rho.size < 4
+            or num_angle < 4
+            or num_angle != int(num_angle)
+        ):
+            raise ValueError(
+                "the table needs at least 4 labels in one array and a whole number of at "
+                f"least 4 angles, got labels of shape {rho.shape} and {num_angle} angles"
+            )
         logical = np.zeros((rho.size, int(num_angle), 3))
         logical[..., 0] = rho[:, None]
         logical[..., 1] = np.arange(int(num_angle)) / int(num_angle)  # in turns
