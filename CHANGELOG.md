@@ -34,6 +34,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   coefficient, conditions and bodies per block. One side of a join can be refined. It is second order, and the flux
   through a join is the same from both sides to round-off. `SquareRingMap` (`map="square_ring"`) is a ring
   between two squares with a circle in the middle, to join a round core to Cartesian meshes. Tutorial 27.
+- `FluxSurfaceMap`: a mesh whose angular lines lie on the flux surfaces of an axisymmetric equilibrium, in the
+  poloidal plane or as the full torus, with a small hole at the magnetic axis. It is made from a table of points
+  of the surfaces, joined by cubic splines, or with `FluxSurfaceMap.from_polarfeec` from an equilibrium of
+  `polarfeec`, which is not a dependency. Points beyond the last surface or in the hole are found
+  outside the domain. Section "Flux surfaces" of the tutorial "Mapped domains".
 - C++ versions of the 55 kernels that only had Pyccel and NumPy ones on the host: the gathers,
   scatters, edge gathers and path deposits on uniform grids and lines, the deposit on composite
   nodes, and the kernels of the block, multigrid, sparse and line solvers. They are the default

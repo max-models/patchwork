@@ -19,6 +19,7 @@ from patchwork.mesh.embedded import (
     measure_boxes,
     membership_body,
 )
+from patchwork.mesh.flux_surface_map import FluxSurfaceMap
 from patchwork.mesh.grading import graded_nodes
 from patchwork.mesh.hierarchy import AMRHierarchy, IndexBox, Patch
 from patchwork.mesh.line import Line
@@ -60,6 +61,7 @@ __all__ = [
     "CoreDiscMap",
     "CoordinateMap",
     "FluxRegister",
+    "FluxSurfaceMap",
     "IdentityMap",
     "IndexBox",
     "Line",

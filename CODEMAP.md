@@ -24,6 +24,7 @@ src/patchwork/
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
     polar_map.py         PolarSplineMap: the disc, D, column or torus of the polar splines
+    flux_surface_map.py  FluxSurfaceMap: nested flux surfaces from a table of points or a polarfeec equilibrium
     accumulate.py        Accumulation: summing a deposit's halo and duplicate nodes
     reflux.py            FluxRegister for conservative explicit steps (Berger-Colella)
     embedded.py          EmbeddedBody, from_simgeometry, implicit_body, membership_body, measure_boxes, box_surface_measures/quadrature

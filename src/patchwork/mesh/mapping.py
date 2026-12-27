@@ -566,6 +566,24 @@ class CoreDiscMap(CoordinateMap):
         return (xi, eta) if self.ndim == 2 else (xi, eta, physical[2])
 
 
+def torus_jacobian(poloidal: np.ndarray, radius: Any, angle: Any) -> np.ndarray:
+    r"""$DF$ of the torus $(R\cos\varphi, -R\sin\varphi, Z)$ over a map of the poloidal plane.
+
+    ``poloidal`` is the 2D Jacobian of $(R, Z)$, ``(2, 2) + shape``, ``radius`` is $R$ and
+    ``angle`` the toroidal angle $\varphi$, the third logical axis.
+    """
+    cosine, sine = np.cos(angle), np.sin(angle)
+    shape = np.broadcast_shapes(poloidal.shape[2:], np.shape(radius), np.shape(angle))
+    jacobian = np.zeros((3, 3) + shape)
+    for axis in range(2):
+        jacobian[0, axis] = poloidal[0, axis] * cosine
+        jacobian[1, axis] = -poloidal[0, axis] * sine
+        jacobian[2, axis] = poloidal[1, axis]
+    jacobian[0, 2] = -radius * sine
+    jacobian[1, 2] = -radius * cosine
+    return jacobian
+
+
 class TokamakMap(CoordinateMap):
     r"""A D-shaped tokamak cross-section on one logical square, without an axis singularity.
 
@@ -666,16 +684,7 @@ class TokamakMap(CoordinateMap):
         if self.ndim == 2:
             return poloidal
         radius, _ = self._shape(p, q)
-        cosine, sine = np.cos(logical[2]), np.sin(logical[2])
-        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
-        jacobian = np.zeros((3, 3) + shape)
-        for axis in range(2):
-            jacobian[0, axis] = poloidal[0, axis] * cosine
-            jacobian[1, axis] = -poloidal[0, axis] * sine
-            jacobian[2, axis] = poloidal[1, axis]
-        jacobian[0, 2] = -radius * sine
-        jacobian[1, 2] = -radius * cosine
-        return jacobian
+        return torus_jacobian(poloidal, radius, logical[2])
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$\kappa a^2$ times the disc's determinant, and times $R$ in 3D."""
