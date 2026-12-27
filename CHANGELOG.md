@@ -88,6 +88,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any
+  map with `kinks`. A cell corner on a kink took the Jacobian of one side for the cells of both, which made it first order.
 - `CompositeCells.locate` finds the cells of physical points on a mapped hierarchy with a periodic angle;
   it gave -1 for about half of them. Single-precision points on a wall of a mapped hierarchy are inside.
 - `AMRHierarchy.deposit` and `interpolate` choose the cell of a marker by the rule of `locate` and `owner`, to the

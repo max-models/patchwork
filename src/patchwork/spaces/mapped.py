@@ -30,6 +30,9 @@ from patchwork.spaces.mass import (
     smallest_eigenvalue,
 )
 
+#: How far inside a cell a corner is evaluated on a map with kinks, relative to the cell.
+KINK_MARGIN = 1.0e-9
+
 
 def logical_cells(nodes: Any) -> tuple[np.ndarray, np.ndarray]:
     """The logical lower corners and spans of the leaf cells, ``(m, ndim)`` each."""
@@ -67,6 +70,9 @@ def _at(
     differ only in the points.
     """
     count, ndim = lower.shape
+    if any(getattr(mapping, "kinks", ())):
+        # DF jumps at a kink, which is a face of cells: take the side of the cell
+        points = np.clip(points, KINK_MARGIN, 1.0 - KINK_MARGIN)
     logical = lower[:, None, :] + span[:, None, :] * points[None, :, :]
     flat = logical.reshape(-1, ndim)
     coordinates = tuple(flat[:, axis] for axis in range(ndim))
