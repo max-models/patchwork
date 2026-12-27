@@ -69,7 +69,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   its patch and node numbers, at each call.
   On one rank it does the same, instead of a loop over the patches.
 - `AMRHierarchy.deposit` and `interpolate` at the linear degree take markers on the GPU in one CUDA
-  kernel call, as on the host, and on one rank they do not wait for the device: 6 to 13 times as fast
+  kernel call, as on the host, and on one rank they do not wait for the device: 4 to 12 times as fast
   for 1 to 4 million markers. The `spacing` argument of the kernels `scatter_patches_*` and
   `gather_patches_*` holds the inverse spacings after the spacings, which the CUDA versions multiply with.
 - The halo fill and the restriction on the GPU make their stencils and weights once instead of at
