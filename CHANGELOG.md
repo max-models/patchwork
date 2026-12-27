@@ -70,6 +70,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   ranks; some mesh sizes gave the error "markers must be on the rank that owns them".
 - The Pyccel versions of `scatter_patches_3d` and `gather_patches_3d` take a marker on the wall of a gap
   into the cell across it, as the other versions do; they left it out.
+- `AMRHierarchy.wrap` and `wrapped` return positions in `[lower, upper)` in the type of the points, on the
+  same side of a periodic seam as `locate`: a position just below the lower face was stored as the upper
+  one, and float32 positions several periods outside could land in another patch than the one located.
 - `ColellaMap` and `CoreDiscMap` invert every point on its own: the result no longer depends on the other
   points of the call. A point outside the circle of a `CoreDiscMap` or `TokamakMap` is found outside the domain.
 - `AMRHierarchy.save` with an MPI build of h5py: an error on one rank while the file is written
