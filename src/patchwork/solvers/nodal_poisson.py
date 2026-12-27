@@ -326,7 +326,7 @@ def _node_box(
         "reduced": r"(T^\top A T)_{FF}\,\phi_F = T^\top V f - (T^\top A T)_{FD}\,\phi_D + T^\top b_N + W U, \qquad V = \mathrm{diag}(V_p)",
         "charge": r"T^\top V f \to T^\top q \quad (\texttt{solve(charge=q)})",
         "consistent": r"A = T^\top G^\top M_1 G\, T, \qquad V \to M_0 \quad \text{(consistent mass: the Q1 elements; lumped } M_1 \text{ and } V \text{: the stencil above)}",
-        "centered": r"A = T^\top \Big(\sum_K |K|\, D_K^\top (\mathsf{K} - k_\perp \mathsf{I})\, D_K + k_\perp G^\top M_1^\mathrm{consistent} G\Big)\, T \quad \text{(centered: } D_K u \text{ the gradient at the centre of cell } K\text{, } k_\perp = \lambda_\min(\mathsf{K})\text{)}",
+        "centered": r"A = T^\top \Big(\sum_K |K|\, D_K^\top (\mathsf{K} - k_\perp \mathsf{I})\, D_K + k_\perp G^\top M_1^\mathrm{consistent} G\Big)\, T \quad \text{(centered: } D_K u \text{ the gradient at the centre of cell } K\text{, } k_\perp = \lambda_{\min}(\mathsf{K})\text{)}",
         "neumann": r"b_{N,p} \mathrel{+}= \tfrac12 |e|\, g \quad \text{for each end } p \text{ of a boundary edge } e",
         "cut_edge": r"A_{pp} \mathrel{+}= \frac{g}{\theta}, \qquad b_p \mathrel{+}= \frac{g}{\theta}\, U_k, \qquad \theta = \max(\theta_\mathrm{found}, \theta_\mathrm{min})",
         "neumann_body": r"\partial_a\phi(\mathbf{s}) \approx g_k\,\mathbf{n}\cdot\mathbf{e}_a: \quad A_{pp} = V_p\frac{2}{a_o(a_o + 2d)}, \ A_{p,o} = -A_{pp}, \ b_p \mathrel{+}= V_p\frac{2\,g_k\,\mathbf{n}\cdot\mathbf{e}_a}{a_o + 2d} \text{ (the quadratic through } \phi_o, \phi_p, \partial_a\phi(\mathbf{s})\text{)}",
