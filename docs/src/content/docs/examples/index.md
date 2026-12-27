@@ -91,6 +91,22 @@ Step by step, from a first hierarchy to stencils on patches:
 - [Prescribed fields](/patchwork/examples/prescribed-fields/): the electric field of a given
   potential, evaluated anywhere.
 
+### Showcase
+
+Fires, flows, shocks and crystals, with an animation each; the [Showcase](/patchwork/showcase/) page has their pictures.
+
+- [Wildfire](/patchwork/examples/wildfire/): a fire driven by the wind around lakes and across a river, on a tenth of the cells of a uniform grid.
+- [Milk in coffee](/patchwork/examples/coffee-swirl/): a drop of milk, pulled into arms and folded by the eddies of a stirred cup.
+- [Kelvin–Helmholtz billows](/patchwork/examples/kelvin-helmholtz/): two layers slide past each other, roll up into billows and merge.
+- [Rayleigh–Taylor fingers](/patchwork/examples/rayleigh-taylor/): heavy fluid falls through light fluid in fingers and mushrooms.
+- [Smoke ring at a wall](/patchwork/examples/smoke-ring/): a ring hits a dusty wall, lifts a second ring off it and bounces.
+- [Drop splash](/patchwork/examples/drop-splash/): a drop falls into a pool: a crown, a crater, and air and water in one solve.
+- [Shock diamonds](/patchwork/examples/shock-diamonds/): a supersonic jet leaves its nozzle at twice the pressure of the air.
+- [Tsunami run-up](/patchwork/examples/tsunami/): a long wave bends around two islands and floods a ragged coast.
+- [Turing patterns](/patchwork/examples/turing-patterns/): five drops of a reacting mixture grow into a labyrinth of stripes.
+- [Snowflake growth](/patchwork/examples/snowflake/): a round seed in cold water grows six arms, and the arms grow side arms.
+- [Mandelbrot zoom](/patchwork/examples/mandelbrot-zoom/): thirty nested levels around one point, and a flight through all of them.
+
 Complete scripts with their plots are on the [Scripts](/patchwork/example-scripts/) page.
 
 Every notebook in `tutorials/` is executed when the site is built and published here with its

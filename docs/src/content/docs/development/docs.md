@@ -59,4 +59,7 @@ paragraph its description. Cell tags control the output:
 | `remove-output`    | the outputs are left out                 |
 | `raises-exception` | an error output is shown, not a failure  |
 
+The notebooks of `tutorials/showcase/` are the examples of the [Showcase](/patchwork/showcase/) page: an animation (a GIF) as the first image
+and a still picture as the second, which the page shows. Add a card in `docs/src/content/docs/showcase.mdx` with each new one.
+
 Math in `$...$` and `$$...$$` is rendered with KaTeX.

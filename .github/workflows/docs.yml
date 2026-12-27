@@ -37,6 +37,18 @@ jobs:
         fields/index.html
         fields/quickstart/index.html
         fields/live-demo/index.html
+        showcase/index.html
+        examples/wildfire/index.html
+        examples/coffee-swirl/index.html
+        examples/kelvin-helmholtz/index.html
+        examples/rayleigh-taylor/index.html
+        examples/smoke-ring/index.html
+        examples/drop-splash/index.html
+        examples/shock-diamonds/index.html
+        examples/tsunami/index.html
+        examples/turing-patterns/index.html
+        examples/snowflake/index.html
+        examples/mandelbrot-zoom/index.html
         examples/01-first-hierarchy/index.html
         examples/getting-started/index.html
         examples/gather-and-scatter/index.html
