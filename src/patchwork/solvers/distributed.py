@@ -227,7 +227,16 @@ class PetscSystem:
         self.fell_back = False
         self.ksp.solve(self._b, self._x)
         reason = self.ksp.getConvergedReason()
-        if reason < 0 or not self._solved():
+        iterations = self.ksp.getIterationNumber()
+        solved = reason > 0 and self._solved()
+        if reason > 0 and not solved:
+            # often only somewhat above the bound (strong anisotropy): go on from there
+            self.ksp.setTolerances(rtol=1.0e-2 * self._rtol)
+            self.ksp.solve(self._b, self._x)
+            self.ksp.setTolerances(rtol=self._rtol)
+            iterations += self.ksp.getIterationNumber()
+            solved = self._solved()
+        if not solved:
             self.fell_back = True
             fallback = self._solver({**FALLBACK, "ksp_rtol": self._rtol}, {})
             self._x.set(0.0)
@@ -241,7 +250,7 @@ class PetscSystem:
                 )
             self.iterations = fallback.getIterationNumber()
         else:
-            self.iterations = self.ksp.getIterationNumber()
+            self.iterations = iterations
         return self._x.getArray().copy()
 
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:

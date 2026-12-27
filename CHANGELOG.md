@@ -104,6 +104,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   take effect; they were deleted before PETSc read them.
 - The PETSc backend checks the true residual of its solution. With a strongly anisotropic coefficient its fallback
   solver could stop at a wrong solution whose preconditioned residual was small, and return it.
+  Where the true residual is too large it goes on from the solution it has, before the fallback solver.
 - The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any
   map with `kinks`. A cell corner on a kink took the Jacobian of one side for the cells of both, which made it first order.
 - `CompositeCells.locate` finds the cells of physical points on a mapped hierarchy with a periodic angle;
