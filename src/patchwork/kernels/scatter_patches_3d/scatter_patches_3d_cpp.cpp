@@ -20,6 +20,8 @@ namespace {
 
 using i64 = int64_t;
 using patchwork_patches::across;
+using patchwork_patches::DEPOSIT_REACH;
+using patchwork_patches::place;
 using patchwork_patches::plane_of;
 
 /* Fewest markers worth the per-thread buffers. */
@@ -37,11 +39,11 @@ void deposit_bounded(
     const double* __restrict__ patch_inv_span,
     double* __restrict__ field, i64* __restrict__ status) {
     const i64 num_x = cells[0], num_y = cells[1], num_z = cells[2];
-    const double nx = (double)num_x, ny = (double)num_y, nz = (double)num_z;
-    const double inverse_x = 1.0 / spacing[0];
-    const double inverse_y = 1.0 / spacing[1];
-    const double inverse_z = 1.0 / spacing[2];
+    const double spacing_x = spacing[0];
+    const double spacing_y = spacing[1];
+    const double spacing_z = spacing[2];
     const double origin_x = origin[0], origin_y = origin[1], origin_z = origin[2];
+    const double high_x = origin[3], high_y = origin[4], high_z = origin[5];
     const double far_x = std::fabs(origin_x) / spacing[0];
     const double far_y = std::fabs(origin_y) / spacing[1];
     const double far_z = std::fabs(origin_z) / spacing[2];
@@ -51,22 +53,18 @@ void deposit_bounded(
     const Real* __restrict__ pza = positions + 2 * stride;
 
     auto one = [&](i64 p) {
-        const double position_x = ((double)pxa[p] - origin_x) * inverse_x;
-        const double position_y = ((double)pya[p] - origin_y) * inverse_y;
-        const double position_z = ((double)pza[p] - origin_z) * inverse_z;
-        if (!(position_x >= 0.0 && position_x <= nx && position_y >= 0.0
-              && position_y <= ny && position_z >= 0.0 && position_z <= nz))
-            return;
-        double local_x = position_x, local_y = position_y, local_z = position_z;
-        i64 cell_x = (i64)position_x;
-        i64 cell_y = (i64)position_y;
-        i64 cell_z = (i64)position_z;
-        if (cell_x > num_x - 1) cell_x = num_x - 1;
-        if (cell_y > num_y - 1) cell_y = num_y - 1;
-        if (cell_z > num_z - 1) cell_z = num_z - 1;
+        double local_x, local_y, local_z;
+        i64 cell_x, cell_y, cell_z;
+        if (!place((double)pxa[p], origin_x, high_x, spacing_x, num_x, 0, DEPOSIT_REACH, local_x, cell_x)) return;
+        if (!place((double)pya[p], origin_y, high_y, spacing_y, num_y, 0, DEPOSIT_REACH, local_y, cell_y)) return;
+        if (!place((double)pza[p], origin_z, high_z, spacing_z, num_z, 0, DEPOSIT_REACH, local_z, cell_z)) return;
         i64 patch = (i64)patch_map[
             ((cell_x >> map_shift) * map_y + (cell_y >> map_shift)) * map_z
             + (cell_z >> map_shift)];
+        if (patch == -2) {
+            status[0] = 1;
+            return;
+        }
         if (patch < 0) {
             const i64 ax = across(local_x, cell_x, num_x, 0, far_x);
             const i64 ay = across(local_y, cell_y, num_y, 0, far_y);
@@ -100,10 +98,7 @@ void deposit_bounded(
                     break;
                 }
             }
-            if (patch < 0) {
-                if (patch == -2) status[0] = 1;
-                return;
-            }
+            if (patch < 0) return;
         }
         const i64 shift = (i64)patch_shift[patch];
         const i64 node_x = cell_x >> shift;
@@ -145,20 +140,12 @@ void deposit_bounded(
         bool all_clean = true;
         for (int a = 0; a < 4; ++a) {
             const i64 idx = p + a;
-            posx[a] = ((double)pxa[idx] - origin_x) * inverse_x;
-            posy[a] = ((double)pya[idx] - origin_y) * inverse_y;
-            posz[a] = ((double)pza[idx] - origin_z) * inverse_z;
-            if (!(posx[a] >= 0.0 && posx[a] <= nx && posy[a] >= 0.0
-                  && posy[a] <= ny && posz[a] >= 0.0 && posz[a] <= nz)) {
+            if (!(place((double)pxa[idx], origin_x, high_x, spacing_x, num_x, 0, DEPOSIT_REACH, posx[a], cellx[a])
+                  && place((double)pya[idx], origin_y, high_y, spacing_y, num_y, 0, DEPOSIT_REACH, posy[a], celly[a])
+                  && place((double)pza[idx], origin_z, high_z, spacing_z, num_z, 0, DEPOSIT_REACH, posz[a], cellz[a]))) {
                 all_clean = false;
                 break;
             }
-            cellx[a] = (i64)posx[a];
-            celly[a] = (i64)posy[a];
-            cellz[a] = (i64)posz[a];
-            if (cellx[a] > num_x - 1) cellx[a] = num_x - 1;
-            if (celly[a] > num_y - 1) celly[a] = num_y - 1;
-            if (cellz[a] > num_z - 1) cellz[a] = num_z - 1;
             patch_of[a] = (i64)patch_map[
                 ((cellx[a] >> map_shift) * map_y + (celly[a] >> map_shift)) * map_z
                 + (cellz[a] >> map_shift)];
@@ -225,11 +212,11 @@ void deposit_generic(
     const double* __restrict__ patch_inv_span,
     double* __restrict__ field, i64* __restrict__ status) {
     const i64 num_x = cells[0], num_y = cells[1], num_z = cells[2];
-    const double nx = (double)num_x, ny = (double)num_y, nz = (double)num_z;
-    const double inverse_x = 1.0 / spacing[0];
-    const double inverse_y = 1.0 / spacing[1];
-    const double inverse_z = 1.0 / spacing[2];
+    const double spacing_x = spacing[0];
+    const double spacing_y = spacing[1];
+    const double spacing_z = spacing[2];
     const double origin_x = origin[0], origin_y = origin[1], origin_z = origin[2];
+    const double high_x = origin[3], high_y = origin[4], high_z = origin[5];
     const double far_x = std::fabs(origin_x) / spacing[0];
     const double far_y = std::fabs(origin_y) / spacing[1];
     const double far_z = std::fabs(origin_z) / spacing[2];
@@ -241,51 +228,19 @@ void deposit_generic(
     const Real* __restrict__ py = positions + stride;
     const Real* __restrict__ pz = positions + 2 * stride;
     for (i64 p = first; p < last; ++p) {
-        const double position_x = ((double)px[p] - origin_x) * inverse_x;
-        const double position_y = ((double)py[p] - origin_y) * inverse_y;
-        const double position_z = ((double)pz[p] - origin_z) * inverse_z;
-        if (!(position_x > -1.0e300 && position_x < 1.0e300)) continue;
-        if (!(position_y > -1.0e300 && position_y < 1.0e300)) continue;
-        if (!(position_z > -1.0e300 && position_z < 1.0e300)) continue;
-        double local_x = position_x, local_y = position_y, local_z = position_z;
+        double local_x, local_y, local_z;
         i64 cell_x, cell_y, cell_z;
-        if (periodic_x) {
-            if (!(position_x >= 0.0 && position_x < nx))
-                local_x = position_x - nx * std::floor(position_x / nx);
-            cell_x = (i64)std::floor(local_x);
-            if (cell_x > num_x - 1) cell_x = num_x - 1;
-            if (cell_x < 0) cell_x = 0;
-        } else {
-            if (position_x < 0.0 || position_x > nx) continue;
-            cell_x = (i64)position_x;
-        }
-        if (cell_x > num_x - 1) cell_x = num_x - 1;
-        if (periodic_y) {
-            if (!(position_y >= 0.0 && position_y < ny))
-                local_y = position_y - ny * std::floor(position_y / ny);
-            cell_y = (i64)std::floor(local_y);
-            if (cell_y > num_y - 1) cell_y = num_y - 1;
-            if (cell_y < 0) cell_y = 0;
-        } else {
-            if (position_y < 0.0 || position_y > ny) continue;
-            cell_y = (i64)position_y;
-        }
-        if (cell_y > num_y - 1) cell_y = num_y - 1;
-        if (periodic_z) {
-            if (!(position_z >= 0.0 && position_z < nz))
-                local_z = position_z - nz * std::floor(position_z / nz);
-            cell_z = (i64)std::floor(local_z);
-            if (cell_z > num_z - 1) cell_z = num_z - 1;
-            if (cell_z < 0) cell_z = 0;
-        } else {
-            if (position_z < 0.0 || position_z > nz) continue;
-            cell_z = (i64)position_z;
-        }
-        if (cell_z > num_z - 1) cell_z = num_z - 1;
+        if (!place((double)px[p], origin_x, high_x, spacing_x, num_x, periodic_x, DEPOSIT_REACH, local_x, cell_x)) continue;
+        if (!place((double)py[p], origin_y, high_y, spacing_y, num_y, periodic_y, DEPOSIT_REACH, local_y, cell_y)) continue;
+        if (!place((double)pz[p], origin_z, high_z, spacing_z, num_z, periodic_z, DEPOSIT_REACH, local_z, cell_z)) continue;
         i64 patch = (i64)patch_map[
             ((cell_x >> map_shift) * map_y + (cell_y >> map_shift)) * map_z
             + (cell_z >> map_shift)];
         if (patch < 0) {
+            if (patch == -2) {
+                status[0] = 1;
+                continue;
+            }
             const i64 ax = across(local_x, cell_x, num_x, periodic_x, far_x);
             const i64 ay = across(local_y, cell_y, num_y, periodic_y, far_y);
             const i64 az = across(local_z, cell_z, num_z, periodic_z, far_z);
@@ -318,10 +273,7 @@ void deposit_generic(
                     break;
                 }
             }
-            if (patch < 0) {
-                if (patch == -2) status[0] = 1;
-                continue;
-            }
+            if (patch < 0) continue;
         }
         const i64 shift = (i64)patch_shift[patch];
         const i64 node_x = cell_x >> shift;

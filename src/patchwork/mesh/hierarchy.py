@@ -3895,7 +3895,8 @@ class AMRHierarchy:
                         )
                     )
                 patch_map[tuple(inside)] = lid
-        origin = np.asarray(self.lower_bound, dtype=float)
+        # the lower bounds, then the upper ones
+        origin = np.asarray([*self.lower_bound, *self.upper_bound], dtype=float)
         spacing = np.asarray(self.spacing(finest), dtype=float)
         periodic = np.asarray(self.periodic, dtype=np.int64)
         result = (

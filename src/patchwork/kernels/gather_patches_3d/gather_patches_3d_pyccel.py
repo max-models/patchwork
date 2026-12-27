@@ -11,8 +11,6 @@ gives the local patch (``-1`` in a gap, ``-2`` on another rank, which sets
 from math import floor
 from typing import TypeVar
 
-import numpy as np
-
 S = TypeVar("S", "float32", "float64")
 
 #: The spacing of float64 at 1.
@@ -64,68 +62,50 @@ def gather_patches_3d(
     num_z = cells[2]
     map_y = num_y >> map_shift
     map_z = num_z >> map_shift
-    nx = 1.0 * num_x
-    ny = 1.0 * num_y
-    nz = 1.0 * num_z
-    inverse_x = 1.0 / spacing[0]
-    inverse_y = 1.0 / spacing[1]
-    inverse_z = 1.0 / spacing[2]
+    low_x = origin[0]
+    high_x = origin[3]
+    low_y = origin[1]
+    high_y = origin[4]
+    low_z = origin[2]
+    high_z = origin[5]
     for point in range(result.shape[0]):
         result[point] = 0.0
-        position_x = (float(points[0, point]) - origin[0]) * inverse_x
-        position_y = (float(points[1, point]) - origin[1]) * inverse_y
-        position_z = (float(points[2, point]) - origin[2]) * inverse_z
-        if not np.isfinite(position_x):
+        x = float(points[0, point])
+        if periodic[0] == 1 and not (x >= low_x and x < high_x):
+            x = low_x + (x - low_x) % (high_x - low_x)
+            if x > high_x:
+                x = high_x
+        # also False for NaN
+        if not (x >= low_x and x <= high_x):
             continue
-        if not np.isfinite(position_y):
+        local_x = (x - low_x) / spacing[0]
+        cell_x = int(local_x)
+        if cell_x > num_x - 1:
+            cell_x = num_x - 1
+        y = float(points[1, point])
+        if periodic[1] == 1 and not (y >= low_y and y < high_y):
+            y = low_y + (y - low_y) % (high_y - low_y)
+            if y > high_y:
+                y = high_y
+        # also False for NaN
+        if not (y >= low_y and y <= high_y):
             continue
-        if not np.isfinite(position_z):
+        local_y = (y - low_y) / spacing[1]
+        cell_y = int(local_y)
+        if cell_y > num_y - 1:
+            cell_y = num_y - 1
+        z = float(points[2, point])
+        if periodic[2] == 1 and not (z >= low_z and z < high_z):
+            z = low_z + (z - low_z) % (high_z - low_z)
+            if z > high_z:
+                z = high_z
+        # also False for NaN
+        if not (z >= low_z and z <= high_z):
             continue
-        local_x = position_x
-        local_y = position_y
-        local_z = position_z
-        if periodic[0] == 1:
-            if not (position_x >= 0.0 and position_x < nx):
-                local_x = position_x - nx * np.floor(position_x / nx)
-            cell_x = int(np.floor(local_x))
-            if cell_x > num_x - 1:
-                cell_x = num_x - 1
-            if cell_x < 0:
-                cell_x = 0
-        else:
-            if position_x < 0.0 or position_x > nx:
-                continue
-            cell_x = int(position_x)
-            if cell_x > num_x - 1:
-                cell_x = num_x - 1
-        if periodic[1] == 1:
-            if not (position_y >= 0.0 and position_y < ny):
-                local_y = position_y - ny * np.floor(position_y / ny)
-            cell_y = int(np.floor(local_y))
-            if cell_y > num_y - 1:
-                cell_y = num_y - 1
-            if cell_y < 0:
-                cell_y = 0
-        else:
-            if position_y < 0.0 or position_y > ny:
-                continue
-            cell_y = int(position_y)
-            if cell_y > num_y - 1:
-                cell_y = num_y - 1
-        if periodic[2] == 1:
-            if not (position_z >= 0.0 and position_z < nz):
-                local_z = position_z - nz * np.floor(position_z / nz)
-            cell_z = int(np.floor(local_z))
-            if cell_z > num_z - 1:
-                cell_z = num_z - 1
-            if cell_z < 0:
-                cell_z = 0
-        else:
-            if position_z < 0.0 or position_z > nz:
-                continue
-            cell_z = int(position_z)
-            if cell_z > num_z - 1:
-                cell_z = num_z - 1
+        local_z = (z - low_z) / spacing[2]
+        cell_z = int(local_z)
+        if cell_z > num_z - 1:
+            cell_z = num_z - 1
         patch = int(
             patch_map[
                 ((cell_x >> map_shift) * map_y + (cell_y >> map_shift)) * map_z
@@ -133,15 +113,12 @@ def gather_patches_3d(
             ]
         )
         if patch < 0:
-            across_x = _across(
-                local_x, cell_x, num_x, periodic[0], origin[0], spacing[0]
-            )
-            across_y = _across(
-                local_y, cell_y, num_y, periodic[1], origin[1], spacing[1]
-            )
-            across_z = _across(
-                local_z, cell_z, num_z, periodic[2], origin[2], spacing[2]
-            )
+            if patch == -2:
+                status[0] = 1
+                continue
+            across_x = _across(local_x, cell_x, num_x, periodic[0], low_x, spacing[0])
+            across_y = _across(local_y, cell_y, num_y, periodic[1], low_y, spacing[1])
+            across_z = _across(local_z, cell_z, num_z, periodic[2], low_z, spacing[2])
             for bits in (1, 2, 4, 3, 5, 6, 7):
                 if patch < 0:
                     # (Pyccel writes (bits & 2) == 2 to C without the parentheses)
@@ -188,8 +165,6 @@ def gather_patches_3d(
                                 local_z = 1.0 * across_z
                             cell_z = across_z
             if patch < 0:
-                if patch == -2:
-                    status[0] = 1
                 continue
         shift = patch_shift[patch]
         node_x = cell_x >> shift
