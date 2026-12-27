@@ -75,6 +75,7 @@ export default defineDocs({
 				{ label: 'Live demo', slug: 'fields/live-demo' },
 			],
 		},
+		{ label: 'Showcase', slug: 'showcase' },
 		{
 			label: 'Examples',
 			items: [

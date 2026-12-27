@@ -73,7 +73,8 @@ src/patchwork/
                          (catalog.py lists the field kernels)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
 examples/                short scripts, each saves a PNG next to itself
-tutorials/               01..23 Jupyter notebooks, published as the docs' examples
+tutorials/               01..27 Jupyter notebooks, published as the docs' examples
+  showcase/              animated examples (wildfire, splash, snowflake, ...) of the docs' Showcase page
 docs/                    Astro/Starlight site; hand pages in docs/src/content/docs/
 benchmarks/              amrex/ (vs AMReX), time/ (time driver vs AMReX and the explicit loop),
                          quadtree/, scaling/ (fluidplasma MHD step)
