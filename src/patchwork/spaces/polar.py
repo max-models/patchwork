@@ -31,7 +31,7 @@ from patchwork.fields.splines import splines
 from patchwork.kernels.push_polar_covectors import kernel as push_polar_covectors
 from patchwork.kernels.spline_cell import clamped_cell, spline_cell
 from patchwork.kernels.spline_edges import along
-from patchwork.mesh.polar_map import TURN, PolarSplineMap
+from patchwork.mesh.polar_map import TURN, PolarSplineMap, real_values
 
 __all__ = ["PolarSplines"]
 
@@ -41,14 +41,6 @@ NEAREST = 1e-15
 
 #: Physical points this many roundings of their coordinates outside the wall are on it.
 WALL = 16.0
-
-
-def real_values(module: Any, values: Any) -> Any:
-    """``values`` as a float64 array; complex ones are refused, not cut to their real part."""
-    values = module.asarray(values)
-    if values.dtype.kind == "c":
-        raise TypeError("the values must be real, got complex ones")
-    return values.astype(float, copy=False)
 
 
 @method(
