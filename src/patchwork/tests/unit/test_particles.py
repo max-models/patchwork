@@ -572,7 +572,8 @@ def test_gather_does_not_exchange_stale_halos() -> None:
     mesh.exchange_halos("q")
     after = mesh.interpolate(lx, ly, "q")
     old = mesh.interpolate(lx, ly, "q", times={})
-    np.testing.assert_allclose(after, old, rtol=1e-14, atol=1e-14)
+    # a position in cells rounds by up to 32 eps, and the two paths round it differently
+    np.testing.assert_allclose(after, old, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(
         after,
         nodes.evaluation(np.array([lx, ly])) @ values,
