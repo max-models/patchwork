@@ -120,7 +120,7 @@ def _points(serial: CompositeNodes) -> np.ndarray:
     random = rng.uniform(-0.1, 1.1, (ndim, 600))
     far = rng.uniform(-3.0, 4.0, (ndim, 40))
     odd = np.full((ndim, 5), 0.4)
-    # a finite position beyond all integers has no place on a periodic axis
+    # not on a periodic axis: the CUDA deposit wraps 1e250 wrongly, of `CompositeNodes` too
     beyond = 0.4 if serial.hierarchy.periodic[0] else 1e250
     odd[0] = np.nan, np.inf, -np.inf, 1e301, beyond
     corners = np.array([[0.0, 1.0]] * ndim)
