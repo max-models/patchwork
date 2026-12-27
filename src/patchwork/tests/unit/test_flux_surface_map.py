@@ -14,7 +14,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from patchwork import AMRHierarchy, CompositeNodes, Dirichlet, NodalPoisson
+from patchwork import (
+    AMRHierarchy,
+    CellOperator,
+    CompositeEdges,
+    CompositeFaces,
+    CompositeNodes,
+    CurlCurl,
+    Dirichlet,
+    NodalPoisson,
+)
 from patchwork.mesh.flux_surface_map import FluxSurfaceMap
 
 TURN = 2.0 * np.pi
@@ -263,6 +272,61 @@ def test_a_hierarchy_beyond_the_surfaces_is_refused() -> None:
             )
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_spaces_fields_and_markers_work_up_to_the_end_surfaces(ndim: int) -> None:
+    mapping = solovev(ndim)
+
+    def refined() -> AMRHierarchy:
+        mesh = AMRHierarchy(
+            (8, 16, 8)[:ndim], mapping.bounds, periodic=mapping.periodic, map=mapping
+        )
+        mesh.add_patch(1, ((8, 16), (4, 20), (2, 10))[:ndim])  # at the last surface
+        mesh.add_patch(1, ((0, 6), (20, 28), (2, 10))[:ndim])  # at the hole
+        return mesh
+
+    mesh = refined()
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    for space in (nodes, edges, CompositeFaces(edges)):
+        for lumped in (True, False):
+            mass = space.mass(lumped=lumped)
+            assert np.isfinite(mass.data).all() and np.all(mass.diagonal() > 0.0)
+    walls = {name: Dirichlet(1.0) for name in ("x_lower", "x_upper")}
+    operator = CellOperator(mesh, faces=walls)
+    ones = operator.solve(np.zeros(operator.matrix.shape[0]))
+    np.testing.assert_allclose(ones, 1.0, rtol=1e-8)
+    assert np.isfinite(CurlCurl(mesh, gauge=1.0).matrix.data).all()
+
+    mesh.allocate_field("density", conservative=True)
+    for patch in mesh.local_patches:
+        s, angle = patch.local_cell_centers(mesh, "density")[:2]
+        patch.field("density").local[...] = 1.0 + s + np.sin(angle)
+    before = mesh.integral("density")
+    mesh.restrict("density")
+    assert mesh.integral("density") == pytest.approx(before, rel=1e-12)
+    tags = {0: np.zeros((8, 16, 8)[:ndim], dtype=bool)}
+    tags[0][5:8, 3:9] = tags[0][:2, 9:12] = True
+    # the volumes are quadratures: those of the fine cells add up to it, not to round-off
+    after = mesh.regrid(tags).integral("density")
+    assert after == pytest.approx(before, rel=1e-6)
+
+    logical = random_points(ndim)
+    logical[0][:200], logical[0][200:400] = 0.1, 1.0  # on both end surfaces
+    points = mapping.physical(logical)
+    mesh = refined()
+    nodes = CompositeNodes(mesh)
+    mesh.allocate_field("charge", centering="node", halo=1)
+    mesh.deposit(*points, np.ones(2000), "charge")
+    mesh.accumulate_halos("charge")
+    assert nodes.from_patches("charge").sum() == pytest.approx(2000.0, rel=1e-12)
+    mesh.allocate_field("label", centering="node", halo=1)
+    nodes.to_patches(mapping.inverse(tuple(nodes.coordinates.T))[0], "label")
+    mesh.exchange_halos("label")
+    np.testing.assert_allclose(
+        mesh.interpolate(*points, "label"), logical[0], atol=1e-12
+    )
+
+
 @pytest.mark.parametrize("refined", [False, True])
 def test_the_poisson_solve_is_second_order(refined: bool) -> None:
     errors = poisson_errors(solovev(), refined=refined)
@@ -363,8 +427,9 @@ def test_the_map_of_a_geqdsk_file(tmp_path) -> None:
     """The whole chain, where polarfeec with its G-EQDSK import is installed."""
     pytest.importorskip("polarfeec")
     write_geqdsk(tmp_path / "g000001.01000")
-    mapping = FluxSurfaceMap.from_polarfeec(tmp_path / "g000001.01000")
-    check_map(mapping, random_points(2))
+    for ndim in (3, 2):
+        mapping = FluxSurfaceMap.from_polarfeec(tmp_path / "g000001.01000", ndim)
+        check_map(mapping, random_points(ndim))
     s, angle = np.meshgrid(
         np.linspace(0.1, 1.0, 101), np.linspace(0.0, TURN, 777), indexing="ij"
     )

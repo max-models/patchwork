@@ -169,7 +169,13 @@ class FluxSurfaceMap(CoordinateMap):
         The label is polarfeec's $\rho$, the square root of the normalised toroidal flux, and
         the angle is polarfeec's (for a G-EQDSK or IMAS tokamak that of PEST), reversed where it
         runs clockwise. $\rho = 1$ is the last surface of the equilibrium; for a tokamak file
-        that is just inside the separatrix.
+        that is just inside the separatrix ($\psi_N = 0.99$ by default). G-EQDSK and IMAS files
+        need a polarfeec with its tokamak import.
+
+        Along an angular line of the default table $\psi_N$ varies by $7 \cdot 10^{-6}$ at most for
+        Solov'ev's equilibrium read from a G-EQDSK file. For a measured equilibrium on a
+        101 x 101 grid it varies by $6 \cdot 10^{-4}$ at the edge and $4 \cdot 10^{-5}$ for $\rho < 0.9$,
+        which is the fit of polarfeec's import: a finer table does not reduce it.
 
         Args:
             equilibrium: A ``polarfeec.Equilibrium``, or the path of a file or folder that
