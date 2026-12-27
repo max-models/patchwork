@@ -712,6 +712,128 @@ class TokamakMap(CoordinateMap):
         return (*logical, angle)
 
 
+class SquareRingMap(CoordinateMap):
+    r"""A ring between two squares whose middle line is a circle, to join Cartesian meshes.
+
+    The logical coordinates are $s \in [0, 2]$ outwards and $t \in [0, 4]$ around, one unit
+    of $t$ per side of the squares, from the corner at $-45^\circ$ counterclockwise. The line
+    $s = 0$ is the square of half side $a$, $s = 1$ the circle of radius $r$ and $s = 2$ the
+    square of half side $b$, with straight lines between them. On the right side, with
+    $u = 2t - 1$:
+
+    $$
+    F = (1 - w)\,r\,\Big(\cos\frac{\pi u}{4}, \sin\frac{\pi u}{4}\Big) + w\,L\,(1, u), \qquad
+    (w, L) = \begin{cases} (1 - s, a) & s \le 1 \\ (s - 1, b) & s \ge 1, \end{cases}
+    $$
+
+    and the other three sides follow by quarter turns. Cells uniform in $t$ put equally
+    spaced nodes on both squares, where they coincide with those of Cartesian meshes
+    inside and outside (`JoinedPoisson`). The ring needs no axis. The Jacobian jumps at $s = 1$
+    and on the diagonals (integer $t$), which must be cell faces of the base lattice (``kinks``).
+    """
+
+    def __init__(
+        self,
+        ndim: int = 2,
+        inner: float = 0.5,
+        radius: float = 0.8,
+        outer: float = 1.0,
+        center: tuple[float, float] = (0.0, 0.0),
+    ) -> None:
+        """The ring between the squares of half sides ``inner`` and ``outer`` around ``center``."""
+        if int(ndim) != 2:
+            raise ValueError("the square-ring map is a 2D one")
+        if not np.isfinite([outer, *center]).all():
+            raise ValueError("the outer half side and the center must be finite")
+        if not 0.0 < np.sqrt(2.0) * inner < radius < outer:
+            raise ValueError(
+                "the circle must lie between the squares: "
+                "0 < sqrt(2) inner < radius < outer"
+            )
+        self.ndim = 2
+        self.inner = float(inner)
+        self.radius = float(radius)
+        self.outer = float(outer)
+        self.center = (float(center[0]), float(center[1]))
+        self.periodic = (False, True)
+        self.kinks = ((1.0,), (1.0, 2.0, 3.0))
+
+    @staticmethod
+    def _turn(side: np.ndarray, x: Any, y: Any) -> tuple[Any, Any]:
+        """The vector turned by ``side`` quarter turns (exactly: no sine of a multiple of pi)."""
+        cosine = np.array([1.0, 0.0, -1.0, 0.0])[side]
+        sine = np.array([0.0, 1.0, 0.0, -1.0])[side]
+        return cosine * x - sine * y, sine * x + cosine * y
+
+    def _parts(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The side, the weight and half side of the square, its slope, and ``u``."""
+        s, t = np.broadcast_arrays(*(np.asarray(v, dtype=float) for v in logical))
+        around = np.mod(t, 4.0)
+        side = np.minimum(np.floor(around).astype(int), 3)
+        inside = s <= 1.0
+        weight = np.where(inside, 1.0 - s, s - 1.0)
+        half = np.where(inside, self.inner, self.outer)
+        return (
+            side,
+            weight,
+            half,
+            np.where(inside, -1.0, 1.0),
+            2.0 * (around - side) - 1.0,
+        )
+
+    def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The blend of the circle and the square."""
+        side, weight, half, _, u = self._parts(logical)
+        arc = (1.0 - weight) * self.radius
+        x = arc * np.cos(np.pi / 4.0 * u) + weight * half
+        y = arc * np.sin(np.pi / 4.0 * u) + weight * half * u
+        x, y = self._turn(side, x, y)
+        return self.center[0] + x, self.center[1] + y
+
+    def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
+        """Outwards from the circle to the square (or back), and along both."""
+        side, weight, half, slope, u = self._parts(logical)
+        cosine, sine = np.cos(np.pi / 4.0 * u), np.sin(np.pi / 4.0 * u)
+        out = self._turn(
+            side,
+            slope * (half - self.radius * cosine),
+            slope * (half * u - self.radius * sine),
+        )
+        arc = (1.0 - weight) * self.radius * np.pi / 2.0
+        along = self._turn(side, -arc * sine, arc * cosine + 2.0 * weight * half)
+        return np.stack([np.stack([out[0], along[0]]), np.stack([out[1], along[1]])])
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The logical point, from one scalar equation for ``u`` on the point's side.
+
+        For a given ``u`` the abscissa fixes the weight, and the error of the
+        ordinate changes sign between the two diagonals: bisection cannot fail.
+        A point inside the inner square gets ``s < 0``, one outside the outer ``s > 2``.
+        """
+        x, y = np.broadcast_arrays(*(np.asarray(v, dtype=float) for v in physical))
+        x, y = x - self.center[0], y - self.center[1]
+        side = np.where(
+            np.abs(x) >= np.abs(y), np.where(x >= 0.0, 0, 2), np.where(y >= 0.0, 1, 3)
+        )
+        inside = np.hypot(x, y) <= self.radius
+        half = np.where(inside, self.inner, self.outer)
+        x, y = self._turn((4 - side) % 4, x, y)
+        low, high = np.full(x.shape, -1.0), np.ones(x.shape)
+        for _ in range(54):  # down to the spacing of the doubles
+            u = 0.5 * (low + high)
+            cosine, sine = np.cos(np.pi / 4.0 * u), np.sin(np.pi / 4.0 * u)
+            weight = (x - self.radius * cosine) / (half - self.radius * cosine)
+            above = (1.0 - weight) * self.radius * sine + weight * half * u > y
+            low, high = np.where(above, low, u), np.where(above, u, high)
+        u = 0.5 * (low + high)
+        cosine = np.cos(np.pi / 4.0 * u)
+        weight = (x - self.radius * cosine) / (half - self.radius * cosine)
+        return (
+            np.where(inside, 1.0 - weight, 1.0 + weight),
+            np.mod(side + 0.5 * (u + 1.0), 4.0),
+        )
+
+
 #: The maps a hierarchy accepts by name.
 MAPS = {
     "identity": IdentityMap,
@@ -719,6 +841,7 @@ MAPS = {
     "colella": ColellaMap,
     "core_disc": CoreDiscMap,
     "tokamak": TokamakMap,
+    "square_ring": SquareRingMap,
 }
 
 

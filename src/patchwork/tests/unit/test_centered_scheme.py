@@ -6,7 +6,14 @@ along the field that is 1e9 times the one across it does not leak across.
 
 from __future__ import annotations
 
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,7 +24,6 @@ from patchwork import (
     ColellaMap,
     CompositeEdges,
     Dirichlet,
-    EmbeddedDirichlet,
     LinearSystem,
     LUBackend,
     Neumann,
@@ -307,9 +313,6 @@ def test_what_the_scheme_refuses() -> None:
     edges = CompositeEdges(solver.nodes)
     with pytest.raises(ValueError, match="not per edge"):
         solver.set_coefficient(edge_coefficient=np.ones(edges.num_edges))
-    body = EmbeddedDirichlet(lambda points: points[0] > 0.9, 1.0)
-    with pytest.raises(ValueError, match="mass='lumped'"):
-        NodalPoisson(mesh, mass="centered", embedded=(body,))
     for backend in ("fft", "multigrid", "distributed-multigrid"):
         with pytest.raises(ValueError, match="stencil|anisotropic"):
             NodalPoisson(mesh, mass="centered", backend=backend)
@@ -410,6 +413,30 @@ def test_auto_weighs_the_anisotropy_against_the_size(
     assert AutoBackend().resolve(solver.system)[0].name == backend
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("ratio", [1.0, 1.0e6])
+def test_what_auto_takes_on_several_ranks(
+    monkeypatch: pytest.MonkeyPatch, ndim: int, ratio: float
+) -> None:
+    """The LU on every rank for a strong anisotropy in 2D only: it is too large in 3D."""
+    from patchwork.solvers.backends import AutoBackend
+
+    class TwoRanks:
+        def Get_size(self) -> int:
+            return 2
+
+    monkeypatch.setattr("patchwork.solvers.distributed.has_petsc", lambda: True)
+    tensor = np.diag([ratio] + [1.0] * (ndim - 1))
+    mesh = AMRHierarchy((6,) * ndim)
+    solver = NodalPoisson(
+        mesh, mass="centered", coefficient=np.tile(tensor, (6**ndim, 1, 1))
+    )
+    system = replace(solver.system, comm=TwoRanks())
+    backend, reason = AutoBackend().resolve(system)
+    assert backend.name == "petsc"
+    assert ("LU on every rank" in reason) == (ndim == 2 and ratio > 10.0)
+
+
 def test_petsc_solves_a_moderate_ratio() -> None:
     pytest.importorskip("petsc4py")
     direct, _ = _solved("lu", 1e3)
@@ -423,3 +450,24 @@ def test_petsc_goes_on_when_the_true_residual_is_too_large() -> None:
     _, solver = _solved("petsc", 1e3)
     assert not solver.solver.fell_back
     assert solver.solver._solved()
+
+
+@pytest.mark.skipif(
+    shutil.which("mpirun") is None
+    or importlib.util.find_spec("mpi4py") is None
+    or importlib.util.find_spec("petsc4py") is None,
+    reason="needs mpirun, mpi4py and petsc4py",
+)
+@pytest.mark.parametrize("ranks", [2, 4])
+def test_auto_solves_a_strong_anisotropy_on_several_ranks(ranks: int) -> None:
+    """At 1e6 the algebraic multigrid stops far from the solution or does not converge."""
+    job = Path(__file__).with_name("_mpi_anisotropic_job.py")
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    mpirun = ["timeout", "-k", "5", "100", "mpirun"]  # stops the ranks too
+    command = [*mpirun, "-n", str(ranks), "--oversubscribe", sys.executable, str(job)]
+    result = subprocess.run(
+        command, capture_output=True, text=True, check=False, env=env
+    )
+    assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-3000:]

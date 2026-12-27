@@ -7,6 +7,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
+  `mass="centered"` on any, together with a tensor coefficient. The nodes behind the surface get mirrored
+  values (`patchwork.spaces.ghosts`). It is second order in `TokamakMap`, also where a patch ends on the
+  surface (volume-weighted L2 error). At a conductivity ratio of 1e3, for 100 random places of a circle, the error was at
+  most 1.7 times that of the mesh without a body in `TokamakMap` and 3.1 times on a Cartesian mesh. From about 1e4 a few
+  percent of the places have errors 5 to 100 times larger.
 - `PolarPoisson`: a direct solver of $-\nabla\cdot(\varepsilon\nabla\phi) = \rho$ on `PolarSplines`, 4th order with cubic
   splines, with a given potential or no flux at the wall. On a column or a torus it solves mode by mode along the
   third axis. It solves on the host, the whole system on every rank. `PolarIntegrals` has the mass matrices of the 0- and
@@ -29,7 +35,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   X-point the numerical diffusion across the field is 0.7 % of $k_\perp$ with 256 x 256 cells, where the lumped
   and consistent schemes have 1e4 times $k_\perp$. It takes tensors on mapped hierarchies, in physical
   components, which the other two still refuse. LU solves it up to a ratio of 1e9, PETSc to about 1e4 on
-  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc.
+  128 x 128 cells. `backend="auto"` takes the LU for a strong anisotropy (in 3D up to 40 000 unknowns), else PETSc;
+  on several ranks a 2D mesh at a strong anisotropy gets PETSc with an LU on every rank.
+- `JoinedPoisson`: one 2D nodal Poisson problem on several hierarchies whose nodes coincide along joined faces, with a
+  coefficient, conditions and bodies per block. One side of a join can be refined. It is second order, and the flux
+  through a join is the same from both sides to round-off. `SquareRingMap` (`map="square_ring"`) is a ring
+  between two squares with a circle in the middle, to join a round core to Cartesian meshes. Tutorial 27.
 - `FluxSurfaceMap`: a mesh whose angular lines lie on the flux surfaces of an axisymmetric equilibrium, in the
   poloidal plane or as the full torus, with a small hole at the magnetic axis. It is made from a table of points
   of the surfaces, joined by cubic splines, or with `FluxSurfaceMap.from_polarfeec` from an equilibrium of
