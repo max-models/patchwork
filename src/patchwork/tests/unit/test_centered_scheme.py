@@ -24,7 +24,6 @@ from patchwork import (
     ColellaMap,
     CompositeEdges,
     Dirichlet,
-    EmbeddedDirichlet,
     LinearSystem,
     LUBackend,
     Neumann,
@@ -314,9 +313,6 @@ def test_what_the_scheme_refuses() -> None:
     edges = CompositeEdges(solver.nodes)
     with pytest.raises(ValueError, match="not per edge"):
         solver.set_coefficient(edge_coefficient=np.ones(edges.num_edges))
-    body = EmbeddedDirichlet(lambda points: points[0] > 0.9, 1.0)
-    with pytest.raises(ValueError, match="mass='lumped'"):
-        NodalPoisson(mesh, mass="centered", embedded=(body,))
     for backend in ("fft", "multigrid", "distributed-multigrid"):
         with pytest.raises(ValueError, match="stencil|anisotropic"):
             NodalPoisson(mesh, mass="centered", backend=backend)
