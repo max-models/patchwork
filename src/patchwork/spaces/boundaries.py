@@ -75,7 +75,8 @@ class EmbeddedDirichlet:
     the mesh spacing: the Shortley-Weller stencil at nodes with four equal
     cells around them, a two-point flux to the surface elsewhere. On a mapped
     hierarchy and with ``NodalPoisson(mass="centered")`` the nodes inside next to
-    the surface are extrapolated through it instead (`patchwork.spaces.ghosts`).
+    the surface are extrapolated through it instead (`patchwork.spaces.ghosts`);
+    ``fraction`` is then also called for lines across a cell and along the normal.
     """
 
     inside: Callable[[np.ndarray], Any]
@@ -136,10 +137,13 @@ def _rough_normals(
     points: np.ndarray,
     radius: np.ndarray,
     wrap: Callable[[np.ndarray], np.ndarray],
+    required: bool = True,
 ) -> np.ndarray:
     """Unit normals to within a few degrees: the mean direction to the outside probes.
 
-    The probes are a circle (sphere) of ``radius`` around each point.
+    The probes are a circle (sphere) of ``radius`` around each point. Where they
+    show no side (a plate without thickness) it raises, or gives NaN if the
+    normal is not ``required``.
     """
     ndim, count = points.shape
     directions = _probe_directions(ndim)
@@ -148,7 +152,11 @@ def _rough_normals(
     outside = ~hit.reshape(count, directions.shape[1])
     normal = (directions[:, None, :] * outside[None]).sum(axis=2)
     length = np.linalg.norm(normal, axis=0)
-    if np.any(length == 0.0):
+    # opposite directions cancel to round-off
+    none = length < 1.0e-9 * directions.shape[1]
+    if not required:
+        return np.where(none, np.nan, normal / np.where(none, 1.0, length))
+    if np.any(none):
         raise ValueError(
             "no surface normal found at a point of an embedded Neumann body: "
             "pass EmbeddedNeumann(normal=...)"
@@ -244,6 +252,7 @@ def _surface_normals(
     points: np.ndarray,
     radius: np.ndarray,
     wrap: Callable[[np.ndarray], np.ndarray] = lambda points: points,
+    required: bool = True,
 ) -> np.ndarray:
     """Unit normals ``(ndim, k)`` out of a body at its surface ``points`` ``(ndim, k)``.
 
@@ -254,10 +263,11 @@ def _surface_normals(
     about ``(radius / R)**2`` on a surface of curvature radius ``R``. Where a
     chord's ends are not found (a corner, or a feature smaller than
     ``radius``) the rough normal stays. ``wrap`` moves points into the domain.
-    In 1D the normal is the rough one, which is exact.
+    In 1D the normal is the rough one, which is exact. Without any normal it
+    raises, or gives NaN if it is not ``required``.
     """
     ndim, count = points.shape
-    normal = _rough_normals(inside, points, radius, wrap)
+    normal = _rough_normals(inside, points, radius, wrap, required)
     if ndim == 1:
         return normal
     chords, found = [], np.ones(count, dtype=bool)

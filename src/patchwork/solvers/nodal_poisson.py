@@ -473,17 +473,28 @@ class NodalPoisson:
         mapped = self.nodes.hierarchy.mapped
         return bool(self._embedded) and (mapped or self.mass == "centered")
 
+    def _check_bodies(
+        self, bodies: Sequence[EmbeddedDirichlet | EmbeddedNeumann]
+    ) -> None:
+        """Refuse bodies that the scheme does not take."""
+        if self.mass == "consistent" and bodies:
+            raise ValueError(
+                "the embedded bodies take mass='lumped' or 'centered': the consistent "
+                "load would take the source inside them"
+            )
+        extrapolates = self.nodes.hierarchy.mapped or self.mass == "centered"
+        if extrapolates and any(isinstance(body, EmbeddedNeumann) for body in bodies):
+            raise NotImplementedError(
+                "a mapped hierarchy and mass='centered' take bodies at a potential "
+                "(EmbeddedDirichlet) only, no EmbeddedNeumann"
+            )
+
     def _extend(self) -> None:
         """The node values the cells see, from the unknowns and from the bodies' potentials."""
         nodes = cast(CompositeNodes, self.nodes)
         self._extension, self._extension_walls = nodes.reduction, None
         if not self._extrapolates:
             return
-        if self._neumann_body.any():
-            raise NotImplementedError(
-                "a mapped hierarchy and mass='centered' take bodies at a potential "
-                "(EmbeddedDirichlet) only, no EmbeddedNeumann"
-            )
         assert self._owner is not None
         self._extension, self._extension_walls = ghost_extension(
             nodes,
@@ -1985,10 +1996,10 @@ class NodalPoisson:
         round-off) is moved there, which bounds the size of that node's row.
         ``mass`` is ``"lumped"`` (the finite-difference scheme) or
         ``"consistent"`` (the Q1 finite elements; no embedded bodies) or
-        ``"centered"`` (for strongly anisotropic coefficients; no embedded bodies).
+        ``"centered"`` (for strongly anisotropic coefficients).
         ``coefficient`` and ``edge_coefficient`` make the operator
-        $-\nabla\cdot(\mathsf{K}\nabla\phi)$ (see `set_coefficient`; no
-        embedded bodies); ``edges`` is the `CompositeEdges` of ``nodes``
+        $-\nabla\cdot(\mathsf{K}\nabla\phi)$ (see `set_coefficient`; with
+        embedded bodies ``mass="centered"`` only); ``edges`` is the `CompositeEdges` of ``nodes``
         that ``edge_coefficient`` is given on (built if needed).
 
         ``metric="cylindrical"`` solves the axisymmetric problem on an r–z
@@ -2096,11 +2107,6 @@ class NodalPoisson:
             if mass != "lumped":
                 raise ValueError("metric='cylindrical' takes mass='lumped'")
         self.metric = metric
-        if mass == "consistent" and embedded:
-            raise ValueError(
-                "the embedded bodies take mass='lumped' or 'centered': the consistent "
-                "load would take the source inside them"
-            )
         self.mass = mass
         self.backend = backend_of(backend)
         self._distributed_local = bool(
@@ -2148,6 +2154,7 @@ class NodalPoisson:
         self._min_fraction = float(min_fraction)
         self._edges = edges
         with self._on_all_ranks("take its coefficients and conditions"):
+            self._check_bodies(self._embedded)
             self._tensor, self._edge_scale = self._coefficients(
                 coefficient, edge_coefficient
             )
@@ -2477,6 +2484,7 @@ class NodalPoisson:
         embedded_changed = embedded is not None
         with self._on_all_ranks("take its conditions"):
             bodies = self._embedded if embedded is None else tuple(embedded)
+            self._check_bodies(bodies)
             for face, condition in (faces or {}).items():
                 if face not in self._faces:
                     raise ValueError(f"{face} takes no condition")

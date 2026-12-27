@@ -27,7 +27,7 @@ $$
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -42,6 +42,10 @@ from patchwork.spaces.boundaries import (
 )
 from patchwork.spaces.mass import corner_bits
 from patchwork.spaces.moves import any_corner, columns_of, rows_with
+
+
+#: Which of the points ``(ndim, k)`` a body contains.
+Inside = Callable[[np.ndarray], Any]
 
 
 def _corner_points(nodes: Any, cells: np.ndarray, corner: np.ndarray) -> np.ndarray:
@@ -84,36 +88,83 @@ def _pairs(
     )
 
 
+def _domain(nodes: Any) -> Callable[[np.ndarray], np.ndarray]:
+    """What moves points into the domain, where a body's ``inside`` is defined.
+
+    Whole periods along periodic axes; a point beyond a wall goes to the wall, so that a
+    body that reaches the wall goes on behind it.
+    """
+    hierarchy = nodes.hierarchy
+
+    def limited(points: np.ndarray) -> np.ndarray:
+        points = np.array(points)
+        for axis, (lower, upper) in enumerate(hierarchy.bounds):
+            if not hierarchy.periodic[axis]:
+                np.clip(points[axis], lower, upper, out=points[axis])
+        return points
+
+    def into(points: np.ndarray) -> np.ndarray:
+        if not nodes.mapped:
+            return limited(hierarchy.wrapped(points))
+        logical = limited(np.stack(hierarchy.logical_points(tuple(points))))
+        found = np.stack(hierarchy.physical_points(tuple(logical)))
+        # the others keep their place to the last bit
+        size = 1.0e-9 * np.abs(points).max(initial=0.0)
+        moved = np.abs(found - points).max(axis=0) > size
+        return np.where(moved, found, points)
+
+    return into
+
+
+def _near_the_edge(nodes: Any, cells: np.ndarray) -> np.ndarray:
+    """The nodes (a mask) whose lines, normals and images may leave the domain."""
+    corners = nodes.cell_corners[cells]
+    span = np.zeros(nodes.num_nodes, dtype=np.int64)
+    np.maximum.at(
+        span, corners.ravel(), np.repeat(nodes.cell_span[cells], corners.shape[1])
+    )
+    reach = 3 * span[:, None]
+    end = np.asarray(nodes._cells)
+    return ((nodes.lattice < reach) | (nodes.lattice > end - reach)).any(axis=1)
+
+
 def _crossing(
-    body: EmbeddedDirichlet, start: np.ndarray, end: np.ndarray
+    body: EmbeddedDirichlet, inside: Inside, start: np.ndarray, end: np.ndarray
 ) -> np.ndarray:
     """The fraction of each line from ``start`` outside to ``end`` inside at the surface."""
     if body.fraction is not None:
         return np.asarray(body.fraction(start, end), dtype=float)
-    return _surface_crossing(body.inside, start, end - start)
+    return _surface_crossing(inside, start, end - start)
 
 
 def _nearest(
-    body: EmbeddedDirichlet, points: np.ndarray, surface: np.ndarray
+    body: EmbeddedDirichlet,
+    inside: Inside,
+    points: np.ndarray,
+    surface: np.ndarray,
+    length: np.ndarray,
 ) -> np.ndarray:
     """The surface point nearest to each point in the body, from a guess ``surface``.
 
     Twice from the point along the normal at the last guess, up to 1.5 times as
-    far; a guess is kept where that does not leave the body.
+    far; a guess is kept where that does not leave the body or there is no normal.
+    ``length`` is that of the cells at each point: the probes for the normal are
+    never smaller than a small part of it, also for a point on the surface.
     """
     surface = surface.copy()
     for _ in range(2):
         depth = np.linalg.norm(surface - points, axis=0)
-        size = np.maximum(depth, 1.0e-6 * depth.max(initial=0.0))
-        normal = _surface_normals(body.inside, surface, 0.25 * size, lambda x: x)
-        beyond = points + 1.5 * size * normal
-        leaves = ~np.asarray(body.inside(beyond), dtype=bool)
-        start, end = beyond[:, leaves], points[:, leaves]
-        if leaves.any():
-            found = start + _crossing(body, start, end) * (end - start)
-            nearer = np.linalg.norm(found - end, axis=0) <= size[leaves]
-            place = np.flatnonzero(leaves)[nearer]
-            surface[:, place] = found[:, nearer]
+        size = np.maximum(depth, 1.0e-3 * length)
+        normal = _surface_normals(inside, surface, 0.25 * size, required=False)
+        there = np.flatnonzero(np.isfinite(normal).all(axis=0))
+        beyond = points[:, there] + 1.5 * size[there] * normal[:, there]
+        leaves = ~np.asarray(inside(beyond), dtype=bool)
+        there, start = there[leaves], beyond[:, leaves]
+        if there.size:
+            end = points[:, there]
+            found = start + _crossing(body, inside, start, end) * (end - start)
+            nearer = np.linalg.norm(found - end, axis=0) <= size[there]
+            surface[:, there[nearer]] = found[:, nearer]
     return surface
 
 
@@ -191,10 +242,17 @@ def ghost_extension(
         np.concatenate(part, axis=-1) for part in zip(*parts, strict=True)
     )
     fraction = np.ones(out.size)
+    # near the edge of the domain a body is asked about points moved into it: on a map
+    # that costs an inversion, so only there
+    into_domain, edge = _domain(nodes), _near_the_edge(nodes, everywhere)
+    asked: list[tuple[int, EmbeddedDirichlet, bool, Inside]] = []
     for number, body in enumerate(bodies):
-        mine = owner[into] == number
+        asked.append((number, body, False, body.inside))
+        asked.append((number, body, True, lambda x, b=body: b.inside(into_domain(x))))
+    for number, body, at_edge, inside in asked:
+        mine = (owner[into] == number) & (edge[into] == at_edge)
         if mine.any():
-            fraction[mine] = _crossing(body, start[:, mine], end[:, mine])
+            fraction[mine] = _crossing(body, inside, start[:, mine], end[:, mine])
 
     # of every ghost the line with the nearest surface point
     depth = (1.0 - fraction) * np.linalg.norm(end - start, axis=0)
@@ -203,15 +261,20 @@ def ghost_extension(
     best = order[first]  # in the order of `ghosts`
     out, fraction, start, end = out[best], fraction[best], start[:, best], end[:, best]
     surface = start + fraction * (end - start)
-    for number, body in enumerate(bodies):
-        mine = owner[ghosts] == number
+    length = np.linalg.norm(end - start, axis=0)
+    for number, body, at_edge, inside in asked:
+        mine = (owner[ghosts] == number) & (edge[ghosts] == at_edge)
         if mine.any():
-            surface[:, mine] = _nearest(body, end[:, mine], surface[:, mine])
+            surface[:, mine] = _nearest(
+                body, inside, end[:, mine], surface[:, mine], length[mine]
+            )
     image = 2.0 * surface - end
     interpolant = sparse.csr_matrix(nodes.evaluation(image))
     mirrored = np.diff(interpolant.indptr) > 0
-    for body in bodies:  # a gap narrower than a cell
-        mirrored &= ~np.asarray(body.inside(image), dtype=bool)
+    for _, _, at_edge, inside in asked:  # a gap narrower than a cell
+        mine = mirrored & (edge[ghosts] == at_edge)
+        if mine.any():
+            mirrored[mine] = ~np.asarray(inside(image[:, mine]), dtype=bool)
     fraction = np.maximum(fraction, min_fraction)
     share = np.where(mirrored, 0.0, (1.0 - fraction) / fraction)
     count = np.arange(ghosts.size)
