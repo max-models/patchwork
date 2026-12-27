@@ -97,6 +97,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+=======
+- The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any
+  map with `kinks`. A cell corner on a kink took the Jacobian of one side for the cells of both, which made it first order.
 - Options of the solvers inside a PETSc preconditioner (`PetscBackend(options={"pc_type": "asm", "sub_pc_type": "lu"})`)
   take effect; they were deleted before PETSc read them.
 - The PETSc backend checks the true residual of its solution. With a strongly anisotropic coefficient its fallback
