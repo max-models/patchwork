@@ -87,8 +87,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   for the numbering of the whole mesh on every rank. `set_coefficient` works on several ranks, with
   a value per leaf cell of the rank's `solver.nodes`, and an error on one rank during the setup
   is raised on all. `solve("rho", "phi")` reads the field from the rank's own patches.
-  `DistributedNodes.deposit`, `deposit_owned`, `fetch`, `node_sum` and `evaluation` still build
-  the whole numbering at their first call.
+  `DistributedNodes.deposit`, `deposit_owned`, `fetch`, `node_sum`, `evaluation` and `reduction`
+  work from the rank's part too, without the whole numbering, and are collective: on that 3D
+  mesh with 64^3 base cells the first `deposit_owned` and `fetch` on 4 ranks add 49 MB to the
+  peak memory of a rank, before 419 MB. A wrong node number on one rank is raised on all.
   On a 3-level 3D mesh of 0.75 million nodes (64^3 base) the largest peak memory of one rank falls
   from 861 to 529 MB on 4 ranks and from 1209 to 913 MB on 2, and the build takes 1.8 instead of
   2.2 s on 4 ranks; with 3.2 million nodes on 4 ranks 1.7 instead of 3.3 GB and 14 instead of 23 s.

@@ -45,7 +45,7 @@ src/patchwork/
     cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, interface measures/quadrature, markers
     transfer.py          StaggeredTransfer: edge and face values to and from patch fields
     leaf_lattice.py      LeafLattice: leaf cells, nodes, hanging nodes and interpolation at any lattice points, from the patch boxes
-    distributed_nodes.py DistributedNodes: the nodes and leaf cells of a rank's patches and halos
+    distributed_nodes.py DistributedNodes: the nodes and leaf cells of a rank's patches and halos, deposit and transfers on them
     owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
