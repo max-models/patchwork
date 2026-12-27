@@ -14,9 +14,10 @@ import numpy as np
 from methodcard import method
 from scipy import sparse
 
+from patchwork.mesh.polar_map import real_values
 from patchwork.solvers.backends import _superlu
 from patchwork.spaces.boundaries import Dirichlet, Neumann
-from patchwork.spaces.polar import PolarSplines, real_values
+from patchwork.spaces.polar import PolarSplines
 from patchwork.spaces.polar_integrals import Function, PolarIntegrals
 
 __all__ = ["PolarPoisson"]
