@@ -290,17 +290,18 @@ AUTO_LU_UNKNOWNS_ON_RANKS = 40000
 
 #: The iterations after which ``"auto"`` on several ranks goes on with the LU, whose time does
 #: not depend on the operator: with a jump of 100 in the coefficient the multigrid takes 16 to
-#: 22 iterations, 2.6 to 3 times the LU's solve on one thread and 0.9 to 2.2 times on 4. The LU
-#: pays off after about 16 solves on one thread; with a new coefficient before every solve it
-#: takes 10 times as long (560 instead of 55 ms at 164000 cells).
+#: 34 iterations, 2.6 to 4.9 times the LU's solve on one thread and 0.9 to 4.3 times on 4. The
+#: LU pays off after 9 to 17 solves on one thread; with a new coefficient before every solve it
+#: takes 6 to 16 times as long (510 to 560 instead of 35 to 90 ms at 164000 cells).
 AUTO_ITERATIONS_ON_RANKS = 11
 
 #: Below this many leaf cells the compiled structured-cell solver is not used:
 #: the compact Python multigrid has less setup and is the reference on small meshes.
 #: On one thread the LU's solve is 2 times faster at 4096 cells, 1.5 to 2.2 at 16000, 0.8 to
 #: 1.4 from 40000 to 260000 and 1.6 to 1.9 at 324000. But it pays off only after about 40
-#: solves or more (15 with a jump of 100 in the coefficient), takes 9 to 28 times as long with
-#: a new coefficient before every solve, and about 10 times the memory.
+#: solves or more, and takes 9 to 28 times as long with a new coefficient before every solve.
+#: With a jump of 100 in the coefficient it is 3 to 6 times faster and pays off after 8 to 16
+#: solves, and a new coefficient takes 4 to 9 times as long. It needs about 10 times the memory.
 FAST_MULTIGRID_MIN_CELLS = 4096
 
 
@@ -1258,7 +1259,7 @@ class CellOperator:
     refuse the iterative backends with a clear error and
     ``"auto"`` takes the LU there, as on small meshes.
     For many solves with one operator on one thread, ``"lu"`` can be the faster choice: about
-    2 times on small meshes, 3 times with a jump of 100 in the coefficient.
+    2 times on small meshes, 3 to 6 times with a jump of 100 in the coefficient.
     On one rank ``"auto"`` goes on with the LU once `CellMultigrid` does not converge, as on
     strongly indefinite operators (a large negative reaction); ``"multigrid"`` raises there.
 
