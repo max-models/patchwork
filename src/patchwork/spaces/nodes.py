@@ -1154,6 +1154,10 @@ class CompositeNodes:
             self._patch_nodes[key] = nodes
         return nodes
 
+    def nodes_of_patches(self, patches: Sequence[Patch]) -> list[np.ndarray]:
+        """`patch_nodes` of each of ``patches``, as `DistributedNodes` gives them in one exchange."""
+        return [self.patch_nodes(patch) for patch in patches]
+
     def _patch_reads(self) -> list[tuple[np.ndarray, tuple[np.ndarray, ...]]]:
         """For every patch, the nodes whose value `from_patches` takes from it.
 

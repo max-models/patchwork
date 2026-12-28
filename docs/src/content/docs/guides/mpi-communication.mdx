@@ -406,6 +406,9 @@ a rank's own patches needs only its nodes and their neighbours:
 ```python
 solver = NodalPoisson(hierarchy, backend="petsc", faces=faces)
 nodes = solver.nodes
+nodes_of_my_patches = np.concatenate(
+    [numbers.ravel() for numbers in nodes.nodes_of_patches(hierarchy.local_patches)]
+)
 ghosts = nodes.fetch(nodes_of_my_patches)  # built once per mesh: the requests exchanged
 charge = nodes.deposit_owned(points, charges)  # this rank's markers, summed on the owners
 potential = solver.solve_owned(charge)  # on nodes.owned
@@ -414,7 +417,7 @@ values = ghosts(potential)  # at nodes_of_my_patches
 
 The nodes of a distributed solver (`DistributedNodes`) are only the rank's own part, and no
 rank builds the `CompositeNodes` of the whole mesh for any of these. Their methods are
-collective: every rank calls them, also one without markers. A marker that has not migrated to the
+collective: every rank calls them, also one without markers. `nodes_of_patches` takes all patches of a rank in one call, since another rank may have more or fewer. A marker that has not migrated to the
 rank of its cell yet still counts, at the price of one more message. `deposit`, `evaluation` and
 `reduction` give arrays and matrices of all nodes, so use `deposit_owned` and `fetch` on large
 meshes.

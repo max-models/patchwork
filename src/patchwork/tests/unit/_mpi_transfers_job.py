@@ -2,7 +2,7 @@
 
 `DistributedNodes` must do on every rank what `CompositeNodes` does on one, compared by
 lattice point, and never build a `CompositeNodes` (`no_whole_nodes`): `deposit`,
-`deposit_owned`, `evaluation`, `reduction`, `fetch` and `node_sum`, on
+`deposit_owned`, `evaluation`, `reduction`, `fetch`, `node_sum` and `nodes_of_patches`, on
 
 - the refined meshes of ``_mpi_owned_job.py``, some with hanging nodes that hang from
   hanging ones on another rank, with a periodic axis, and on fewer ranks than there are;
@@ -170,6 +170,29 @@ def transfers(
     )
 
 
+def patches_at_once(
+    what: str, nodes: DistributedNodes, serial: CompositeNodes, order: np.ndarray
+) -> None:
+    """`nodes_of_patches` of other numbers of patches on every rank, none on the last one."""
+    patches = nodes.hierarchy.patches
+    theirs = {(p.level, p.box): p for p in serial.hierarchy.patches}
+    mine = [*patches[RANK:], *patches[:1]]  # one of them twice on rank 0
+    if SIZE > 1 and RANK == SIZE - 1:
+        mine = []
+    found = nodes.nodes_of_patches(mine)
+    check(len(found) == len(mine), f"{what}: an array per patch")
+    for patch, numbers in zip(mine, found, strict=True):
+        expected = serial.patch_nodes(theirs[patch.level, patch.box])
+        check(
+            np.array_equal(order[numbers], expected),
+            f"{what}: the nodes of {patch.level}, {patch.box}",
+        )
+        check(not numbers.flags.writeable, f"{what}: read-only numbers")
+    numbers = nodes.patch_nodes(patches[-1])
+    expected = serial.patch_nodes(theirs[patches[-1].level, patches[-1].box])
+    check(np.array_equal(order[numbers], expected), f"{what}: the nodes of one patch")
+
+
 def methods(what: str, build: Callable[[Any], AMRHierarchy]) -> None:
     """Every method on the mesh ``build(WORLD)`` against one rank with all points."""
     serial = CompositeNodes(build(MPI.COMM_SELF))
@@ -256,6 +279,7 @@ def methods(what: str, build: Callable[[Any], AMRHierarchy]) -> None:
             f"{what}: a deposit on the own cells communicates {recorder.summary()}",
         )
         transfers(what, nodes, serial, order)
+        patches_at_once(what, nodes, serial, order)
 
 
 def compare(what: str, build: Callable[[Any], AMRHierarchy]) -> None:
@@ -272,6 +296,8 @@ def errors() -> None:
     count = nodes.num_nodes
     ones = np.ones(4)
     points = np.full((2, 4), 0.3)
+    other = _mesh("2", WORLD, SIZE)
+    stranger = other.add_patch(level=1, box=((2, 6), (2, 6)), ranks=0)
     short = np.zeros(3, dtype=np.int64)
 
     def on_bad(wrong: Any, right: Any) -> Any:
@@ -309,6 +335,12 @@ def errors() -> None:
             ValueError,
             lambda: nodes.evaluation(on_bad(np.zeros((3, 4)), points)),
             "2D mesh",
+        ),
+        (
+            "a patch of another mesh",
+            KeyError,
+            lambda: nodes.nodes_of_patches(on_bad([stranger], [])),
+            "(2, 6)",
         ),
     ]
     for what, kind, call, text in calls:
