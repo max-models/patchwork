@@ -460,6 +460,9 @@ cuts of the line axis kept) and back, each move one `Alltoallv` of a block's siz
 `BlockFFTBackend(precision="single")` runs the transforms, the moves and the lines in 32-bit
 floats: half the bytes to move and faster transforms, for a relative round-off of about 1e-7 in
 the potential, which stays a 64-bit array.
+Each rank along the lines needs a node between the Dirichlet faces: 65 x 64 x 64 nodes in 5 x 4 x 4
+blocks are solved on 80 ranks. Where the other axes have too few nodes for the ranks beside the lines, and
+always in 2D with both axes split, the line axis needs twice as many nodes as there are ranks.
 
 ## Summary
 
