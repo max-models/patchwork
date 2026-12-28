@@ -336,3 +336,24 @@ def test_a_fine_patch_over_many_coarse_ones() -> None:
     for patch in mesh.patches_at_level(0):
         (a, b), (c, d) = patch.box
         np.testing.assert_allclose(patch.field("u").local, means[a:b, c:d], atol=1e-15)
+
+
+@pytest.mark.parametrize("centering", ["cell", "node"])
+@pytest.mark.parametrize("types", [(np.float64, np.float32), (np.float32, np.float64)])
+def test_fields_of_both_precisions_are_restricted_beside_each_other(
+    types, centering
+) -> None:
+    """float32 needs the rows of the schedule, which float64 does without."""
+    mesh = build(2)
+    for name, dtype in zip(("u", "w"), types, strict=True):
+        mesh.allocate_field(name, halo=1, centering=centering, dtype=dtype)
+    for patch in mesh.patches:
+        for name in ("u", "w"):
+            patch.field(name).local[...] = patch.level + 1.0
+    for name in ("u", "w"):
+        mesh.restrict(name)
+    changed = 0
+    for one, other in zip(state(mesh, "u"), state(mesh, "w"), strict=True):
+        np.testing.assert_allclose(one, other, rtol=0, atol=1e-6)
+        changed += np.unique(one[1:-1, 1:-1]).size > 1
+    assert changed  # finer values reached a part of a coarser patch

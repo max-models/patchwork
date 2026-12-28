@@ -65,7 +65,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- Halo fills and restrictions of host fields on one rank are faster, with the same values to the last bit. A fill of
+- Halo fills and restrictions of host fields on one rank are faster, with the same values up to round-off. A fill of
   48³ cells with two finer levels takes 136 instead of 264 µs on 4 threads and 381 instead of 477 on one, of its nodes 152
   instead of 612 and 361 instead of 1141; the restriction in 2D takes 12 instead of 48 µs (256² cells) and 10 instead of 89
   (nodes) on 4 threads. The restriction finds the patches that lie over each other once per mesh, which makes the first

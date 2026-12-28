@@ -202,7 +202,7 @@ except Exception:  # noqa: BLE001 -- no compiled kernel: the row apply path runs
 
 #: Fewest copies and rows of a halo schedule that are worth a plan (`_halo_plan`).
 _PLAN_LEAST = 2048
-#: Fills of a mesh before its plan is made. Making it takes as long as 5 to 10 fills, which a
+#: Fills of a mesh before its plan is made. Making it takes as long as 5 to 15 fills, which a
 #: mesh that soon changes would not get back.
 _PLAN_AFTER = 20
 #: Most points of a field whose places fit in the 4-byte indices of a plan.
