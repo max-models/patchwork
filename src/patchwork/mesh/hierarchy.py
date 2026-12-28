@@ -663,9 +663,9 @@ class Patch:
     def physical_bounds(self, hierarchy: AMRHierarchy) -> PhysicalBounds:
         """Physical interval (1D) or rectangle (2D) occupied by this patch."""
         return tuple(
-            tuple(
-                float(hierarchy._nodes_between(self.level, axis, i, i)[0])
-                for i in (i0, i1)
+            (
+                float(hierarchy._nodes_between(self.level, axis, i0, i0)[0]),
+                float(hierarchy._nodes_between(self.level, axis, i1, i1)[0]),
             )
             for axis, (i0, i1) in enumerate(self.box)
         )
