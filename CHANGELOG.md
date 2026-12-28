@@ -72,6 +72,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The tutorials are in one folder per topic (`tutorials/solvers/`, `tutorials/markers/`, ...), which are the categories of the
+  docs' Examples, and the home page starts with films of the showcase. The addresses of the pages are the same.
 - CI: a pull request into `devel` runs the tests not marked `slow` on Python 3.13, the MPI tests on two ranks, the PETSc tests
   if it touches the solvers, and only the notebooks it changes. All tests run every night on `devel` and on pull requests into
   `main`. A failure outside of pull requests opens an issue.

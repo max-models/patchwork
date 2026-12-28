@@ -77,8 +77,9 @@ src/patchwork/
                          (catalog.py lists the field kernels)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
 examples/                short scripts, each saves a PNG next to itself
-tutorials/               01..27 Jupyter notebooks, published as the docs' examples
-  showcase/              animated examples (wildfire, splash, snowflake, ...) of the docs' Showcase page
+tutorials/               Jupyter notebooks, published as the docs' examples; one folder per topic: first_steps,
+                         meshes, solvers, cut_cells, spaces, markers, applied_fields, kernels
+  showcase/              animated examples (fluids, waves, plasma, patterns) of the docs' home and Showcase pages
 docs/                    Astro/Starlight site; hand pages in docs/src/content/docs/
 benchmarks/              amrex/ (vs AMReX), time/ (time driver vs AMReX and the explicit loop),
                          quadtree/, scaling/ (fluidplasma MHD step)
@@ -376,8 +377,8 @@ src/patchwork/fields/
   tests/kernels/         catalog/Pyccel builds, C++ against NumPy, CUDA emulated on the CPU, Metal, threaded and C scatters
   tests/parallel/        test_field_mpi.py: results independent of the number of ranks
 examples/                mpi/deposit_on_ranks.py
-tutorials/               notebooks: getting_started, gather_and_scatter, mpi_and_halos, kernels,
-                         prescribed_fields, and fields/ with one topic each (deposits, filters, edges, faces, kernels)
+tutorials/               notebooks on fields: markers/ (deposits, gathers, filters), applied_fields/, kernels/ (and MPI),
+                         spaces/ (edges, faces), first_steps/getting_started
 docs/                    Astro/Starlight site; hero.py; live demo
 scripts/check_pypi_dependencies.py   CI check that main pulls max-models deps from PyPI
 ```
@@ -508,7 +509,7 @@ into the physical one.
   threaded scatter), `parallel/test_field_mpi.py` (marked `mpi`; run with
   `mpiexec -n 2 python -m pytest --with-mpi`). CI runs serially and under `mpiexec -n 2` and
   `-n 4`, plus `examples/mpi/deposit_on_ranks.py` under MPI.
-- `tutorials/*.ipynb` (including the field notebooks): executed and converted into docs pages by starlight-notebooks
+- `tutorials/**/*.ipynb` (including the field notebooks): executed and converted into docs pages by starlight-notebooks
   (`make docs-notebooks`).
 - `docs/`: hand-written pages under `docs/src/content/docs/` (getting started, development,
   `numerics/index.mdx`); the other Numerics pages are generated from the method cards; the API
@@ -567,7 +568,7 @@ into the physical one.
   from conda-forge), `static_analysis.yml`, `docs.yml`, `pyodide.yml` (wheel and live
   demo in the browser with the NumPy kernels), `release.yml`.
 - `examples/*.py`: standalone scripts, each writes the PNG of the same name.
-- `tutorials/01_...23_*.ipynb`: executed and converted by starlight-notebooks into the
+- `tutorials/**/*.ipynb`: executed and converted by starlight-notebooks into the
   docs' examples section (`make docs-notebooks`). `test_time.py` runs the time driver
   under MPI too (`test_mpi.py`).
 - `docs/src/content/docs/`: quickstart, installation, live demo

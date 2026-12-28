@@ -54,8 +54,6 @@ export default defineDocs({
 		{ label: 'Examples', link: '/examples/' },
 		{ label: 'Numerics', link: '/numerics/' },
 		{ label: 'Guides', link: '/guides/mpi-communication/' },
-		{ label: 'Profiling', link: '/profiling/' },
-		{ label: 'Development', link: '/development/docs/' },
 		{ label: 'API', link: '/api/patchwork/' },
 	],
 	sidebar: [
@@ -75,7 +73,6 @@ export default defineDocs({
 				{ label: 'Live demo', slug: 'fields/live-demo' },
 			],
 		},
-		{ label: 'Showcase', slug: 'showcase' },
 		{
 			label: 'Examples',
 			items: [{ autogenerate: { directory: 'examples' } }],
