@@ -99,6 +99,7 @@ from patchwork.solvers.cell_fast import (
     ROUNDING,
     CompiledCellSolver,
     NotConvergedError,
+    ZeroDiagonalError,
     central_nested_eligible,
     parse_conditions,
 )
@@ -220,6 +221,48 @@ def _solve(
         imag = factorization.solve(np.ascontiguousarray(np.imag(right_hand_side)))
         return real + 1j * imag
     return factorization.solve(right_hand_side)
+
+
+#: From this share of a cell's diagonal on that a negative reaction takes away, the LU orders
+#: with ``COLAMD``. The LU then pivots off the diagonal, which ``MMD_AT_PLUS_A`` does not
+#: foresee: at a share of 1 on 100 x 100 cells it takes 7.6 s and 30 million entries, ``COLAMD``
+#: 0.02 s and 0.8 million. Below it ``COLAMD`` has twice the entries. They take the
+#: same time at 0.01 to 0.03 on 300 x 300 and 500 x 500 cells and at about 0.1 on 100 x 100.
+COLAMD_REACTION = 0.02
+
+#: The condition number from which an operator with a negative reaction is refused as singular:
+#: less than two digits of the solution would be right. Singular ones reach 2e14 and more.
+SINGULAR_CONDITION = 5.0e13
+
+
+def _condition(factorization: Any, matrix: sparse.csc_matrix) -> float:
+    """The condition number of ``matrix`` with its rows and columns scaled, by inverse iteration.
+
+    Two steps from a random vector: one leaves it 1e3 too small if a single vector of
+    many is in the null space.
+    """
+    size = matrix.shape[0]
+    rows = np.bincount(matrix.indices, weights=np.abs(matrix.data), minlength=size)
+    scale = np.sqrt(rows)
+    vector = np.random.default_rng(0).standard_normal(size).astype(matrix.dtype)
+    growth = 0.0
+    for _ in range(2):
+        vector = scale * factorization.solve(
+            scale * vector / float(np.linalg.norm(vector))
+        )
+        growth = float(np.linalg.norm(vector))
+        if not np.isfinite(growth):
+            return np.inf
+    return growth
+
+
+def _cancelled(matrix: sparse.spmatrix) -> int:
+    """The rows whose diagonal is zero, up to rounding, beside their other entries."""
+    diagonal = np.abs(matrix.diagonal())
+    if not np.any(diagonal <= 1.0e-12 * diagonal.max(initial=0.0)):
+        return 0
+    rows = np.asarray(abs(matrix).sum(axis=1)).ravel()
+    return int(np.count_nonzero((diagonal <= 1.0e-12 * rows) & (rows > 0.0)))
 
 
 #: Up to this many unknowns in 1D and 2D `CellOperator(backend="auto")` takes the LU where
@@ -896,7 +939,7 @@ class CellMultigridBackend:
         self.num_threads = num_threads
 
     def unsupported(self, system: CellSystem) -> str | None:
-        """Mapped hierarchies, complex systems and more than one rank."""
+        """Mapped hierarchies, complex systems, several ranks and a cancelled diagonal."""
         hierarchy = system.cells.hierarchy
         if getattr(hierarchy, "mapped", False):
             return (
@@ -907,6 +950,12 @@ class CellMultigridBackend:
             return "geometric multigrid solves real operators only"
         if _ranks(system.comm) > 1:
             return ONE_RANK
+        cancelled = _cancelled(system.matrix)
+        if cancelled:
+            return (
+                f"geometric multigrid needs a diagonal: the reaction cancels that of "
+                f"{cancelled} unknowns; use backend='auto' or 'lu'"
+            )
         return None
 
     def setup(
@@ -2268,16 +2317,20 @@ class CellOperator:
         }
         if _ranks(comm) > 1 and isinstance(self.backend, CellAutoBackend):
             self._fast_options["max_iterations"] = AUTO_ITERATIONS_ON_RANKS
-        solver = CompiledCellSolver(
-            self.cells.hierarchy,
-            self.cells,
-            self.diffusion,
-            reaction_scalar,
-            self._faces,
-            self.coarse_fine,
-            self._mean,
-            **self._fast_options,
-        )
+        try:
+            solver = CompiledCellSolver(
+                self.cells.hierarchy,
+                self.cells,
+                self.diffusion,
+                reaction_scalar,
+                self._faces,
+                self.coarse_fine,
+                self._mean,
+                **self._fast_options,
+            )
+        except ZeroDiagonalError:
+            self._fast_options = None
+            return False
         n = self.cells.num_cells
         self._fast_mode = True
         self._fast = solver
@@ -2565,6 +2618,20 @@ class CellOperator:
             self.solver = solver
             self.solver_setups += 1
         return self._fast
+
+    def _update_fast(self, **changes: Any) -> bool:
+        """Give the compiled solver new values, or assemble the general operator.
+
+        The latter, with ``False``, where the diagonal is zero: it solves the operator or
+        says why not. The new coefficients and conditions are stored already.
+        """
+        try:
+            self._ensure_fast_solver().update(diffusion=self.diffusion, **changes)
+        except ZeroDiagonalError:
+            self._assemble_general()
+            return False
+        self.solver_updates += 1
+        return True
 
     def _check_layout(self) -> None:
         """Raise if the hierarchy changed since the operator was assembled."""
@@ -2877,16 +2944,10 @@ class CellOperator:
                     self._assemble_general()
                 else:
                     mask, specs = parsed
-                    solver = self._ensure_fast_solver()
                     if kind_changed:
-                        self.solver_updates += 1
-                        solver.update(
-                            diffusion=self.diffusion,
-                            boundary_mask=mask,
-                            condition_specs=specs,
-                        )
+                        self._update_fast(boundary_mask=mask, condition_specs=specs)
                     else:
-                        solver.set_conditions(specs, mask)
+                        self._ensure_fast_solver().set_conditions(specs, mask)
                 self.condition_updates += 1
                 return
 
@@ -2992,11 +3053,31 @@ class CellOperator:
 
     def _factorize_matrix(self) -> None:
         self._check_anchored(self.reaction)
-        if self._num_unknowns:
-            self._factorization = scipy.sparse.linalg.splu(
-                self.matrix, permc_spec="MMD_AT_PLUS_A"
+        if not self._num_unknowns:
+            return
+        taken = -np.real(self.reaction[self.free]) * self._volumes_free
+        indefinite = bool(np.any(taken > 0.0))
+        pivots = indefinite and bool(
+            np.any(taken > COLAMD_REACTION * self._stiffness_free.diagonal())
+        )
+        singular = (
+            "the operator is singular: the negative reaction is minus an eigenvalue of the "
+            "diffusion, up to rounding"
+        )
+        try:
+            factorization = scipy.sparse.linalg.splu(
+                self.matrix, permc_spec="COLAMD" if pivots else "MMD_AT_PLUS_A"
             )
-            self.solver_setups += 1
+        except RuntimeError as error:
+            if indefinite and "singular" in str(error):
+                raise ValueError(singular) from error
+            raise
+        if indefinite:
+            condition = _condition(factorization, self.matrix)
+            if condition > SINGULAR_CONDITION:
+                raise ValueError(f"{singular} (condition number {condition:.0e})")
+        self._factorization = factorization
+        self.solver_setups += 1
 
     def _system_change(
         self, backend: Any
@@ -3098,6 +3179,9 @@ class CellOperator:
                 self._solver_backend_name = old_solver_backend
                 if self._factorize:
                     self._check_anchored(self.reaction)
+                    reason = chosen.unsupported(system)
+                    if reason is not None:
+                        raise ValueError(reason)
                     self.solver.update(system)
                     self._solver_matrix = system.matrix
                     self.solver_updates += 1
@@ -3237,11 +3321,10 @@ class CellOperator:
                     self._reaction_arg = reaction
                     self._assemble_general()
                     return
-                solver = self._ensure_fast_solver()
-                solver.update(diffusion=self.diffusion, reaction=value)
-                self.reaction = np.asarray(value, dtype=float)
+                self._ensure_fast_solver()  # with the old reaction if it was released
                 self._reaction_arg = value
-                self.solver_updates += 1
+                if self._update_fast(reaction=value):
+                    self.reaction = np.asarray(value, dtype=float)
                 return
 
             self._reaction_arg = reaction
@@ -3290,8 +3373,7 @@ class CellOperator:
             self._diffusion_arg = diffusion
             self.diffusion = values
             if self._fast_mode:
-                self._ensure_fast_solver().update(diffusion=values)
-                self.solver_updates += 1
+                self._update_fast()
                 return
             self._assemble()
             reaction = self._reaction_arg

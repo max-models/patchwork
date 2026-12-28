@@ -403,6 +403,21 @@ def indefinite() -> None:
     raises(RuntimeError, "broke down", given, xp.to_cupy(f))
 
 
+def cancelled() -> None:
+    """A diagonal that the reaction cancels: the multigrid has none, the host's LU solves."""
+    options = {"faces": {"y_upper": Neumann(0.0)}}
+    # at 88 the double diagonal is zero, the single one is not
+    for n, share in ((100, 1.0), (100, 1.0 + 1e-7), (88, 1.0)):
+        options["reaction"] = -4.0 * n**2 * share
+        operator = CellOperator(mesh_of(2, 1, n), **options)
+        f = source_of(operator)
+        expected = CellOperator(mesh_of(2, 1, n), backend="lu", **options).solve(f)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            close_to(operator.solve(xp.to_cupy(f)), expected, (n, share))
+        assert any("on the host" in str(w.message) for w in caught)
+
+
 def coarsest() -> None:
     """More levels than on the host below a large coarsest one, or none."""
     limit, multigrid.DENSE_COARSEST = multigrid.DENSE_COARSEST, 100
@@ -518,6 +533,7 @@ def main() -> None:
     changes(compiled=True)
     automatic()
     indefinite()
+    cancelled()
     coarsest()
     on_the_host()
     other_cycles()

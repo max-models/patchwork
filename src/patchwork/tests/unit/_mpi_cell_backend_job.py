@@ -239,6 +239,28 @@ def handovers() -> None:
         cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS = kept
 
 
+def cancelled() -> None:
+    """A reaction that cancels the diagonal: every rank takes the LU, or refuses."""
+    kept = cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS
+    cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS = 5000
+    try:
+        options = {"faces": {"y_upper": Neumann(0.0)}, "reaction": -4.0 * 48**2}
+        mesh = centred()
+        lu = CellOperator(mesh, backend="lu", **options)
+        automatic = CellOperator(mesh, **options)
+        check(not on_first_rank(automatic), "the compiled solver has no diagonal")
+        same(automatic.solve(source), lu.solve(source), "a cancelled diagonal")
+        automatic = CellOperator(mesh, **options | {"reaction": 1.0})
+        check(on_first_rank(automatic), "not the compiled solver")
+        automatic.set_reaction(options["reaction"])
+        same(automatic.solve(source), lu.solve(source), "a diagonal cancelled later")
+        square = centred(80, 1)
+        text = "singular: the negative reaction"
+        raises(ValueError, text, lambda: CellOperator(square, reaction=-4.0 * 80**2))
+    finally:
+        cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS = kept
+
+
 def main() -> None:
     check(SIZE >= 2, "the job needs at least two ranks")
     refusals()
@@ -248,6 +270,7 @@ def main() -> None:
     changes()
     failures()
     handovers()
+    cancelled()
     WORLD.Barrier()
     if RANK == 0:
         print("MPI_JOB_OK", flush=True)
