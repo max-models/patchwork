@@ -28,9 +28,8 @@ jobs:
       extras: docs mpi
       apt-packages: "libopenmpi-dev openmpi-bin"
       pyodide: true
-      # fetch the profiling runs and write the Profiling section (profiling/profiling.yaml),
-      # and run the field example scripts into the Scripts section of the Examples
-      pre-build: make profiling PYTHON=.venv/bin/python && uv run python docs/tools/examples.py
+      # fetch the profiling runs and write the Profiling section (profiling/profiling.yaml)
+      pre-build: make profiling PYTHON=.venv/bin/python
       smoke-paths: |
         getting-started/installation/index.html
         getting-started/live-demo/index.html
@@ -55,8 +54,8 @@ jobs:
         examples/mpi-and-halos/index.html
         examples/kernels/index.html
         examples/prescribed-fields/index.html
-        example-scripts/index.html
-        example-scripts/01-cloud-in-cell-density/index.html
+        examples/cloud-in-cell-density/index.html
+        examples/patch-kernels/index.html
         numerics/index.html
         numerics/solvers-nodal-poisson/index.html
         numerics/fields-weighting/index.html

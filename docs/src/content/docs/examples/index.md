@@ -91,6 +91,43 @@ Step by step, from a first hierarchy to stencils on patches:
 - [Prescribed fields](/patchwork/examples/prescribed-fields/): the electric field of a given
   potential, evaluated anywhere.
 
+Deposits of markers:
+
+- [Cloud-in-cell density](/patchwork/examples/cloud-in-cell-density/): a 1D Maxwellian cloud, its
+  exact total and its noise.
+- [Beam density in 2D](/patchwork/examples/beam-density/): a tilted beam, raw and smoothed.
+- [Periodic axis](/patchwork/examples/periodic-axis/): a ring of markers across the seam.
+- [Fields in 3D](/patchwork/examples/fields-in-3d/): a hollow cloud, in planes and along a line.
+- [Velocity moments](/patchwork/examples/velocity-moments/): density, flow, temperature and heat
+  flux from one deposit.
+- [Weightings and grid noise](/patchwork/examples/weightings-and-noise/): stencils from the nearest
+  node to the cubic spline, and one written in NumPy.
+- [Smoothing filters](/patchwork/examples/smoothing-filters/): what each filter does to each
+  wavelength.
+
+Fields and markers in them:
+
+- [Gather accuracy](/patchwork/examples/gather-accuracy/): second order in 1D, 2D and 3D.
+- [Adjoint deposit and gather](/patchwork/examples/adjoint-deposit-gather/): the identity, and a
+  marker without a force on itself.
+- [Test particles](/patchwork/examples/test-particles/): a leapfrog pusher in a potential well,
+  against the exact orbits.
+- [Einzel lens field](/patchwork/examples/einzel-lens-field/): the field of a three-electrode lens.
+- [E × B drift](/patchwork/examples/exb-drift/): a drift velocity from field arithmetic.
+- [Electrodes from shapes](/patchwork/examples/electrodes-from-shapes/): simgeometry shapes on a
+  grid, and Laplace's equation relaxed between them.
+
+Edges, faces, lines and kernels:
+
+- [Edge fields and currents](/patchwork/examples/edge-currents/): a current that changes the charge
+  exactly.
+- [Field on faces](/patchwork/examples/field-on-faces/): a magnetic field without divergence from its
+  vector potential.
+- [Deposits on graded lines](/patchwork/examples/graded-line-deposit/): charge and current on cells
+  that grow away from a wall.
+- [Kernel timings](/patchwork/examples/kernel-timings/): the compiled kernels against NumPy.
+- [Patch kernels](/patchwork/examples/patch-kernels/): the kernels for many patches, called directly.
+
 ### Showcase
 
 Fires, flows, shocks and crystals, with an animation each; the [Showcase](/patchwork/showcase/) page has their pictures.
@@ -106,8 +143,6 @@ Fires, flows, shocks and crystals, with an animation each; the [Showcase](/patch
 - [Turing patterns](/patchwork/examples/turing-patterns/): five drops of a reacting mixture grow into a labyrinth of stripes.
 - [Snowflake growth](/patchwork/examples/snowflake/): a round seed in cold water grows six arms, and the arms grow side arms.
 - [Mandelbrot zoom](/patchwork/examples/mandelbrot-zoom/): thirty nested levels around one point, and a flight through all of them.
-
-Complete scripts with their plots are on the [Scripts](/patchwork/example-scripts/) page.
 
 Every notebook in `tutorials/` is executed when the site is built and published here with its
 outputs. Download a notebook from its page to run the steps yourself.

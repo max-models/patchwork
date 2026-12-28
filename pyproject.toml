@@ -65,6 +65,9 @@ dev = [
 docs = [
   "griffe",
   "patchwork-amr[plot,hdf5]",  # the tutorials draw figures
+  # and web figures (plasma_plots.set_backend("plotly"))
+  "plasma-plots[web]>=0.2.5",
+  "kaleido>=1",
   "ipykernel",
   "matplotlib>=3.10.9",
   "nbclient>=0.11.0",
@@ -104,7 +107,6 @@ ignore = [ "E501" ] # line length is handled by the formatter
 pydocstyle.convention = "google"
 per-file-ignores."**/tests/**" = [ "D" ]
 per-file-ignores."*.ipynb" = [ "D" ]
-per-file-ignores."docs/tools/*" = [ "D" ]
 per-file-ignores."examples/*" = [ "D301", "D415" ]
 # the kernel bodies are Pyccel source: type annotations as strings, loops on purpose
 per-file-ignores."src/patchwork/kernels/*/*_pyccel.py" = [ "D", "F722", "F821", "UP" ]
