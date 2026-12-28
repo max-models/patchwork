@@ -629,3 +629,103 @@ def test_a_reaction_lost_in_single_precision_is_solved(change) -> None:
         operator.set_reaction(1e-6)
     exact = CellOperator(mesh, faces=faces, reaction=1e-6, backend="lu").solve(source)
     np.testing.assert_allclose(operator.solve(source), exact, rtol=1e-5)
+
+
+def _matches(operator: CellOperator, source, **options) -> None:
+    """The solution of a fresh LU operator, twice."""
+    mesh = operator.cells.hierarchy
+    expected = CellOperator(mesh, backend="lu", **options).solve(source)
+    for _ in range(2):
+        found = operator.solve(source)
+        scale = np.abs(expected).max()
+        np.testing.assert_allclose(found, expected, rtol=0, atol=1e-8 * scale)
+
+
+@pytest.mark.parametrize(("n", "reaction"), [(100, -1000.0), (148, -5000.0)])
+def test_auto_solves_a_strongly_indefinite_operator_with_the_lu(n, reaction) -> None:
+    mesh = AMRHierarchy(base_shape=(n, n))
+    source = np.random.default_rng(1).random(n * n)
+    operator = CellOperator(mesh, reaction=reaction)
+    assert operator._fast_mode
+    operator.solve(source)
+    assert operator.last_solve == "direct"  # the solve that changes over, too
+    _matches(operator, source, reaction=reaction)
+    assert operator._chosen_backend.name == "lu"
+    assert operator.last_solve == "direct" and operator.solver is None
+    given = CellOperator(mesh, reaction=reaction, backend="multigrid")
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="broke down"):
+            given.solve(source)
+    assert given._factorization is None and type(given.solver) is CellMultigrid
+
+
+@pytest.mark.parametrize("reaction", [-5.0, -60.0, -200.0])
+def test_auto_keeps_the_compiled_solver_on_mildly_indefinite_operators(
+    reaction,
+) -> None:
+    mesh = AMRHierarchy(base_shape=(100, 100))
+    source = np.random.default_rng(1).random(100 * 100)
+    operator = CellOperator(mesh, reaction=reaction)
+    _matches(operator, source, reaction=reaction)
+    given = CellOperator(mesh, reaction=reaction, backend="multigrid")
+    np.testing.assert_array_equal(operator.solve(source), given.solve(source))
+    assert operator._fast_mode and given._fast_mode
+    assert operator.iterations == given.iterations > 0
+
+
+@pytest.mark.parametrize("coarse_fine", ["symmetric", "conservative"])
+@pytest.mark.parametrize("bodies", [False, True])
+def test_auto_stays_with_the_lu_after_the_general_multigrid_failed(
+    coarse_fine: str, bodies: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With CG and GMRES, a complex source, and every change of the operator after it."""
+    monkeypatch.setattr(cell_operator, "AUTO_LU_UNKNOWNS", 100)
+    embedded = ()
+    if bodies:
+        disc = lambda p: ((p - 0.3) ** 2).sum(axis=0) < 0.1**2  # noqa: E731
+        embedded = (EmbeddedFloating(disc, 0.4),)
+    options = {
+        "reaction": lambda x, y: 1.0 + x,
+        "diffusion": _diffusion,
+        "coarse_fine": coarse_fine,
+        "embedded": embedded,
+    }
+    operator = CellOperator(_mesh(16), **options)
+    assert type(operator.solver) is CellMultigrid
+    operator.solver.max_iterations = 1
+    _matches(operator, lambda x, y: x + 2.0j * y, **options)
+    assert operator.last_solve == "direct" and operator.solver is None
+
+    options["reaction"] = 3.0
+    operator.set_reaction(3.0)
+    _matches(operator, _source, **options)
+    options["diffusion"] = 2.0
+    operator.set_diffusion(2.0)
+    _matches(operator, _source, **options)
+    options["faces"] = {"x_lower": Dirichlet(0.5), "y_upper": Neumann(0.2)}
+    operator.set_conditions(options["faces"])
+    _matches(operator, _source, **options)
+    operator.close()
+    _matches(operator, _source, **options)
+    copied = operator.rebuild(operator.cells.hierarchy)
+    _matches(copied, _source, **options)
+    assert copied._chosen_backend.name == operator._chosen_backend.name == "lu"
+    # another mesh is a new operator, which tries the multigrid again
+    assert type(operator.rebuild(_mesh(20)).solver) is CellMultigrid
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("wrong", [np.nan, np.inf])
+def test_a_source_that_is_not_finite_keeps_the_solver(compiled, wrong) -> None:
+    mesh = AMRHierarchy(base_shape=(96, 96))
+    operator = CellOperator(mesh, reaction=1.0 if compiled else lambda x, y: 1.0 + x)
+    kind = type(operator.solver)
+    assert (kind is not CellMultigrid) == compiled
+    source = np.random.default_rng(1).random(96 * 96)
+    expected = operator.solve(source)
+    broken = source.copy()
+    broken[7] = wrong
+    with np.errstate(invalid="ignore"), pytest.raises(RuntimeError, match="multigrid"):
+        operator.solve(broken)
+    assert type(operator.solver) is kind
+    np.testing.assert_array_equal(operator.solve(source), expected)
