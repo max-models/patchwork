@@ -152,14 +152,17 @@ def _matrix() -> tuple[sparse.csr_matrix, np.ndarray]:
     return sparse.csr_matrix(dense), dense
 
 
-@pytest.mark.parametrize("version", ["host", "numpy", "cuda"])
-def test_the_kernels_apply_and_relax_rows(version: str) -> None:
+@pytest.mark.parametrize("version", ["host", "numpy", "pyccel", "cuda"])
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+@pytest.mark.parametrize("values", [np.float32, np.float64])
+def test_the_kernels_apply_and_relax_rows(version: str, index, values) -> None:
     matrix, dense = _matrix()
     rows = (
-        matrix.indptr.astype(np.int64),
-        matrix.indices.astype(np.int64),
+        matrix.indptr.astype(index),
+        matrix.indices.astype(index),
         matrix.data,
     )
+    dense_values = dense.astype(values).astype(float)
     rng = np.random.default_rng(1)
     x, b = rng.standard_normal(60), rng.standard_normal(50)
 
@@ -167,24 +170,85 @@ def test_the_kernels_apply_and_relax_rows(version: str) -> None:
         if version == "cuda":
             if shutil.which("c++") is None:
                 pytest.skip("no C++ compiler")
+            types = {"Index": index}
+            if module is csr_apply:
+                types["Value"] = values
             kernel_testing.emulate_cuda_kernel(
-                module.kernel.cuda_kernel, *args, n_threads=count
+                module.kernel.cuda_kernel.instantiate(**types), *args, n_threads=count
             )
             assert module.kernel.cuda_kernel.n_threads_from(args) == count
         elif version == "numpy":
             path = f"patchwork.kernels.{name}.{name}_numpy"
             getattr(importlib.import_module(path), name)(*args)
+        elif version == "pyccel":
+            host = module.kernel.host_kernel.kernel
+            if not host.available("pyccel"):
+                pytest.skip("Pyccel is not installed")
+            host.get("pyccel")(*args)
         else:
             module.kernel(*args)
 
-    out = b.copy()
-    run(csr_apply, "csr_apply", (*rows, 0.5, -2.0, 2, x, out), 50)
-    np.testing.assert_allclose(out, 0.5 * b - 2.0 * dense @ x, rtol=1e-13, atol=1e-13)
+    narrow = (*rows[:2], matrix.data.astype(values))
+    out, product = b.copy(), dense_values @ x
+    run(csr_apply, "csr_apply", (*narrow, 0.5, -2.0, 2, x, out), 50)
+    np.testing.assert_allclose(out, 0.5 * b - 2.0 * product, rtol=1e-13, atol=1e-13)
+    out = np.full(50, np.nan)  # not read with keep = 0
+    run(csr_apply, "csr_apply", (*narrow, 0.0, 1.0, 2, x, out), 50)
+    np.testing.assert_allclose(out, product, rtol=1e-13, atol=1e-13)
     relaxed = x.copy()
     run(csr_relax, "csr_relax", (*rows, 0, 20, 2, b, relaxed), 20)
     # the rows of the colour are solved, and nothing else has changed
     np.testing.assert_allclose((dense @ relaxed)[:20], b[:20], atol=1e-13)
     np.testing.assert_array_equal(relaxed[20:], x[20:])
+
+
+def _refined(**options) -> tuple[NodalPoisson, np.ndarray]:
+    """A 3D solver with split levels above the least work for threads, and a source."""
+    mesh = AMRHierarchy(base_shape=(24, 24, 24))
+    mesh.add_patch(level=1, box=((12, 36),) * 3)
+    solver = NodalPoisson(mesh, backend=DistributedMultigridBackend(**options))
+    x = solver.nodes.coordinates.T
+    return solver, np.exp(-sum((c - 0.45) ** 2 for c in x) / 0.02)
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_the_threads_change_only_the_rounding(smoother: str) -> None:
+    found = []
+    for threads in (1, 2, 4):
+        solver, source = _refined(num_threads=threads, smoother=smoother)
+        assert solver.solver.num_distributed > 1
+        found.append((solver.solve(source), solver.solver.iterations))
+    for potential, iterations in found[1:]:
+        assert iterations == found[0][1]
+        np.testing.assert_allclose(
+            potential, found[0][0], rtol=0, atol=1e-12 * abs(found[0][0]).max()
+        )
+
+
+def test_long_indices_where_short_ones_do_not_fit(monkeypatch) -> None:
+    solver, source = _refined(num_threads=1)
+    expected = solver.solve(source)
+    rows = solver.solver.levels[0].matrix
+    assert rows.columns.dtype == rows.pointers.dtype == np.int32
+    monkeypatch.setattr(
+        distributed_multigrid, "index_type",
+        lambda n: np.int32 if n < 150000 else np.int64,
+    )  # fmt: skip
+    solver, _ = _refined(num_threads=1)
+    kinds = {level.matrix.columns.dtype for level in solver.solver.levels}
+    assert kinds == {np.dtype(np.int32), np.dtype(np.int64)}
+    np.testing.assert_array_equal(solver.solve(source), expected)
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_a_solve_after_a_source_with_a_nan(smoother: str) -> None:
+    solver, source = _refined(num_threads=2, smoother=smoother, max_iterations=20)
+    expected = solver.solve(source)
+    broken = source.copy()
+    broken[source.size // 2] = np.nan
+    with pytest.raises(RuntimeError, match="did not converge"):
+        solver.solve(broken)
+    np.testing.assert_array_equal(solver.solve(source), expected)
 
 
 def test_boxes_with_odd_bounds_coarsen_if_they_fill_the_rectangle() -> None:

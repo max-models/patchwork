@@ -595,6 +595,12 @@ class _Rows:
         values = matrix.data if self._source is None else matrix.data[self._source]
         self.values = np.asarray(values, dtype=float)
 
+    def narrowed(self) -> _Rows:
+        """The same rows with single-precision values, for the cycle that only preconditions."""
+        new = copy(self)
+        new.values = self.values.astype(np.float32)
+        return new
+
     def apply(
         self, x: np.ndarray, out: np.ndarray, keep: float, scale: float, threads: int
     ) -> None:
@@ -713,9 +719,9 @@ class _Level:
         diagonal[rows[local]] = matrix.data[local]
         self.inverse_diagonal = 1.0 / diagonal
         self._estimate(comm)
-        # the smoother runs in single precision: it is only a preconditioner, and reads
+        # the cycle takes single-precision values: it is only a preconditioner, and reads
         # two thirds of the memory of the double operator
-        self._values32 = self.matrix.values.astype(np.float32)
+        self.cycled = self.matrix.narrowed()
         self._inv32 = self.inverse_diagonal.astype(np.float32)
 
     def __init__(
@@ -789,6 +795,8 @@ class _Level:
         self.fill_x = _Halo(comm, self.x, *everything)
         self.fill_residual = _Halo(comm, self.residual, *everything)
         self.matrix = _Rows(matrix, self.order, self.places(matrix.indices))
+        #: The rows that the cycle reads.
+        self.cycled = self.matrix
         if smoother == "chebyshev":
             self._take_smoother(comm, matrix)
             self._x32 = np.zeros(self.size + self.ghosts.size, dtype=np.float32)
@@ -828,15 +836,16 @@ class _Level:
             self._x32[:] = 0.0
         np.copyto(self._b32, self.b, casting="same_kind")
         keep, scale = 0.0, 1.0 / theta
+        a = self.cycled
         for k in range(steps):
             if k > 0:
                 self._halo32()
                 rho_next = 1.0 / (2.0 * sigma - rho)
                 keep, scale = rho_next * rho, 2.0 * rho_next / delta
                 rho = rho_next
-            if self.matrix.values.size:  # the kernel takes no empty arrays
+            if a.values.size:  # the kernel takes no empty arrays
                 csr_smooth(
-                    self.matrix.pointers, self.matrix.columns, self._values32,
+                    a.pointers, a.columns, a.values,
                     self._inv32, keep, scale, int(from_zero and k == 0), self.threads,
                     self._b32, self._s32, self._x32,
                 )  # fmt: skip
@@ -1359,12 +1368,13 @@ class DistributedMultigrid:
             else:  # the gathered level: node order, and this rank's part by number
                 columns = self._places[up.indices]
                 rows = np.arange(np.shape(down)[0])
-            self._transfers.append(
-                (
-                    _Rows(up, level.order, columns),
-                    _Rows(down, rows, level.places(down.indices)),
-                )
+            pair = (
+                _Rows(up, level.order, columns),
+                _Rows(down, rows, level.places(down.indices)),
             )
+            if self.smoother == "chebyshev":
+                pair = (pair[0].narrowed(), pair[1].narrowed())
+            self._transfers.append(pair)
         numbering = self._numbering[gathered]
         self._part = np.zeros(numbering.high - numbering.low)
         self._whole = np.zeros(numbering.size)
@@ -1567,7 +1577,7 @@ class DistributedMultigrid:
             level.smooth(self.level_steps[k], forward=True)
             residual = level.residual[: level.size]
             residual[:] = level.b
-            level.matrix.apply(level.x, residual, 1.0, -1.0, threads)
+            level.cycled.apply(level.x, residual, 1.0, -1.0, threads)
             level.fill_residual()
             below = self.levels[k + 1].b if k + 1 < depth else self._part
             self._transfers[k][1].apply(level.residual, below, 0.0, 1.0, threads)

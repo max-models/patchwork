@@ -369,6 +369,9 @@ def cases() -> None:
         faces=faces,
     )
     check_default_smoother(
+        "default tiny", lambda c: rectangle(c, base=(4, 2)), gathered=1
+    )
+    check_default_smoother(
         "default 3D", box, faces={"z_lower": Neumann(0.3)}, gathered=200
     )
 

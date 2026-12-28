@@ -5,18 +5,20 @@ file is the NumPy version, with the same arguments. Used by
 `patchwork.solvers.distributed_multigrid.DistributedMultigrid` for a rank's rows of the
 operators, interpolations and restrictions, ``x`` holding the rank's own values and then
 its ghosts. With ``keep = 0`` the old ``out`` is not read. ``ptr`` has one entry more than
-``out``. ``ptr`` and ``idx`` may be 32-bit.
+``out``. ``ptr``, ``idx`` and ``val`` may be 32-bit;
+the sums are double.
 """
 
 from typing import TypeVar
 
 I = TypeVar("I", "int32", "int64")  # noqa: E741, F821 -- Pyccel types
+V = TypeVar("V", "float32", "float64")  # noqa: F821 -- Pyccel types
 
 
 def csr_apply(
     ptr: "I[:]",
     idx: "I[:]",
-    val: "float[:]",
+    val: "V[:]",
     keep: float,
     scale: float,
     num_threads: int,
