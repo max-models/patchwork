@@ -62,6 +62,7 @@ src/patchwork/
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
     reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
+    warm_start.py        SolutionHistory: a starting guess from the last solutions (warm_start= of the multigrids)
     device_cycle.py      DeviceCycle: the Chebyshev V-cycle on the GPU, a list of bound launches
     device_krylov.py     gmres_cycle: GMRES on the device with one read per iteration (CellMultigrid)
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG

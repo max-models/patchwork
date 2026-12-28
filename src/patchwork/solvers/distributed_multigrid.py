@@ -24,8 +24,9 @@ Conjugate gradients, or GMRES for a non-symmetric operator (embedded bodies), ru
 rank's part of the vectors, with one ``Allreduce`` for the dot products. The default
 starting guess is a nested iteration (FMG): the right-hand side is restricted through
 the split levels, solved on the gathered levels, and prolongated back with a smooth on
-each level (`initial_guess="fmg"`); ``"zero"`` starts from zero, as a warm start never
-does: each solve is for its own right-hand side.
+each level (`initial_guess="fmg"`); ``"zero"`` starts from zero. With ``warm_start=k`` the
+last ``k`` solutions are projected on the right-hand side first, and this is the start for
+what is left.
 
 A new reaction (`DistributedMultigrid.update_reaction`) changes the two finest operators
 through precomputed linear maps of each rank's rows, without communication.
@@ -76,6 +77,7 @@ from patchwork.solvers.multigrid import (
     coarser_hierarchies,
 )
 from patchwork.solvers.reuse import copy_cycle
+from patchwork.solvers.warm_start import SolutionHistory
 from patchwork.spaces.boundaries import Dirichlet, faces_of
 from patchwork.spaces.distributed_nodes import DistributedNodes
 from patchwork.spaces.leaf_lattice import (
@@ -988,6 +990,7 @@ class DistributedMultigrid:
         initial_guess: ``"fmg"`` (default) or ``"zero"``.
         iterations: The Krylov iterations of the last solve.
         residuals: The relative residual after each iteration of the last solve.
+        history: The solutions that the next solve starts from (``warm_start``).
     """
 
     # Construction ----------------------------------------------------------------#
@@ -1198,6 +1201,13 @@ class DistributedMultigrid:
         self._near = [None] * gathered
         self._sums: list[_RowSum | None] = [None] * gathered
 
+    def _sum(self, values: Any) -> np.ndarray:
+        """The sums of ``values`` over the ranks."""
+        total = np.array(values, dtype=float)
+        if self._size > 1:
+            self.comm.Allreduce(MPI.IN_PLACE, total, op=MPI.SUM)
+        return total
+
     @sp.profile("patchwork.distributed_multigrid_setup", tags=PROFILE_TAGS)
     def __init__(
         self,
@@ -1210,6 +1220,7 @@ class DistributedMultigrid:
         num_threads: int | None = None,
         smoother: str = "chebyshev",
         initial_guess: str = "fmg",
+        warm_start: int = 0,
     ) -> None:
         """Split the unknowns, build the interpolations, then take the operator."""
         if smoother not in SMOOTHERS:
@@ -1220,6 +1231,7 @@ class DistributedMultigrid:
             )
         self.comm = system.comm
         self._size, self._rank = self.comm.Get_size(), self.comm.Get_rank()
+        self.history = SolutionHistory(warm_start, self._sum)
         self.rtol = float(rtol)
         self.max_iterations = int(max_iterations)
         self.smoothing_steps = int(smoothing_steps)
@@ -1258,6 +1270,7 @@ class DistributedMultigrid:
         new._near, new._sums = list(self._near), list(self._sums)
         new._gathered = copy(self._gathered)
         copy_cycle(new._gathered)
+        new.history = self.history.copied()
         return new
 
     # Operators -------------------------------------------------------------------#
@@ -1406,13 +1419,6 @@ class DistributedMultigrid:
         self._whole = np.zeros(numbering.size, dtype=self._kind)
         self._own_volumes = self._volumes[self.levels[0].order]
 
-    def _sum(self, values: Any) -> np.ndarray:
-        """The sums of ``values`` over the ranks."""
-        total = np.array(values, dtype=float)
-        if self._size > 1:
-            self.comm.Allreduce(MPI.IN_PLACE, total, op=MPI.SUM)
-        return total
-
     def _cycle_kind(self, matrix: sparse.csr_matrix) -> type:
         """The precision of the cycle for the finest operator's own rows. Collective.
 
@@ -1432,6 +1438,7 @@ class DistributedMultigrid:
 
     def _take(self, operators: list[sparse.csr_matrix]) -> None:
         """Take the own rows of the finest levels' operators, and build the levels below."""
+        self.history.clear()
         gathered = self.num_distributed
         operators = operators[: gathered + 1]
         for k in range(len(operators) - 1, gathered):
@@ -1680,11 +1687,14 @@ class DistributedMultigrid:
         )
 
     def _initial(
-        self, b: np.ndarray, reference: float, rtol: float
+        self, b: np.ndarray, size: float, reference: float, rtol: float
     ) -> tuple[np.ndarray, np.ndarray | None, float]:
-        """The starting guess of a Krylov solve (FMG or zero), its residual and the residual's norm."""
+        """The starting guess of a Krylov solve (FMG or zero), its residual and the residual's norm.
+
+        ``size`` is the norm of ``b``, ``reference`` the one that ``rtol`` refers to.
+        """
         if self.initial_guess == "fmg" and self.num_distributed:
-            x = self._fmg_guess(b, reference)
+            x = self._fmg_guess(b, size)
             residual = b - self._product(x)
             norm = float(np.sqrt(self._dot(residual, residual)))
             if norm <= rtol * reference:
@@ -1692,7 +1702,7 @@ class DistributedMultigrid:
                 self.iterations = 1
                 return x, None, norm
             return x, residual, norm
-        return np.zeros_like(b), b.copy(), reference
+        return np.zeros_like(b), b.copy(), size
 
     def _conjugate_gradients(
         self,
@@ -1838,12 +1848,15 @@ class DistributedMultigrid:
             reference = float(np.sqrt(self._sum([b @ b])[0]))
             if reference == 0.0:
                 return np.zeros_like(b)
-            start, residual, size = self._initial(b, reference, rtol)
-            if residual is None:
-                x = start
-            else:
-                krylov = self._conjugate_gradients if self.symmetric else self._gmres
-                x = krylov(b, reference, rtol, start, residual, size)
+
+            def krylov(rest: np.ndarray, size: float) -> np.ndarray:
+                start, residual, left = self._initial(rest, size, reference, rtol)
+                if residual is None:
+                    return start
+                method = self._conjugate_gradients if self.symmetric else self._gmres
+                return method(rest, reference, rtol, start, residual, left)
+
+            x = self.history.solve(b, reference, rtol, self._product, krylov)
             if self.singular:
                 volumes = self._own_volumes
                 mean, volume = self._sum([volumes @ x, volumes.sum()])
@@ -1878,9 +1891,13 @@ class DistributedMultigridBackend(Backend):
     bodies (GMRES) and the singular operators. The default smoother is Chebyshev in
     single precision with Jacobi preconditioning (``smoother="gauss-seidel"`` for the
     multicolour Gauss--Seidel V-cycle of `CompositeMultigrid` to round-off); the default
-    initial guess is FMG (``initial_guess="zero"`` to start from zero, never from the
-    previous solution). ``num_threads`` are the OpenMP threads of each rank (default:
+    initial guess is FMG (``initial_guess="zero"`` to start from zero). ``num_threads`` are the OpenMP threads of each rank (default:
     `threads_per_rank`). It runs on the host.
+
+    ``warm_start=k`` starts each solve from the combination of the last ``k`` solutions
+    with the smallest residual (`SolutionHistory`): fewer iterations for a source that
+    changes smoothly in time, hardly any for the noise of particles. A solution then
+    depends on the solves before it, within the tolerance; a new operator forgets them.
     """
 
     name = "distributed-multigrid"
@@ -1896,6 +1913,7 @@ class DistributedMultigridBackend(Backend):
         num_threads: int | None = None,
         smoother: str = "chebyshev",
         initial_guess: str = "fmg",
+        warm_start: int = 0,
     ) -> None:
         """The options of `DistributedMultigrid`."""
         self.options: dict[str, Any] = {
@@ -1907,6 +1925,7 @@ class DistributedMultigridBackend(Backend):
             "num_threads": num_threads,
             "smoother": smoother,
             "initial_guess": initial_guess,
+            "warm_start": warm_start,
         }
 
     def unsupported(self, system: LinearSystem) -> str | None:
