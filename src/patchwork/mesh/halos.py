@@ -28,7 +28,9 @@ communicator. Whole-domain non-periodic hierarchies with one rank per patch
 levels with bilinear interpolation) take the fast path: compiled rows
 (`fast_schedules`), a rank-local `_FastIndexPlan` built without collectives, and on
 one rank no plan but the flat-buffer kernels (`fast_halo_apply`/`fast_halo_grouped`/
-`fast_local_halo`/`fast_restrict`). Every other case, and every case without the
+`fast_local_halo`/`fast_restrict`). There the restriction keeps its pairs of patches
+(`_restriction_plan`), and after `_PLAN_AFTER` fills a shorter form of the halo schedule
+replaces it (`_halo_plan`, applied by `fast_halo_planned`). Every other case, and every case without the
 compiled kernels, takes the general path: rows from ``mesh_schedules`` and
 `mpiarray.IndexPlan`.
 """
@@ -48,11 +50,11 @@ from methodcard import ConvergenceProblem, method
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.kernels.fast_halo_apply import kernel as _fast_halo_apply_kernel
 from patchwork.kernels.fast_halo_grouped import kernel as _fast_halo_grouped_kernel
+from patchwork.kernels.fast_halo_plan import kernel as _fast_halo_plan_kernel
+from patchwork.kernels.fast_halo_planned import kernel as _fast_halo_planned_kernel
 from patchwork.kernels.fast_index_pair import kernel as _fast_index_pair_kernel
 from patchwork.kernels.fast_index_transfer import kernel as _fast_index_transfer_kernel
 from patchwork.kernels.fast_local_halo import kernel as _fast_local_halo_kernel
-from patchwork.kernels.fast_halo_plan import kernel as _fast_halo_plan_kernel
-from patchwork.kernels.fast_halo_planned import kernel as _fast_halo_planned_kernel
 from patchwork.kernels.fast_restrict import kernel as _fast_restrict_kernel
 from patchwork.kernels.fast_restrict_means import kernel as _fast_restrict_means_kernel
 from patchwork.kernels.fast_restrict_plan import kernel as _fast_restrict_plan_kernel
@@ -1322,7 +1324,9 @@ class HaloExchange:
         self._plannable = True
         self._fills = 0
         self._planned_kernel: Any = None
-        self._fill_plans: dict[bool, tuple[tuple, bool]] = {}  # with and without the copies
+        self._fill_plans: dict[
+            bool, tuple[tuple, bool]
+        ] = {}  # with and without the copies
         self._apply_kernel: Any = None
         self._fill_target: Any = None
         self._fill_base: Any = None
@@ -1944,7 +1948,9 @@ class HaloExchange:
             if self._plannable:
                 plan = self._fill_plans.get(copy_count > 0)
                 if plan is None:
-                    plan = self._fill_plan(copy_to[:copy_count], copy_from, data, source)
+                    plan = self._fill_plan(
+                        copy_to[:copy_count], copy_from, data, source
+                    )
             rows_done = False
             if plan is not None:
                 arguments, rows_done = plan

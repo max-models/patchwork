@@ -57,7 +57,9 @@ def fill(mesh, *names: str, seed: int = 0) -> None:
     for index, patch in enumerate(mesh.patches):
         for number, name in enumerate(names):
             values = patch.field(name).local_with_halos
-            values[...] = np.random.default_rng((seed, index, number)).random(values.shape)
+            values[...] = np.random.default_rng((seed, index, number)).random(
+                values.shape
+            )
 
 
 def state(mesh, name: str) -> list[np.ndarray]:
@@ -197,6 +199,7 @@ def test_the_last_copy_onto_a_point_counts_and_runs_are_kept_apart() -> None:
         target = np.arange(size - rows, size, dtype=np.int64)
         slots = random.integers(0, size // 2, (rows, 4))
         slots[1::2] = slots[: rows // 2 * 2 : 2]  # pairs with the same source points
+        slots[3::4, 3] = random.integers(0, size // 2, slots[3::4].shape[0])  # but one
         weights = np.array([[0.1, 0.2, 0.3, 0.4], [0.4, 0.3, 0.2, 0.1]])[
             random.integers(0, 2, rows)
         ]
@@ -221,9 +224,7 @@ def test_a_long_run_is_cut_into_shares() -> None:
     """One face of a large patch must not end up on one thread."""
     count, none = 10_000, np.zeros(0, dtype=np.int64)
     start = np.arange(count)
-    plan = halos._halo_plan(
-        2 * count, start + count, start, none, none, np.zeros(0), 1
-    )
+    plan = halos._halo_plan(2 * count, start + count, start, none, none, np.zeros(0), 1)
     assert plan is not None
     rectangles = plan[0].reshape(-1, 7)
     assert (rectangles[:, 2] * rectangles[:, 3]).max() <= 2048
@@ -281,8 +282,46 @@ def test_a_new_patch_gets_new_plans(centering) -> None:
             np.testing.assert_allclose(mine, theirs, rtol=0, atol=1e-15)
 
 
-def test_a_plan_with_more_pairs_than_guessed() -> None:
-    """One fine patch over many coarse ones: the arrays of the plan are made again."""
+def test_copies_come_back_when_their_own_kernel_is_gone() -> None:
+    """Cells copy rectangles of their own beside the plan, which then has the rows alone."""
+    mesh = build(2)
+    mesh.allocate_field("u", halo=2, centering="cell")
+    fill(mesh, "u")
+    mesh.exchange_halos("u")
+    expected = state(mesh, "u")
+    mesh.exchange_halos("u")
+    (schedule,) = (s for key, s in mesh._schedules.items() if key[0] == "halo")
+    assert list(schedule._fill_plans) == [False]
+    schedule._local_kernel = None
+    for _ in range(2):
+        fill(mesh, "u")
+        mesh.exchange_halos("u")
+        for mine, theirs in zip(state(mesh, "u"), expected, strict=True):
+            np.testing.assert_allclose(mine, theirs, rtol=0, atol=1e-15)
+    assert list(schedule._fill_plans) == [False, True]
+
+
+def test_a_restriction_plan_with_more_pairs_than_guessed() -> None:
+    """Ten fine patches over ten coarse ones at one place, as no mesh has them."""
+    count, whole = 10, [0, 4, 0, 1, 0, 1]
+    plan = halos._restriction_plan(
+        1,
+        np.repeat([0, 1], count),
+        np.array(whole * count + [0, 8, 0, 1, 0, 1] * count),
+        2,
+        np.array([4, 1, 1]),
+        np.zeros(3, dtype=np.int64),
+        0,
+        np.r_[4 * np.arange(count), 4 * count + 8 * np.arange(count)],
+    )
+    assert plan[3].size == 10 * count**2
+    values = np.random.default_rng(4).random(12 * count)
+    last = values[-8:].reshape(4, 2).mean(axis=1)
+    halos._fast_restrict_kernel(*plan, values, 0)
+    np.testing.assert_allclose(values[: 4 * count].reshape(count, 4), [last] * count)
+
+
+def test_a_fine_patch_over_many_coarse_ones() -> None:
     mesh = AMRHierarchy(
         base_shape=(32, 32),
         bounds=((0.0, 1.0),) * 2,
