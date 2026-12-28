@@ -73,11 +73,13 @@ its two sides. That is exact for linear fields and for the uniform axial field
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import numpy as np
 import scipy.sparse as sparse
 import scipy.sparse.linalg
@@ -88,6 +90,7 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import (
     AMGBackend,
     Backend,
+    DeviceOperators,
     LUBackend,
     PetscBackend,
     one_blas_thread,
@@ -98,7 +101,10 @@ from patchwork.solvers.cell_fast import (
     central_nested_eligible,
     parse_conditions,
 )
+from patchwork.solvers.device_krylov import Basis, gmres_cycle
 from patchwork.solvers.multigrid import (
+    COARSEST_UNKNOWNS,
+    DENSE_COARSEST,
     VCycle,
     _moved_bounds,
     _moved_galerkin,
@@ -369,6 +375,10 @@ class CellMultigrid:
     (the default, fast in NumPy) or multicolour Gauss--Seidel. Symmetric
     operators use CG, unsymmetric ones GMRES, both from zero to ``rtol``.
 
+    A CuPy right-hand side is solved on the device by the same iterations. The levels
+    go on there until the coarsest has a dense inverse (`COARSEST_UNKNOWNS`), however
+    large ``coarsest_unknowns`` is: its LU would run on the host in every cycle.
+
     Attributes:
         matrix: The finest operator.
         iterations: The Krylov iterations of the last solve.
@@ -377,13 +387,19 @@ class CellMultigrid:
     """
 
     def _build_spaces(
-        self, system: CellSystem, coarsest_unknowns: int
+        self,
+        system: CellSystem,
+        coarsest_unknowns: int,
+        spaces: list[tuple[CompositeCells, np.ndarray]],
     ) -> list[sparse.csr_matrix]:
-        """The coarse spaces and the interpolations between them, all built."""
+        """The coarse spaces below ``spaces``, added to it, and their interpolations."""
         floating = int(system.floating)
         interpolations: list[sparse.csr_matrix] = []
-        fine_cells, fine_free = system.cells, np.asarray(system.free)
-        for hierarchy in coarser_hierarchies(system.cells.hierarchy, coarsest_unknowns):
+        fine_cells, fine_free = (
+            spaces[-1] if spaces else (system.cells, np.asarray(system.free))
+        )
+        hierarchies = coarser_hierarchies(system.cells.hierarchy, coarsest_unknowns)
+        for hierarchy in hierarchies[len(spaces) :]:
             coarse_cells = CompositeCells(hierarchy)
             coarse_free = _coarse_free_cells(coarse_cells, system.embedded)
             if not coarse_free.size and not floating:
@@ -399,7 +415,7 @@ class CellMultigrid:
                     )
                 )
             interpolations.append(prolongation)
-            self._spaces.append((coarse_cells, coarse_free))
+            spaces.append((coarse_cells, coarse_free))
             fine_cells, fine_free = coarse_cells, coarse_free
         return interpolations
 
@@ -538,6 +554,13 @@ class CellMultigrid:
         #: The cells and free cells of the coarse spaces, the finest first: what a
         #: solver on a moved hierarchy takes over.
         self._spaces: list[tuple[CompositeCells, np.ndarray]] = []
+        # what the levels of the device need of the system, which are made at the first
+        # CuPy right-hand side: their interpolations, and their cycle
+        self._geometry = replace(system, matrix=None)
+        self._further: list[sparse.csr_matrix] | None = None
+        self._deep: VCycle | None = None
+        self._device = DeviceOperators()
+        self._basis = Basis()
         #: The rows of every coarse operator that were multiplied out, the finest
         #: first: fewer than all after a move, none listed for a fresh setup.
         self.coarse_rows: list[int] = []
@@ -547,7 +570,7 @@ class CellMultigrid:
         if spaces is None:
             _moved = None
             self._spaces = []
-            interpolations = self._build_spaces(system, coarsest_unknowns)
+            interpolations = self._build_spaces(system, coarsest_unknowns, self._spaces)
         else:
             interpolations, changes, points = spaces
         coordinates: list[Any] = (
@@ -579,17 +602,61 @@ class CellMultigrid:
         self.matrix = sparse.csr_matrix(system.matrix, dtype=float)
         self.vcycle.matrix = self.matrix  # pyright: ignore[reportAttributeAccessIssue]
         self.vcycle.take_levels([self.matrix])
+        self._deep = None
         self.updates += 1
 
-    def _conjugate_gradients(self, b: np.ndarray, norm: float) -> np.ndarray:
-        """Preconditioned CG from zero."""
-        x = np.zeros_like(b)
+    def _device_vcycle(self) -> VCycle:
+        """The cycle for CuPy vectors: `vcycle`, with more levels if its coarsest is large."""
+        cycle = self.vcycle
+        coarsest = cycle._coarsest_operator
+        if cycle.smoother != "chebyshev" or np.shape(coarsest)[0] <= DENSE_COARSEST:
+            return cycle
+        if self._deep is None:
+            if self._further is None:
+                self._further = self._build_spaces(
+                    self._geometry, COARSEST_UNKNOWNS, list(self._spaces)
+                )
+            if not self._further:
+                return cycle
+            deep = VCycle(
+                [*cycle.interpolations, *self._further],
+                [],
+                smoother=cycle.smoother,
+                smoothing_steps=cycle.smoothing_steps,
+                num_threads=cycle.num_threads,
+                nodal=False,
+            )
+            bounds: list[tuple[float, float] | None] = [
+                (level.lower, level.upper) for level in cycle.levels
+            ]
+            deep.take_levels(
+                [*(level.matrix for level in cycle.levels), coarsest],
+                bounds + [None] * len(self._further),
+            )
+            self._deep = deep
+        return self._deep
+
+    def _device_product(self, cycle: VCycle) -> Callable[[Any], Any]:
+        """The product of `matrix` with a CuPy vector."""
+        on_device = cycle._on_device()
+        if on_device is None:
+            return lambda x: self._device.product("matrix", self.matrix, x)
+        return lambda x: on_device.product(x, xp.get_array_module(x).empty_like(x))
+
+    def _conjugate_gradients(self, b: Any, norm: float) -> Any:
+        """Preconditioned CG from zero, on the device for a CuPy ``b``."""
+        module = xp.get_array_module(b)
+        cycle, product = self.vcycle, self.matrix.__matmul__
+        if xp.is_gpu(b):
+            cycle = self._device_vcycle()
+            product = self._device_product(cycle)
+        x = module.zeros_like(b)
         residual = b.copy()
-        z = self.vcycle.cycle(residual)
+        z = cycle.cycle(residual)
         direction = z.copy()
         rz = float(residual @ z)
         for iteration in range(1, self.max_iterations + 1):
-            image = self.matrix @ direction
+            image = product(direction)
             curvature = float(direction @ image)
             if not np.isfinite(curvature) or curvature <= 0.0:
                 raise RuntimeError(
@@ -600,13 +667,13 @@ class CellMultigrid:
             alpha = rz / curvature
             x += alpha * direction
             residual -= alpha * image
-            relative = float(np.linalg.norm(residual)) / norm
+            relative = float(module.linalg.norm(residual)) / norm
             self.residuals.append(relative)
             self.iterations = iteration
             self.last_residual = relative
             if relative <= self.rtol:
                 return x
-            z = self.vcycle.cycle(residual)
+            z = cycle.cycle(residual)
             rz_next = float(residual @ z)
             if rz == 0.0:
                 break
@@ -673,6 +740,67 @@ class CellMultigrid:
             f"(relative residual {self.last_residual:.2e})"
         )
 
+    def _gmres_on_device(self, b: Any, norm: float) -> Any:
+        """`_gmres` for a CuPy ``b``: the same restarts and the same test of the residual."""
+        restart = max(1, min(50, self.max_iterations))
+        cycles = max(1, (self.max_iterations + restart - 1) // restart)
+        module = xp.get_array_module(b)
+        cycle = self._device_vcycle()
+        product = self._device_product(cycle)
+
+        def report(value: float) -> None:
+            self.iterations += 1
+            self.last_residual = value / norm
+            self.residuals.append(self.last_residual)
+
+        solution, residual, size = module.zeros_like(b), b, norm
+        for _ in range(cycles):
+            y = gmres_cycle(
+                lambda vector: product(cycle.cycle(vector)),
+                residual,
+                size,
+                self.rtol * norm,
+                restart,
+                self._basis,
+                report,
+            )
+            if y is None:
+                self.last_residual = float("nan")
+                break
+            solution = solution + cycle.cycle(y)
+            residual = b - product(solution)
+            size = float(module.linalg.norm(residual))
+            self.last_residual = size / norm
+            if size <= self.rtol * norm or size <= self._attainable(
+                xp.to_numpy(solution), xp.to_numpy(b)
+            ):
+                return solution
+            if not np.isfinite(size):
+                break
+        raise RuntimeError(
+            "the multigrid solve did not converge in "
+            f"{self.iterations} iterations "
+            f"(relative residual {self.last_residual:.2e})"
+        )
+
+    def _solve_on_device(self, right_hand_side: Any) -> Any:
+        """`_solve_real` for a CuPy right-hand side: the unknowns on the device."""
+        module = xp.get_array_module(right_hand_side)
+        b = module.asarray(right_hand_side, dtype=float)
+        exponent = int(np.frexp(float(abs(b).max()))[1]) if b.size else 0
+        b = module.ldexp(b, module.int32(-exponent))
+        norm = float(module.linalg.norm(b))
+        self.iterations = 0
+        self.residuals = []
+        self.last_residual = 0.0 if norm == 0.0 else 1.0
+        if norm == 0.0:
+            return module.zeros_like(b)
+        if self.symmetric:
+            solution = self._conjugate_gradients(b, norm)
+        else:
+            solution = self._gmres_on_device(b, norm)
+        return module.ldexp(solution, module.int32(exponent))
+
     def _solve_real(self, right_hand_side: np.ndarray) -> np.ndarray:
         """Solve a real right-hand side, starting from zero."""
         b = np.ascontiguousarray(right_hand_side, dtype=float)
@@ -693,7 +821,9 @@ class CellMultigrid:
         return np.ldexp(solution, exponent)
 
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
-        """The unknowns for the right-hand side, to ``rtol``."""
+        """The unknowns for the right-hand side, to ``rtol``; a real CuPy one on the device."""
+        if xp.is_gpu(right_hand_side):
+            return self._solve_on_device(right_hand_side)
         rhs = np.asarray(right_hand_side)
         if np.iscomplexobj(rhs):
             if not np.any(np.imag(rhs)):
@@ -2305,6 +2435,11 @@ class CellOperator:
         self._fast_mode = False
         self._fast: CompiledCellSolver | None = None
         self._fast_options: dict[str, Any] | None = None
+        # the general operator beside the compiled solver, for CuPy sources, with the
+        # diffusion, reaction and conditions it has
+        self._beside: tuple[CellOperator, tuple[Any, ...]] | None = None
+        # device copies of the vectors of `_solve_on_device`, with the host ones
+        self._device_vectors: tuple[tuple[Any, ...], tuple[Any, ...]] | None = None
         #: How the last `solve` went: ``"direct"`` (LU), an integer (the
         #: corrections with a previous LU factorization) or ``"iterative"``.
         self.last_solve: str | int = "direct"
@@ -2339,6 +2474,7 @@ class CellOperator:
         self._fast_mode = False
         self._fast = None
         self._fast_options = None
+        self._beside = None
         self.solver = None
         self._chosen_backend = None
         self._classify_bodies()
@@ -2850,8 +2986,10 @@ class CellOperator:
         iterative solver is evicted, which is what bounds the memory kept by a
         solver that is no longer needed.
         """
+        self._device_vectors = None
         if self._fast_mode:
             self._fast = None
+            self._beside = None
             self.solver = None
             return
         self._factorization = None
@@ -2907,6 +3045,7 @@ class CellOperator:
                     **self._fast_options,
                 )
                 new.solver = new._fast
+                new._beside = None  # its hierarchy is the old one
                 new._fast_options = dict(self._fast_options)
                 return new
             cells = copy(self.cells)
@@ -3084,6 +3223,172 @@ class CellOperator:
             return real + 1j * imag
         return solver.solve(np.ascontiguousarray(right_hand_side))
 
+    def _ready_iterative(self) -> None:
+        """Set the iterative solver up, or give it the current matrix."""
+        if self.solver is None:
+            self._setup_iterative()
+        elif self._solver_matrix is not self.matrix:
+            update = getattr(self.solver, "update", None)
+            if callable(update):
+                self._check_anchored(self.reaction)
+                update(self._system)
+                self._solver_matrix = self.matrix
+                self.solver_updates += 1
+            else:
+                self._setup_iterative()
+
+    def _general_operator(self) -> CellOperator:
+        """The operator with a multigrid of assembled levels, beside the compiled solver."""
+        # these are replaced by a change, never written into
+        current = (self.diffusion, self.reaction, self._faces)
+        if self._beside is not None:
+            general, had = self._beside
+            changed = [
+                k
+                for k, (new, old) in enumerate(zip(current, had, strict=True))
+                if new is not old
+            ]
+            if not changed:
+                return general
+            self._beside = None  # an error below must not leave it half changed
+            if len(changed) == 1:
+                if changed[0] == 0:
+                    general.set_diffusion(self.diffusion)
+                elif changed[0] == 1:
+                    general.set_reaction(self.reaction)
+                else:
+                    general.set_conditions(self._faces)
+                self._beside = (general, current)
+                return general
+        options = self._fast_options
+        assert options is not None
+        general = CellOperator(
+            self.cells.hierarchy,
+            diffusion=self.diffusion,
+            reaction=float(self.reaction),
+            faces=dict(self._faces),
+            mean=self._mean,
+            coarse_fine=self.coarse_fine,
+            cells=self.cells,
+            rtol=self.rtol,
+            backend=CellMultigridBackend(
+                **options, coarsest_unknowns=COARSEST_UNKNOWNS
+            ),
+        )
+        self._beside = (general, current)
+        return general
+
+    def _device_operator(self) -> CellOperator | None:
+        """The operator whose multigrid solves CuPy sources; ``None`` if the host does."""
+        if hasattr(self, "_cut_cell"):
+            return None
+        self._check_layout()
+        if self._fast_mode:
+            return self._general_operator()
+        if not self._num_unknowns or not isinstance(
+            self._chosen_backend, CellMultigridBackend
+        ):
+            return None
+        prescribed = (self._constant, self._values, self._float_source)
+        if any(np.any(np.imag(values)) for values in prescribed):
+            return None
+        self._ready_iterative()
+        return self
+
+    def _vectors_on_device(self) -> tuple[Any, ...]:
+        """The volumes, free cells and prescribed values on the device, copied once."""
+        # replaced by a change, never written into
+        hosts = (
+            self.cells,
+            self.free,
+            self._constant,
+            self._values,
+            self._float_source,
+            self._owner,
+        )
+        kept = self._device_vectors
+        if kept is None or any(
+            new is not old for new, old in zip(hosts, kept[0], strict=True)
+        ):
+            # the cells of the floating bodies and the unknown each takes
+            bodies = np.flatnonzero(self._owner >= 0)
+            columns = self._float_column[self._owner[bodies]]
+            bodies = bodies[columns >= 0]
+            columns = self.free.size + columns[columns >= 0]
+            whole = not self._embedded
+            copies = (
+                xp.to_cupy(self.cells.volumes),
+                None if whole else xp.to_cupy(self.free),
+                xp.to_cupy(
+                    np.concatenate(
+                        (np.real(self._constant), np.real(self._float_source))
+                    )
+                ),
+                xp.to_cupy(np.ascontiguousarray(np.real(self._values))),
+                xp.to_cupy(bodies),
+                xp.to_cupy(columns),
+            )
+            self._device_vectors = kept = (hosts, copies)
+        return kept[1]
+
+    def _solve_on_device(
+        self, source: Any, potential: str | None, integrated: Any, charge: Any
+    ) -> Any:
+        """`solve` for a CuPy source: the solution on the device."""
+        given = source if integrated is None else integrated
+        operator = None
+        if (
+            charge is None
+            and (source is None or integrated is None)
+            and given.dtype.kind != "c"
+        ):
+            operator = self._device_operator()
+        if operator is None:
+            if getattr(self.backend, "name", None) == "auto":
+                warnings.warn(
+                    "backend='auto' of CellOperator solves this source on the host: "
+                    "the device arrays are copied to and from the host",
+                    RuntimeWarning,
+                    stacklevel=4,
+                )
+            host = [
+                xp.to_numpy(value) if xp.is_gpu(value) else value
+                for value in (source, integrated)
+            ]
+            return xp.to_cupy(
+                self.solve(host[0], potential, integrated=host[1], charge=charge)
+            )
+        module = xp.get_array_module(given)
+        count = self.cells.num_cells
+        if integrated is not None and integrated.shape != (count,):
+            raise ValueError(
+                f"expected values on the {count} cells, got {integrated.shape}"
+            )
+        volumes, free, constant, values, bodies, columns = operator._vectors_on_device()
+        load = module.broadcast_to(module.asarray(given, dtype=float), (count,))
+        if integrated is None:
+            load = load * volumes
+        right_hand_side = constant.copy()
+        right_hand_side[: operator.free.size] += load if free is None else load[free]
+        solver = operator.solver
+        try:
+            unknowns = solver.solve(right_hand_side)
+        finally:
+            self.iterations = int(solver.iterations)
+            self.last_solve = "iterative"
+        if free is None:
+            result = unknowns
+        else:
+            result = values.copy()
+            result[free] = unknowns[: operator.free.size]
+            result[bodies] = unknowns[columns]
+        if potential is not None:
+            hierarchy = self.cells.hierarchy
+            if potential not in hierarchy.field_names:
+                hierarchy.allocate_field(potential, dtype=float)
+            self.cells.to_patches(xp.to_numpy(result), potential)
+        return result
+
     @sp.profile("patchwork.cell_operator_solve", tags=PROFILE_TAGS)
     def solve(
         self,
@@ -3101,7 +3406,14 @@ class CellOperator:
         charge. Body cells hold their values. With ``potential`` the result is
         also written to the cell-centered field of that name (allocated, complex
         if needed, on first use).
+
+        A CuPy ``source`` or ``integrated`` gives a CuPy solution. The multigrid
+        solves it on the device; where the operator uses the compiled solver, a
+        general one is assembled beside it at the first such solve. The other
+        backends, complex values and cut cells are solved on the host, with copies.
         """
+        if xp.is_gpu(source) or xp.is_gpu(integrated):
+            return self._solve_on_device(source, potential, integrated, charge)
         if hasattr(self, "_cut_cell"):
             result = self._cut_cell.solve(
                 source,
@@ -3138,17 +3450,7 @@ class CellOperator:
         unknowns = None
         self.last_solve = "direct"
         if self._num_unknowns and not self._is_lu(self._chosen_backend):
-            if self.solver is None:
-                self._setup_iterative()
-            elif self._solver_matrix is not self.matrix:
-                update = getattr(self.solver, "update", None)
-                if callable(update):
-                    self._check_anchored(self.reaction)
-                    update(self._system)
-                    self._solver_matrix = self.matrix
-                    self.solver_updates += 1
-                else:
-                    self._setup_iterative()
+            self._ready_iterative()
             try:
                 unknowns = self._solve_iterative(right_hand_side)
             finally:

@@ -74,6 +74,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The CUDA versions of `cell_keys`, `owner_masks` and `owner_points` (`cell_key`, `owner_mask`, `owner`)
   divide only next to a lattice plane, with the same result. The `finest_spacing` argument of these kernels
   holds the inverse spacings after the spacings; the host versions read only the spacings.
+- `CellOperator.solve` takes a CuPy source and gives a CuPy solution; before, it raised. The multigrid solves it on
+  the GPU, by CG or a GMRES of its own, also in 1D and 3D, with bodies and with several patches: 0.66 million cells in
+  2D take 21 ms on an RTX PRO 4000. The first such solve assembles the operator on the host. The other backends,
+  complex values and cut cells are solved on the host, with copies.
 - `NodalPoisson(backend="multigrid")` runs its default V-cycle (Chebyshev smoothing) on the GPU for a CuPy source,
   with the new kernels `csr_chebyshev` and `csr_combine`; before, every iteration cycled on the host. A solve
   with 0.65 million unknowns in 2D takes 15 instead of 670 ms on an RTX PRO 4000, with 0.69 million in 3D 21 instead of 970.

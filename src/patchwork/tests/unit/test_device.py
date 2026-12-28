@@ -422,6 +422,19 @@ def test_the_default_multigrid_solve_on_the_device_gives_what_the_host_one_gives
     assert "DEVICE_SOLVE_OK 54 cases" in done.stdout
 
 
+def test_the_cell_solve_on_the_device_gives_what_the_host_one_gives() -> None:
+    done = kernel_testing.run_in_fake_cupy_subprocess(
+        "import cunumpy as xp\n"
+        "from cunumpy import kernel_testing\n"
+        "from patchwork.tests.unit._device_cell_job import main\n"
+        "with kernel_testing.fake_cupy_session(), \\\n"
+        "        xp.kernels.use_device_kernel_implementation('cuda'):\n"
+        "    main()\n",
+        timeout=900,
+    )
+    assert "DEVICE_CELLS_OK 36 cases" in done.stdout
+
+
 FIELDS_CHECK = """
 import numpy as np
 import cunumpy as xp
