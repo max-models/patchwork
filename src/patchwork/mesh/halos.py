@@ -53,6 +53,7 @@ from patchwork.kernels.fast_index_transfer import kernel as _fast_index_transfer
 from patchwork.kernels.fast_local_halo import kernel as _fast_local_halo_kernel
 from patchwork.kernels.fast_restrict import kernel as _fast_restrict_kernel
 from patchwork.kernels.fast_restrict_means import kernel as _fast_restrict_means_kernel
+from patchwork.kernels.flat_rows import kernel as _flat_rows_kernel
 from patchwork.kernels.row_sum import kernel as _row_sum_kernel
 from patchwork.kernels.uniform_row_sum import kernel as _uniform_row_sum_kernel
 from patchwork.mesh.hierarchy import staggering
@@ -552,6 +553,92 @@ def _uniform_rows_into(target: Any, source: Any, samples: Any) -> bool:
     return False
 
 
+def _last_writes(*targets: np.ndarray) -> list[Any]:
+    """Which entries of ``targets`` write a point last, one selection per array.
+
+    The arrays are written one after the other, each in its order. Several patches
+    copy into a node they share: on the host the last copy counts, and on the device,
+    where the order is open, it must be the only one.
+    """
+    every = np.concatenate(targets)
+    number = np.arange(every.size)
+    writer = np.empty(int(every.max(initial=-1)) + 1, dtype=np.int64)
+    writer[every] = number  # NumPy keeps the last value of a repeated index
+    keep = writer[every] == number
+    if keep.all():
+        return [slice(None)] * len(targets)
+    return np.split(keep, np.cumsum([target.size for target in targets])[:-1])
+
+
+class _DeviceRows:
+    """Copies and weighted rows of a flat field on the device, in one kernel launch.
+
+    The launch is bound to the field's flat array once and again when that array is
+    another one (after `AMRHierarchy.add_patch`, a regrid, swapped time levels). One
+    launch is kept per pair of field and source: the fields of one geometry share a
+    schedule. `make` gives None where the kernel does not apply.
+    """
+
+    def __init__(self, tables: tuple[np.ndarray, ...]) -> None:
+        self._tables = tuple(xp.asarray(table) for table in tables)
+        self._points = int(tables[1].size + tables[2].size)
+        self._launches: dict[tuple[str, str], tuple[Any, Any, Any]] = {}
+
+    @classmethod
+    def make(
+        cls,
+        copy_from: np.ndarray,
+        copy_to: np.ndarray,
+        target: np.ndarray,
+        samples: np.ndarray,
+        weights: np.ndarray,
+        *dtypes: Any,
+    ) -> _DeviceRows | None:
+        """The rows on the device; None on the host and where the kernel cannot run.
+
+        ``dtypes`` are those of the fields: the kernel takes float64 only, and point
+        numbers below 2^31. ``weights`` has one row per target or one for all.
+        """
+        if xp.get_backend() == "numpy" or any(
+            np.dtype(dtype) != np.float64 for dtype in dtypes
+        ):
+            return None
+        copied, summed = _last_writes(copy_to, target)
+        copy_from, copy_to = copy_from[copied], copy_to[copied]
+        target, samples = target[summed], samples[summed]
+        if weights.shape[0] != 1:
+            weights = weights[summed]
+        written = np.concatenate([copy_to, target])
+        read = np.concatenate([copy_from, samples.reshape(-1)])
+        largest = max(int(written.max(initial=0)), int(read.max(initial=0)))
+        if largest > np.iinfo(np.int32).max:
+            return None
+        marked = np.zeros(largest + 1, dtype=bool)
+        marked[written] = True
+        if marked[read].any():
+            return None  # the threads would race
+        indices = (copy_from, copy_to, target, samples)
+        return cls(
+            (
+                *(np.ascontiguousarray(index, dtype=np.int32) for index in indices),
+                np.ascontiguousarray(weights, dtype=np.float64),
+            )
+        )
+
+    def launch(self, data: Any, source: Any, names: tuple[str, str]) -> None:
+        """Write into ``data``, reading ``source``: the flat arrays of the fields ``names``."""
+        if not self._points:
+            return
+        bound = self._launches.get(names)
+        if bound is None or bound[0] is not data or bound[1] is not source:
+            kernel: Any = _flat_rows_kernel.cuda_kernel
+            launch = kernel.bind(data, source, *self._tables, n_threads=self._points)
+            bound = self._launches[names] = (data, source, launch)
+        bound[2].launch()
+
+
+_NO_COPIES = np.zeros(0, dtype=np.int64)
+
 INTERPOLATIONS = ("bilinear", "quadratic")
 
 
@@ -1049,6 +1136,11 @@ class HaloExchange:
     over the hierarchy's communicator, as is `execute`.
     """
 
+    def _on_device(self, rows: tuple[np.ndarray, ...], *dtypes: Any) -> bool:
+        """Whether one kernel launch does the whole exchange of one rank (`_DeviceRows`)."""
+        self._device_rows = _DeviceRows.make(*rows, *dtypes)
+        return self._device_rows is not None
+
     def __init__(
         self,
         hierarchy: AMRHierarchy,
@@ -1120,6 +1212,7 @@ class HaloExchange:
         self._local_plans: dict[str, tuple] = {}
         self._grouped_fill: Any = None
         self._mpi_fill: Any = None
+        self._device_rows: _DeviceRows | None = None
         self._shared: list[Any] = []
         if not self._width:
             return
@@ -1140,6 +1233,21 @@ class HaloExchange:
                 host = xp.get_backend() == "numpy"
                 same_source = rows["same_source"]
                 same_target = rows["same_target"]
+                target = rows["interp_target"]
+                if not host:
+                    if rows.get("compact"):
+                        # the device gathers whole rows, so they are made once
+                        stencil, weights = _expanded_rows(
+                            stencil, weights, rows["interp_strides"]
+                        )
+                    if self._on_device(
+                        (same_source, same_target, target, stencil, weights),
+                        spec["dtype"],
+                        source_spec["dtype"],
+                    ):
+                        return
+                    last, _ = _last_writes(same_target, target)
+                    same_source, same_target = same_source[last], same_target[last]
                 self._serial_copy = (
                     (same_source, same_target)
                     if host
@@ -1147,16 +1255,10 @@ class HaloExchange:
                 )
                 self._copy_count = int(same_target.size)
                 self._local_copy_count = self._copy_count
-                target = rows["interp_target"]
                 if rows.get("compact") and host:
                     self._compact = (target, stencil, weights, rows["interp_strides"])
                     self._fill_mode = "compact"
                 else:
-                    if rows.get("compact"):
-                        # the device gathers whole rows, so they are made once
-                        stencil, weights = _expanded_rows(
-                            stencil, weights, rows["interp_strides"]
-                        )
                     self._interpolated = (
                         (target, stencil, weights)
                         if host
@@ -1319,6 +1421,15 @@ class HaloExchange:
         if comm.Get_size() == 1:
             values = slot_flat[stencil[mine]]
             host = xp.get_backend() == "numpy"
+            if not host:
+                if self._on_device(
+                    (source_flat, target_flat, flat[mine], values, weights[mine]),
+                    spec["dtype"],
+                    source_spec["dtype"],
+                ):
+                    return
+                last, _ = _last_writes(target_flat, flat[mine])
+                source_flat, target_flat = source_flat[last], target_flat[last]
             self._serial_copy = (
                 xp.asarray(source_flat.astype(np.intp)),
                 xp.asarray(target_flat.astype(np.intp)),
@@ -1620,6 +1731,9 @@ class HaloExchange:
                 if flat is not None
                 else flat_field(self._hierarchy, source_name).data
             )
+        if self._device_rows is not None:
+            self._device_rows.launch(data, source, (field_name, source_name))
+            return
         applied_fill = False
         if (
             self._fill_mode is not None
@@ -1898,6 +2012,29 @@ class Restriction:
     Collective over the hierarchy's communicator, as is `execute`.
     """
 
+    def _gathered_step(
+        self, target: np.ndarray, samples: np.ndarray, weights: np.ndarray
+    ) -> list[Any] | None:
+        """The rows of one level as arrays for a weighted gather."""
+        return _gathered(target, samples, weights, narrow=self._uniform)
+
+    def _one_rank_step(
+        self, target: np.ndarray, samples: np.ndarray, weights: np.ndarray
+    ) -> _DeviceRows | list[Any] | None:
+        """The rows of one level that only this rank reads and writes."""
+        dtype = self._hierarchy._field_specs[self._name]["dtype"]
+        rows = _DeviceRows.make(
+            _NO_COPIES,
+            _NO_COPIES,
+            target,
+            samples,
+            weights[:1] if self._uniform else weights,
+            dtype,
+        )
+        return (
+            rows if rows is not None else self._gathered_step(target, samples, weights)
+        )
+
     def __init__(self, hierarchy: AMRHierarchy, name: str) -> None:
         """Find the fine points of every coarse point under a finer patch."""
         spec = hierarchy._field_specs[name]
@@ -1976,11 +2113,8 @@ class Restriction:
                     chosen = slice(None)
                 else:
                     chosen = np.flatnonzero(level_column == level)
-                local = _gathered(
-                    targets[chosen, 0],
-                    sample_flat[chosen],
-                    weights[chosen],
-                    narrow=self._uniform,
+                local = self._one_rank_step(
+                    targets[chosen, 0], sample_flat[chosen], weights[chosen]
                 )
                 self._steps.append((level, None, (None, None), local, (None, None)))
             return
@@ -2064,11 +2198,8 @@ class Restriction:
                 mine = rank == me
                 flats = sample_flat[chosen].reshape(-1, width)
                 if comm.Get_size() == 1:
-                    local = _gathered(
-                        flat,
-                        sample_flat[chosen],
-                        weights[chosen],
-                        narrow=self._uniform,
+                    local = self._one_rank_step(
+                        flat, sample_flat[chosen], weights[chosen]
                     )
                     self._steps.append((level, None, (None, None), local, (None, None)))
                     continue
@@ -2159,17 +2290,13 @@ class Restriction:
                     narrow=self._uniform,
                 )
             local &= mine
+            step = self._one_rank_step if comm.Get_size() == 1 else self._gathered_step
             self._steps.append(
                 (
                     level,
                     plan,
                     (means, mean),
-                    _gathered(
-                        flat[local],
-                        flats[local],
-                        weight[local],
-                        narrow=self._uniform,
-                    ),
+                    step(flat[local], flats[local], weight[local]),
                     (scratch, remote),
                 )
             )
@@ -2336,6 +2463,9 @@ class Restriction:
         data = flat_field(self._hierarchy, field_name).data
         for fine_level, plan, (means, mean), local, (scratch, remote) in self._steps:
             if level is not None and fine_level != level + 1:
+                continue
+            if isinstance(local, _DeviceRows):
+                local.launch(data, data, (field_name, field_name))
                 continue
             structured = False
             if self._structured_ok and remote is None:

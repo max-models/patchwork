@@ -630,6 +630,19 @@ def test_a_second_halo_fill_and_restriction_build_and_copy_nothing() -> None:
     kernel_testing.run_in_fake_cupy_subprocess(SCHEDULES_CHECK, timeout=900)
 
 
+def test_the_device_halo_fill_and_restriction_give_what_the_host_ones_give() -> None:
+    done = kernel_testing.run_in_fake_cupy_subprocess(
+        "import cunumpy as xp\n"
+        "from cunumpy import kernel_testing\n"
+        "from patchwork.tests.unit._device_halos_job import main\n"
+        "with kernel_testing.fake_cupy_session(), \\\n"
+        "        xp.kernels.use_device_kernel_implementation('cuda'):\n"
+        "    main()\n",
+        timeout=900,
+    )
+    assert "DEVICE_HALOS_OK 154 cases" in done.stdout
+
+
 MARKERS_CHECK = """
 import numpy as np
 import cunumpy as xp
