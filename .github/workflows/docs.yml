@@ -48,6 +48,11 @@ jobs:
         examples/turing-patterns/index.html
         examples/snowflake/index.html
         examples/mandelbrot-zoom/index.html
+        examples/shock-bubble/index.html
+        examples/orszag-tang/index.html
+        examples/two-stream/index.html
+        examples/lightning/index.html
+        examples/black-hole/index.html
         examples/01-first-hierarchy/index.html
         examples/getting-started/index.html
         examples/gather-and-scatter/index.html
