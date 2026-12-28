@@ -51,6 +51,8 @@ jobs:
       kernel-cache: |
         ~/.cache/patchwork/kernels
         ~/.cache/cunumpy
+      # as in the mpirun jobs: builds for all runners, not one per processor model
+      light-env: PATCHWORK_C_FLAGS=-O3 -march=x86-64-v3
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
