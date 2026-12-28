@@ -186,10 +186,12 @@ Solvers (`src/patchwork/solvers/`):
   `coarse_fine` `conservative` (default) or `symmetric` (the only one, and the
   default, on a mapped hierarchy). Options `cut_cells=`/`cut_boundary=` (and the
   cut-cell backend options) delegate to `CutCellOperator`; `backend` is `auto`
-  (default; LU up to `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid`
+  (default; the compiled multigrid where it fits, else LU up to `AUTO_LU_UNKNOWNS`, in 3D
+  `AUTO_LU_UNKNOWNS_3D`, else multigrid), `lu`, `multigrid`
   (`CellMultigrid`), `amg` or `petsc`. On several ranks rank 0 runs the compiled multigrid
   (`CompiledCellSolver`) for all where its mesh fits, else every rank its LU. A CuPy source is solved on the device by the
-  multigrid; next to the compiled solver a general operator is made for it. Methods `solve`, `apply`, `set_diffusion`,
+  multigrid; next to the compiled solver a general operator is made for it, and `auto` leaves its LU for the multigrid above
+  `AUTO_LU_UNKNOWNS_ON_DEVICE`. Methods `solve`, `apply`, `set_diffusion`,
   `set_reaction`, `set_conditions`, `floating_values`, `face_gradients`,
   `gradient`, `curl`, `close`, `rebuild`; reuse counters `solver_setups`,
   `solver_updates`, `condition_updates`. The layout signature and invalidation

@@ -163,6 +163,74 @@ def test_auto_takes_the_lu_below_the_threshold_and_multigrid_above(
     assert large.matrix.shape[0] > 100
 
 
+@pytest.mark.parametrize(
+    ("ndim", "limit"),
+    [(1, "AUTO_LU_UNKNOWNS"), (2, "AUTO_LU_UNKNOWNS"), (3, "AUTO_LU_UNKNOWNS_3D")],
+)
+def test_the_limit_of_the_lu_depends_on_the_dimension(
+    ndim: int, limit: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mesh = AMRHierarchy(base_shape=(6,) * ndim)
+    for name in ("AUTO_LU_UNKNOWNS", "AUTO_LU_UNKNOWNS_3D"):
+        monkeypatch.setattr(cell_operator, name, 0)
+    for value, name in ((6**ndim, "lu"), (6**ndim - 1, "multigrid")):
+        monkeypatch.setattr(cell_operator, limit, value)
+        assert CellOperator(mesh, reaction=1.0)._chosen_backend.name == name
+
+
+def _matches(operator: CellOperator, source, **options) -> None:
+    """The solution of a fresh LU operator, twice."""
+    mesh = operator.cells.hierarchy
+    expected = CellOperator(mesh, backend="lu", **options).solve(source)
+    for _ in range(2):
+        found = operator.solve(source)
+        scale = np.abs(expected).max()
+        np.testing.assert_allclose(found, expected, rtol=0, atol=1e-8 * scale)
+
+
+def test_auto_takes_the_lu_only_where_the_compiled_solver_does_not_fit() -> None:
+    mesh = AMRHierarchy(base_shape=(80, 80))
+    source = np.random.default_rng(1).random(80 * 80)
+    assert CellOperator(mesh, reaction=1.0)._fast_mode
+    options = {"reaction": lambda x, y: 1.0 + x}
+    operator = CellOperator(mesh, **options)
+    assert operator._chosen_backend.name == "lu" and operator.solver is None
+    # factorized by the first host solve: a CuPy source would not need it
+    assert operator._factorization is None and operator.solver_setups == 0
+    _matches(operator, source, **options)
+    assert operator._factorization is not None and operator.solver_setups == 1
+    assert operator.last_solve == "direct"
+    operator.set_diffusion(2.0)
+    assert operator._factorization is None
+    _matches(operator, source, diffusion=2.0, **options)
+    # what does not solve is refused at once, not by the first solve
+    diffusion = np.ones(80 * 80)
+    diffusion[:240] = 0.0
+    with pytest.raises(ValueError, match="singular"):
+        CellOperator(mesh, diffusion=diffusion, reaction=lambda x, y: 0.0 * x)
+
+
+@pytest.mark.parametrize("imaginary", [0.0, 2.0])
+def test_the_lu_solves_once_for_a_real_source(imaginary: float) -> None:
+    operator = CellOperator(_mesh(12), reaction=1.0, backend="lu")
+    source = np.random.default_rng(1).random(operator.cells.num_cells)
+    real = operator.solve(source)
+    factorization, calls = operator._factorization, []
+
+    class Counted:
+        def solve(self, b: np.ndarray) -> np.ndarray:
+            calls.append(b)
+            return factorization.solve(b)
+
+    operator._factorization = Counted()
+    given = source.astype(complex)
+    given.imag = imaginary * source
+    found = operator.solve(given)
+    assert len(calls) == (1 if imaginary == 0.0 else 2)
+    np.testing.assert_array_equal(found.real, real)
+    np.testing.assert_allclose(found.imag, imaginary * real, rtol=1e-12)
+
+
 def test_multigrid_updates_coefficients_reaction_and_conditions() -> None:
     mesh = _mesh(12)
     body = EmbeddedDirichlet(
@@ -631,16 +699,6 @@ def test_a_reaction_lost_in_single_precision_is_solved(change) -> None:
     np.testing.assert_allclose(operator.solve(source), exact, rtol=1e-5)
 
 
-def _matches(operator: CellOperator, source, **options) -> None:
-    """The solution of a fresh LU operator, twice."""
-    mesh = operator.cells.hierarchy
-    expected = CellOperator(mesh, backend="lu", **options).solve(source)
-    for _ in range(2):
-        found = operator.solve(source)
-        scale = np.abs(expected).max()
-        np.testing.assert_allclose(found, expected, rtol=0, atol=1e-8 * scale)
-
-
 @pytest.mark.parametrize(("n", "reaction"), [(100, -1000.0), (148, -5000.0)])
 def test_auto_solves_a_strongly_indefinite_operator_with_the_lu(n, reaction) -> None:
     mesh = AMRHierarchy(base_shape=(n, n))
@@ -716,7 +774,10 @@ def test_auto_stays_with_the_lu_after_the_general_multigrid_failed(
 
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("wrong", [np.nan, np.inf])
-def test_a_source_that_is_not_finite_keeps_the_solver(compiled, wrong) -> None:
+def test_a_source_that_is_not_finite_keeps_the_solver(
+    compiled, wrong, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cell_operator, "AUTO_LU_UNKNOWNS", 100)
     mesh = AMRHierarchy(base_shape=(96, 96))
     operator = CellOperator(mesh, reaction=1.0 if compiled else lambda x, y: 1.0 + x)
     kind = type(operator.solver)

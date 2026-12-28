@@ -215,18 +215,29 @@ def _solve(
     """Solve with a real or complex LU for a real or complex right-hand side."""
     if not complex_matrix and np.iscomplexobj(right_hand_side):
         real = factorization.solve(np.ascontiguousarray(np.real(right_hand_side)))
+        if not np.any(np.imag(right_hand_side)):
+            return real
         imag = factorization.solve(np.ascontiguousarray(np.imag(right_hand_side)))
         return real + 1j * imag
     return factorization.solve(right_hand_side)
 
 
-#: Below this many unknowns `CellOperator(backend="auto")` takes the LU, above it
-#: the geometric multigrid. The LU's setup grows with the fill; the multigrid's
-#: solve wins once there are enough cells, and its setup is far cheaper than
-#: factorizing a large cell operator.
-AUTO_LU_UNKNOWNS = 4096
+#: Up to this many unknowns in 1D and 2D `CellOperator(backend="auto")` takes the LU where
+#: the compiled multigrid does not fit, above it the multigrid of assembled levels. A solve
+#: with the LU is 14 times faster at 250000; at 631000 the first solve, with the setup, takes
+#: as long as the multigrid's, at a million 1.4 times as long with 3 times the memory.
+AUTO_LU_UNKNOWNS = 700_000
 
-#: The same on several ranks, where only rank 0 runs the multigrid and every rank has
+#: The same in 3D, where the fill of the LU grows much faster: with a body its setup
+#: takes 1.2 times as long as the multigrid's at 19000 and 1.6 times at 31000, where it
+#: pays off after 11 solves; at 64000 it takes 4.5 times as long, with 4 times the memory.
+AUTO_LU_UNKNOWNS_3D = 20_000
+
+#: The limit once a source was a CuPy array: the multigrid solves it on the device, the LU
+#: on the host. Above it the LU is factorized at the first host solve, not before.
+AUTO_LU_UNKNOWNS_ON_DEVICE = 4096
+
+#: The limit on several ranks, where only rank 0 runs the multigrid and every rank has
 #: the LU: on one thread the multigrid's 10 iterations take 1.25 times the LU's solve at
 #: 23000 cells and as long as it at 41000.
 AUTO_LU_UNKNOWNS_ON_RANKS = 40000
@@ -928,7 +939,11 @@ class CellMultigridBackend:
 
 
 class CellAutoBackend:
-    """The default for `CellOperator`: LU below `AUTO_LU_UNKNOWNS`, else multigrid.
+    """The default for `CellOperator`: LU up to `AUTO_LU_UNKNOWNS`, else multigrid.
+
+    In 3D the limit is `AUTO_LU_UNKNOWNS_3D`, and for CuPy sources at most
+    `AUTO_LU_UNKNOWNS_ON_DEVICE`. The compiled multigrid of `CellOperator` does not go
+    through here: where it fits, it is taken above `FAST_MULTIGRID_MIN_CELLS` cells.
 
     On a mapped hierarchy or a complex operator it takes the LU. On several ranks too,
     unless `CellOperator` can take its compiled multigrid, which it does above
@@ -944,14 +959,19 @@ class CellAutoBackend:
         self.lu = LUBackend()
         self.multigrid = CellMultigridBackend(rtol=rtol)
 
-    def choose(self, system: CellSystem) -> LUBackend | CellMultigridBackend:
-        """The backend ``system`` gets."""
+    def choose(
+        self, system: CellSystem, device: bool = False
+    ) -> LUBackend | CellMultigridBackend:
+        """The backend ``system`` gets, with ``device`` the one for CuPy sources."""
         hierarchy = system.cells.hierarchy
+        limit = AUTO_LU_UNKNOWNS_3D if hierarchy.ndim == 3 else AUTO_LU_UNKNOWNS
+        if device:
+            limit = min(limit, AUTO_LU_UNKNOWNS_ON_DEVICE)
         if (
             system.complex
             or getattr(hierarchy, "mapped", False)
             or _ranks(system.comm) > 1
-            or system.num_unknowns <= AUTO_LU_UNKNOWNS
+            or system.num_unknowns <= limit
             or self.multigrid.unsupported(system) is not None
         ):
             return self.lu
@@ -1164,8 +1184,12 @@ class CellOperator:
     solves instead of a factorization; `last_solve` tells which it was.
 
     ``backend`` picks the linear solver: ``"auto"`` (the default) takes the
-    direct LU when there are at most `AUTO_LU_UNKNOWNS` unknowns and the
-    geometric multigrid (`CellMultigrid`) above that; ``"lu"`` is the direct
+    compiled multigrid where it fits (more than `FAST_MULTIGRID_MIN_CELLS` cells, one
+    centred ``n x n`` patch per level, a constant reaction, constant conditions, no
+    bodies), else the direct LU up to `AUTO_LU_UNKNOWNS` unknowns (`AUTO_LU_UNKNOWNS_3D`
+    in 3D) and the geometric multigrid (`CellMultigrid`) above that. After the first CuPy
+    source it takes `CellMultigrid`, which solves on the device, already above
+    `AUTO_LU_UNKNOWNS_ON_DEVICE`; ``"lu"`` is the direct
     SuperLU path (the old bit-for-bit path, with `reuse_factorization`);
     ``"multigrid"`` is `CellMultigrid` (bilinear cell-centred coarsening over
     the hierarchy, Chebyshev--Jacobi smoothing, CG for symmetric operators and
@@ -2189,10 +2213,10 @@ class CellOperator:
         if isinstance(backend, CellAutoBackend):
             count = self.cells.num_cells
             hierarchy = self.cells.hierarchy
-            least = AUTO_LU_UNKNOWNS
+            least = FAST_MULTIGRID_MIN_CELLS
             if _ranks(hierarchy.comm) > 1:
-                least = AUTO_LU_UNKNOWNS_ON_RANKS
-            if count > FAST_MULTIGRID_MIN_CELLS and count > least:
+                least = max(least, AUTO_LU_UNKNOWNS_ON_RANKS)
+            if count > least:
                 return backend.multigrid
         return None
 
@@ -2466,6 +2490,8 @@ class CellOperator:
         self._system: CellSystem | None = None
         #: Whether `CellMultigrid` failed on this operator: ``"auto"`` takes the LU instead.
         self._multigrid_failed = False
+        #: Whether a source was a CuPy array: ``"auto"`` takes `CellMultigrid` earlier.
+        self._on_device = _moved is not None and _moved[0]._on_device
         self._fast_mode = False
         self._fast: CompiledCellSolver | None = None
         self._fast_options: dict[str, Any] | None = None
@@ -2658,8 +2684,7 @@ class CellOperator:
             if _ranks(comm) == 1 and not np.all(np.isfinite(solver._b)):
                 raise  # the source is at fault, not the solver
             # large jumps of the coefficient, or values outside the range of its
-            # float32 levels: the general multigrid (on several ranks the LU of
-            # `CellAutoBackend`) takes them, from here on
+            # float32 levels: the LU or the general multigrid takes them, from here on
             with self._all_or_nothing():
                 self._assemble_general()
             return self.solve(source, potential, integrated=integrated)
@@ -2930,7 +2955,7 @@ class CellOperator:
         if backend.name == "auto":
             if self._multigrid_failed:
                 return backend.lu  # type: ignore[attr-defined]
-            return backend.choose(system)  # type: ignore[attr-defined]
+            return backend.choose(system, device=self._on_device)  # type: ignore[attr-defined]
         if self._is_lu(backend):
             return backend
         if system.complex:
@@ -2952,6 +2977,18 @@ class CellOperator:
                 f"on {ranks} ranks use backend='lu'"
             )
         return backend
+
+    def _device_would_change(self) -> bool:
+        """Whether ``"auto"`` leaves its LU for `CellMultigrid` at a CuPy source."""
+        backend = self.backend
+        return (
+            isinstance(backend, CellAutoBackend)
+            and not self._fast_mode
+            and not self._on_device
+            and self._system is not None
+            and self._is_lu(self._chosen_backend)
+            and backend.choose(self._system, device=True) is backend.multigrid
+        )
 
     def _factorize_matrix(self) -> None:
         self._check_anchored(self.reaction)
@@ -3044,6 +3081,8 @@ class CellOperator:
             del old_factors
             if reuse:
                 self.solver_updates += 1
+            elif self._factorize and self._device_would_change():
+                self._check_anchored(self.reaction)  # factorized by a host solve
             elif self._factorize:
                 self._factorize_matrix()
         else:
@@ -3393,12 +3432,16 @@ class CellOperator:
             return None
         if self._fast_mode:
             return self._general_operator()
+        prescribed = (self._constant, self._values, self._float_source)
+        if any(np.any(np.imag(values)) for values in prescribed):
+            return None
+        if self._device_would_change():
+            with self._all_or_nothing():
+                self._on_device = True
+                self._new_matrix()
         if not self._num_unknowns or not isinstance(
             self._chosen_backend, CellMultigridBackend
         ):
-            return None
-        prescribed = (self._constant, self._values, self._float_source)
-        if any(np.any(np.imag(values)) for values in prescribed):
             return None
         self._ready_iterative()
         return self
