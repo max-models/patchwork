@@ -359,26 +359,28 @@ def _gauss_seidel_poisson(singular: bool = False):
     return NodalPoisson(mesh, faces=faces, backend=backend)
 
 
+@pytest.mark.parametrize("values", [np.float32, np.float64])
 @pytest.mark.parametrize("singular", [False, True])
-def test_the_cuda_vcycle_gives_what_the_host_one_gives(singular: bool) -> None:
+def test_the_cuda_vcycle_gives_what_the_host_one_gives(
+    singular: bool, values: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("patchwork.solvers.multigrid.CYCLE_VALUES", values)
     multigrid = _gauss_seidel_poisson(singular).solver
     arguments = multigrid._compiled
     assert arguments is not None and multigrid.num_levels > 2
     b = np.random.default_rng(3).standard_normal(multigrid.matrix.shape[0])
-    order = multigrid._orders[0]
+    assert arguments["a"][2].dtype == np.int32 and arguments["a"][3].dtype == values
     host = multigrid.cycle(b)
-    renumbered = np.empty_like(b)
+    device = np.empty_like(b)
     work = tuple(np.zeros_like(array) for array in arguments["work"])
     kernel_testing.emulate_cuda_kernel(
-        multigrid_vcycle.kernel.cuda_kernel,
+        multigrid_vcycle.kernel.cuda_kernel.instantiate(Index=np.int32, Value=values),
         arguments["levels"], arguments["offsets"], *arguments["a"],
         *arguments["p"], *arguments["r"], arguments["coarse"],
         *arguments["colours"], multigrid.smoothing_steps, 1,
-        np.ascontiguousarray(b[order]), renumbered, *work,
+        arguments["order"], b, device, *work,
         grid=1, block=64,
     )  # fmt: skip
-    device = np.empty_like(b)
-    device[order] = renumbered
     assert np.allclose(device, host, rtol=0, atol=1e-12 * abs(host).max())
 
 

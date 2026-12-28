@@ -70,7 +70,7 @@ src/patchwork/
                          _types.py, _method_checks.py
   kernels/               compiled kernels of the fields and of the AMR spaces, one folder each
     locate_points/  cell_keys/  owner_points/  owner_masks/  deposit_nodes/
-    deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/  gather_blocks/  multigrid_vcycle/
+    deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/  gather_blocks/  multigrid_vcycle/  csr_cg_step/
     gather_linear_*  scatter_linear_*  gather_quadratic_* ...  scatter_patches_*  gather_patches_*
                          (catalog.py lists the field kernels)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
@@ -266,7 +266,7 @@ Multigrid (`solvers/multigrid.py`): `coarser_hierarchies` drops levels and then 
 the base level; prolongations come from `CompositeNodes.evaluation`, coarse operators
 are Galerkin products; Chebyshev or Gauss-Seidel smoothing, LU on the coarsest level;
 the V-cycle preconditions CG (GMRES with embedded bodies). The cycle itself can run as
-the `multigrid_vcycle` kernel (Gauss-Seidel), or on the GPU as `DeviceCycle` (Chebyshev; kernels
+the `multigrid_vcycle` kernel (Gauss-Seidel, single-precision matrices), with the CG steps in `csr_cg_step`, or on the GPU as `DeviceCycle` (Chebyshev; kernels
 `csr_chebyshev` and `csr_combine`). `solvers/distributed_multigrid.py` splits the levels above
 `GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, each rank's box of every level
 from `LeafLattice` without any `CompositeNodes`, `_Level` per level, ghosts by

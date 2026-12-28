@@ -7,6 +7,7 @@ and must write the same arrays.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import itertools
 from pathlib import Path
 
@@ -344,6 +345,43 @@ def test_csr_kernels(threads):
     _compare("csr_relax", [ptr, idx, colour.data, 10, 20, threads, out, x])
 
 
+@pytest.mark.parametrize("threads", [1, 3])
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+@pytest.mark.parametrize("rows", [0, 1, 60, 8191, 8192, 9001])
+def test_csr_cg_step(rows, index, threads):
+    """Three steps of conjugate gradients, each from the arrays the one before left."""
+    rng = np.random.default_rng(14)
+    off = rng.uniform(-1.0, 0.0, max(rows - 1, 0))
+    matrix = sparse.csr_matrix((rows, rows))
+    if rows > 1:
+        matrix = sparse.diags([off, np.full(rows, 2.5), off], [-1, 0, 1]).tocsr()
+    elif rows:
+        matrix = 2.5 * sparse.eye(1, format="csr")
+    rows_of = [matrix.indptr.astype(index), matrix.indices.astype(index), matrix.data]
+    b, z = rng.normal(size=(2, rows))
+    args = [*rows_of, threads, z, *np.full((3, rows), 0.0), b, np.zeros(3)]
+    before = b @ b
+    for _ in range(3):
+        _compare("csr_cg_step", args, 1e-12)
+        args = _run("csr_cg_step", "cpp", args)
+        image, x, residual, sums = args[-4:]
+        np.testing.assert_allclose(residual, b - matrix @ x, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(sums[2], residual @ residual, rtol=1e-12)
+        np.testing.assert_allclose(image, matrix @ args[5], rtol=0, atol=1e-13)
+        args[4] = residual / 2.5
+    assert rows < 2 or sums[2] < before
+
+
+def test_csr_cg_step_breaks_down_to_nan():
+    """A direction of zero gives NaN sums in both versions, as the caller expects."""
+    matrix = sparse.eye(4, format="csr")
+    zeros = np.zeros((3, 4))
+    args = [matrix.indptr, matrix.indices, matrix.data, 1, np.zeros(4), *zeros]
+    for version in ("numpy", "cpp"):
+        found = _run("csr_cg_step", version, [*args, np.ones(4), np.zeros(3)])
+        assert np.isnan(found[-1][2])
+
+
 def _block(rng, shape, ghost, shifts_3d):
     """A block, the shifts of its stencil in the box, and random coefficients."""
     box = np.array(shape) + 2 * np.array(ghost)
@@ -422,8 +460,10 @@ def test_block_transfers(shape, threads):
 
 @pytest.mark.parametrize("threads", [1, 3])
 @pytest.mark.parametrize("sweeps", [1, 2])
-def test_multigrid_vcycle(sweeps, threads):
-    """Three levels of the 1D Laplacian with red-black sweeps."""
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+@pytest.mark.parametrize("values", [np.float32, np.float64])
+def test_multigrid_vcycle(sweeps, threads, index, values):
+    """Three levels of the 1D Laplacian with red-black sweeps, the unknowns shuffled."""
     rng = np.random.default_rng(13)
     sizes = [15, 7, 3]
     matrices, transfers = [], []
@@ -453,12 +493,13 @@ def test_multigrid_vcycle(sweeps, threads):
         return [
             np.concatenate(pointers).astype(np.int64),
             np.array(starts, dtype=np.int64),
-            np.concatenate([b.indices for b in blocks]).astype(np.int64),
-            np.concatenate([b.data for b in blocks]),
+            np.concatenate([b.indices for b in blocks]).astype(index),
+            np.concatenate([b.data for b in blocks]).astype(values),
         ]
 
     color_start = [0, 8, 15, 0, 4, 7]
     b = rng.normal(size=15)
+    shuffled = rng.permutation(15)  # the unknown of every row
     args = [
         3,
         np.array([0, 15, 22, 25], dtype=np.int64),
@@ -470,6 +511,7 @@ def test_multigrid_vcycle(sweeps, threads):
         np.array([0, 3, 6], dtype=np.int64),
         sweeps,
         threads,
+        shuffled.astype(index),
         b,
         np.zeros(15),
     ]
@@ -477,10 +519,16 @@ def test_multigrid_vcycle(sweeps, threads):
     args += list(np.zeros((3, 25)))
     # the work arrays bs, xs and rs are free to differ
     expected = _run("multigrid_vcycle", "numpy", args)[solution]
-    found = _run("multigrid_vcycle", "cpp", args)[solution]
-    np.testing.assert_allclose(found, expected, rtol=0, atol=1e-13)
+    versions = ["cpp"]
+    if importlib.util.find_spec("pyccel") is not None:
+        versions.append("pyccel")
+    for version in versions:
+        found = _run("multigrid_vcycle", version, args)[solution]
+        np.testing.assert_allclose(found, expected, rtol=0, atol=1e-13)
     fine = matrices[0]
-    assert np.linalg.norm(b - fine @ found) < 0.3 * np.linalg.norm(b)
+    assert np.linalg.norm(b[shuffled] - fine @ found[shuffled]) < 0.3 * np.linalg.norm(
+        b
+    )
 
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf, 1e19, -1e19, 1e300])

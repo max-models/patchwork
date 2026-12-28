@@ -44,6 +44,7 @@ def multigrid_vcycle(
     color_level,
     sweeps,
     num_threads,
+    order,
     b,
     x,
     bs,
@@ -62,7 +63,7 @@ def multigrid_vcycle(
         groups.append(
             [np.arange(bounds[c], bounds[c + 1]) for c in range(bounds.size - 1)]
         )
-    rights = [np.asarray(b, dtype=float)]
+    rights = [np.asarray(b, dtype=float)[order]]
     lefts = []
     for k in range(levels - 1):
         matrix = operators[k]
@@ -79,4 +80,4 @@ def multigrid_vcycle(
         current = colour_sweeps(
             operators[k], current, rights[k], groups[k], sweeps, False
         )
-    x[:] = current
+    x[order] = current

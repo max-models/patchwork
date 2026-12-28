@@ -25,6 +25,10 @@ from patchwork import (
     Neumann,
     NodalPoisson,
 )
+from patchwork.solvers import multigrid
+
+# the serial cycle in double precision, so that both agree to round-off
+multigrid.CYCLE_VALUES = np.float64
 
 WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
