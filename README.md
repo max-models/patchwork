@@ -241,7 +241,7 @@ mesh = AMRHierarchy.load("state.h5")
 data = mesh.to_xarray(level=0, length_units="m")  # coordinates, units and names
 ```
 
-[`tutorials/17_output_and_restart.ipynb`](tutorials/17_output_and_restart.ipynb)
+[`tutorials/meshes/17_output_and_restart.ipynb`](tutorials/meshes/17_output_and_restart.ipynb)
 shows both.
 
 ## Compared with AMReX
@@ -371,7 +371,7 @@ Node 22 or newer.
 
 ``` bash
 make docs-install     # npm packages and the Python docs extra
-make docs-notebooks   # execute tutorials/*.ipynb and convert them to pages
+make docs-notebooks   # execute tutorials/**/*.ipynb and convert them to pages
 make docs-dev         # live preview at http://localhost:4321/patchwork/
 make docs-build       # the static site in docs/dist
 ```

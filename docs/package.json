@@ -24,6 +24,55 @@
     "sharp": "^0.35.6"
   },
   "starlight-notebooks": {
-    "section": "examples"
+    "section": "examples",
+    "groups": {
+      "showcase": {
+        "description": "Fires, flows, shocks and crystals, each computed on adaptive patches in one notebook."
+      },
+      "showcase/fluids": {
+        "label": "Fluids and fire"
+      },
+      "showcase/waves": {
+        "label": "Waves and shocks"
+      },
+      "showcase/plasma": {
+        "label": "Plasma"
+      },
+      "showcase/patterns": {
+        "label": "Patterns, growth and light"
+      },
+      "first_steps": {
+        "label": "First steps",
+        "description": "Patches, a field, a solve, halos and regridding."
+      },
+      "meshes": {
+        "label": "Meshes",
+        "description": "Shapes, graded and mapped axes, 3D, conservation across patches, restarts."
+      },
+      "solvers": {
+        "label": "Solvers",
+        "description": "Poisson's equation with electrodes, tensors, multigrid and other backends."
+      },
+      "cut_cells": {
+        "label": "Cut cells",
+        "description": "Curved boundaries through the cells, with conductors and markers."
+      },
+      "spaces": {
+        "label": "Edge and face fields",
+        "description": "The de Rham spaces, currents, magnetic fields and polar splines."
+      },
+      "markers": {
+        "label": "Deposit and gather",
+        "description": "Marker densities and moments, weightings, noise and filters."
+      },
+      "applied_fields": {
+        "label": "Applied fields",
+        "description": "Given fields, lenses, electrodes and the orbits in them."
+      },
+      "kernels": {
+        "label": "Kernels and MPI",
+        "description": "The compiled kernels, their timings, and fields split over ranks."
+      }
+    }
   }
 }
