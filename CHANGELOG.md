@@ -65,6 +65,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The compiled solver behind `CellOperator(backend="multigrid")` on nested 2D patches makes fewer passes over the
+  memory: a solve with 655 360 cells takes 74 instead of 104 ms on 4 threads and 138 instead of 181 on one. On a mesh of
+  5760 cells it is 8 to 10 % (0.07 ms) slower. The arithmetic is the same up to rounding, which can move the end of the
+  iterations by one.
 - `NodalPoisson` with `MultigridBackend(smoother="gauss-seidel")` solves faster on the host, and `CellOperator` with
   `CellMultigridBackend(smoother="gauss-seidel")` uses the same cycle: the matrices of the
   V-cycle have 4-byte columns and single-precision values, and the conjugate gradients run in a compiled kernel on the
@@ -141,6 +145,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CellMultigridBackend(smoothing_steps=0)` on nested 2D patches starts each cycle at zero, not at what the last one
+  left; and the NumPy version of the solver kernel takes the arithmetic mean at coarse-fine faces when asked to.
 - A solve with `MultigridBackend(smoother="gauss-seidel")` on several threads in a process forked from Python waited forever if the parent had solved before.
   It now runs on one thread there.
 - The halo fill of nodes, faces and edges on the GPU left it open which copy a shared halo node kept where several

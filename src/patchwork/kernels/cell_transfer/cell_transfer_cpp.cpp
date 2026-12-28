@@ -85,21 +85,12 @@ inline void prolong_drop(const T* __restrict__ first, T* __restrict__ second,
     }
 }
 
-// The rows [first_row, last_row) of patch l of the coarser level.
+// Add the restriction of the finest patch to the rows [first_row, last_row) of its parent.
 template <typename T>
-inline void restrict_drop(const T* __restrict__ first, T* __restrict__ second,
-                          int64_t nf, int64_t pf, int64_t l,
-                          int64_t first_row, int64_t last_row) {
-    const int64_t nc = nf * nf;
-    const int64_t pc = pf - 1;
+inline void restrict_child(const T* __restrict__ child, T* __restrict__ parent,
+                           int64_t nf, int64_t first_row, int64_t last_row) {
     const int64_t lo = nf / 4;
     const int64_t hi = 3 * nf / 4;
-    std::fill(second + l * nc + first_row * nf, second + l * nc + last_row * nf,
-              T(0.0));
-    ring_copy<T, true>(second + l * nc, first + l * nc, nf, lo, hi, first_row, last_row);
-    if (l + 1 < pc) return;
-    const T* __restrict__ child = first + (pf - 1) * nc;
-    T* __restrict__ parent = second + (pc - 1) * nc;
     // Gather transpose of the interpolation above. Only parent coordinates in
     // [lo-1, hi] receive child values; each has at most 4 contributing child
     // indices per axis.
@@ -137,6 +128,23 @@ inline void restrict_drop(const T* __restrict__ first, T* __restrict__ second,
                       + wx[2] * row2 + wx[3] * row3;
         }
     }
+}
+
+// The rows [first_row, last_row) of patch l of the coarser level.
+template <typename T>
+inline void restrict_drop(const T* __restrict__ first, T* __restrict__ second,
+                          int64_t nf, int64_t pf, int64_t l,
+                          int64_t first_row, int64_t last_row) {
+    const int64_t nc = nf * nf;
+    const int64_t pc = pf - 1;
+    const int64_t lo = nf / 4;
+    const int64_t hi = 3 * nf / 4;
+    std::fill(second + l * nc + first_row * nf, second + l * nc + last_row * nf,
+              T(0.0));
+    ring_copy<T, true>(second + l * nc, first + l * nc, nf, lo, hi, first_row, last_row);
+    if (l + 1 == pc)
+        restrict_child<T>(first + (pf - 1) * nc, second + (pc - 1) * nc, nf, first_row,
+                          last_row);
 }
 
 }  // namespace

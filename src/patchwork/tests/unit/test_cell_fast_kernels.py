@@ -21,6 +21,7 @@ from patchwork.kernels.cell_level_apply import kernel as apply_kernel
 from patchwork.kernels.cell_level_setup import kernel as setup_kernel
 from patchwork.kernels.cell_transfer import kernel as transfer_kernel
 from patchwork.kernels.cell_vector import kernel as vector_kernel
+from patchwork.solvers.cell_fast import NotConvergedError
 from patchwork.solvers.cell_operator import CellMultigridBackend
 
 
@@ -620,3 +621,39 @@ def test_a_solver_whose_update_fails_is_set_up_again(right: float) -> None:
     with pytest.raises(MemoryError):
         operator.set_diffusion(5.0)
     np.testing.assert_allclose(operator.solve(source), expected, rtol=1.0e-8)
+
+
+def _smooth_operator(n: int = 64) -> tuple[CellOperator, np.ndarray]:
+    mesh = _mesh(n)
+    cells = CompositeCells(mesh)
+    x, y = cells.centers.T
+    source = np.exp(-((x - 0.45) ** 2 + (y - 0.55) ** 2) / 0.02)
+    return CellOperator(
+        mesh, diffusion=1.0 + x * y, reaction=1.0, cells=cells, backend="multigrid"
+    ), source
+
+
+def test_the_fallback_after_a_breakdown_takes_over_the_work_arrays() -> None:
+    """GMRES runs over the cells under finer patches too, which must be zero."""
+    operator, source = _smooth_operator()
+    expected = operator.solve(source)
+    solver = operator._fast
+    assert solver is not None
+    solver.prepare_leaf_rhs(source)
+    solver._x *= 0.5  # the state of a breakdown: part of the solution, used work arrays
+    result = solver._dense_to_leaf(solver._gmres_right(solver._b, 60))
+    np.testing.assert_allclose(result, expected, atol=1e-9 * np.abs(expected).max())
+
+
+def test_a_valid_source_after_a_nan_is_solved_as_before() -> None:
+    operator, source = _smooth_operator()
+    solver = operator._ensure_fast_solver()
+    solver.prepare_leaf_rhs(source)
+    expected = solver.solve_prepared()
+    wrong = source.copy()
+    wrong[7] = np.nan
+    solver.prepare_leaf_rhs(wrong)
+    with pytest.raises(NotConvergedError):
+        solver.solve_prepared()
+    solver.prepare_leaf_rhs(source)
+    np.testing.assert_array_equal(solver.solve_prepared(), expected)
