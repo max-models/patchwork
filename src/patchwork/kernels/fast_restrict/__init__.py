@@ -1,7 +1,7 @@
 """Direct single-rank restriction onto the coarse points under finer patches.
 
-The compiled kernel averages the fine values of the flat field in place, using
-the hierarchy's patch boxes and storage offsets. Python falls back to the
+The compiled kernel averages the fine values of the flat field in place, along the
+patch pairs that ``fast_restrict_plan`` found for the mesh. Python falls back to the
 scheduled ``mesh_schedules`` restriction rows.
 """
 

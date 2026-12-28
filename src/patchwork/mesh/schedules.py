@@ -26,6 +26,7 @@ import cunumpy as xp
 import numpy as np
 
 from patchwork.kernels import fast_restrict as _fast_restrict
+from patchwork.kernels import fast_restrict_plan as _fast_restrict_plan
 from patchwork.kernels import fast_schedule_sizes as _fast_schedule_sizes
 from patchwork.kernels import fast_schedules as _fast_schedules
 from patchwork.kernels import mesh_schedules as _mesh_schedules
@@ -640,6 +641,7 @@ def fast_geometry(
         and xp.get_backend() == "numpy"
         and not xp.is_gpu(field_flat.data)
         and _fast_restrict.kernel.selected() == "cpp"
+        and _fast_restrict_plan.kernel.selected() == "cpp"
     )
     same_width = 2 if single else 4
     target_width = 1 if single else 2
@@ -722,7 +724,6 @@ def fast_geometry(
     result: dict[str, Any] = {
         "single": single,
         "compact": compact,
-        "restrict_direct": direct_restrict,
     }
     if compact:
         result["interp_slots"] = interp_slots[:interp_n]
