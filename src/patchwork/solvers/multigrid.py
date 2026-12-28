@@ -1121,6 +1121,22 @@ class VCycle:
             )
         return self._device_cycle
 
+    def _run_kernel(
+        self, arguments: dict[str, Any], b: Any, work: Any, scale: float, **launch: int
+    ) -> Any:
+        """The ``multigrid_vcycle`` kernel with these vectors, on ``b * scale``."""
+        from patchwork.kernels.multigrid_vcycle import kernel
+
+        x = xp.get_array_module(b).empty(b.shape)
+        kernel(
+            arguments["levels"], arguments["offsets"], *arguments["a"],
+            *arguments["p"], *arguments["r"], arguments["coarse"],
+            *arguments["colours"], self.smoothing_steps, _usable(self.num_threads),
+            scale, arguments["order"], b, x, *work,
+            **launch,
+        )  # fmt: skip
+        return x
+
     def cycle(self, right_hand_side: np.ndarray) -> np.ndarray:
         """One V-cycle from zero: the preconditioner applied to ``right_hand_side``.
 
@@ -1149,22 +1165,6 @@ class VCycle:
         return self._run_kernel(
             arguments, module.ascontiguousarray(b), arguments["work"], 1.0, **launch
         )
-
-    def _run_kernel(
-        self, arguments: dict[str, Any], b: Any, work: Any, scale: float, **launch: int
-    ) -> Any:
-        """The ``multigrid_vcycle`` kernel with these vectors, on ``b * scale``."""
-        from patchwork.kernels.multigrid_vcycle import kernel
-
-        x = xp.get_array_module(b).empty(b.shape)
-        kernel(
-            arguments["levels"], arguments["offsets"], *arguments["a"],
-            *arguments["p"], *arguments["r"], arguments["coarse"],
-            *arguments["colours"], self.smoothing_steps, _usable(self.num_threads),
-            scale, arguments["order"], b, x, *work,
-            **launch,
-        )  # fmt: skip
-        return x
 
     def _scaled_cycle(self, b: np.ndarray, norm: float) -> np.ndarray:
         """`cycle` with single-precision vectors where the operators allow them.
