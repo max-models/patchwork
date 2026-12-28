@@ -7,10 +7,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `AMRHierarchy.to_xarray(level=..., composite=True)`: the whole domain on the grid of one level, each cell with the value of
+  the finest patch around it, for pictures of a solution. `AMRHierarchy.corners` gives the corners of all patches, their
+  outlines in plasma-plots.
 - Eighteen tutorials on fields in `tutorials/fields/`, with interactive figures: deposits, weightings, filters, velocity
   moments, test particles, edge currents, fields on faces and the kernels. They replace the numbered scripts of `examples/`
   and the Scripts pages of the docs.
-- The docs have a Showcase page: eleven notebooks with animations (wildfire, milk in coffee, Kelvin-Helmholtz,
+- The docs have a Showcase page: eleven notebooks with interactive films (wildfire, milk in coffee, Kelvin-Helmholtz,
   Rayleigh-Taylor, a smoke ring at a wall, a drop splash, shock diamonds, a tsunami, Turing patterns, a snowflake and a
   Mandelbrot zoom), each with its NumPy solver on patches and a check of the result.
 - `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
@@ -166,6 +169,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   levels, a reaction of 1), not 19 to 60; without a fixed side a small reaction still takes more, 15 at 1e-4. The cause: the correction of the coarser levels was mirrored at every side as for a fixed value. A solve also
   ends where rounding stops the residual above the tolerance, as in the general multigrid. It used to go on to 60 iterations
   and then solve again with the general one; with 3 levels of 512 x 512 cells such a solve takes 0.10 s instead of 0.87 s.
+- `AMRHierarchy.to_xarray`, `Patch.local_cell_centers` and the other coordinates of a patch compute only the nodes of the patch: they built
+  all nodes of its level, which for 30 nested levels are more than fit in memory.
 - `CellMultigridBackend(smoothing_steps=0)` on nested 2D patches starts each cycle at zero, not at what the last one
   left; and the NumPy version of the solver kernel takes the arithmetic mean at coarse-fine faces when asked to.
 - A solve with `MultigridBackend(smoother="gauss-seidel")` on several threads in a process forked from Python waited forever if the parent had solved before.

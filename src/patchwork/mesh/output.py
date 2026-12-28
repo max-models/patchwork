@@ -738,7 +738,7 @@ def _coordinates(
     for axis, (label, (lo, hi), on_nodes) in enumerate(
         zip(axes, box, staggering(centering, hierarchy.ndim), strict=True)
     ):
-        nodes = np.array(hierarchy.node_positions(level, axis)[lo : hi + 1])
+        nodes = np.array(hierarchy._nodes_between(level, axis, lo, hi))
         dim = f"{label}_node" if on_nodes else label
         values = nodes if on_nodes else 0.5 * (nodes[:-1] + nodes[1:])
         attrs = (
@@ -787,6 +787,36 @@ def _joined(
     return joined
 
 
+def _composite(
+    blocks: Sequence[np.ndarray],
+    patches: Sequence[Patch],
+    shape: tuple[int, ...],
+    ratios: Sequence[int],
+) -> np.ndarray:
+    """The cells of patches of several levels, coarse to fine, on one grid of ``shape``.
+
+    ``ratios`` are the cells of that grid along one cell of each patch. NaN where no patch is.
+    """
+    places = [
+        tuple(slice(lo * ratio, hi * ratio) for lo, hi in patch.box)
+        for patch, ratio in zip(patches, ratios, strict=True)
+    ]
+    covered = np.zeros(shape, dtype=bool)
+    for place in places:
+        covered[place] = True
+    dtype = blocks[0].dtype
+    if not covered.all() and dtype.kind not in "fc":
+        dtype = np.dtype(float)  # integers have no NaN
+    joined = np.zeros(shape, dtype=dtype)
+    for place, block, ratio in zip(places, blocks, ratios, strict=True):
+        for axis in range(block.ndim):
+            block = np.repeat(block, ratio, axis=axis)
+        joined[place] = block
+    if not covered.all():
+        joined[~covered] = np.nan
+    return joined
+
+
 def to_xarray(
     hierarchy: AMRHierarchy,
     *,
@@ -794,6 +824,7 @@ def to_xarray(
     patch: Patch | None = None,
     fields: str | Sequence[str] | None = None,
     length_units: str | None = None,
+    composite: bool = False,
     root: int | None = None,
 ) -> xr.Dataset | None:
     """The fields of one level or patch, labelled: see `AMRHierarchy.to_xarray`."""
@@ -805,21 +836,42 @@ def to_xarray(
         ) from error
     if (level is None) == (patch is None):
         raise ValueError("give either a level or a patch")
+    names = hierarchy.field_names if fields is None else _names(fields)
+    if composite:
+        if level is None:
+            raise ValueError("a composite needs a level, not a patch")
+        for name in names:
+            if hierarchy.centering(name) != "cell":
+                raise ValueError(
+                    f"a composite is for cell-centred fields, and {name!r} has the "
+                    f"centering {hierarchy.centering(name)!r}"
+                )
     if patch is not None:
         patches: tuple[Patch, ...] = (patch,)
         level = patch.level
+    elif composite:
+        assert level is not None
+        patches = tuple(
+            sorted(
+                (p for p in hierarchy.patches if p.level <= level),
+                key=lambda p: p.level,
+            )
+        )
     else:
         assert level is not None
         patches = hierarchy.patches_at_level(level)
         if not patches:
             raise ValueError(f"the hierarchy has no level {level}")
-    box = tuple(
-        (min(p.box[axis][0] for p in patches), max(p.box[axis][1] for p in patches))
-        for axis in range(hierarchy.ndim)
-    )
+    if composite:
+        box = tuple((0, n) for n in hierarchy.level_shape(level))
+    else:
+        box = tuple(
+            (min(p.box[axis][0] for p in patches), max(p.box[axis][1] for p in patches))
+            for axis in range(hierarchy.ndim)
+        )
     wanted = root is None or hierarchy.comm.Get_rank() == root
     variables, coords = {}, {}
-    for name in hierarchy.field_names if fields is None else _names(fields):
+    for name in names:
         spec_centering = hierarchy.centering(name)
         blocks = [hierarchy.gather(p, name, root=root) for p in patches]
         if not wanted:
@@ -830,7 +882,11 @@ def to_xarray(
         attrs = {"long_name": spec["long_name"] or name, "centering": spec_centering}
         if spec["units"] is not None:
             attrs["units"] = spec["units"]
-        values = _joined(blocks, patches, box) if len(patches) > 1 else blocks[0]
+        if composite:
+            ratios = [hierarchy.refinement_ratio ** (level - p.level) for p in patches]
+            values = _composite(blocks, patches, hierarchy.level_shape(level), ratios)
+        else:
+            values = _joined(blocks, patches, box) if len(patches) > 1 else blocks[0]
         variables[name] = (dims, np.array(values), attrs)
     taken = [name for name in variables if name in coords]
     if not wanted:
