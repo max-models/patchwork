@@ -237,7 +237,7 @@ COLAMD_REACTION = 0.01
 SINGULAR_CONDITION = 2.0e13
 
 
-def _condition(factorization: Any, matrix: sparse.csc_matrix) -> float:
+def _condition(factorization: Any, matrix: Any) -> float:
     """The condition number of ``matrix`` with its rows and columns scaled, by inverse iteration.
 
     Two steps from a random vector: one leaves it 1e3 too small if a single vector of
@@ -258,7 +258,7 @@ def _condition(factorization: Any, matrix: sparse.csc_matrix) -> float:
     return growth
 
 
-def _cancelled(matrix: sparse.spmatrix) -> int:
+def _cancelled(matrix: Any) -> int:
     """The rows whose diagonal is zero, up to rounding, beside their other entries."""
     diagonal = np.abs(matrix.diagonal())
     if not np.any(diagonal <= 1.0e-12 * np.abs(matrix.data).max(initial=0.0)):
