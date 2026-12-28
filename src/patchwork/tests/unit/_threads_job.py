@@ -123,13 +123,22 @@ class CountedKernel:
 def fill_and_restrict(cases, comm) -> None:
     for case, centering in itertools.product(cases, ("cell", "node")):
         mesh = build(case, centering, False, comm)
-        mesh.exchange_halos("u")
-        mesh.restrict("u")
+        for _ in range(2):
+            mesh.exchange_halos("u")
+            mesh.restrict("u")
 
 
 def started() -> None:
     comm = MPI.COMM_WORLD
-    names = ("halo_apply", "halo_grouped", "local_halo", "restrict", "restrict_means")
+    halos._PLAN_AFTER = 1
+    names = (
+        "halo_apply",
+        "halo_grouped",
+        "halo_planned",
+        "local_halo",
+        "restrict",
+        "restrict_means",
+    )
     for name in names:
         setattr(halos, f"_fast_{name}_kernel", CountedKernel(f"_fast_{name}_kernel"))
     fill_and_restrict((*SMALL, TWO_LEVELS[1]), comm)
@@ -205,6 +214,7 @@ def not_a_number() -> list[np.ndarray]:
 
 def main() -> None:
     comm = MPI.COMM_WORLD
+    halos._PLAN_AFTER = 1  # the first step goes without a plan, the others with one
     digest = hashlib.sha256()
     for case, centering, periodic in itertools.product(
         LARGE + SMALL + RATIO_3 + TWO_LEVELS, ("cell", "node"), (False, True)
