@@ -3,7 +3,8 @@
 //
 // `leaf_map` gives the leaf cell of every finest lattice cell (-1 in a gap or outside the
 // domain); a point on the wall of a gap deposits into the leaf cell across the wall, the
-// rule `across` of scatter_patches.hpp.
+// rule `across` of scatter_patches.hpp. The points are the first `count` columns of rows
+// `stride` apart: a marker store may have room to spare.
 
 #ifndef PATCHWORK_KERNELS_DEPOSIT_NODES_HPP
 #define PATCHWORK_KERNELS_DEPOSIT_NODES_HPP
@@ -14,7 +15,7 @@
 namespace patchwork_grid {
 
 template <int NDIM>
-void deposit_nodes(const double* points, const double* charges, i64 count,
+void deposit_nodes(const double* points, i64 stride, const double* charges, i64 count,
                    const double* origin, const double* spacing, const i64* cells,
                    const i64* periodic, const i64* leaf_map, const i64* cell_corners,
                    const i64* cell_lower, const i64* cell_span, const i64* cell_patch,
@@ -32,7 +33,7 @@ void deposit_nodes(const double* points, const double* charges, i64 count,
             i64 cell[NDIM];
             bool inside = true;
             for (int d = 0; d < NDIM && inside; ++d) {
-                double position = (points[d * count + point] - origin[d]) / spacing[d];
+                double position = (points[d * stride + point] - origin[d]) / spacing[d];
                 inside = position > -1.0e300 && position < 1.0e300;
                 if (periodic[d] == 1) position = wrapped(position, cells[d]);
                 else inside = inside && position >= 0.0 && position <= cells[d];

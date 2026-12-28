@@ -241,7 +241,7 @@ def methods(what: str, build: Callable[[Any], AMRHierarchy]) -> None:
             f"{what}: deposit_owned",
         )
         # more columns than charges: the others are left out
-        few = nodes.deposit_owned(here, value[: value.size // 2])
+        few = nodes.deposit_owned(xp.ascontiguousarray(here), value[: value.size // 2])
         half = WORLD.allgather(mine[: mine.size // 2])
         expected = np.zeros_like(charges)
         expected[np.concatenate(half)] = charges[np.concatenate(half)]
