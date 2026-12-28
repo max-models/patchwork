@@ -89,7 +89,7 @@ jobs:
               test_joined_poisson.py::test_several_ranks_give_what_one_rank_gives
               test_threads.py::test_the_kernels_used_between_ranks_start_the_threads_too
               test_threads.py::test_ranks_with_threads_agree_also_when_oversubscribed
-              test_cell_backends.py::test_iterative_backends_refuse_more_than_one_rank
+              test_cell_backends.py::test_first_rank_solves_for_the_others
               test_cut_cell_solvers.py::test_cut_cell_distributed_solve_and_markers
     defaults:
       run:

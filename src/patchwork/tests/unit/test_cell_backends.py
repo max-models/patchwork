@@ -481,12 +481,13 @@ JOB = Path(__file__).with_name("_mpi_cell_backend_job.py")
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
-def test_iterative_backends_refuse_more_than_one_rank() -> None:
+@pytest.mark.parametrize("ranks", [2, 3])
+def test_first_rank_solves_for_the_others(ranks: int) -> None:
     env = os.environ.copy()
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
     result = subprocess.run(
-        [MPIRUN, "-n", "2", "--oversubscribe", sys.executable, str(JOB)],
+        [MPIRUN, "-n", str(ranks), "--oversubscribe", sys.executable, str(JOB)],
         capture_output=True,
         text=True,
         timeout=120,
@@ -494,3 +495,137 @@ def test_iterative_backends_refuse_more_than_one_rank() -> None:
         env=env,
     )
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
+
+
+class _TwoRanks:
+    """Rank 0 of two in one process: what it sends is kept for `_SecondRank`."""
+
+    def __init__(self) -> None:
+        self.sent: list = []
+
+    def Get_size(self) -> int:
+        return 2
+
+    def Get_rank(self) -> int:
+        return 0
+
+    def bcast(self, value, root=0):
+        self.sent.append(value)
+        return value
+
+    def Bcast(self, values, root=0) -> None:
+        self.sent.append(values.copy())
+
+
+class _SecondRank(_TwoRanks):
+    def Get_rank(self) -> int:
+        return 1
+
+    def bcast(self, value, root=0):
+        assert value is None
+        return self.sent.pop(0)
+
+    def Bcast(self, values, root=0) -> None:
+        values[...] = self.sent.pop(0)
+
+
+def _on_two_ranks(comm) -> CellOperator:
+    mesh = AMRHierarchy(base_shape=(48, 48))
+    for level in (1, 2):
+        low = 24 * (2**level - 1)
+        mesh.add_patch(level=level, box=((low, low + 48),) * 2)
+    mesh.comm = comm
+    with pytest.MonkeyPatch.context() as patch:
+        # the stand-ins have no node to split; the MPI job asks real ranks
+        patch.setattr(cell_operator, "threads_per_rank", lambda comm: 2)
+        return CellOperator(mesh, reaction=1.0, backend="multigrid")
+
+
+@pytest.mark.parametrize("source", [1.0, 1.0 + 2.0j])
+def test_the_second_rank_takes_the_solution_of_the_first(source) -> None:
+    first, second = _TwoRanks(), _SecondRank()
+    operator, other = _on_two_ranks(first), _on_two_ranks(second)
+    alone = _on_two_ranks(None)
+    found = operator.solve(source)
+    np.testing.assert_array_equal(found, alone.solve(source))
+    second.sent = first.sent
+    np.testing.assert_array_equal(other.solve(source), found)
+    assert other.iterations == operator.iterations == alone.iterations > 0
+    assert other.solver.last_residual == alone.solver.last_residual
+
+
+def test_the_second_rank_raises_the_error_of_the_first() -> None:
+    first, second = _TwoRanks(), _SecondRank()
+    operator, other = _on_two_ranks(first), _on_two_ranks(second)
+    with pytest.raises(ValueError, match="got"):
+        operator.solve(integrated=np.ones(3))
+    second.sent = first.sent
+    with pytest.raises(ValueError, match="rank 0: .*got"):
+        other.solve(integrated=np.ones(3))
+
+
+def test_several_ranks_solve_a_device_source_on_the_host() -> None:
+    # the operator beside the compiled one has the multigrid that refuses several ranks
+    assert _on_two_ranks(_TwoRanks())._device_operator() is None
+    assert _on_two_ranks(None)._device_operator() is not None
+
+
+def test_the_compiled_solver_keeps_to_its_threads() -> None:
+    """Its own team during the setup, the solve and the product, and OpenMP's own after them."""
+    from threadpoolctl import threadpool_info
+
+    from patchwork.solvers import cell_fast
+
+    def teams() -> list[int]:
+        return [
+            p["num_threads"] for p in threadpool_info() if p["user_api"] == "openmp"
+        ]
+
+    cell_fast.solve_kernel.selected()
+    before = teams()
+    if not before:
+        pytest.skip("the kernels run without OpenMP")
+    seen: list[list[int]] = []
+
+    class Watched(cell_fast.CompiledCellSolver):
+        def _build(self, diffusion):
+            seen.append(teams())
+            super()._build(diffusion)
+
+        def _solve_prepared(self):
+            seen.append(teams())
+            return super()._solve_prepared()
+
+        def _apply_outer(self, x, out):
+            seen.append(teams())
+            super()._apply_outer(x, out)
+
+    plain = _on_two_ranks(None)
+    cells = plain.cells
+    solver = Watched(
+        cells.hierarchy, cells, plain.diffusion, 1.0, plain._faces,
+        "conservative", "harmonic", num_threads=3,
+    )  # fmt: skip
+    solver.update(diffusion=plain.diffusion)
+    found = solver.solve_leaf(cells.volumes)
+    solver.apply_leaf(found)
+    assert len(seen) == 4
+    assert all(team == [3] * len(before) for team in seen)
+    assert teams() == before
+    np.testing.assert_allclose(found, plain.solve(1.0), rtol=1e-12)
+    assert plain.solver.num_threads is None
+    assert _on_two_ranks(_TwoRanks()).solver.num_threads == 2
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_a_reaction_lost_in_single_precision_is_solved(change) -> None:
+    """No flux and a tiny reaction: the float32 matrix of the coarsest level is singular."""
+    mesh = AMRHierarchy(base_shape=(96, 96))
+    faces = {face: Neumann(0.0) for face in FACES}
+    source = np.random.default_rng(1).random(96 * 96)
+    operator = CellOperator(mesh, faces=faces, reaction=1.0 if change else 1e-6)
+    assert type(operator.solver) is not CellMultigrid
+    if change:
+        operator.set_reaction(1e-6)
+    exact = CellOperator(mesh, faces=faces, reaction=1e-6, backend="lu").solve(source)
+    np.testing.assert_allclose(operator.solve(source), exact, rtol=1e-5)

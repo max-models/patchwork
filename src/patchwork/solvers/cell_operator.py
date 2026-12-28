@@ -101,8 +101,10 @@ from patchwork.solvers.cell_fast import (
     NotConvergedError,
     central_nested_eligible,
     parse_conditions,
+    uniform_sizes,
 )
 from patchwork.solvers.device_krylov import Basis, gmres_cycle
+from patchwork.solvers.distributed_multigrid import threads_per_rank
 from patchwork.solvers.multigrid import (
     COARSEST_UNKNOWNS,
     DENSE_COARSEST,
@@ -225,6 +227,21 @@ def _solve(
 #: factorizing a large cell operator.
 AUTO_LU_UNKNOWNS = 4096
 
+#: The same on several ranks, where only rank 0 runs the multigrid and every rank has
+#: the LU: on one thread the multigrid's 10 iterations take 1.25 times the LU's solve at
+#: 23000 cells and as long as it at 41000.
+AUTO_LU_UNKNOWNS_ON_RANKS = 40000
+
+#: The iterations after which ``"auto"`` on several ranks goes on with the LU, whose time does
+#: not depend on the operator: with a jump of 100 in the coefficient the multigrid takes 28 to
+#: 39 iterations, on one thread 3 times the LU's solve.
+AUTO_ITERATIONS_ON_RANKS = 11
+
+#: On several ranks ``"auto"`` also keeps the LU where the dense inverse of the compiled
+#: multigrid's coarsest level has more entries than this times the cells: 92 cells per axis
+#: end at 23 x 23, and with three levels the LU is 1.7 times faster.
+AUTO_DENSE_ENTRIES = 4
+
 #: Below this many leaf cells the compiled structured-cell solver is not used:
 #: the compact Python multigrid has less setup and is the reference on small meshes.
 FAST_MULTIGRID_MIN_CELLS = 4096
@@ -257,6 +274,20 @@ class CellSystem:
     complex: bool
     comm: Any
     singular: bool = False
+
+
+def _ranks(comm: Any) -> int:
+    """The number of ranks of ``comm``, one without a communicator."""
+    return 1 if comm is None else int(comm.Get_size())
+
+
+#: Why a cell multigrid refuses several ranks.
+ONE_RANK = (
+    "the cell multigrid of assembled levels runs on one rank; on several ranks only the "
+    "compiled one does, with its default options, on one centred n x n patch per level with "
+    f"more than {FAST_MULTIGRID_MIN_CELLS} cells, a constant reaction, constant conditions "
+    "and no bodies: use backend='auto' or 'lu'"
+)
 
 
 def _cell_prolongation(
@@ -830,12 +861,13 @@ class CellMultigrid:
 
 
 class CellMultigridBackend:
-    """Cell-centred geometric multigrid (`CellMultigrid`), on one rank.
+    """Cell-centred geometric multigrid (`CellMultigrid`).
 
     For `CellOperator`; the coarse spaces are the cell hierarchies of
     `coarser_hierarchies`, interpolated bilinearly and smoothed by Chebyshev
     (``smoother="chebyshev"``, the default) or multicolour Gauss--Seidel.
-    Refuses mapped hierarchies and more than one rank; the complex operators
+    Refuses mapped hierarchies, and more than one rank unless `CellOperator` can take
+    its compiled solver, which then runs on rank 0; the complex operators
     fall back to the LU in `CellOperator`.
     """
 
@@ -868,11 +900,8 @@ class CellMultigridBackend:
             )
         if system.complex:
             return "geometric multigrid solves real operators only"
-        comm = system.comm
-        if comm is not None and comm.Get_size() > 1:
-            return (
-                "the cell multigrid runs on one rank; on several ranks use backend='lu'"
-            )
+        if _ranks(system.comm) > 1:
+            return ONE_RANK
         return None
 
     def setup(
@@ -907,8 +936,9 @@ class CellMultigridBackend:
 class CellAutoBackend:
     """The default for `CellOperator`: LU below `AUTO_LU_UNKNOWNS`, else multigrid.
 
-    On a mapped hierarchy, a complex operator or more than one rank it takes
-    the LU (the only single-rank path for those cases).
+    On a mapped hierarchy or a complex operator it takes the LU. On several ranks too,
+    unless `CellOperator` can take its compiled multigrid, which it does above
+    `AUTO_LU_UNKNOWNS_ON_RANKS` and `AUTO_DENSE_ENTRIES`.
     """
 
     name = "auto"
@@ -922,11 +952,10 @@ class CellAutoBackend:
     def choose(self, system: CellSystem) -> LUBackend | CellMultigridBackend:
         """The backend ``system`` gets."""
         hierarchy = system.cells.hierarchy
-        comm = system.comm
         if (
             system.complex
             or getattr(hierarchy, "mapped", False)
-            or (comm is not None and comm.Get_size() > 1)
+            or _ranks(system.comm) > 1
             or system.num_unknowns <= AUTO_LU_UNKNOWNS
             or self.multigrid.unsupported(system) is not None
         ):
@@ -1148,9 +1177,19 @@ class CellOperator:
     GMRES for conservative coarse–fine faces); ``"amg"`` is
     `patchwork.solvers.backends.AMGBackend` (pyamg); ``"petsc"`` is
     `PetscBackend` (petsc4py). A complex reaction ``c`` falls back to the LU
-    for every iterative backend (documented rule); mapped hierarchies and
-    more than one rank refuse the iterative backends with a clear error and
-    ``"auto"`` takes the LU there, as on small meshes. ``rtol`` is the
+    for every iterative backend (documented rule); mapped hierarchies
+    refuse the iterative backends with a clear error and
+    ``"auto"`` takes the LU there, as on small meshes.
+
+    On several ranks every rank holds the whole operator and solves with its own LU.
+    Only where the compiled multigrid fits (one centred ``n x n`` patch per level, a
+    constant reaction, constant conditions, no bodies) rank 0 solves with it and sends the
+    solution to the others: with ``"multigrid"``, and with ``"auto"`` above
+    `AUTO_LU_UNKNOWNS_ON_RANKS` cells if ``n`` can be halved down to a small number, until a
+    solve takes more than `AUTO_ITERATIONS_ON_RANKS` iterations: from there on with the LU.
+    Building the operator (`rebuild` too) and `solve` are then collective, and the source of
+    rank 0 counts. More ranks do not make it faster, more threads of rank 0 do. Everywhere else
+    the iterative backends refuse several ranks. ``rtol`` is the
     reuse tolerance of the LU; a backend built from its name solves
     iteratively to ``max(rtol, 1e-10)``, and an explicit backend object uses
     its own ``rtol`` and options. ``factorize=False`` sets the backends up on
@@ -2140,14 +2179,6 @@ class CellOperator:
     def _fast_backend(self) -> Any | None:
         """The multigrid options of the selected backend, or None for LU/AMG."""
         backend = self.backend
-        comm = getattr(self.cells.hierarchy, "comm", None)
-        if comm is not None and comm.Get_size() > 1:
-            if isinstance(backend, CellMultigridBackend):
-                raise ValueError(
-                    "the cell multigrid runs on one rank; on several ranks use "
-                    "backend='lu'"
-                )
-            return None
         if isinstance(backend, CellMultigridBackend):
             if self.cells.num_cells <= FAST_MULTIGRID_MIN_CELLS:
                 return None
@@ -2160,7 +2191,15 @@ class CellOperator:
             return backend
         if isinstance(backend, CellAutoBackend):
             count = self.cells.num_cells
-            if count > FAST_MULTIGRID_MIN_CELLS and count > AUTO_LU_UNKNOWNS:
+            hierarchy = self.cells.hierarchy
+            least = AUTO_LU_UNKNOWNS
+            if _ranks(hierarchy.comm) > 1:
+                least = AUTO_LU_UNKNOWNS_ON_RANKS
+                size = int(hierarchy.base_shape[0])
+                coarsest = (uniform_sizes(size) or [size])[-1]
+                if coarsest**4 > AUTO_DENSE_ENTRIES * count:
+                    return None
+            if count > FAST_MULTIGRID_MIN_CELLS and count > least:
                 return backend.multigrid
         return None
 
@@ -2202,6 +2241,16 @@ class CellOperator:
                 "the operator is singular: without a Dirichlet face, a body or a "
                 "reaction the solution is only known up to a constant"
             )
+        comm = self.cells.hierarchy.comm
+        self._fast_options = {
+            "rtol": float(getattr(options, "rtol", 1.0e-10)),
+            "max_iterations": int(getattr(options, "max_iterations", 200)),
+            "smoothing_steps": int(getattr(options, "smoothing_steps", 1)),
+            # the other ranks assemble too, and wait on their cores while rank 0 solves
+            "num_threads": threads_per_rank(comm) if _ranks(comm) > 1 else None,
+        }
+        if _ranks(comm) > 1 and isinstance(self.backend, CellAutoBackend):
+            self._fast_options["max_iterations"] = AUTO_ITERATIONS_ON_RANKS
         solver = CompiledCellSolver(
             self.cells.hierarchy,
             self.cells,
@@ -2210,20 +2259,13 @@ class CellOperator:
             self._faces,
             self.coarse_fine,
             self._mean,
-            rtol=getattr(options, "rtol", 1.0e-10),
-            max_iterations=getattr(options, "max_iterations", 200),
-            smoothing_steps=getattr(options, "smoothing_steps", 1),
+            **self._fast_options,
         )
         n = self.cells.num_cells
         self._fast_mode = True
         self._fast = solver
         self.solver = solver
         self._chosen_backend = options
-        self._fast_options = {
-            "rtol": float(getattr(options, "rtol", 1.0e-10)),
-            "max_iterations": int(getattr(options, "max_iterations", 200)),
-            "smoothing_steps": int(getattr(options, "smoothing_steps", 1)),
-        }
         self.solver_setups = 1
         self._pattern = None
         self._stiffness = None
@@ -2527,6 +2569,73 @@ class CellOperator:
             self.__dict__.update(before, **dict.fromkeys(solvers))
             raise
 
+    def _fast_unknowns(
+        self, source: CellValue | None, integrated: np.ndarray | None
+    ) -> np.ndarray:
+        """The compiled solver's solution, on this rank alone."""
+        cells = self.cells
+        solver = self._ensure_fast_solver()
+        load = None
+        if integrated is not None:
+            load = np.asarray(integrated)
+            if load.shape != (cells.num_cells,):
+                raise ValueError(
+                    f"expected values on the {cells.num_cells} cells, got {load.shape}"
+                )
+        else:
+            values = np.asarray(
+                source(*cells.centers.T) if callable(source) else source
+            )
+            if values.shape == (cells.num_cells,) and not np.iscomplexobj(values):
+                solver.prepare_leaf_rhs(values)
+            else:
+                dtype = complex if np.iscomplexobj(values) else float
+                load = solver.scale_leaf(cells.evaluate(values, dtype=dtype))
+            del values
+        if load is not None:
+            solver.prepare_rhs(np.real(load))
+        result = solver.solve_prepared()
+        if not solver.iterations and np.any(solver._b):
+            raise NotConvergedError("the norm of the right-hand side underflows")
+        if load is not None and np.any(np.imag(load)):
+            # the prescribed values are real: they are in the real part only
+            solver.prepare_rhs(np.imag(load), boundary=False)
+            result = result + 1j * solver.solve_prepared()
+        return result
+
+    def _unknowns_of_first_rank(
+        self, comm: Any, source: CellValue | None, integrated: np.ndarray | None
+    ) -> np.ndarray:
+        """`_fast_unknowns` of rank 0 on every rank, or its error. Collective."""
+        solver = self._ensure_fast_solver()
+        result = error = head = None
+        if comm.Get_rank() == 0:
+            try:
+                result = self._fast_unknowns(source, integrated)
+            except Exception as failure:  # noqa: BLE001 - raised below, on all ranks
+                error = failure
+            # the same type everywhere, so that every rank handles it alike
+            shared = (NotConvergedError, TypeError, ValueError)
+            head = (
+                None if error is None else str(error) or type(error).__name__,
+                type(error) if type(error) in shared else RuntimeError,
+                None if result is None else result.dtype,
+                solver.iterations,
+                solver.last_residual,
+            )
+        text, kind, dtype, solver.iterations, solver.last_residual = comm.bcast(
+            head, root=0
+        )
+        solver.residuals = [solver.last_residual]
+        if error is not None:
+            raise error
+        if text is not None:
+            raise kind(f"rank 0: {text}")
+        if result is None:
+            result = np.empty(self.cells.num_cells, dtype=dtype)
+        comm.Bcast(result, root=0)
+        return result
+
     def _fast_solve(
         self,
         source: CellValue | str | None,
@@ -2541,38 +2650,19 @@ class CellOperator:
         if (source is None) == (integrated is None):
             raise ValueError("give either a source or an integrated source")
         solver = self._ensure_fast_solver()
-        if integrated is not None:
-            load = np.asarray(integrated)
-            if load.shape != (cells.num_cells,):
-                raise ValueError(
-                    f"expected values on the {cells.num_cells} cells, got {load.shape}"
-                )
-        elif isinstance(source, str):
-            load = solver.scale_leaf(cells.from_patches(source))
-        else:
-            values = np.asarray(
-                source(*cells.centers.T) if callable(source) else source
-            )
-            if values.shape == (cells.num_cells,) and not np.iscomplexobj(values):
-                load = None
-                solver.prepare_leaf_rhs(values)
-            else:
-                dtype = complex if np.iscomplexobj(values) else float
-                load = solver.scale_leaf(cells.evaluate(values, dtype=dtype))
-            del values
+        values, load = source, integrated
+        if isinstance(source, str):
+            values, load = None, solver.scale_leaf(cells.from_patches(source))
+        comm = cells.hierarchy.comm
         try:
-            if load is not None:
-                solver.prepare_rhs(np.real(load))
-            result = solver.solve_prepared()
-            if not solver.iterations and np.any(solver._b):
-                raise NotConvergedError("the norm of the right-hand side underflows")
-            if load is not None and np.any(np.imag(load)):
-                # the prescribed values are real: they are in the real part only
-                solver.prepare_rhs(np.imag(load), boundary=False)
-                result = result + 1j * solver.solve_prepared()
+            if _ranks(comm) > 1:
+                result = self._unknowns_of_first_rank(comm, values, load)  # type: ignore[arg-type]
+            else:
+                result = self._fast_unknowns(values, load)  # type: ignore[arg-type]
         except NotConvergedError:
             # large jumps of the coefficient, or values outside the range of its
-            # float32 levels: the general multigrid takes them, from here on
+            # float32 levels: the general multigrid (on several ranks the LU of
+            # `CellAutoBackend`) takes them, from here on
             with self._all_or_nothing():
                 self._assemble_general()
             return self.solve(source, potential, integrated=integrated)
@@ -2854,11 +2944,13 @@ class CellOperator:
                 "CellOperator on a mapped hierarchy takes backend='lu' only "
                 f"({backend.name!r} is iterative and not built for maps)"
             )
-        comm = system.comm
-        if comm is not None and comm.Get_size() > 1:
+        ranks = _ranks(system.comm)
+        if ranks > 1:
+            if isinstance(backend, CellMultigridBackend):
+                raise ValueError(ONE_RANK)
             raise ValueError(
                 f"backend {backend.name!r} of CellOperator runs on one rank only; "
-                f"on {comm.Get_size()} ranks use backend='lu'"
+                f"on {ranks} ranks use backend='lu'"
             )
         return backend
 
@@ -3280,6 +3372,8 @@ class CellOperator:
         if hasattr(self, "_cut_cell"):
             return None
         self._check_layout()
+        if _ranks(self.cells.hierarchy.comm) > 1:
+            return None  # its multigrid runs on one rank
         if self._fast_mode:
             return self._general_operator()
         if not self._num_unknowns or not isinstance(
