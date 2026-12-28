@@ -18,11 +18,12 @@ Tests marked `@pytest.mark.mpi(min_size=2)` run only with `--with-mpi` (pytest-m
 
 | CI run | Serial tests | Under MPI | Tests that start `mpirun`, with PETSc |
 | --- | --- | --- | --- |
-| pull request into `devel`, push to `devel` | not marked `slow`, on Python 3.13; 3.10 only collects them | the tests marked `mpi`, on 2 ranks | not marked `slow` (mostly 3 ranks), if the pull request touches the solvers, the mesh or the spaces |
+| pull request into `devel`, push to `devel` | not marked `slow`, on Python 3.13; 3.10 only collects them | the tests marked `mpi`, on 2 ranks | not marked `slow` (mostly 3 ranks), if the solvers, the mesh, the spaces, the kernels or the unit tests change |
 | pull request into `main`, push to `main`, nightly run of `devel` | all, on Python 3.10 to 3.13, with coverage | fields and kernels, on 2 and 4 ranks | all |
 
 The checks of a pull request into `devel` have to end within a few minutes. Its serial tests are split over
-three jobs, which keep the compiled kernels from one run to the next; the nightly run compiles them again.
+three jobs, which keep the compiled kernels from one run to the next, on runners with any processor. A pull request
+starts from the kernels of `devel`; the nightly run compiles all of them again.
 Mark a test that takes more than about two seconds with `@pytest.mark.slow`, if faster ones cover the
 same code roughly. A test on several numbers of ranks keeps one for the pull requests:
 `pytest.param(4, marks=pytest.mark.slow)`. `uv run pytest -n auto -m "not slow"` runs what a pull request into `devel` does. The
