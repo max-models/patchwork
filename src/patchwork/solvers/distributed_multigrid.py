@@ -9,9 +9,10 @@ its part of the levels with many unknowns:
   inside electrodes, which are no unknowns, do not unbalance the ranks. The same planes cut
   every coarse level, so a coarse unknown is on the rank of the fine ones around it.
 - The default smoother is Chebyshev iteration with Jacobi preconditioning, on a
-  single-precision copy of each level's own rows (four bytes of values instead of eight, `scipy.sparse`'s matrix product): it is only a preconditioner, while the
-  outer Krylov residual and its operator stay in double precision. One ghost
-  exchange per Chebyshev step replaces the exchanges after every colour.
+  single-precision copy of each level's own rows (kernel ``csr_smooth``, on the threads of
+  the rank): it is only a preconditioner, while the outer Krylov residual and its operator
+  stay in double precision. One ghost exchange per Chebyshev step replaces the exchanges
+  after every colour.
   ``smoother="gauss-seidel"`` selects the multicolour Gauss--Seidel of the whole
   system instead: the ranks exchange their ghosts after every colour, and the
   V-cycle does what `CompositeMultigrid`'s does to round-off.
@@ -50,8 +51,10 @@ from maybempi import MPI
 from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
+from patchwork.kernels.cg_update import kernel as cg_update
 from patchwork.kernels.csr_apply import kernel as csr_apply
 from patchwork.kernels.csr_relax import kernel as csr_relax
+from patchwork.kernels.csr_smooth import kernel as csr_smooth
 from patchwork.solvers.backends import (
     BACKENDS,
     Backend,
@@ -556,7 +559,8 @@ class _Halo:
 class _Rows:
     """A CSR matrix's rows in a new order and with new column numbers, for the kernels.
 
-    A new matrix of the same pattern needs only its values (`update`).
+    A new matrix of the same pattern needs only its values (`update`). The indices take
+    four bytes where they fit.
     """
 
     def __init__(
@@ -565,12 +569,13 @@ class _Rows:
         """Take ``matrix[rows]`` with the column of every stored entry in ``columns``."""
         rows = np.asarray(rows, dtype=np.int64)
         indptr = np.asarray(matrix.indptr, dtype=np.int64)
+        index = index_type(max(int(indptr[-1]), int(np.max(columns, initial=0)) + 1))
         #: The place in ``matrix`` of every value; None if the rows stay as they are, and
         #: the values are then those of the matrix, not a copy.
         self._source: np.ndarray | None = None
         if np.array_equal(rows, np.arange(indptr.size - 1)):
-            self.pointers = indptr
-            self.columns = np.asarray(columns, dtype=np.int64)
+            self.pointers = indptr.astype(index)
+            self.columns = np.asarray(columns, dtype=index)
             self.update(matrix)
             return
         counts = np.diff(indptr)[rows]
@@ -581,8 +586,8 @@ class _Rows:
             pointers[:-1], counts
         )
         self._source = np.repeat(indptr[rows], counts) + offsets
-        self.pointers = pointers
-        self.columns = np.asarray(columns, dtype=np.int64)[self._source]
+        self.pointers = pointers.astype(index)
+        self.columns = np.asarray(columns, dtype=index)[self._source]
         self.update(matrix)
 
     def update(self, matrix: sparse.csr_matrix) -> None:
@@ -593,11 +598,9 @@ class _Rows:
     def apply(
         self, x: np.ndarray, out: np.ndarray, keep: float, scale: float, threads: int
     ) -> None:
-        """Set ``out`` to ``keep * out + scale * A x``."""
-        if keep == 0.0:
-            out[:] = 0.0  # a NaN of an earlier solve would stay in the product
+        """Set ``out`` to ``keep * out + scale * A x``; ``keep = 0`` does not read it."""
         if not self.values.size:  # no unknowns here: the kernel takes no empty arrays
-            out *= keep
+            out[:] = 0.0 if keep == 0.0 else keep * out
             return
         csr_apply(
             self.pointers, self.columns, self.values, keep, scale, threads, x, out
@@ -696,9 +699,8 @@ class _Level:
             vector /= norm
             self.x[: self.size] = vector
             self.fill_x()
-            out = self.step
-            out[:] = 0.0
-            self.matrix.apply(self.x, out, 0.0, 1.0, 1)
+            out = self.b  # free outside a cycle
+            self.matrix.apply(self.x, out, 0.0, 1.0, self.threads)
             vector = self.inverse_diagonal * out
             largest = float(np.sqrt(comm.allreduce(float(vector @ vector))))
         self.lower, self.upper = 0.1 * largest, 1.1 * largest
@@ -711,16 +713,9 @@ class _Level:
         diagonal[rows[local]] = matrix.data[local]
         self.inverse_diagonal = 1.0 / diagonal
         self._estimate(comm)
-        # the smoother runs in single precision on scipy's CSR product: half
-        # the memory traffic of the double operator, and only a preconditioner
-        self._f32 = sparse.csr_matrix(
-            (
-                self.matrix.values.astype(np.float32),
-                self.matrix.columns,
-                self.matrix.pointers,
-            ),
-            shape=(self.size, self.size + self.ghosts.size),
-        )
+        # the smoother runs in single precision: it is only a preconditioner, and reads
+        # two thirds of the memory of the double operator
+        self._values32 = self.matrix.values.astype(np.float32)
         self._inv32 = self.inverse_diagonal.astype(np.float32)
 
     def __init__(
@@ -795,11 +790,9 @@ class _Level:
         self.fill_residual = _Halo(comm, self.residual, *everything)
         self.matrix = _Rows(matrix, self.order, self.places(matrix.indices))
         if smoother == "chebyshev":
-            self.step = np.zeros(self.size)
             self._take_smoother(comm, matrix)
             self._x32 = np.zeros(self.size + self.ghosts.size, dtype=np.float32)
             self._b32 = np.zeros(self.size, dtype=np.float32)
-            self._r32 = np.zeros(self.size, dtype=np.float32)
             self._s32 = np.zeros(self.size, dtype=np.float32)
             self._halo32 = _Halo(comm, self._x32, *everything)
 
@@ -818,47 +811,50 @@ class _Level:
         result[~own] = self._slots[np.searchsorted(self.ghosts, numbers[~own])]
         return result
 
-    def smooth_chebyshev(self, steps: int) -> None:
+    def smooth_chebyshev(self, steps: int, from_zero: bool = False) -> None:
         """Chebyshev iteration with Jacobi preconditioning on ``A x = b``.
 
-        A rank with no unknowns takes part: it may have ghosts, which the others send.
+        ``x`` comes with its ghosts and leaves without them. With ``from_zero`` it counts
+        as zero, which saves the first product. A rank with no unknowns takes part: it may
+        have ghosts, which the others send.
         """
         theta = 0.5 * (self.upper + self.lower)
         delta = 0.5 * (self.upper - self.lower)
         sigma = theta / delta
         rho = 1.0 / sigma
-        size = self.size
-        self.fill_x()
-        x = self._x32
-        np.copyto(x, self.x, casting="unsafe")
-        b = self._b32
-        np.copyto(b, self.b, casting="unsafe")
-        residual = self._r32
-        step = self._s32
-        inverse = self._inv32
-        a = self._f32
-        residual[:] = b - a @ x
-        step[:] = inverse * residual / np.float32(theta)
+        if not from_zero:
+            np.copyto(self._x32, self.x, casting="same_kind")
+        elif steps == 0:
+            self._x32[:] = 0.0
+        np.copyto(self._b32, self.b, casting="same_kind")
+        keep, scale = 0.0, 1.0 / theta
         for k in range(steps):
-            x[:size] += step
-            if k == steps - 1:
-                break
-            self._halo32()
-            residual[:] = b - a @ x
-            rho_next = 1.0 / (2.0 * sigma - rho)
-            step[:] = (
-                np.float32(rho_next * rho) * step
-                + np.float32(2.0 * rho_next / delta) * inverse * residual
-            )
-            rho = rho_next
-        self.x[:size] = x[:size]
-        self.fill_x()
+            if k > 0:
+                self._halo32()
+                rho_next = 1.0 / (2.0 * sigma - rho)
+                keep, scale = rho_next * rho, 2.0 * rho_next / delta
+                rho = rho_next
+            if self.matrix.values.size:  # the kernel takes no empty arrays
+                csr_smooth(
+                    self.matrix.pointers, self.matrix.columns, self._values32,
+                    self._inv32, keep, scale, int(from_zero and k == 0), self.threads,
+                    self._b32, self._s32, self._x32,
+                )  # fmt: skip
+        self.x[: self.size] = self._x32[: self.size]
 
     def smooth(self, steps: int, forward: bool) -> None:
-        """Smooth ``A x = b``: Chebyshev steps or Gauss--Seidel colour sweeps."""
+        """Smooth ``A x = b``: Chebyshev steps or Gauss--Seidel colour sweeps.
+
+        Forward it starts from ``x = 0`` and leaves the ghosts of ``x`` filled; backward it
+        starts from an ``x`` with its ghosts and leaves them to the caller.
+        """
         if self.smoother == "chebyshev":
-            self.smooth_chebyshev(steps)
+            self.smooth_chebyshev(steps, from_zero=forward)
+            if forward:
+                self.fill_x()
             return
+        if forward:
+            self.x[:] = 0.0
         a = self.matrix
         colours = range(len(self.halos))
         order = colours if forward else colours[::-1]
@@ -1537,8 +1533,7 @@ class DistributedMultigrid:
         for k in range(depth - 1, -1, -1):
             level = self.levels[k]
             own = level.x[: level.size]
-            own[:] = 0.0
-            self._transfers[k][0].apply(correction, own, 1.0, 1.0, self.num_threads)
+            self._transfers[k][0].apply(correction, own, 0.0, 1.0, self.num_threads)
             level.fill_x()
             level.smooth(self.level_steps[k], forward=False)
             if k > 0:
@@ -1555,7 +1550,10 @@ class DistributedMultigrid:
         return total
 
     def _cycle(self, b: np.ndarray) -> np.ndarray:
-        """One V-cycle from zero for the own values ``b`` of the finest level."""
+        """One V-cycle from zero for the own values ``b`` of the finest level.
+
+        The result is a view of the finest level's ``x``: the next cycle overwrites it.
+        """
         finest = self.levels[0]
         depth, threads = self.num_distributed, self.num_threads
         if depth == 0:
@@ -1566,7 +1564,6 @@ class DistributedMultigrid:
         finest.b[:] = b
         for k in range(depth):
             level = self.levels[k]
-            level.x[:] = 0.0
             level.smooth(self.level_steps[k], forward=True)
             residual = level.residual[: level.size]
             residual[:] = level.b
@@ -1584,14 +1581,14 @@ class DistributedMultigrid:
             if k > 0:
                 level.fill_x()
             correction = level.x
-        return finest.x[: finest.size].copy()
+        return finest.x[: finest.size]
 
-    def _product(self, x: np.ndarray) -> np.ndarray:
-        """The operator's own rows times ``x`` (its own values)."""
+    def _product(self, x: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
+        """The operator's own rows times ``x`` (its own values), in ``out`` if given."""
         level = self.levels[0]
         level.residual[: level.size] = x
         level.fill_residual()
-        out = np.zeros(level.size)
+        out = np.empty(level.size) if out is None else out
         level.matrix.apply(level.residual, out, 0.0, 1.0, self.num_threads)
         return out
 
@@ -1632,14 +1629,17 @@ class DistributedMultigrid:
         """Preconditioned CG from the initial guess ``x`` and residual ``b - A x``."""
         z = self._cycle(residual)
         direction = z.copy()
+        image, square = np.empty_like(z), np.zeros(1)
         (rz,) = self._sum([residual @ z])
         for _ in range(self.max_iterations):
-            image = self._product(direction)
+            self._product(direction, image)
             (curvature,) = self._sum([direction @ image])
-            alpha = rz / curvature
-            x += alpha * direction
-            residual -= alpha * image
-            (rr,) = self._sum([residual @ residual])
+            if x.size:  # the kernel takes no empty arrays
+                cg_update(
+                    rz / curvature, self.num_threads, direction, image, x, residual,
+                    square,
+                )  # fmt: skip
+            (rr,) = self._sum(square)
             if self._converged(float(np.sqrt(rr)), reference, rtol):
                 return x
             z = self._cycle(residual)

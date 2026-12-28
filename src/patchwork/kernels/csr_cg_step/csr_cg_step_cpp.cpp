@@ -1,40 +1,17 @@
 // The C++ version (CPU) of the csr_cg_step kernel (see csr_cg_step_numpy.py).
-//
-// The sums are added per thread and then in thread order: the bits repeat at one thread
-// count, between counts the rounding differs.
 
 #include <algorithm>
 #include <cstdint>
-#include <vector>
 
 #include "patchwork/kernels/threads.hpp"
 
 namespace {
 
 using patchwork_threads::i64;
+using patchwork_threads::sum_rows;
 
 // Rows below which starting the threads costs more than they save.
 constexpr i64 MIN_ROWS = 8192;
-
-// body(row) for every row; returns the sum of its results.
-template <typename Body>
-double sum_rows(i64 rows, int threads, Body&& body) {
-    const auto part = [&](i64 first, i64 last) {
-        double total = 0.0;
-        #pragma omp simd reduction(+ : total)
-        for (i64 row = first; row < last; ++row) total += body(row);
-        return total;
-    };
-    if (threads <= 1) return part(0, rows);
-    std::vector<double> totals(threads, 0.0);
-    patchwork_threads::split(threads, threads, [&](i64 begin, i64 end) {
-        for (i64 share = begin; share < end; ++share)
-            totals[share] = part(rows * share / threads, rows * (share + 1) / threads);
-    });
-    double total = 0.0;
-    for (const double one : totals) total += one;
-    return total;
-}
 
 }  // namespace
 
