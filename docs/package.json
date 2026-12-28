@@ -35,8 +35,11 @@
       "showcase/waves": {
         "label": "Waves and shocks"
       },
+      "showcase/plasma": {
+        "label": "Plasma"
+      },
       "showcase/patterns": {
-        "label": "Patterns and growth"
+        "label": "Patterns, growth and light"
       },
       "first_steps": {
         "label": "First steps",

@@ -78,7 +78,7 @@ src/patchwork/
 examples/                short scripts, each saves a PNG next to itself
 tutorials/               Jupyter notebooks, published as the docs' examples; one folder per topic: first_steps,
                          meshes, solvers, cut_cells, spaces, markers, applied_fields, kernels
-  showcase/              animated examples (fluids, waves, patterns) of the docs' home and Showcase pages
+  showcase/              animated examples (fluids, waves, plasma, patterns) of the docs' home and Showcase pages
 docs/                    Astro/Starlight site; hand pages in docs/src/content/docs/
 benchmarks/              amrex/ (vs AMReX), time/ (time driver vs AMReX and the explicit loop),
                          quadtree/, scaling/ (fluidplasma MHD step)
