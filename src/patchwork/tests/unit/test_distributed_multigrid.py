@@ -238,7 +238,10 @@ def test_long_indices_where_short_ones_do_not_fit(monkeypatch) -> None:
     solver, _ = _refined(num_threads=1)
     kinds = {level.matrix.columns.dtype for level in solver.solver.levels}
     assert kinds == {np.dtype(np.int32), np.dtype(np.int64)}
-    np.testing.assert_array_equal(solver.solve(source), expected)
+    # not the same bits: the compiler vectorises the two loops in its own way
+    np.testing.assert_allclose(
+        solver.solve(source), expected, rtol=0, atol=1e-12 * abs(expected).max()
+    )
 
 
 @pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
