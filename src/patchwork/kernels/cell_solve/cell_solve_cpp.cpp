@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -580,6 +581,8 @@ void cell_solve(
     double last_rel = 1.0;
     bool converged = false;
     bool failed = false;
+    bool stalled = false;
+    double restarted_at = std::numeric_limits<double>::infinity();
     while (iterations < max_iterations) {
         ++iterations;
         const double rho_new = rho_current;
@@ -629,6 +632,9 @@ void cell_solve(
             const double rel = true_residual(t) / bnorm;
             last_rel = rel;
             if (rel <= rtol) { converged = true; break; }
+            // a restart that did not halve the residual: rounding leaves the rest
+            if (rel > 0.5 * restarted_at) { stalled = true; break; }
+            restarted_at = rel;
             each([&](int64_t first, int64_t last) {
                 std::copy(t + first, t + last, r + first);
                 std::fill(p + first, p + last, D(0.0));
@@ -638,11 +644,11 @@ void cell_solve(
             rho = alpha = om = 1.0;
         }
     }
-    if (!converged) {
+    if (!converged && !stalled) {
         last_rel = true_residual(t) / bnorm;
     }
     stats[0] = double(iterations);
     stats[1] = last_rel;
     stats[2] = converged ? 1.0 : 0.0;
-    stats[3] = failed ? 1.0 : 0.0;
+    stats[3] = failed ? 1.0 : stalled ? 2.0 : 0.0;
 }
