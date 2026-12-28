@@ -358,6 +358,12 @@ hierarchy's communicator, and PETSc's Krylov solve and multigrid preconditioner 
 `Allgatherv` brings the solution to every rank at the end. An error on one rank during the
 setup, for example in a boundary function, is raised on all of them.
 
+**Cell-centred solves.** `CellOperator` keeps the whole operator on every rank, and every rank solves with
+its own LU. Where the compiled multigrid fits (one centred `n x n` patch per level, constant conditions and
+reaction, no bodies), `backend="multigrid"`, and `"auto"` on large meshes, let rank 0 solve and send the solution to
+the others with one `Bcast`; an error on rank 0 is raised on all of them. `solve` is then collective, and the source of
+rank 0 counts. Threads of rank 0 make it faster, more ranks do not.
+
 **The geometric multigrid split over the ranks.** `NodalPoisson(backend="distributed-multigrid")`
 solves the same rows without PETSc, and `backend="auto"` takes it for refined meshes above
 `AUTO_LU_UNKNOWNS` on one rank and on every system it supports on several ranks (PETSc only for

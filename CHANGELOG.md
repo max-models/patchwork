@@ -74,6 +74,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `CellOperator` on several ranks solves with the compiled multigrid on rank 0 and sends the solution to the others, where
+  every rank had solved with its own LU: on one centred `n x n` patch per level with constant conditions and reaction and
+  without bodies, with `backend="multigrid"` (refused before) and with `"auto"` above `AUTO_LU_UNKNOWNS_ON_RANKS` cells. With
+  0.66 million cells on three levels a solve on 2 ranks with 4 threads each takes 75 instead of 165 ms and the setup with
+  the first solve 0.3 instead of 4.8 s. `solve` is collective there: every rank calls it, and the source of rank 0 counts.
+  The solution meets the multigrid's tolerance (1e-10) instead of the LU's rounding. More ranks do not make it faster.
 - The tutorials are in one folder per topic (`tutorials/solvers/`, `tutorials/markers/`, ...), which are the categories of the
   docs' Examples, and the home page starts with films of the showcase. The addresses of the pages are the same.
 - CI: a pull request into `devel` runs the tests not marked `slow` on Python 3.13, the MPI tests on two ranks, the tests that

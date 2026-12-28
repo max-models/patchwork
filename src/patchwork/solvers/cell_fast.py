@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from contextlib import nullcontext
 from typing import Any
 
 import numpy as np
 from scipy.linalg import blas
+from threadpoolctl import ThreadpoolController
 
 from patchwork.kernels.cell_hierarchy_coeff import kernel as hierarchy_kernel
 from patchwork.kernels.cell_level_apply import kernel as level_apply_kernel
@@ -72,6 +74,15 @@ def parse_conditions(
         else:
             return None
     return mask, specs
+
+
+def uniform_sizes(n: int) -> list[int]:
+    """The cells per axis of the levels below the base patch; the last is inverted densely."""
+    sizes: list[int] = []
+    while n > 4 and n % 2 == 0:
+        n //= 2
+        sizes.append(n)
+    return sizes
 
 
 def central_nested_eligible(
@@ -129,6 +140,20 @@ MAX_COMPILED_ITERATIONS = 60
 #: The residual, in units of the rounding error of its terms, at which a multigrid
 #: solve ends although it is above ``rtol``. An LU leaves about 0.3 to 0.5.
 ROUNDING = 4.0
+
+
+#: The OpenMP pools of the process, found once the kernels are loaded.
+_OPENMP: list[ThreadpoolController] = []
+
+
+def _threads(count: int | None) -> Any:
+    """A context in which the kernels run on ``count`` threads; as they are for ``None``."""
+    if count is None:
+        return nullcontext()
+    if not _OPENMP:
+        solve_kernel.selected()  # loads the OpenMP library with the kernel
+        _OPENMP.append(ThreadpoolController())
+    return _OPENMP[0].limit(limits=count, user_api="openmp")
 
 
 class NotConvergedError(RuntimeError):
@@ -332,11 +357,7 @@ class CompiledCellSolver:
 
         # Work out the packed float32 layout of all preconditioner levels.
         specs: list[dict[str, Any]] = []
-        uniform_ns: list[int] = []
-        cn = n
-        while cn > 4 and cn % 2 == 0:
-            cn = cn // 2
-            uniform_ns.append(cn)
+        uniform_ns = uniform_sizes(n)
         cursor = 0
 
         def allocate(size: int) -> int:
@@ -533,8 +554,13 @@ class CompiledCellSolver:
         smoothing_steps: int = 1,
         restart: int = 4,
         omega: float = 0.82,
+        num_threads: int | None = None,
     ) -> None:
-        """Assemble the levels and multigrid buffers."""
+        """Assemble the levels and multigrid buffers.
+
+        ``num_threads`` is the team of the kernels, by default OpenMP's own: with other ranks
+        on the same cores that is a thread per core in each of them.
+        """
         parsed = parse_conditions(faces)
         if parsed is None:
             raise ValueError(
@@ -563,7 +589,9 @@ class CompiledCellSolver:
         self.last_residual = 0.0
         self.updates = 0
         self._workspace_ready = False
-        self._build(diffusion)
+        self.num_threads = num_threads
+        with _threads(num_threads):
+            self._build(diffusion)
         # Small mutable handle kept for reuse-copy semantics.
         self.vcycle = self
 
@@ -596,7 +624,8 @@ class CompiledCellSolver:
             self.condition_specs = condition_specs
         if boundary_mask is not None:
             self.boundary_mask = int(boundary_mask)
-        self._build(diffusion)
+        with _threads(self.num_threads):
+            self._build(diffusion)
         self.updates += 1
 
     def set_conditions(
@@ -965,8 +994,7 @@ class CompiledCellSolver:
         error = ROUNDING * float(np.finfo(float).eps) * float(np.linalg.norm(terms))
         return error / float(np.linalg.norm(self._b))
 
-    def solve_prepared(self) -> np.ndarray:
-        """Solve the right-hand side in `prepare_rhs`; return the leaf solution."""
+    def _solve_prepared(self) -> np.ndarray:
         self._ensure_workspace()
         solve_kernel(
             self._packed,
@@ -1013,6 +1041,11 @@ class CompiledCellSolver:
                     f"iterations (relative residual {self.last_residual:.2e})"
                 )
         return self._dense_to_leaf(self._x)
+
+    def solve_prepared(self) -> np.ndarray:
+        """Solve the right-hand side in `prepare_rhs`; return the leaf solution."""
+        with _threads(self.num_threads):
+            return self._solve_prepared()
 
     def solve_leaf(self, load: np.ndarray) -> np.ndarray:
         """Solve for a leaf-cell integrated load ``V f``; the leaf solution."""
@@ -1124,7 +1157,8 @@ class CompiledCellSolver:
         dense = np.zeros(self.m, dtype=np.float64)
         self._leaf_to_dense(u, dense)
         out = np.empty(self.m, dtype=np.float64)
-        self._apply_outer(dense, out)
+        with _threads(self.num_threads):
+            self._apply_outer(dense, out)
         return self._dense_to_leaf(out)
 
     def constant_leaf(self) -> np.ndarray:
