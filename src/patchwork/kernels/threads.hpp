@@ -4,6 +4,7 @@
 #define PATCHWORK_KERNELS_THREADS_HPP
 
 #include <cstdint>
+#include <vector>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -42,6 +43,27 @@ inline void split(i64 count, int threads, Body&& body) {
         if (first < last) body(first, last);
     }
 #endif
+}
+
+// The sum of body(row) over the rows, added per thread and then in thread order: the bits
+// repeat at one thread count, between counts the rounding differs.
+template <typename Body>
+double sum_rows(i64 rows, int threads, Body&& body) {
+    const auto part = [&](i64 first, i64 last) {
+        double total = 0.0;
+        #pragma omp simd reduction(+ : total)
+        for (i64 row = first; row < last; ++row) total += body(row);
+        return total;
+    };
+    if (threads <= 1) return part(0, rows);
+    std::vector<double> totals(threads, 0.0);
+    split(threads, threads, [&](i64 begin, i64 end) {
+        for (i64 share = begin; share < end; ++share)
+            totals[share] = part(rows * share / threads, rows * (share + 1) / threads);
+    });
+    double total = 0.0;
+    for (const double one : totals) total += one;
+    return total;
 }
 
 }  // namespace patchwork_threads

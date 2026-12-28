@@ -76,14 +76,22 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   docs' Examples, and the home page starts with films of the showcase. The addresses of the pages are the same.
 - CI: a pull request into `devel` runs the tests not marked `slow` on Python 3.13, the MPI tests on two ranks, the tests that
   start `mpirun` on one number of ranks if it touches the solvers or the mesh, and only the notebooks it changes. All tests
-  run every night on `devel` and on pull requests into `main`. A failure outside of pull requests opens an issue.
+  run every night on `devel` and on pull requests into `main`. A failure of the nightly run opens an issue.
 - CI: the tests of a pull request into `devel` are split over three jobs that keep the compiled kernels. The
   mesh tests under MPI run in one `mpirun` per number of ranks, not one per file.
+- CI: a push to `devel` runs only the notebooks that changed and shows the last outputs of the others; all of them run every
+  night.
 - The file of `AMRHierarchy.save` holds one dataset per field (`fields/<name>`, with the start of every
   patch in `offsets/<name>`), not one per patch and field. With five fields on
   4160 patches of 8 x 8 cells a save takes 0.055 s instead of 0.89 s and a load 0.33 s instead of 1.4 s.
   The version of the format is 2; files of version 1 are refused. The ranks send rank 0 runs of 4 MB
   instead of one patch at a time.
+- `NodalPoisson` with `"distributed-multigrid"` (the choice of `"auto"` on several ranks, and on one for refined meshes above
+  `AUTO_LU_UNKNOWNS`) uses the threads of each rank also with its default smoother, whose products ran on one thread. A solve
+  of 0.86 million nodes on three levels takes, on 2 ranks with 4 threads each, 175 instead of 405 ms in 3D and 120 instead of
+  298 in 2D; on one rank with 4 threads 202 instead of 573 and 143 instead of 489; with one thread it is 1.6 to 1.9 times
+  faster. The V-cycle runs in single precision, or in double for nearly singular operators and extreme diagonals; iterations
+  and errors stay the same. On the smallest meshes (2700 nodes on 2 ranks) a solve is 0.05 to 0.07 ms (4 to 6 %) slower.
 - `AMRHierarchy.load` names the file when it is cut short or its header is damaged.
 - Halo fills and restrictions of host fields on one rank are faster, with the same values up to round-off. A fill of
   48³ cells with two finer levels takes 136 instead of 264 µs on 4 threads and 381 instead of 477 on one, of its nodes 152
@@ -227,6 +235,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `"distributed-multigrid"` no longer fails where a rank has no unknowns on a coarse level, also
   if it has ghosts there.
 - `"distributed-multigrid"` solves again after a source with a NaN; every later solve failed.
+- `"distributed-multigrid"` no longer hangs in a process forked after a solve on several threads.
 - `NodalPoisson.rebuild` with new conditions keeps a reaction or coefficient array that was set on
   a distributed solver (`"petsc"`) in the numbering of its nodes.
 - An invalid `pinned`, reaction or condition on one rank is raised on all ranks of a distributed

@@ -15,7 +15,7 @@ import pytest
 import scipy.sparse as sparse
 from cunumpy import kernel_testing
 
-from patchwork import AMRHierarchy, DistributedMultigridBackend, NodalPoisson
+from patchwork import AMRHierarchy, DistributedMultigridBackend, Neumann, NodalPoisson
 from patchwork.kernels import csr_apply, csr_relax
 from patchwork.solvers import distributed_multigrid
 from patchwork.solvers.distributed_multigrid import Bisection, threads_per_rank
@@ -161,12 +161,14 @@ def _matrix() -> tuple[sparse.csr_matrix, np.ndarray]:
     return sparse.csr_matrix(dense), dense
 
 
-@pytest.mark.parametrize("version", ["host", "numpy", "cuda"])
-def test_the_kernels_apply_and_relax_rows(version: str) -> None:
+@pytest.mark.parametrize("version", ["host", "numpy", "pyccel", "cuda"])
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+@pytest.mark.parametrize("values", [np.float32, np.float64])
+def test_the_kernels_apply_and_relax_rows(version: str, index, values) -> None:
     matrix, dense = _matrix()
     rows = (
-        matrix.indptr.astype(np.int64),
-        matrix.indices.astype(np.int64),
+        matrix.indptr.astype(index),
+        matrix.indices.astype(index),
         matrix.data,
     )
     rng = np.random.default_rng(1)
@@ -176,24 +178,197 @@ def test_the_kernels_apply_and_relax_rows(version: str) -> None:
         if version == "cuda":
             if shutil.which("c++") is None:
                 pytest.skip("no C++ compiler")
+            types = {"Index": index}
+            if module is csr_apply:
+                types["Real"] = values
             kernel_testing.emulate_cuda_kernel(
-                module.kernel.cuda_kernel, *args, n_threads=count
+                module.kernel.cuda_kernel.instantiate(**types), *args, n_threads=count
             )
             assert module.kernel.cuda_kernel.n_threads_from(args) == count
         elif version == "numpy":
             path = f"patchwork.kernels.{name}.{name}_numpy"
             getattr(importlib.import_module(path), name)(*args)
+        elif version == "pyccel":
+            host = module.kernel.host_kernel.kernel
+            if shutil.which("pyccel") is None:
+                pytest.skip("Pyccel is not installed")
+            assert host.available("pyccel"), host.errors
+            host.get("pyccel")(*args)
         else:
             module.kernel(*args)
 
-    out = b.copy()
-    run(csr_apply, "csr_apply", (*rows, 0.5, -2.0, 2, x, out), 50)
-    np.testing.assert_allclose(out, 0.5 * b - 2.0 * dense @ x, rtol=1e-13, atol=1e-13)
+    # matrix and vectors in the same precision
+    data, vector, out = (v.astype(values) for v in (matrix.data, x, b))
+    product, rounding = dense @ x, 200 * float(np.finfo(values).eps)
+    run(csr_apply, "csr_apply", (*rows[:2], data, 0.5, -2.0, 2, vector, out), 50)
+    np.testing.assert_allclose(out, 0.5 * b - 2.0 * product, rtol=0, atol=rounding)
+    out = np.full(50, np.nan, dtype=values)  # not read with keep = 0
+    run(csr_apply, "csr_apply", (*rows[:2], data, 0.0, 1.0, 2, vector, out), 50)
+    np.testing.assert_allclose(out, product, rtol=0, atol=rounding)
     relaxed = x.copy()
     run(csr_relax, "csr_relax", (*rows, 0, 20, 2, b, relaxed), 20)
     # the rows of the colour are solved, and nothing else has changed
     np.testing.assert_allclose((dense @ relaxed)[:20], b[:20], atol=1e-13)
     np.testing.assert_array_equal(relaxed[20:], x[20:])
+
+
+def _refined(**options) -> tuple[NodalPoisson, np.ndarray]:
+    """A 3D solver with split levels above the least work for threads, and a source."""
+    mesh = AMRHierarchy(base_shape=(24, 24, 24))
+    mesh.add_patch(level=1, box=((12, 36),) * 3)
+    solver = NodalPoisson(mesh, backend=DistributedMultigridBackend(**options))
+    x = solver.nodes.coordinates.T
+    return solver, np.exp(-sum((c - 0.45) ** 2 for c in x) / 0.02)
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_the_threads_change_only_the_rounding(smoother: str) -> None:
+    found = []
+    for threads in (1, 2, 4):
+        solver, source = _refined(num_threads=threads, smoother=smoother)
+        assert solver.solver.num_distributed > 1
+        found.append((solver.solve(source), solver.solver.iterations))
+    for potential, iterations in found[1:]:
+        assert iterations == found[0][1]
+        np.testing.assert_allclose(
+            potential, found[0][0], rtol=0, atol=1e-12 * abs(found[0][0]).max()
+        )
+
+
+def test_long_indices_where_short_ones_do_not_fit(monkeypatch) -> None:
+    solver, source = _refined(num_threads=1)
+    expected = solver.solve(source)
+    rows = solver.solver.levels[0].matrix
+    assert rows.columns.dtype == rows.pointers.dtype == np.int32
+    monkeypatch.setattr(
+        distributed_multigrid, "index_type",
+        lambda n: np.int32 if n < 150000 else np.int64,
+    )  # fmt: skip
+    solver, _ = _refined(num_threads=1)
+    kinds = {level.matrix.columns.dtype for level in solver.solver.levels}
+    assert kinds == {np.dtype(np.int32), np.dtype(np.int64)}
+    # vector instructions add the products of a row in another order for each width of the indices
+    np.testing.assert_allclose(
+        solver.solve(source), expected, rtol=0, atol=1e-12 * abs(expected).max()
+    )
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_a_solve_after_a_source_with_a_nan(smoother: str) -> None:
+    solver, source = _refined(num_threads=2, smoother=smoother, max_iterations=20)
+    expected = solver.solve(source)
+    broken = source.copy()
+    broken[source.size // 2] = np.nan
+    with pytest.raises(RuntimeError, match="did not converge"):
+        solver.solve(broken)
+    np.testing.assert_array_equal(solver.solve(source), expected)
+
+
+def _kind(solver: NodalPoisson) -> type:
+    """The precision of the cycle."""
+    return solver.solver.levels[0].b.dtype.type
+
+
+@pytest.mark.parametrize("size", [1e-100, 1e100])
+def test_a_source_of_any_size(size: float) -> None:
+    solver, source = _refined()
+    assert _kind(solver) is np.float32
+    expected, iterations = solver.solve(source), solver.solver.iterations
+    found = solver.solve(size * source)
+    assert solver.solver.iterations == iterations
+    np.testing.assert_allclose(
+        found / size, expected, rtol=0, atol=1e-9 * abs(expected).max()
+    )
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_a_cycle_of_any_size_is_close_to_the_solution(smoother: str) -> None:
+    solver, source = _refined(smoother=smoother)
+    right = source[solver.rows]
+    solution = solver.solver.solve(right)
+    cycle = solver.solver.cycle(right)
+    assert abs(cycle - solution).max() < 0.1 * abs(solution).max()
+    scaled = solver.solver.cycle(1e-60 * right) / 1e-60
+    np.testing.assert_allclose(scaled, cycle, rtol=0, atol=1e-5 * abs(cycle).max())
+
+
+def test_the_directions_are_conjugate() -> None:
+    """At a jump of the coefficient the cycle alone, without them, converges slowly."""
+    solver, source = _refined()
+    centers = solver.nodes.cell_centers.T
+    inside = sum((c - 0.5) ** 2 for c in centers) < 0.06
+    solver.set_coefficient(np.where(inside, 1e4, 1.0))
+    solver.solve(source)
+    assert solver.solver.iterations <= 17
+
+
+@pytest.mark.parametrize("size", [1e-35, 1e35])
+def test_diagonals_beyond_single_precision(size: float) -> None:
+    """The same pattern goes to double precision and back."""
+    solver, source = _refined()
+    expected, iterations = solver.solve(source), solver.solver.iterations
+    solver.set_coefficient(np.full(len(solver.nodes.cell_centers), size))
+    assert _kind(solver) is np.float64
+    found = solver.solve(source)
+    assert abs(solver.solver.iterations - iterations) <= 1
+    np.testing.assert_allclose(
+        found * size, expected, rtol=0, atol=1e-8 * abs(expected).max()
+    )
+    solver.set_coefficient(None)
+    assert _kind(solver) is np.float32
+    np.testing.assert_allclose(
+        solver.solve(source), expected, rtol=0, atol=1e-12 * abs(expected).max()
+    )
+
+
+def test_a_nearly_singular_operator_keeps_double_precision() -> None:
+    """No flux through any face and a tiny reaction: single precision took 20 iterations."""
+    mesh = AMRHierarchy(base_shape=(128, 128))
+    mesh.add_patch(level=1, box=((64, 192), (64, 192)))
+    faces = {f: Neumann(0.0) for f in ("x_lower", "x_upper", "y_lower", "y_upper")}
+    solver = NodalPoisson(mesh, faces=faces, backend=DistributedMultigridBackend())
+    assert solver.solver.singular and _kind(solver) is np.float32
+    x = solver.nodes.coordinates.T
+    source = np.exp(-sum((c - 0.45) ** 2 for c in x) / 0.02)
+    for reaction, kind in ((1.0, np.float32), (1e-7, np.float64)):
+        solver.set_reaction(np.full(solver.nodes.num_nodes, reaction))
+        assert _kind(solver) is kind
+        potential = solver.solve(source)
+        assert solver.solver.iterations <= 8
+        # the integral of the reaction is that of the source
+        total = float(solver.volumes @ source)
+        found = reaction * float(solver.volumes @ potential)
+        np.testing.assert_allclose(found, total, rtol=1e-4)
+
+
+FORK = """
+import os, signal, sys, numpy as np
+from patchwork import AMRHierarchy, DistributedMultigridBackend, NodalPoisson
+backend = DistributedMultigridBackend(num_threads=2, smoother=sys.argv[1])
+solver = NodalPoisson(AMRHierarchy(base_shape=(192, 192)), backend=backend)
+source = np.ones(solver.nodes.num_nodes)
+solver.solve(source)
+child = os.fork()
+if child == 0:
+    signal.alarm(20)  # a child that waits for the parent's threads
+    solver.solve(source)
+    os._exit(0)
+print("FORKED", os.waitpid(child, 0)[1])
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks")
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_a_forked_child_solves_after_a_threaded_solve(smoother: str) -> None:
+    done = subprocess.run(
+        [sys.executable, "-c", FORK, smoother],
+        env={**os.environ, "OMP_NUM_THREADS": "2"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert "FORKED 0" in done.stdout, done.stderr
 
 
 def test_boxes_with_odd_bounds_coarsen_if_they_fill_the_rectangle() -> None:

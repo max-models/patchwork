@@ -367,7 +367,8 @@ and its `reason` says so). The unknowns are split anew by recursive bisection, s
 smooths about as many of them, whatever ranks the patches and the bodies are on. The default
 smoother is Chebyshev iteration with Jacobi preconditioning on a single-precision copy of each
 rank's rows (a preconditioner only: the outer Krylov residual and its operator stay in double),
-with one ghost exchange per step; `smoother="gauss-seidel"` gives the multicolour Gauss--Seidel of
+with one ghost exchange per step. Each rank computes its rows on `num_threads` OpenMP threads (default:
+`OMP_NUM_THREADS`, else its share of the node's cores); `smoother="gauss-seidel"` gives the multicolour Gauss--Seidel of
 `CompositeMultigrid` to round-off. The starting guess is a nested iteration (FMG) that restricts
 the right-hand side, solves the gathered levels and prolongates back with a smooth at every level;
 `initial_guess="zero"` starts from zero and no solve warms its start from the previous answer. The

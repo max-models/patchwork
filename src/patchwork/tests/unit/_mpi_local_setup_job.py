@@ -143,10 +143,9 @@ def same_operators(what: str, one: NodalPoisson, other: NodalPoisson) -> None:
         check(error < 1e-11 * scale, f"{what}: matrix {k} differs by {error:.1e}")
     for a, b in zip(one.levels, other.levels, strict=True):
         if a.smoother == "chebyshev":
-            for name in ("_f32", "_inv32"):
-                x, y = getattr(a, name), getattr(b, name)
-                x, y = (getattr(v, "data", v) if name == "_f32" else v for v in (x, y))
-                check(np.allclose(x, y, rtol=1e-5), f"{what}: the smoother's {name}")
+            check(a.kind == b.kind, f"{what}: the precision of the cycle")
+            for x, y in ((a.cycled.values, b.cycled.values), (a._inverse, b._inverse)):
+                check(np.allclose(x, y, rtol=1e-5), f"{what}: the smoother's matrix")
             check(np.isclose(a.upper, b.upper, rtol=1e-6), f"{what}: the interval")
 
 

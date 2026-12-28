@@ -81,7 +81,9 @@ jobs:
           - group: mesh
             tests: >-
               test_mpi.py
-              test_distributed_multigrid.py
+              test_distributed_multigrid.py::test_the_ranks_give_what_the_serial_multigrid_gives
+              test_distributed_multigrid.py::test_the_ranks_agree_with_single_precision_values_in_the_serial_cycle
+              test_distributed_multigrid.py::test_no_rank_sets_up_the_whole_mesh
               test_distributed_transfers.py
               test_reuse.py::test_rebuild_on_placed_hierarchies_under_mpi
               test_joined_poisson.py::test_several_ranks_give_what_one_rank_gives
