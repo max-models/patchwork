@@ -59,6 +59,7 @@ def _gather(degree, ndim, points, field, grid):
     return out
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("implementation", ["pyccel", "numpy"])
 @pytest.mark.parametrize(("ndim", "periodic"), CASES)
 @pytest.mark.parametrize(("weighting", "degree"), [(LINEAR, 1), (QUADRATIC, 2)])

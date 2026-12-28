@@ -89,6 +89,7 @@ print(json.dumps(rows))
 """
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(emulation_compiler() is None, reason="no C++ compiler")
 @pytest.mark.parametrize(
     ("size", "levels", "threads"),

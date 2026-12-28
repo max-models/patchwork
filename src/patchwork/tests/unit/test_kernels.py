@@ -1045,6 +1045,7 @@ def _seam_positions(low: float, high: float) -> np.ndarray:
     return np.array(values)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("version", ["pyccel", "cpp", "cuda", "cuda-contracted"])
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 @pytest.mark.parametrize(

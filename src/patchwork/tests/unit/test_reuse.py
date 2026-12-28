@@ -1511,6 +1511,7 @@ def _moving_disc(n: int, step: int) -> AMRHierarchy:
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("kind", ["nodal", "cells"])
 def test_a_small_move_costs_a_third_of_a_fresh_setup(kind: str) -> None:
     before, after = _moving_disc(512, 0), _moving_disc(512, 1)

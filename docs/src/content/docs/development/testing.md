@@ -14,8 +14,20 @@ mpiexec -n 2 .venv/bin/python -m pytest --with-mpi src/patchwork/tests/fields sr
 | `src/patchwork/tests/fields/parallel` | that results do not depend on the split: deposits with halo exchanges, smoothing over halos, gradients, `set_inside`, I/O, run on any number of ranks |
 | `src/patchwork/tests/kernels` | each kernel folder has all versions with one signature; C++ and Pyccel against NumPy; the parallel (OpenMP) deposit; the CUDA versions compiled as C++ on the CPU; the Metal versions (on Apple silicon with MLX) |
 
-Tests marked `@pytest.mark.mpi(min_size=2)` run only with `--with-mpi` (pytest-mpi). CI runs
-the suite serially on Python 3.10 to 3.13, and under `mpiexec -n 2` and `-n 4` with Open MPI.
+Tests marked `@pytest.mark.mpi(min_size=2)` run only with `--with-mpi` (pytest-mpi).
+
+| CI run | Serial tests | Under MPI | With PETSc |
+| --- | --- | --- | --- |
+| pull request into `devel`, push to `devel` | not marked `slow`, on Python 3.13; 3.10 only collects them | the tests marked `mpi`, on 2 ranks | not marked `slow`, if the pull request touches the solvers, the mesh or the spaces |
+| pull request into `main`, push to `main`, nightly run of `devel` | all, on Python 3.10 to 3.13, with coverage | fields and kernels, on 2 and 4 ranks | all |
+
+Mark a test that takes more than about five seconds with `@pytest.mark.slow`, if faster ones cover the
+same code roughly. `uv run pytest -n auto -m "not slow"` runs what a pull request into `devel` does. The
+tests run on all cores (pytest-xdist), so they must not depend on their order. To run all of them on a
+branch, start the `Test Pytest` workflow by hand on it.
+
+When the nightly run fails, it opens an issue with the label `ci-failure`, and the next one that passes
+closes it. A night without new commits on `devel` runs nothing.
 
 A test directory must not be called `mpi`: pytest-mpi skips every test whose keywords contain
 "mpi" without `--with-mpi`, and the directory name is one of them.

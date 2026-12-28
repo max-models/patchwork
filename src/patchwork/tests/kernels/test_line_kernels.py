@@ -283,6 +283,7 @@ def test_a_path_of_very_many_periods_costs_no_more_than_the_cells(version):
     np.testing.assert_array_equal(current, turns)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("name", list(LINES))
 def test_outside_a_bounded_line_the_end_node_takes_everything(name, version):
