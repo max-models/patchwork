@@ -38,11 +38,12 @@ that does not depend on their number. Its matrices have 4-byte columns and singl
 values, since reading them from memory is what limits it on several threads, and it only
 preconditions; the conjugate gradients (kernel ``csr_cg_step``, on the same threads) are
 double. Their cycle has single-precision vectors too, scaled by a power of two, unless the
-diagonals differ by more than `VECTOR_SPREAD` or the operator is nearly singular
-(`VECTOR_GAIN`). GMRES and `VCycle.cycle` keep double vectors: they need a linear cycle. An operator that differs from the last one only on its
-diagonal (the reaction of a Newton step: `NodalPoisson.set_reaction`,
-`CompositeMultigrid.update_diagonal`) gets its first coarse operator from a
-precomputed linear map of the diagonal change, not from a new Galerkin product.
+coefficient jumps too much (`VECTOR_SPREAD`) or the operator is nearly singular
+(`VECTOR_GAIN`). GMRES and `VCycle.cycle` keep double vectors: they need a linear cycle.
+An operator that differs from the last one only on its diagonal (the reaction of a Newton
+step: `NodalPoisson.set_reaction`, `CompositeMultigrid.update_diagonal`) gets its first
+coarse operator from a precomputed linear map of the diagonal change, not from a
+new Galerkin product.
 
 A refined patch is a level of the multigrid: the refinement is what the
 coarse levels remove first, so the number of iterations does not grow with
@@ -124,13 +125,15 @@ CYCLE_VALUES: type = np.float32
 SINGLE_RANGE = (1.0e-30, 1.0e30)
 
 #: Single-precision vectors in the cycle of the conjugate gradients: the diagonals of all
-#: levels within this range, and the largest at most this many times the smallest. Up to 1e4
-#: they cost at most one iteration, at 1e6 up to four and at 1e9 up to twelve.
+#: levels within this range, and the largest of a level at most this many times its smallest.
+#: Each refinement in 3D gives a factor of 2, a jump of the coefficient its size: at a jump of
+#: 10 they cost no iteration, at 50 at most one, at 100 up to two and at 1000 up to eight.
 VECTOR_RANGE = (1.0e-20, 1.0e20)
-VECTOR_SPREAD = 1.0e4
+VECTOR_SPREAD = 50.0
 
-#: And the largest value that a right-hand side of ones, times the largest diagonal, gives: an
-#: operator that is nearly singular (no flux and a small reaction) keeps double vectors.
+#: And the largest solution of the coarsest level for a right-hand side of ones, times the
+#: largest diagonal: at most 2e5 on ordinary meshes of up to 6e5 unknowns, but far more for a
+#: nearly singular operator (no flux and a small reaction). From about 1e9 they cost iterations.
 VECTOR_GAIN = 1.0e8
 
 #: The threads of the one block the CUDA V-cycle runs in.
@@ -784,13 +787,10 @@ def _moved_galerkin(
     return result, rows
 
 
-def _diagonal_range(operators: list[sparse.csr_matrix]) -> tuple[float, float]:
-    """The smallest and the largest size of a diagonal over all levels (NaN if one is)."""
+def _diagonal_ranges(operators: list[sparse.csr_matrix]) -> np.ndarray:
+    """The smallest and the largest size of every level's diagonal (NaN if one is)."""
     sizes = [np.abs(matrix.diagonal()) for matrix in operators]
-    return (
-        float(np.min([size.min() for size in sizes])),
-        float(np.max([size.max() for size in sizes])),
-    )
+    return np.array([(size.min(), size.max()) for size in sizes]).T
 
 
 def _dense_inverse(coarsest: sparse.csr_matrix, singular: bool) -> np.ndarray:
@@ -847,8 +847,8 @@ class VCycle:
         #: The type of its values, the interpolations and the restrictions.
         self._transfer: tuple | None = None
         self._has_orphans: bool | None = None
-        # the binary exponent of the largest diagonal, where the vectors may be single
-        self._magnitude: int | None = None
+        # whether the cycle of the conjugate gradients may have single-precision vectors
+        self._single_vectors = False
         self._restricted_ones: np.ndarray | None = None
         self._single_work: tuple[np.ndarray, ...] | None = None
         self._compiled: dict[str, Any] | None = None
@@ -873,33 +873,33 @@ class VCycle:
             )
         if self._has_orphans:
             return np.float64
-        low, high = _diagonal_range(operators)
-        if not (low >= SINGLE_RANGE[0] and high <= SINGLE_RANGE[1]):  # NaN too
+        low, high = _diagonal_ranges(operators)
+        if not (
+            low.min() >= SINGLE_RANGE[0] and high.max() <= SINGLE_RANGE[1]
+        ):  # NaN too
             return np.float64
         return CYCLE_VALUES
 
-    def _vector_exponent(
+    def _allows_single_vectors(
         self, operators: list[sparse.csr_matrix], dense: np.ndarray
-    ) -> int | None:
-        """The binary exponent of the largest diagonal, or ``None``: double vectors only.
+    ) -> bool:
+        """Whether `_scaled_cycle` may have single-precision vectors.
 
-        For `_scaled_cycle`. ``dense`` is the inverse of the coarsest operator, which
-        shows the gain of a nearly constant solution (`VECTOR_GAIN`).
+        ``dense`` is the inverse of the coarsest operator, which gives the smooth
+        part of the solution for a right-hand side of ones (`VECTOR_GAIN`).
         """
-        low, high = _diagonal_range(operators)
-        if not (
-            low >= VECTOR_RANGE[0]
-            and high <= VECTOR_RANGE[1]
-            and high <= VECTOR_SPREAD * low
-        ):
-            return None
+        low, high = _diagonal_ranges(operators)
+        if not (low.min() >= VECTOR_RANGE[0] and high.max() <= VECTOR_RANGE[1]):
+            return False
+        if (high > VECTOR_SPREAD * low).any():
+            return False
         if self._restricted_ones is None:
             ones = np.ones(np.shape(operators[0])[0])
             for interpolation in self.interpolations:
                 ones = interpolation.T @ ones
             self._restricted_ones = ones
-        gain = high * float(np.abs(dense @ self._restricted_ones).max())
-        return int(np.frexp(high)[1]) if gain <= VECTOR_GAIN else None
+        gain = float(high.max() * np.abs(dense @ self._restricted_ones).max())
+        return gain <= VECTOR_GAIN
 
     def _compiled_arguments(
         self,
@@ -920,8 +920,9 @@ class VCycle:
         index, kind = index_type(max(sizes)), self._value_type(operators)
         # the coarsest level keeps its numbering
         dense = _dense_inverse(operators[-1], self.singular)
-        single = kind is not np.float64
-        self._magnitude = self._vector_exponent(operators, dense) if single else None
+        self._single_vectors = kind is not np.float64 and self._allows_single_vectors(
+            operators, dense
+        )
         if previous is not None:
             # the pattern of the last arguments: only the values are new
             pointers, starts, columns, _ = previous["a"]
@@ -1170,17 +1171,17 @@ class VCycle:
 
         Linear only to single precision: for conjugate gradients, which update the
         solution and the residual from the same direction, not for GMRES. ``norm`` is
-        the norm of ``b``. The kernel's vectors are of order one by a power of two, so a
-        source of any size stays within their range.
+        the norm of ``b``: the kernel divides ``b`` by a power of two of that size, so a
+        source of any size stays within the range of its vectors.
         """
         arguments = self._compiled
-        if arguments is None or self._magnitude is None:
+        if arguments is None or not self._single_vectors:
             return self.cycle(b)
         size = int(arguments["offsets"][-1])
         if self._single_work is None or self._single_work[0].size != size:
             self._single_work = tuple(np.zeros(size, dtype=np.float32) for _ in "bxr")
-        exponent = self._magnitude - int(np.frexp(norm)[1])
-        scale = float(np.ldexp(1.0, min(max(exponent, -1000), 1000)))
+        exponent = min(max(int(np.frexp(norm)[1]), -1000), 1000)
+        scale = float(np.ldexp(1.0, -exponent))
         return self._run_kernel(arguments, b, self._single_work, scale)
 
 
