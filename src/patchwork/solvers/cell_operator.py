@@ -283,17 +283,24 @@ AUTO_LU_UNKNOWNS_3D = 20_000
 AUTO_LU_UNKNOWNS_ON_DEVICE = 4096
 
 #: The limit on several ranks, where only rank 0 runs the multigrid and every rank has
-#: the LU: on one thread the multigrid's 10 iterations take 1.25 times the LU's solve at
-#: 23000 cells and as long as it at 41000.
+#: the LU: on 2 ranks with one thread each the multigrid takes 1.2 to 1.6 times the LU's
+#: solve at 23000 cells, 1.3 times at 32000 and 1.0 to 1.2 times from 40000 to 55000. Its
+#: setup is at least 10 times faster, but below the limit no rank waits for another.
 AUTO_LU_UNKNOWNS_ON_RANKS = 40000
 
 #: The iterations after which ``"auto"`` on several ranks goes on with the LU, whose time does
-#: not depend on the operator: with a jump of 100 in the coefficient the multigrid takes 28 to
-#: 39 iterations, on one thread 3 times the LU's solve.
+#: not depend on the operator: with a jump of 100 in the coefficient the multigrid takes 16 to
+#: 22 iterations, 2.6 to 3 times the LU's solve on one thread and 0.9 to 2.2 times on 4. The LU
+#: pays off after about 16 solves on one thread; with a new coefficient before every solve it
+#: takes 10 times as long (560 instead of 55 ms at 164000 cells).
 AUTO_ITERATIONS_ON_RANKS = 11
 
 #: Below this many leaf cells the compiled structured-cell solver is not used:
 #: the compact Python multigrid has less setup and is the reference on small meshes.
+#: On one thread the LU's solve is 2 times faster at 4096 cells, 1.5 to 2.2 at 16000, 0.8 to
+#: 1.4 from 40000 to 260000 and 1.6 to 1.9 at 324000. But it pays off only after about 40
+#: solves or more (15 with a jump of 100 in the coefficient), takes 9 to 28 times as long with
+#: a new coefficient before every solve, and about 10 times the memory.
 FAST_MULTIGRID_MIN_CELLS = 4096
 
 
@@ -1250,6 +1257,8 @@ class CellOperator:
     for every iterative backend (documented rule); mapped hierarchies
     refuse the iterative backends with a clear error and
     ``"auto"`` takes the LU there, as on small meshes.
+    For many solves with one operator on one thread, ``"lu"`` can be the faster choice: about
+    2 times on small meshes, 3 times with a jump of 100 in the coefficient.
     On one rank ``"auto"`` goes on with the LU once `CellMultigrid` does not converge, as on
     strongly indefinite operators (a large negative reaction); ``"multigrid"`` raises there.
 
@@ -1258,7 +1267,8 @@ class CellOperator:
     constant reaction, constant conditions, no bodies) rank 0 solves with it and sends the
     solution to the others: with ``"multigrid"``, and with ``"auto"`` above
     `AUTO_LU_UNKNOWNS_ON_RANKS` cells, until a solve takes more than
-    `AUTO_ITERATIONS_ON_RANKS` iterations: from there on with the LU.
+    `AUTO_ITERATIONS_ON_RANKS` iterations: from there on with the LU, also after a new
+    coefficient. Where that changes before every solve, ``"multigrid"`` is faster.
     Building the operator (`rebuild` too) and `solve` are then collective, and the source of
     rank 0 counts. More ranks do not make it faster, more threads of rank 0 do. Everywhere else
     the iterative backends refuse several ranks. ``rtol`` is the

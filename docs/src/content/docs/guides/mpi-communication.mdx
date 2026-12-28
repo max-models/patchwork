@@ -363,7 +363,8 @@ its own LU. Where the compiled multigrid fits (one centred `n x n` patch per lev
 reaction, no bodies), `backend="multigrid"`, and `"auto"` on large meshes, let rank 0 solve and send the solution to
 the others with one `Bcast`; an error on rank 0 is raised on all of them. Building the operator and `solve` are then collective, and
 the source of rank 0 counts. `"auto"` goes on with the LU once a solve takes more than
-`AUTO_ITERATIONS_ON_RANKS` iterations, as with large jumps of the coefficient. Threads of rank 0 make it faster, more ranks do not.
+`AUTO_ITERATIONS_ON_RANKS` iterations, as with large jumps of the coefficient, and stays with it:
+if such a coefficient changes before every solve, `backend="multigrid"` is about 10 times faster. Threads of rank 0 make it faster, more ranks do not.
 
 **The geometric multigrid split over the ranks.** `NodalPoisson(backend="distributed-multigrid")`
 solves the same rows without PETSc, and `backend="auto"` takes it for refined meshes above
