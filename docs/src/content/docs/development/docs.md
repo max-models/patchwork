@@ -62,5 +62,6 @@ paragraph its description. Cell tags control the output:
 The notebooks of `tutorials/showcase/` make the [Showcase](/patchwork/showcase/) page and the films on the home page.
 Each has an animation of plasma-plots as its first figure, made with `to_xarray(composite=True)` and `corners()` of the
 mesh; its card plays it as a small film. A new notebook gets its card from its title and first paragraph.
+The films of the category marked `"lead": true` in `docs/package.json`, plasma, come first on the home page.
 
 Math in `$...$` and `$$...$$` is rendered with KaTeX.
