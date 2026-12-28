@@ -397,7 +397,14 @@ def test_the_block_multigrid_says_when_it_does_not_converge() -> None:
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
-@pytest.mark.parametrize("ranks", [2, 3, 4])
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        pytest.param(2, marks=pytest.mark.slow),
+        3,
+        pytest.param(4, marks=pytest.mark.slow),
+    ],
+)
 def test_the_blocks_give_what_the_whole_grid_gives(ranks: int) -> None:
     """Every split of the ranks over the axes; see the job's docstring."""
     env = os.environ.copy()

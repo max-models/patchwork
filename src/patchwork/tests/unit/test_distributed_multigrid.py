@@ -34,6 +34,7 @@ def test_one_rank_gives_what_the_serial_multigrid_gives(capsys, values) -> None:
     assert "MPI_JOB_OK" in capsys.readouterr().out
 
 
+@pytest.mark.slow
 def test_with_cupy_as_the_active_backend() -> None:
     """The solver stays on the host (cunumpy's stand-in for CuPy, in a new process)."""
     env = os.environ | {
@@ -86,7 +87,13 @@ needs_mpirun = pytest.mark.skipif(
 
 @needs_mpirun
 @pytest.mark.parametrize(
-    ("ranks", "backend"), [(2, "numpy"), (3, "numpy"), (5, "numpy"), (2, "cupy")]
+    ("ranks", "backend"),
+    [
+        (3, "numpy"),
+        (2, "cupy"),
+        pytest.param(2, "numpy", marks=pytest.mark.slow),
+        pytest.param(5, "numpy", marks=pytest.mark.slow),
+    ],
 )
 def test_the_ranks_give_what_the_serial_multigrid_gives(
     ranks: int, backend: str
@@ -95,12 +102,14 @@ def test_the_ranks_give_what_the_serial_multigrid_gives(
     _run(JOB, ranks, backend)
 
 
+@pytest.mark.slow
 @needs_mpirun
 def test_the_ranks_agree_with_single_precision_values_in_the_serial_cycle() -> None:
     """As users run it: the cycles agree to 1e-5, the solutions as in double."""
     _run(JOB, 2, "numpy", "single")
 
 
+@pytest.mark.slow
 @needs_mpirun
 @pytest.mark.parametrize("ranks", [2, 5])
 def test_no_rank_sets_up_the_whole_mesh(ranks: int) -> None:
@@ -238,7 +247,7 @@ def test_long_indices_where_short_ones_do_not_fit(monkeypatch) -> None:
     solver, _ = _refined(num_threads=1)
     kinds = {level.matrix.columns.dtype for level in solver.solver.levels}
     assert kinds == {np.dtype(np.int32), np.dtype(np.int64)}
-    # not the same bits: the compiler vectorises the two loops in its own way
+    # vector instructions add the products of a row in another order for each width of the indices
     np.testing.assert_allclose(
         solver.solve(source), expected, rtol=0, atol=1e-12 * abs(expected).max()
     )

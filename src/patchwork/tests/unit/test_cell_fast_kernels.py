@@ -285,6 +285,7 @@ def test_a_mild_jump_stays_with_the_compiled_solver() -> None:
     assert operator._fast_mode
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("coarse_fine", ["conservative", "symmetric"])
 @pytest.mark.parametrize("right", [0.0, 1.0e3])
 def test_jumps_on_a_large_mesh_are_solved_to_rounding(

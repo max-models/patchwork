@@ -272,6 +272,7 @@ def test_a_hierarchy_beyond_the_surfaces_is_refused() -> None:
             )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_spaces_fields_and_markers_work_up_to_the_end_surfaces(ndim: int) -> None:
     mapping = solovev(ndim)

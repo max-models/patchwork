@@ -156,6 +156,7 @@ def test_linear_scatter_accumulates_repeated_indices_1d() -> None:
     )
 
 
+@pytest.mark.slow
 def test_linear_scatter_accepts_single_point_component_values_1d() -> None:
     """A flat value list for one point maps to field components."""
     field = Field(

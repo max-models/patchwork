@@ -63,6 +63,7 @@ def test_degree_one_is_whitney(ndim, periodic):
     np.testing.assert_allclose(result, gathered, rtol=0, atol=1e-12)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("degree", [2, 3])
 @pytest.mark.parametrize(("ndim", "periodic"), CASES)
 def test_the_path_deposit_conserves_the_charge_of_the_node_weighting(

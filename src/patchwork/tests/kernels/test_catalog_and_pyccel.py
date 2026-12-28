@@ -137,6 +137,7 @@ def test_compiled_deposits_match_numpy(ndim, periodic, components, weighting):
     assert np.isclose(float(compiled.local_with_halos.sum()), values.sum())
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("ndim", "periodic"),
     [
@@ -186,6 +187,7 @@ def test_deposit_and_gather_are_transposes(ndim, periodic, weighting):
     )
 
 
+@pytest.mark.slow
 def test_kernels_import_and_run_without_pyccel():
     """Without Pyccel every kernel imports and runs its C++ or NumPy version."""
     code = textwrap.dedent(
