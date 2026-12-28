@@ -2,12 +2,12 @@
 //
 // One V-cycle over CSR levels stored back to back: coloured Gauss-Seidel sweeps, the
 // residual restricted, a dense inverse on the coarsest level, the correction prolonged and
-// the sweeps in reverse. A template over the types of the columns and of the matrices'
-// values; the vectors and sums are double.
+// the sweeps in reverse. A template over the types of the columns, of the matrices' values
+// and of the work vectors, which is also that of the sums over a row.
 
 #include "patchwork/kernels/csr_rows.hpp"
 
-template <typename Index, typename Value>
+template <typename Index, typename Value, typename Real>
 void multigrid_vcycle(
     int64_t levels,
     int64_t* offsets, const int64_t* /*offsets_shape*/,
@@ -26,13 +26,13 @@ void multigrid_vcycle(
     double* coarse, const int64_t* coarse_shape,
     int64_t* color_start, const int64_t* /*color_start_shape*/,
     int64_t* color_level, const int64_t* /*color_level_shape*/,
-    int64_t sweeps, int64_t num_threads,
+    int64_t sweeps, int64_t num_threads, double scale,
     Index* order, const int64_t* /*order_shape*/,
     double* b, const int64_t* /*b_shape*/,
     double* x, const int64_t* /*x_shape*/,
-    double* bs, const int64_t* /*bs_shape*/,
-    double* xs, const int64_t* /*xs_shape*/,
-    double* rs, const int64_t* /*rs_shape*/) {
+    Real* bs, const int64_t* /*bs_shape*/,
+    Real* xs, const int64_t* /*xs_shape*/,
+    Real* rs, const int64_t* /*rs_shape*/) {
     using namespace patchwork_csr;
     const i64 fine = offsets[1] - offsets[0];
     const auto smooth = [&](i64 level, bool reverse) {
@@ -45,13 +45,13 @@ void multigrid_vcycle(
                       bs + offsets[level], xs + offsets[level]);
             }
     };
-    each_row(0, fine, num_threads, [&](i64 i) { bs[i] = b[order[i]]; });
+    each_row(0, fine, num_threads, [&](i64 i) { bs[i] = Real(b[order[i]] * scale); });
     for (i64 level = 0; level < levels - 1; ++level) {
         const i64 size = offsets[level + 1] - offsets[level];
         const i64 below = offsets[level + 1], coarse_rows = offsets[level + 2] - below;
-        double* solution = xs + offsets[level];
-        double* residual = rs + offsets[level];
-        each_row(0, size, num_threads, [&](i64 i) { solution[i] = 0.0; });
+        Real* solution = xs + offsets[level];
+        Real* residual = rs + offsets[level];
+        each_row(0, size, num_threads, [&](i64 i) { solution[i] = 0; });
         smooth(level, false);
         const Matrix<Index, Value> a{a_ptr + a_start[level], a_idx, a_val};
         each_row(0, size, num_threads, [&](i64 i) {
@@ -66,7 +66,7 @@ void multigrid_vcycle(
         const double* row = coarse + i * coarse_shape[1];
         double total = 0.0;
         for (i64 j = 0; j < size; ++j) total += row[j] * bs[last + j];
-        xs[last + i] = total;
+        xs[last + i] = Real(total);
     });
     for (i64 level = levels - 2; level >= 0; --level) {
         const Matrix<Index, Value> prolongation{p_ptr + p_start[level], p_idx, p_val};
@@ -75,5 +75,6 @@ void multigrid_vcycle(
         });
         smooth(level, true);
     }
-    each_row(0, fine, num_threads, [&](i64 i) { x[order[i]] = xs[i]; });
+    const double unscale = 1.0 / scale;
+    each_row(0, fine, num_threads, [&](i64 i) { x[order[i]] = xs[i] * unscale; });
 }

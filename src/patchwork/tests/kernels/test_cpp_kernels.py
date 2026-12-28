@@ -463,7 +463,8 @@ def test_block_transfers(shape, threads):
 @pytest.mark.parametrize("sweeps", [1, 2])
 @pytest.mark.parametrize("index", [np.int32, np.int64])
 @pytest.mark.parametrize("values", [np.float32, np.float64])
-def test_multigrid_vcycle(sweeps, threads, index, values):
+@pytest.mark.parametrize("vectors", [np.float32, np.float64])
+def test_multigrid_vcycle(sweeps, threads, index, values, vectors):
     """Three levels of the 1D Laplacian with red-black sweeps, the unknowns shuffled."""
     rng = np.random.default_rng(13)
     sizes = [15, 7, 3]
@@ -512,12 +513,13 @@ def test_multigrid_vcycle(sweeps, threads, index, values):
         np.array([0, 3, 6], dtype=np.int64),
         sweeps,
         threads,
+        2.0**-3,
         shuffled.astype(index),
         b,
         np.zeros(15),
     ]
     solution = len(args) - 1
-    args += list(np.zeros((3, 25)))
+    args += list(np.zeros((3, 25), dtype=vectors))
     # the work arrays bs, xs and rs are free to differ
     expected = _run("multigrid_vcycle", "numpy", args)[solution]
     versions = ["cpp"]
@@ -525,7 +527,11 @@ def test_multigrid_vcycle(sweeps, threads, index, values):
         versions.append("pyccel")
     for version in versions:
         found = _run("multigrid_vcycle", version, args)[solution]
-        np.testing.assert_allclose(found, expected, rtol=0, atol=1e-13)
+        # the values are of order one; Pyccel adds up in double
+        tolerance = 1e-13 if vectors is np.float64 else 3e-6
+        np.testing.assert_allclose(found, expected, rtol=0, atol=tolerance)
+        single = found.astype(np.float32) == found
+        assert single.all() == (vectors is np.float32)
     fine = matrices[0]
     assert np.linalg.norm(b[shuffled] - fine @ found[shuffled]) < 0.3 * np.linalg.norm(
         b

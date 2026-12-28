@@ -644,6 +644,7 @@ def test_single_precision_values_in_the_cycle_do_not_change_the_solution(
         solver.set_coefficient(_varying(solver.nodes))
         assert solver.solver.singular == periodic
         assert _types(solver.solver) == (np.int32, values)
+        assert solver.solver._single_vectors == (values is np.float32)
         b = np.random.default_rng(8).standard_normal(solver.solver.matrix.shape[0])
         cycle = solver.solver.cycle(b)
         results.append((solver.solve(_source(solver)), solver.solver.iterations, cycle))
@@ -667,6 +668,7 @@ def test_single_precision_values_hold_at_a_jump_of_the_coefficient(
         inside = (x - 0.5) ** 2 + (y - 0.5) ** 2 < 0.05
         solver.set_coefficient(np.where(inside, jump, 1.0))
         assert _types(solver.solver)[1] == values
+        assert not solver.solver._single_vectors  # they would cost iterations
         results.append((solver.solve(_source(solver)), solver.solver.iterations))
     (single, count), (double, expected) = results
     assert abs(count - expected) <= 1
@@ -690,9 +692,129 @@ def test_values_beyond_single_precision_and_orphans_keep_double() -> None:
         assert multigrid.iterations == iterations
     broken = multigrid._reference.copy()
     broken.setdiag(np.nan)
-    assert multigrid._value_type([broken]) is np.float64
+    assert multigrid._value_type([broken]) == (np.float64, None)
     backend = MultigridBackend(**GAUSS_SEIDEL)
     assert _types(_box_3d((24, 12, 12), backend=backend).solver)[1] == np.float64
+
+
+def test_the_conjugate_gradients_run_the_cycle_in_single_precision() -> None:
+    """Their cycle differs from the public one by its rounding; the public one is linear."""
+    multigrid = _refined().solver
+    first, second = np.random.default_rng(3).standard_normal(
+        (2, multigrid.matrix.shape[0])
+    )
+    public = multigrid.cycle(first)
+    single = multigrid._scaled_cycle(first, float(np.linalg.norm(first)))
+    assert multigrid._single_work[0].dtype == np.float32
+    assert 1e-9 < abs(single - public).max() / abs(public).max() < 1e-4
+    both = multigrid.cycle(first + 3.0 * second)
+    linear = public + 3.0 * multigrid.cycle(second)
+    assert np.allclose(both, linear, rtol=0, atol=1e-13 * abs(both).max())
+
+
+def test_the_single_precision_cycle_scales_exactly_and_takes_any_threads() -> None:
+    multigrid = _refined().solver
+    b = np.random.default_rng(3).standard_normal(multigrid.matrix.shape[0])
+    norm = float(np.linalg.norm(b))
+    expected = multigrid._scaled_cycle(b, norm)
+    for power in (-900, -300, 60, 900):  # far beyond the range of single precision
+        scaled = multigrid._scaled_cycle(
+            np.ldexp(b, power), float(np.ldexp(norm, power))
+        )
+        assert np.array_equal(scaled, np.ldexp(expected, power))
+    for threads in (2, 4):
+        multigrid.num_threads = threads
+        assert np.array_equal(multigrid._scaled_cycle(b, norm), expected)
+
+
+@pytest.mark.parametrize("size", [1e-100, 1e-40, 1e40, 1e100])
+def test_a_source_of_any_size_takes_the_same_iterations(size: float) -> None:
+    solver = _refined()
+    source = _source(solver)
+    expected, iterations = solver.solve(source), solver.solver.iterations
+    found = solver.solve(size * source)
+    assert solver.solver._single_work is not None
+    assert solver.solver.iterations == iterations
+    atol = 1e-9 * size * abs(expected).max()
+    assert np.allclose(found, size * expected, rtol=0, atol=atol)
+
+
+def test_the_vectors_follow_the_range_of_the_operators() -> None:
+    """New coefficients on one pattern, single and double vectors in turn."""
+    solver = _refined()
+    multigrid = solver.solver
+    coefficient, source = _varying(solver.nodes), _source(solver)
+    expected, iterations = solver.solve(source), multigrid.iterations
+    for scale, single in (
+        (1e-19, True), (1e-22, False), (1.0, True), (1e22, False), (1e18, True),
+        (1e35, False), (1.0, True),
+    ):  # fmt: skip
+        solver.set_coefficient(scale * coefficient)
+        assert multigrid._single_vectors == single
+        multigrid._single_work = None
+        found = scale * solver.solve(source)
+        assert (multigrid._single_work is not None) == single
+        assert np.allclose(found, expected, rtol=0, atol=1e-9 * abs(expected).max())
+        assert multigrid.iterations == iterations
+    # the diagonals within the range, but a large jump
+    x, _ = solver.nodes.cell_centers.T
+    solver.set_coefficient(np.where(x < 0.5, 1e-3, 1e3))
+    assert _types(multigrid)[1] == np.float32
+    assert not multigrid._single_vectors
+    orphans = _box_3d((24, 12, 12), backend=MultigridBackend(**GAUSS_SEIDEL)).solver
+    assert not orphans._single_vectors
+
+
+@pytest.mark.parametrize(("reaction", "single"), [(1.0, True), (1e-8, False)])
+def test_a_nearly_singular_operator_keeps_double_vectors(
+    reaction: float, single: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No flux and a small reaction: single vectors would take twice the iterations."""
+    faces = dict.fromkeys(("x_lower", "x_upper", "y_lower", "y_upper"), Neumann(0.0))
+    results = []
+    for values in (np.float32, np.float64):
+        monkeypatch.setattr("patchwork.solvers.multigrid.CYCLE_VALUES", values)
+        solver = NodalPoisson(
+            _nested(64, 2), faces=faces, backend=MultigridBackend(**GAUSS_SEIDEL)
+        )
+        solver.set_reaction(np.full(solver.nodes.num_nodes, reaction))
+        assert not solver.solver.singular
+        if values is np.float32:
+            assert solver.solver._single_vectors == single
+        solver.solve(_source(solver))
+        results.append(solver.solver.iterations)
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize(("jump", "single"), [(10.0, True), (1e2, False)])
+def test_a_large_jump_of_the_coefficient_keeps_double_vectors(
+    jump: float, single: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ball in 3D: from a jump of 100 single vectors would take more iterations."""
+    results = []
+    for values in (np.float32, np.float64):
+        monkeypatch.setattr("patchwork.solvers.multigrid.CYCLE_VALUES", values)
+        mesh = AMRHierarchy(base_shape=(24, 24, 24))
+        mesh.add_patch(level=1, box=((12, 36), (12, 36), (12, 36)))
+        solver = NodalPoisson(mesh, backend=MultigridBackend(**GAUSS_SEIDEL))
+        inside = ((solver.nodes.cell_centers - 0.5) ** 2).sum(axis=1) < 0.05
+        solver.set_coefficient(np.where(inside, jump, 1.0))
+        if values is np.float32:
+            assert solver.solver._single_vectors == single
+        solver.solve(np.ones(solver.nodes.num_nodes))
+        results.append(solver.solver.iterations)
+    assert results[0] == results[1]
+
+
+def test_gmres_keeps_double_vectors() -> None:
+    """It needs a linear cycle: its true residual is within the tolerance too."""
+    multigrid = _refined(rtol=1e-11).solver
+    multigrid.symmetric = False
+    assert multigrid._single_vectors  # the operator would allow them
+    b = np.random.default_rng(6).standard_normal(multigrid.matrix.shape[0])
+    x = multigrid.solve(b)
+    assert multigrid._single_work is None
+    assert np.linalg.norm(b - multigrid.matrix @ x) <= 1.1e-11 * np.linalg.norm(b)
 
 
 @pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])

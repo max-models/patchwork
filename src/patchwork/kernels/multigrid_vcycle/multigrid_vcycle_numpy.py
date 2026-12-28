@@ -44,6 +44,7 @@ def multigrid_vcycle(
     color_level,
     sweeps,
     num_threads,
+    scale,
     order,
     b,
     x,
@@ -52,6 +53,7 @@ def multigrid_vcycle(
     rs,
 ) -> None:
     """Apply one V-cycle to ``b`` into ``x``."""
+    real = np.asarray(bs).dtype  # of the vectors, and so of the sums over a row
     sizes = np.diff(np.asarray(offsets))
     operators = [
         _matrix(a_ptr, a_start[k], a_idx, a_val, sizes[k], sizes[k])
@@ -63,21 +65,22 @@ def multigrid_vcycle(
         groups.append(
             [np.arange(bounds[c], bounds[c + 1]) for c in range(bounds.size - 1)]
         )
-    rights = [np.asarray(b, dtype=float)[order]]
+    rights = [(np.asarray(b, dtype=float)[order] * scale).astype(real)]
     lefts = []
     for k in range(levels - 1):
         matrix = operators[k]
         current = colour_sweeps(
-            matrix, np.zeros(sizes[k]), rights[k], groups[k], sweeps, True
+            matrix, np.zeros(sizes[k], real), rights[k], groups[k], sweeps, True
         )
         lefts.append(current)
         restriction = _matrix(r_ptr, r_start[k], r_idx, r_val, sizes[k + 1], sizes[k])
-        rights.append(restriction @ (rights[k] - matrix @ current))
-    current = np.asarray(coarse) @ rights[-1]
+        residual = (rights[k] - matrix @ current).astype(real)
+        rights.append((restriction @ residual).astype(real))
+    current = (np.asarray(coarse) @ rights[-1]).astype(real)
     for k in range(levels - 2, -1, -1):
         interpolation = _matrix(p_ptr, p_start[k], p_idx, p_val, sizes[k], sizes[k + 1])
-        current = lefts[k] + interpolation @ current
+        current = (lefts[k] + interpolation @ current).astype(real)
         current = colour_sweeps(
             operators[k], current, rights[k], groups[k], sweeps, False
         )
-    x[order] = current
+    x[order] = current * (1.0 / scale)

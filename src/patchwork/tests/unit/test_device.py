@@ -359,10 +359,13 @@ def _gauss_seidel_poisson(singular: bool = False):
     return NodalPoisson(mesh, faces=faces, backend=backend)
 
 
-@pytest.mark.parametrize("values", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    ("values", "vectors"),
+    [(np.float32, np.float32), (np.float32, np.float64), (np.float64, np.float64)],
+)
 @pytest.mark.parametrize("singular", [False, True])
 def test_the_cuda_vcycle_gives_what_the_host_one_gives(
-    singular: bool, values: type, monkeypatch: pytest.MonkeyPatch
+    singular: bool, values: type, vectors: type, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("patchwork.solvers.multigrid.CYCLE_VALUES", values)
     multigrid = _gauss_seidel_poisson(singular).solver
@@ -370,18 +373,22 @@ def test_the_cuda_vcycle_gives_what_the_host_one_gives(
     assert arguments is not None and multigrid.num_levels > 2
     b = np.random.default_rng(3).standard_normal(multigrid.matrix.shape[0])
     assert arguments["a"][2].dtype == np.int32 and arguments["a"][3].dtype == values
-    host = multigrid.cycle(b)
+    scale = 2.0**-5
+    work = [np.zeros((3, arguments["work"][0].size), dtype=vectors) for _ in range(2)]
+    host = multigrid._run_kernel(arguments, b, tuple(work[0]), scale)
     device = np.empty_like(b)
-    work = tuple(np.zeros_like(array) for array in arguments["work"])
     kernel_testing.emulate_cuda_kernel(
-        multigrid_vcycle.kernel.cuda_kernel.instantiate(Index=np.int32, Value=values),
+        multigrid_vcycle.kernel.cuda_kernel.instantiate(
+            Index=np.int32, Value=values, Real=vectors
+        ),
         arguments["levels"], arguments["offsets"], *arguments["a"],
         *arguments["p"], *arguments["r"], arguments["coarse"],
         *arguments["colours"], multigrid.smoothing_steps, 1,
-        arguments["order"], b, device, *work,
+        scale, arguments["order"], b, device, *work[1],
         grid=1, block=64,
     )  # fmt: skip
-    assert np.allclose(device, host, rtol=0, atol=1e-12 * abs(host).max())
+    tolerance = 1e-12 if vectors is np.float64 else 1e-5
+    assert np.allclose(device, host, rtol=0, atol=tolerance * abs(host).max())
 
 
 SOLVE_CHECK = """

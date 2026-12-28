@@ -268,7 +268,7 @@ Multigrid (`solvers/multigrid.py`): `coarser_hierarchies` drops levels and then 
 the base level; prolongations come from `CompositeNodes.evaluation`, coarse operators
 are Galerkin products; Chebyshev or Gauss-Seidel smoothing, LU on the coarsest level;
 the V-cycle preconditions CG (GMRES with embedded bodies). The cycle itself can run as
-the `multigrid_vcycle` kernel (Gauss-Seidel, single-precision matrices), with the CG steps in `csr_cg_step`, or on the GPU as `DeviceCycle` (Chebyshev; kernels
+the `multigrid_vcycle` kernel (Gauss-Seidel, single-precision matrices, and vectors for CG on the host: `VCycle._scaled_cycle`), with the CG steps in `csr_cg_step`, or on the GPU as `DeviceCycle` (Chebyshev; kernels
 `csr_chebyshev` and `csr_combine`). `solvers/distributed_multigrid.py` splits the levels above
 `GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, each rank's box of every level
 from `LeafLattice` without any `CompositeNodes`, `_Level` per level, ghosts by

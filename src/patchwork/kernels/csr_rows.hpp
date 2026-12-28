@@ -10,16 +10,18 @@ namespace patchwork_csr {
 
 using i64 = std::int64_t;
 
-// The columns and values may be narrower than the rest of the arithmetic (multigrid_vcycle).
+// The columns and values may be narrower than the vectors; the sums have the type of the
+// vectors (multigrid_vcycle: single precision throughout needs no conversions).
 template <typename Index = i64, typename Value = double>
 struct Matrix {
     const i64* ptr;
     const Index* idx;
     const Value* val;
 
-    double row_times(i64 row, const double* x) const {
-        double total = 0.0;
-        for (i64 k = ptr[row]; k < ptr[row + 1]; ++k) total += val[k] * x[idx[k]];
+    template <typename Real>
+    Real row_times(i64 row, const Real* x) const {
+        Real total = 0;
+        for (i64 k = ptr[row]; k < ptr[row + 1]; ++k) total += Real(val[k]) * x[idx[k]];
         return total;
     }
 };
@@ -32,14 +34,14 @@ inline void each_row(i64 low, i64 high, i64 num_threads, Body&& body) {
 }
 
 // One Gauss-Seidel update of the rows [low, high) of one colour, which do not couple.
-template <typename Index, typename Value>
+template <typename Index, typename Value, typename Real>
 inline void relax(const Matrix<Index, Value>& a, i64 low, i64 high, i64 num_threads,
-                  const double* b, double* x) {
+                  const Real* b, Real* x) {
     each_row(low, high, num_threads, [&](i64 row) {
-        double total = b[row], diagonal = 0.0;
+        Real total = b[row], diagonal = 0;
         for (i64 k = a.ptr[row]; k < a.ptr[row + 1]; ++k) {
             if (a.idx[k] == row) diagonal += a.val[k];
-            else total -= a.val[k] * x[a.idx[k]];
+            else total -= Real(a.val[k]) * x[a.idx[k]];
         }
         x[row] = total / diagonal;
     });
