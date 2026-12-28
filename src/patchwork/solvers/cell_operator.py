@@ -101,7 +101,6 @@ from patchwork.solvers.cell_fast import (
     NotConvergedError,
     central_nested_eligible,
     parse_conditions,
-    uniform_sizes,
 )
 from patchwork.solvers.device_krylov import Basis, gmres_cycle
 from patchwork.solvers.distributed_multigrid import threads_per_rank
@@ -236,11 +235,6 @@ AUTO_LU_UNKNOWNS_ON_RANKS = 40000
 #: not depend on the operator: with a jump of 100 in the coefficient the multigrid takes 28 to
 #: 39 iterations, on one thread 3 times the LU's solve.
 AUTO_ITERATIONS_ON_RANKS = 11
-
-#: On several ranks ``"auto"`` also keeps the LU where the dense inverse of the compiled
-#: multigrid's coarsest level has more entries than this times the cells: 92 cells per axis
-#: end at 23 x 23, and with three levels the LU is 1.7 times faster.
-AUTO_DENSE_ENTRIES = 4
 
 #: Below this many leaf cells the compiled structured-cell solver is not used:
 #: the compact Python multigrid has less setup and is the reference on small meshes.
@@ -938,7 +932,7 @@ class CellAutoBackend:
 
     On a mapped hierarchy or a complex operator it takes the LU. On several ranks too,
     unless `CellOperator` can take its compiled multigrid, which it does above
-    `AUTO_LU_UNKNOWNS_ON_RANKS` and `AUTO_DENSE_ENTRIES`.
+    `AUTO_LU_UNKNOWNS_ON_RANKS`.
     """
 
     name = "auto"
@@ -1185,8 +1179,8 @@ class CellOperator:
     Only where the compiled multigrid fits (one centred ``n x n`` patch per level, a
     constant reaction, constant conditions, no bodies) rank 0 solves with it and sends the
     solution to the others: with ``"multigrid"``, and with ``"auto"`` above
-    `AUTO_LU_UNKNOWNS_ON_RANKS` cells if ``n`` can be halved down to a small number, until a
-    solve takes more than `AUTO_ITERATIONS_ON_RANKS` iterations: from there on with the LU.
+    `AUTO_LU_UNKNOWNS_ON_RANKS` cells, until a solve takes more than
+    `AUTO_ITERATIONS_ON_RANKS` iterations: from there on with the LU.
     Building the operator (`rebuild` too) and `solve` are then collective, and the source of
     rank 0 counts. More ranks do not make it faster, more threads of rank 0 do. Everywhere else
     the iterative backends refuse several ranks. ``rtol`` is the
@@ -2195,10 +2189,6 @@ class CellOperator:
             least = AUTO_LU_UNKNOWNS
             if _ranks(hierarchy.comm) > 1:
                 least = AUTO_LU_UNKNOWNS_ON_RANKS
-                size = int(hierarchy.base_shape[0])
-                coarsest = (uniform_sizes(size) or [size])[-1]
-                if coarsest**4 > AUTO_DENSE_ENTRIES * count:
-                    return None
             if count > FAST_MULTIGRID_MIN_CELLS and count > least:
                 return backend.multigrid
         return None

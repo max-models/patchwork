@@ -1,6 +1,9 @@
 """The NumPy version of the compiled structured cell Krylov solver."""
 
+from typing import Any
+
 import numpy as np
+from scipy.linalg import get_blas_funcs
 
 from patchwork.kernels.cell_level_apply.cell_level_apply_numpy import (
     cell_level_apply as _apply,
@@ -8,6 +11,20 @@ from patchwork.kernels.cell_level_apply.cell_level_apply_numpy import (
 from patchwork.kernels.cell_transfer.cell_transfer_numpy import (
     cell_transfer as _transfer,
 )
+
+
+def coarsest_solve(factor, cells, band, b):
+    """The solution on the coarsest level, from its dense inverse or its banded factor.
+
+    With ``band`` cells below the diagonal, row ``j`` of ``factor`` holds ``1 / D_j`` and
+    the entries of column ``j`` of ``L`` below its unit diagonal, for the matrix ``L D L^T``.
+    """
+    if not band:
+        return factor.reshape((cells, cells)) @ b
+    columns = factor.reshape((cells, band + 1)).T  # as BLAS stores a lower band
+    solve: Any = get_blas_funcs("tbsv", (factor,))
+    x = solve(band, columns, b.astype(factor.dtype), lower=1, diag=1)
+    return solve(band, columns, x * columns[0], lower=1, diag=1, trans=1)
 
 
 def cell_solve(
@@ -66,7 +83,8 @@ def cell_solve(
                 P = int(mr[layer, 2])
                 size = 0 if P < 2 else int(mr[layer, 1]) * 8 * (P - 1)
             elif key == "coarse_inv":
-                size = int(mr[layer, 13]) ** 2
+                cells, band = int(mr[layer, 13]), int(mr[layer, 14])
+                size = cells * (band + 1 if band else cells)
             else:
                 size = int(mr[layer, 3])
             lv[key] = data[off : off + size] if size else data[:0]
@@ -74,6 +92,7 @@ def cell_solve(
         lv["n"] = int(mr[layer, 1])
         lv["P"] = int(mr[layer, 2])
         lv["dense"] = int(mr[layer, 3])
+        lv["band"] = int(mr[layer, 14])
         views.append(lv)
     x = np.asarray(x)
     x.fill(0.0)
@@ -100,7 +119,7 @@ def cell_solve(
         lv = views[idx]
         if idx + 1 == nl:
             out = lv["buf0"]
-            out[:] = lv["coarse_inv"].reshape((lv["dense"], lv["dense"])) @ bb
+            out[:] = coarsest_solve(lv["coarse_inv"], lv["dense"], lv["band"], bb)
             return out
         xx = lv["buf0"]
         work = lv["buf1"]

@@ -18,13 +18,14 @@ from contextlib import nullcontext
 from typing import Any
 
 import numpy as np
-from scipy.linalg import blas
+from scipy.linalg import blas, cholesky_banded
 from threadpoolctl import ThreadpoolController
 
 from patchwork.kernels.cell_hierarchy_coeff import kernel as hierarchy_kernel
 from patchwork.kernels.cell_level_apply import kernel as level_apply_kernel
 from patchwork.kernels.cell_level_setup import kernel as level_setup_kernel
 from patchwork.kernels.cell_solve import kernel as solve_kernel
+from patchwork.kernels.cell_solve.cell_solve_numpy import coarsest_solve
 from patchwork.kernels.cell_transfer import kernel as transfer_kernel
 from patchwork.kernels.cell_vector import kernel as vector_kernel
 from patchwork.spaces.boundaries import Dirichlet, Neumann
@@ -77,12 +78,45 @@ def parse_conditions(
 
 
 def uniform_sizes(n: int) -> list[int]:
-    """The cells per axis of the levels below the base patch; the last is inverted densely."""
+    """The cells per axis of the levels below the base patch; the last is solved directly."""
     sizes: list[int] = []
     while n > 4 and n % 2 == 0:
         n //= 2
         sizes.append(n)
     return sizes
+
+
+def band_factor(diag: np.ndarray, sx: np.ndarray, sy: np.ndarray, n: int) -> np.ndarray:
+    """The factors ``L D L^T`` of the 5-point matrix of ``n x n`` cells, for `coarsest_solve`.
+
+    Row ``j`` holds ``1 / D_j`` and the ``n`` entries of column ``j`` of ``L`` below its
+    unit diagonal, in single precision.
+    """
+    m = n * n
+    matrix = np.zeros((m, n + 1))  # row j: the entries (j, j) to (j + n, j)
+    matrix[:, 0] = diag
+    matrix[:, 1] = -sy.astype(float)
+    matrix[n - 1 :: n, 1] = 0.0
+    matrix[: m - n, n] = -sx[: m - n].astype(float)
+    try:
+        factor = cholesky_banded(matrix.T, lower=True, check_finite=False).T
+        pivots = factor[:, 0] ** 2
+        factor = factor / factor[:, :1]
+    except np.linalg.LinAlgError:
+        # a negative reaction, or one that the float32 diagonal rounds away
+        least = float(np.finfo(np.float32).eps) * float(np.abs(diag).max())
+        factor, pivots = np.zeros_like(matrix), np.empty(m)
+        rest = np.zeros((n + 1, n + 1))  # what is left of the next rows and columns
+        for j in range(m):
+            column = rest[:, 0] + matrix[j]
+            pivot = column[0]
+            if abs(pivot) < least:
+                pivot = math.copysign(least, pivot)
+            pivots[j] = pivot
+            factor[j] = column / pivot
+            rest[:-1, :-1] = rest[1:, 1:] - np.outer(factor[j, 1:], column[1:])
+    factor[:, 0] = 1.0 / pivots
+    return factor.astype(np.float32)
 
 
 def central_nested_eligible(
@@ -137,6 +171,16 @@ def central_nested_eligible(
 MAX_COMPILED_ITERATIONS = 60
 
 
+#: Up to this many cells per axis the coarsest level is solved with its dense inverse, above
+#: with a banded factor, which costs ``2 n^3`` operations instead of ``n^4``: as long at 15,
+#: 5 times less at 41, 30 times less at 57.
+DENSE_COARSEST_CELLS = 16
+
+#: The same with a negative reaction. The factor of an indefinite matrix has no pivoting and
+#: loses up to two digits: at 180 x 180 cells and a reaction of -1000 the solve broke down
+#: with it. The inverse of 64 x 64 cells takes 64 MB, so larger levels have the factor.
+DENSE_INDEFINITE_CELLS = 64
+
 #: The residual, in units of the rounding error of its terms, at which a multigrid
 #: solve ends although it is above ``rtol``. An LU leaves about 0.3 to 0.5.
 ROUNDING = 4.0
@@ -166,7 +210,9 @@ class CompiledCellSolver:
     The finest level has ``p`` dense patches of ``n x n`` cells (the patch
     levels ``0..p-1``); dropping the finest patch gives the next composite
     level, and the base patch is coarsened uniformly by two while its extent
-    is even and larger than four cells. The coarsest level is inverted densely.
+    is even and larger than four cells. The coarsest level is solved directly:
+    with its dense inverse up to `DENSE_COARSEST_CELLS` cells per axis (with a negative
+    reaction `DENSE_INDEFINITE_CELLS`), with a banded factor above.
     """
 
     # Assembly ------------------------------------------------------------------#
@@ -262,6 +308,9 @@ class CompiledCellSolver:
         diag = last["diag"]
         sx = last["sx"]
         sy = last["sy"]
+        if last["band"]:
+            last["coarse_inv"][:] = band_factor(diag, sx, sy, n).ravel()
+            return
         matrix = np.zeros((m, m), dtype=np.float64)
         rows = np.arange(m)
         matrix[rows, rows] = diag.astype(np.float64)
@@ -406,7 +455,10 @@ class CompiledCellSolver:
             }
             specs.append(entry)
         last_dense = specs[-1]["dense"]
-        last_cinv = allocate(last_dense * last_dense)
+        most = DENSE_INDEFINITE_CELLS if self.reaction < 0 else DENSE_COARSEST_CELLS
+        band = specs[-1]["n"] if specs[-1]["n"] > most else 0
+        cinv_size = last_dense * (band + 1 if band else last_dense)
+        last_cinv = allocate(cinv_size)
         packed = np.empty(cursor, dtype=np.float32)
         meta = np.zeros((len(specs), 16), dtype=np.int64)
 
@@ -473,7 +525,8 @@ class CompiledCellSolver:
                     "rhs": view(entry["rhs"], dense),
                 }
             if layer == len(specs) - 1:
-                level_dict["coarse_inv"] = view(last_cinv, last_dense * last_dense)
+                level_dict["coarse_inv"] = view(last_cinv, cinv_size)
+                level_dict["band"] = band
             levels.append(level_dict)
             meta[layer] = (
                 0 if entry["kind"] == "composite" else 1,
@@ -490,7 +543,7 @@ class CompiledCellSolver:
                 entry["rhs"] if entry["rhs"] is not None else 0,
                 last_cinv if layer == len(specs) - 1 else 0,
                 last_dense if layer == len(specs) - 1 else 0,
-                0,
+                band if layer == len(specs) - 1 else 0,
                 0,
             )
         # Set up the uniform coefficients from the base (last composite) patch.
@@ -773,7 +826,9 @@ class CompiledCellSolver:
         level = self.levels[idx]
         if idx + 1 == len(self.levels):
             out = level["buf0"]
-            out[:] = level["coarse_inv"].reshape((level["dense"], level["dense"])) @ b
+            out[:] = coarsest_solve(
+                level["coarse_inv"], level["dense"], level["band"], b
+            )
             return out
         x = level["buf0"]
         work = level["buf1"]

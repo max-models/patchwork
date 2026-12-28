@@ -102,6 +102,9 @@ print(json.dumps(rows))
         (8, 1, 1, ["x_upper"]),
         (16, 3, 1, ["y_lower"]),
         (16, 3, 1, []),
+        # their coarsest levels of 17 and 25 cells per axis have a banded factor
+        (68, 3, 1, ["x_lower", "y_lower"]),
+        (100, 2, 4, []),
         (96, 1, 4, ["x_lower", "y_lower"]),
         (160, 1, 3, ["y_upper"]),
         (160, 2, 1, ["x_lower", "y_lower"]),

@@ -109,9 +109,9 @@ def limit() -> None:
             cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS = kept
         check(on_first_rank(operator) == compiled, f"auto with the limit {least}")
     # 128 cells per axis are halved down to 4, 132 to 33
-    for n, compiled in ((132, False), (128, True)):
+    for n in (132, 128):
         operator = CellOperator(centred(n))
-        check(on_first_rank(operator) == compiled, f"auto on {n} cells per axis")
+        check(on_first_rank(operator), f"auto on {n} cells per axis")
 
 
 def solutions(**placement: Any) -> None:
