@@ -561,11 +561,12 @@ def _last_writes(*targets: np.ndarray) -> list[Any]:
     where the order is open, it must be the only one.
     """
     every = np.concatenate(targets)
-    _, last = np.unique(every[::-1], return_index=True)
-    if last.size == every.size:
+    number = np.arange(every.size)
+    writer = np.empty(int(every.max(initial=-1)) + 1, dtype=np.int64)
+    writer[every] = number  # NumPy keeps the last value of a repeated index
+    keep = writer[every] == number
+    if keep.all():
         return [slice(None)] * len(targets)
-    keep = np.zeros(every.size, dtype=bool)
-    keep[every.size - 1 - last] = True
     return np.split(keep, np.cumsum([target.size for target in targets])[:-1])
 
 
