@@ -60,6 +60,8 @@ jobs:
         examples/ion-extraction/index.html
         examples/einzel-lens/index.html
         examples/virtual-cathode/index.html
+        examples/pierce-gun/index.html
+        examples/emitter-tip/index.html
         examples/01-first-hierarchy/index.html
         examples/getting-started/index.html
         examples/gather-and-scatter/index.html
