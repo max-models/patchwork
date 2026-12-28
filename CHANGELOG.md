@@ -183,6 +183,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CompositeNodes.deposit` on 3D meshes takes the first points of an array with more columns than charges, as documented and as in
+  1D and 2D. Its C++ version read the y and z of other points there, so the charge went to wrong nodes (since #191, unreleased).
 - `CellOperator(backend="multigrid")` on nested 2D patches needs at most 11 iterations with no flux on some or all sides (160 x 160 cells, 3
   levels, a reaction of 1), not 19 to 60; without a fixed side a small reaction still takes more, 15 at 1e-4. The cause: the correction of the coarser levels was mirrored at every side as for a fixed value. A solve also
   ends where rounding stops the residual above the tolerance, as in the general multigrid. It used to go on to 60 iterations

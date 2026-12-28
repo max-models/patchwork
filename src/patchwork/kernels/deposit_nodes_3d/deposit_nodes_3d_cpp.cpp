@@ -6,7 +6,7 @@
 #include "patchwork/kernels/deposit_nodes.hpp"
 
 extern "C" void deposit_nodes_3d(
-    double* points, const int64_t* /*points_shape*/,
+    double* points, const int64_t* points_shape,
     double* charges, const int64_t* charges_shape,
     double* origin, const int64_t* /*origin_shape*/,
     double* spacing, const int64_t* /*spacing_shape*/,
@@ -19,7 +19,7 @@ extern "C" void deposit_nodes_3d(
     int64_t* cell_patch, const int64_t* /*cell_patch_shape*/,
     int64_t* found, const int64_t* /*found_shape*/,
     double* charge, const int64_t* charge_shape) {
-    patchwork_grid::deposit_nodes<3>(points, charges, charges_shape[0], origin, spacing, cells,
-                                     periodic, leaf_map, cell_corners, cell_lower, cell_span,
-                                     cell_patch, found, charge, charge_shape[0]);
+    patchwork_grid::deposit_nodes<3>(points, points_shape[1], charges, charges_shape[0], origin,
+                                     spacing, cells, periodic, leaf_map, cell_corners, cell_lower,
+                                     cell_span, cell_patch, found, charge, charge_shape[0]);
 }

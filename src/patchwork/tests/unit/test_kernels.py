@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,10 @@ IMPLEMENTATIONS = [
     pytest.param(
         "pyccel",
         marks=pytest.mark.skipif(not _pyccel_available(), reason="needs Pyccel"),
+    ),
+    pytest.param(
+        "cpp",
+        marks=pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++"),
     ),
 ]
 
@@ -323,6 +328,8 @@ def test_the_deposit_takes_the_first_points_of_a_store(
     patches = np.empty(count, dtype=np.int64)
     expected_patches = np.empty(count, dtype=np.int64)
     with xp.kernels.use_host_kernel_implementation(implementation):
+        host = _deposit_kernel(mesh.ndim).host_kernel.kernel
+        assert host.available(implementation), host.errors
         charge = nodes.deposit(points, charges, patches=patches)
         expected = nodes.deposit(
             np.array(points[:, :count]), charges, patches=expected_patches
