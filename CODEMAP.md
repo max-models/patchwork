@@ -107,7 +107,8 @@ Mesh (`src/patchwork/mesh/`):
   `Placement`), executed as gathers and scatters on the field's flat array per rank
   (`flat_field`; the patch arrays live in it) with one sparse exchange: `_FastIndexPlan` on
   whole-domain non-periodic hierarchies (`fast_capable`), else `mpiarray.IndexPlan`.
-  Used by `exchange_halos` and `restrict`. On the device, one rank and float64, `_DeviceRows` runs
+  Used by `exchange_halos` and `restrict`. On one rank the host applies plans made once per mesh
+  (`kernels/fast_restrict_plan`, `kernels/fast_halo_plan`). On the device, one rank and float64, `_DeviceRows` runs
   each as one bound launch of the kernel `kernels/flat_rows` (C++, NumPy, CUDA).
 - `gradient_tags`, `function_tags`, `marker_tags`, `marker_counts`, `cluster`,
   `quadtree_boxes`, `curve_ranks`, `knapsack_ranks`, `box_costs` (`mesh/regrid.py`);

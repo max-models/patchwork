@@ -65,6 +65,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Halo fills and restrictions of host fields on one rank are faster, with the same values up to round-off. A fill of
+  48³ cells with two finer levels takes 136 instead of 264 µs on 4 threads and 381 instead of 477 on one, of its nodes 152
+  instead of 612 and 361 instead of 1141; the restriction in 2D takes 12 instead of 48 µs (256² cells) and 10 instead of 89
+  (nodes) on 4 threads. The restriction finds the patches that lie over each other once per mesh, which makes the first
+  call 40 to 60 µs longer. After 20 fills of a mesh its schedule is brought into a shorter form, which takes 0.5 to 3 ms once.
 - The compiled solver behind `CellOperator(backend="multigrid")` on nested 2D patches makes fewer passes over the
   memory: a solve with 655 360 cells takes 74 instead of 104 ms on 4 threads and 138 instead of 181 on one. On a mesh of
   5760 cells it is 8 to 10 % (0.07 ms) slower. The arithmetic is the same up to rounding, which can move the end of the
