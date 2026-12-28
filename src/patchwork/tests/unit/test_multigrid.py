@@ -610,7 +610,7 @@ def _types(multigrid) -> tuple:
     return arguments["order"].dtype, values
 
 
-def test_the_compiled_cycle_gives_the_same_bits_with_both_index_types(
+def test_the_compiled_cycle_agrees_to_round_off_with_both_index_types(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Above the limit of 4-byte indices it takes 8 bytes; in double it is the uncompiled cycle."""
@@ -624,7 +624,8 @@ def test_the_compiled_cycle_gives_the_same_bits_with_both_index_types(
     assert _types(wide) == (np.int64, np.float64)
     b = np.random.default_rng(8).standard_normal(narrow.matrix.shape[0])
     found = narrow.cycle(b)
-    assert np.array_equal(found, wide.cycle(b))
+    # not always the same bits: the compiler fuses multiply-adds differently on some processors
+    assert np.allclose(found, wide.cycle(b), rtol=0, atol=1e-14 * abs(found).max())
     assert np.allclose(
         found, narrow._cycle(0, b), rtol=0, atol=1e-13 * abs(found).max()
     )
