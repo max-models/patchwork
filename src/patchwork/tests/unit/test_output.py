@@ -7,6 +7,7 @@ rank uses, and the hierarchies are on all the ranks.
 from __future__ import annotations
 
 import builtins
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -24,6 +25,7 @@ from patchwork import (
     CoreDiscMap,
     TokamakMap,
 )
+from patchwork.mesh import output
 from patchwork.tests.unit._mpi_output_job import build, differences
 
 COMM = mpa.default_comm()
@@ -269,38 +271,179 @@ def test_files_that_cannot_be_read(path) -> None:
         AMRHierarchy.load(path)
     mesh = build(COMM)
     mesh.save(path)
-    edit(path, lambda handle: handle.attrs.modify("format_version", 2))
-    with pytest.raises(ValueError, match="version 2 .* reads version 1"):
+    for other in (1, 3):
+        edit(path, lambda handle, v=other: handle.attrs.modify("format_version", v))
+        with pytest.raises(ValueError, match=f"version {other} .* reads version 2"):
+            AMRHierarchy.load(path)
+
+    def replace(name, change):
+        def edited(handle):
+            values = change(handle[name][()])
+            del handle[name]
+            handle[name] = values
+
+        mesh.save(path)
+        edit(path, edited)
+
+    replace("fields/phi", lambda values: values[:-1])
+    with pytest.raises(ValueError, match=r"has \(\d+,\) values of field 'phi' and"):
         AMRHierarchy.load(path)
-    mesh.save(path)
-
-    def shorten(handle):
-        del handle["patches/000000/phi"]
-        handle["patches/000000/phi"] = np.zeros((3, 3))
-
-    edit(path, shorten)
-    message = r"\(3, 3\) values of field 'phi' on the level-0 patch"
-    with pytest.raises(ValueError, match=message):
+    replace("offsets/n", lambda starts: starts[:-1])
+    with pytest.raises(
+        ValueError, match=r"and \(4,\) offsets, not \(\d+,\) and \(5,\)"
+    ):
         AMRHierarchy.load(path)
-
-    def remove(handle):
-        del handle["patches/000002/n"]
-
-    mesh.save(path)
-    edit(path, remove)
-    # only the rank of this patch misses the values, and every rank raises
-    with pytest.raises((KeyError, RuntimeError), match="no values of field 'n' on"):
+    # only the ranks of this patch find it, and every rank raises
+    replace("offsets/n", lambda starts: np.append(starts[:-1], 10**6))
+    with pytest.raises(
+        (RuntimeError, ValueError), match="wrong offset of field 'n' on"
+    ):
         AMRHierarchy.load(path)
     assert AMRHierarchy.load(path, fields=["phi"]).field_names == ("phi",)
+    for part in ("fields", "offsets"):
+        mesh.save(path)
+        edit(path, lambda handle, p=part: handle.__delitem__(f"{p}/n"))
+        with pytest.raises((KeyError, RuntimeError), match="no values of field 'n'"):
+            AMRHierarchy.load(path)
+        assert AMRHierarchy.load(path, fields=["phi"]).field_names == ("phi",)
     edit(path, lambda handle: handle.attrs.__delitem__("format"))
     with pytest.raises(ValueError, match="not a file written by AMRHierarchy.save"):
         AMRHierarchy.load(path)
+
+
+@pytest.mark.parametrize("share", [0.0, 0.01, 0.5, 0.999])
+def test_a_file_cut_short(path, share: float) -> None:
+    """A copy that stopped, say: every rank raises an error with the name of the file."""
+    build(COMM).save(path)
+    if RANK == 0:
+        content = path.read_bytes()
+        path.write_bytes(content[: int(share * len(content))])
+    if SIZE > 1:
+        COMM.Barrier()
+    with pytest.raises(OSError, match="mesh.h5 is not an HDF5 file, or it is damaged"):
+        AMRHierarchy.load(path)
+
+
+@pytest.mark.parametrize("damage", ["cut", "bytes", "missing"])
+def test_a_damaged_header(path, damage: str) -> None:
+    def change(handle):
+        header = handle["hierarchy"][()]
+        del handle["hierarchy"]
+        if damage != "missing":
+            handle["hierarchy"] = header[:-9] if damage == "cut" else header | 0x80
+
+    build(COMM).save(path)
+    edit(path, change)
+    with pytest.raises(ValueError, match="the header of .*mesh.h5 is damaged"):
+        AMRHierarchy.load(path)
+
+
+def test_what_a_user_adds_to_the_file_is_ignored(path) -> None:
+    def add(handle):
+        handle["notes/probe"] = np.arange(5.0)
+        handle["fields/other"] = np.arange(3)
+        handle.attrs["author"] = "me"
+
+    build(COMM).save(path)
+    edit(path, add)
+    assert differences(AMRHierarchy.load(path)) == []
+
+
+def test_a_folder_that_cannot_be_written(path) -> None:
+    """Every rank raises, and the older file stays."""
+    mesh = build(COMM)
+    mesh.save(path)
+    if RANK == 0:
+        path.parent.chmod(0o500)
+    if SIZE > 1:
+        COMM.Barrier()
+    try:
+        if os.access(path.parent, os.W_OK):
+            pytest.skip("this user (root) can write everywhere")
+        with pytest.raises((OSError, RuntimeError), match="[Pp]ermission denied"):
+            mesh.save(path)
+        assert [file.name for file in path.parent.iterdir()] == ["mesh.h5"]
+        assert differences(AMRHierarchy.load(path)) == []
+    finally:
+        if SIZE > 1:
+            COMM.Barrier()
+        if RANK == 0:
+            path.parent.chmod(0o700)
 
 
 def ordinary_h5py(monkeypatch) -> None:
     """Take h5py for a build without MPI: rank 0 writes the file."""
     config = SimpleNamespace(mpi=False)
     monkeypatch.setattr(h5py, "get_config", lambda: config)
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+@pytest.mark.parametrize("cells", [1, 6])
+def test_ranks_without_a_patch(path, monkeypatch, cells: int, ordinary: bool) -> None:
+    """One patch, on the last rank and then on the first; of one cell, too."""
+    if ordinary:
+        ordinary_h5py(monkeypatch)
+    mesh = AMRHierarchy(
+        (cells, cells), base_ranks=[SIZE - 1], placement="balanced", comm=COMM
+    )
+    mesh.allocate_field("n", halo=0)
+    mesh.allocate_field("phi", centering="node")
+    fill(mesh)
+    mesh.save(path)
+    assert_same(AMRHierarchy.load(path), mesh)
+    new = AMRHierarchy.load(path, placement="balanced")
+    assert new.patches[0].ranks == (0,)
+    for name in mesh.field_names:
+        np.testing.assert_array_equal(
+            new.gather(new.patches[0], name), mesh.gather(mesh.patches[0], name)
+        )
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+@pytest.mark.parametrize("placement", ["all", "balanced"])
+@pytest.mark.parametrize("size", [1, 100, 1000])
+def test_runs_of_any_length(path, monkeypatch, size, placement, ordinary) -> None:
+    """The values pass in pieces of a few MB: here of one value, a row and some rows."""
+    if ordinary:
+        ordinary_h5py(monkeypatch)
+    monkeypatch.setattr(output, "_RUN_BYTES", size)
+    build(COMM, placement).save(path)
+    assert differences(AMRHierarchy.load(path)) == []
+    monkeypatch.undo()
+    assert differences(AMRHierarchy.load(path)) == []
+
+
+def test_the_file_read_without_patchwork(path) -> None:
+    """The offsets say where the values of a patch start in the dataset of a field."""
+    mesh = build(COMM)
+    mesh.save(path)
+    with h5py.File(path, "r", locking=False) as handle:
+        boxes = handle["boxes"][()]
+        for name, stored in (("n", "n"), ("phi", "phi"), ("flux/x", "flux%2Fx")):
+            assert handle[f"fields/{stored}"].ndim == 1
+            for number, start in enumerate(handle[f"offsets/{stored}"][()]):
+                patch = next(
+                    p for p in mesh.patches if np.array_equal(p.box, boxes[number])
+                )
+                expected = mesh.gather(patch, name)
+                values = handle[f"fields/{stored}"][start : start + expected.size]
+                np.testing.assert_array_equal(values.reshape(expected.shape), expected)
+
+
+def test_many_patches_make_no_more_datasets(path) -> None:
+    """One dataset per field, not per patch: HDF5 opens some 20,000 in a second."""
+    mesh = AMRHierarchy((32, 32), placement="balanced", comm=COMM)
+    for i in range(0, 64, 8):
+        for j in range(0, 64, 8):
+            mesh.add_patch(1, ((i, i + 8), (j, j + 8)))
+    mesh.allocate_field("n")
+    fill(mesh)
+    mesh.save(path)
+    assert_same(AMRHierarchy.load(path), mesh)
+    names = []
+    with h5py.File(path, "r", locking=False) as handle:
+        handle.visit(names.append)
+    assert len(names) < 12
 
 
 def test_a_failed_save_keeps_the_older_file(path, monkeypatch) -> None:
@@ -376,14 +519,14 @@ def test_rank_zero_writes_the_same_file(path, monkeypatch) -> None:
 def test_a_write_that_fails_raises_on_every_rank(path, monkeypatch) -> None:
     """A full disk, say: rank 0 cannot write a field, and no rank waits for it."""
     ordinary_h5py(monkeypatch)
-    write = h5py.Group.__setitem__
+    write = h5py.Dataset.__setitem__
 
-    def full(self, name, value):
-        if str(name).endswith("/phi"):
+    def full(self, place, value):
+        if self.name == "/fields/phi":
             raise OSError("No space left on device")
-        write(self, name, value)
+        write(self, place, value)
 
-    monkeypatch.setattr(h5py.Group, "__setitem__", full)
+    monkeypatch.setattr(h5py.Dataset, "__setitem__", full)
     with pytest.raises((OSError, RuntimeError), match="No space left"):
         build(COMM).save(path)
     assert not path.exists()

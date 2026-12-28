@@ -62,7 +62,8 @@ def test_halos_and_restriction_do_not_depend_on_the_threads(monkeypatch) -> None
 
 @pytest.mark.skipif(sys.platform != "linux", reason="counts threads in /proc")
 def test_large_cases_start_the_threads_and_small_ones_do_not() -> None:
-    assert _job(3, 0, "started") == "STARTED halo_apply local_halo restrict"
+    found = _job(3, 0, "started")
+    assert found == "STARTED halo_apply halo_planned local_halo restrict"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="forks")

@@ -21,6 +21,7 @@ src/patchwork/
     box_index.py         BoxIndex: which boxes of a set may overlap a box, in bins
     halos.py             HaloExchange, Restriction, coarse-to-fine interpolation
     schedules.py         flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
+    output.py            save and load (one HDF5 file, restart on any number of ranks), to_xarray
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
     polar_map.py         PolarSplineMap: the disc, D, column or torus of the polar splines
@@ -107,7 +108,8 @@ Mesh (`src/patchwork/mesh/`):
   `Placement`), executed as gathers and scatters on the field's flat array per rank
   (`flat_field`; the patch arrays live in it) with one sparse exchange: `_FastIndexPlan` on
   whole-domain non-periodic hierarchies (`fast_capable`), else `mpiarray.IndexPlan`.
-  Used by `exchange_halos` and `restrict`. On the device, one rank and float64, `_DeviceRows` runs
+  Used by `exchange_halos` and `restrict`. On one rank the host applies plans made once per mesh
+  (`kernels/fast_restrict_plan`, `kernels/fast_halo_plan`). On the device, one rank and float64, `_DeviceRows` runs
   each as one bound launch of the kernel `kernels/flat_rows` (C++, NumPy, CUDA).
 - `gradient_tags`, `function_tags`, `marker_tags`, `marker_counts`, `cluster`,
   `quadtree_boxes`, `curve_ranks`, `knapsack_ranks`, `box_costs` (`mesh/regrid.py`);

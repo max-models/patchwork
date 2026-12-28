@@ -28,7 +28,9 @@ communicator. Whole-domain non-periodic hierarchies with one rank per patch
 levels with bilinear interpolation) take the fast path: compiled rows
 (`fast_schedules`), a rank-local `_FastIndexPlan` built without collectives, and on
 one rank no plan but the flat-buffer kernels (`fast_halo_apply`/`fast_halo_grouped`/
-`fast_local_halo`/`fast_restrict`). Every other case, and every case without the
+`fast_local_halo`/`fast_restrict`). There the restriction keeps its pairs of patches
+(`_restriction_plan`), and after `_PLAN_AFTER` fills a shorter form of the halo schedule
+replaces it (`_halo_plan`, applied by `fast_halo_planned`). Every other case, and every case without the
 compiled kernels, takes the general path: rows from ``mesh_schedules`` and
 `mpiarray.IndexPlan`.
 """
@@ -48,11 +50,14 @@ from methodcard import ConvergenceProblem, method
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.kernels.fast_halo_apply import kernel as _fast_halo_apply_kernel
 from patchwork.kernels.fast_halo_grouped import kernel as _fast_halo_grouped_kernel
+from patchwork.kernels.fast_halo_plan import kernel as _fast_halo_plan_kernel
+from patchwork.kernels.fast_halo_planned import kernel as _fast_halo_planned_kernel
 from patchwork.kernels.fast_index_pair import kernel as _fast_index_pair_kernel
 from patchwork.kernels.fast_index_transfer import kernel as _fast_index_transfer_kernel
 from patchwork.kernels.fast_local_halo import kernel as _fast_local_halo_kernel
 from patchwork.kernels.fast_restrict import kernel as _fast_restrict_kernel
 from patchwork.kernels.fast_restrict_means import kernel as _fast_restrict_means_kernel
+from patchwork.kernels.fast_restrict_plan import kernel as _fast_restrict_plan_kernel
 from patchwork.kernels.flat_rows import kernel as _flat_rows_kernel
 from patchwork.kernels.row_sum import kernel as _row_sum_kernel
 from patchwork.kernels.uniform_row_sum import kernel as _uniform_row_sum_kernel
@@ -194,22 +199,157 @@ try:
 except Exception:  # noqa: BLE001 -- no compiled kernel: the row apply path runs
     pass
 
-# Load and warm the direct restriction kernel once, with the module.
+
+#: Fewest copies and rows of a halo schedule that are worth a plan (`_halo_plan`).
+_PLAN_LEAST = 2048
+#: Fills of a mesh before its plan is made. Making it takes as long as 5 to 15 fills, which a
+#: mesh that soon changes would not get back.
+_PLAN_AFTER = 20
+#: Most points of a field whose places fit in the 4-byte indices of a plan.
+_PLAN_POINTS = 2**31 - 1
+#: Most different rows of weights in a plan.
+_PLAN_WEIGHTS = 256
+
+
+def _halo_plan(
+    points: int,
+    copy_to: np.ndarray,
+    copy_from: np.ndarray,
+    target: np.ndarray,
+    slots: np.ndarray,
+    weights: np.ndarray,
+    columns: int,
+) -> tuple | None:
+    """The arguments of ``fast_halo_planned`` before the fields, or None without a plan.
+
+    ``points`` is the size of the larger field. There is no plan for more than
+    `_PLAN_POINTS`, for more than `_PLAN_WEIGHTS` different rows of weights, or where a
+    copy reads a point that another one writes.
+    """
+    if points > _PLAN_POINTS:
+        return None
+    copies, rows = copy_to.size, target.size
+    rectangles, stencils, offsets, targets, kinds = (
+        np.empty(size, dtype=np.int32)
+        for size in (7 * copies, rows * columns, rows + 1, rows, rows)
+    )
+    table = np.empty(_PLAN_WEIGHTS * columns, dtype=np.float64)
+    counts = np.zeros(3, dtype=np.int64)
+    _fast_halo_plan_kernel(
+        points,
+        copy_to,
+        copy_from,
+        target,
+        slots,
+        weights,
+        columns,
+        rectangles,
+        stencils,
+        offsets,
+        targets,
+        kinds,
+        table,
+        counts,
+    )
+    found, groups, known = (int(count) for count in counts)
+    if found < 0 or groups < 0:
+        return None
+    # copies of the parts in use: the plan is kept as long as the mesh
+    return (
+        rectangles[: 7 * found].copy(),
+        stencils[: groups * columns].copy(),
+        offsets[: groups + 1].copy(),
+        targets,
+        kinds,
+        table[: known * columns].copy(),
+        columns,
+    )
+
+
+# Load and warm the kernels of the halo plan once, with the module.
+try:
+    _fast_halo_plan_kernel.selected()
+    _fast_halo_planned_kernel.selected()
+    _halo_arguments = _halo_plan(
+        4,
+        np.array([1], dtype=np.int64),
+        np.array([0], dtype=np.int64),
+        np.array([3], dtype=np.int64),
+        np.array([0, 2], dtype=np.int64),
+        np.array([0.5, 0.5], dtype=np.float64),
+        2,
+    )
+    if _halo_arguments is not None:
+        _fast_halo_planned_kernel(*_halo_arguments, np.zeros(4), np.zeros(4))
+except Exception:  # noqa: BLE001 -- no compiled kernel: the schedule is applied as it is
+    pass
+
+
+def _restriction_plan(
+    ndim: int,
+    levels: np.ndarray,
+    boxes: np.ndarray,
+    ratio: int,
+    base_shape: np.ndarray,
+    nodal: np.ndarray,
+    width: int,
+    offsets: np.ndarray,
+) -> tuple:
+    """The arguments of ``fast_restrict`` before the field: the patch pairs of the mesh."""
+    counts = np.zeros(3, dtype=np.int64)
+    top = int(levels.max(initial=0))
+    # mostly enough: every fine patch over one coarse patch per corner
+    size = (levels.size << ndim, top, top * (int(base_shape[0]) * ratio**top + 2))
+    while True:
+        pairs, groups, slabs = (
+            np.empty(max(entries * count, 1), dtype=np.int64)
+            for entries, count in zip((10, 6, 1), size, strict=True)
+        )
+        _fast_restrict_plan_kernel(
+            ndim,
+            levels,
+            boxes,
+            ratio,
+            base_shape,
+            nodal,
+            width,
+            offsets,
+            pairs,
+            groups,
+            slabs,
+            counts,
+        )
+        found = tuple(int(count) for count in counts)
+        if all(a <= b for a, b in zip(found, size, strict=True)):
+            break
+        size = found
+    # copies of the parts in use: the plan is kept as long as the mesh
+    return (
+        ndim,
+        ratio,
+        nodal,
+        pairs[: max(10 * found[0], 1)].copy(),
+        groups[: 6 * found[1]].copy(),
+        slabs[: max(found[2], 1)].copy(),
+    )
+
+
+# Load and warm the direct restriction kernels once, with the module.
 try:
     _fast_restrict_kernel.selected()
-    _restrict_data = np.zeros(16, dtype=np.float64)
-    _restrict_levels = np.array([0, 1], dtype=np.int64)
-    _restrict_boxes = np.array([0, 2, 0, 1, 0, 1, 0, 4, 0, 1, 0, 1], dtype=np.int64)
+    _fast_restrict_plan_kernel.selected()
     _fast_restrict_kernel(
-        1,
-        _restrict_levels,
-        _restrict_boxes,
-        2,
-        np.array([2, 1, 1], dtype=np.int64),
-        np.zeros(3, dtype=np.int64),
-        1,
-        np.array([0, 8], dtype=np.int64),
-        _restrict_data,
+        *_restriction_plan(
+            1,
+            np.array([0, 1], dtype=np.int64),
+            np.array([0, 2, 0, 1, 0, 1, 0, 4, 0, 1, 0, 1], dtype=np.int64),
+            2,
+            np.array([2, 1, 1], dtype=np.int64),
+            np.zeros(3, dtype=np.int64),
+            1,
+            np.array([0, 8], dtype=np.int64),
+        ),
+        np.zeros(16, dtype=np.float64),
         0,
     )
 except Exception:  # noqa: BLE001 -- no compiled kernel: fall back
@@ -1181,6 +1321,12 @@ class HaloExchange:
         self._fill_mode: str | None = None
         self._host_execution = False
         self._copy_scratch: np.ndarray | None = None
+        self._plannable = True
+        self._fills = 0
+        self._planned_kernel: Any = None
+        self._fill_plans: dict[
+            bool, tuple[tuple, bool]
+        ] = {}  # with and without the copies
         self._apply_kernel: Any = None
         self._fill_target: Any = None
         self._fill_base: Any = None
@@ -1601,6 +1747,48 @@ class HaloExchange:
             self._fill_weights = weights.reshape(-1)
             self._fill_columns = int(stencil.shape[1])
 
+    def _fill_plan(
+        self, copy_to: np.ndarray, copy_from: np.ndarray, data: Any, source: Any
+    ) -> tuple | None:
+        """The plan and whether it has the rows, or None without one.
+
+        It is made after `_PLAN_AFTER` fills and then kept. It has the copies alone where
+        the rows are compact already or have too many different weights.
+        """
+        self._fills += 1
+        rows = 0 if self._fill_mode == "compact" else self._fill_target.size
+        if (
+            copy_to.size + rows < _PLAN_LEAST
+            or _fast_halo_plan_kernel.selected() != "cpp"
+            or _fast_halo_planned_kernel.selected() != "cpp"
+        ):
+            self._plannable = False
+            return None
+        if self._fills <= _PLAN_AFTER:
+            return None
+        points = max(data.size, source.size)
+        found = None
+        if rows:
+            found = _halo_plan(
+                points,
+                copy_to,
+                copy_from,
+                self._fill_target,
+                self._fill_slots,
+                self._fill_weights,
+                self._fill_columns,
+            )
+        with_rows = found is not None
+        if found is None and copy_to.size:
+            none = _NO_INDEX[:0]
+            found = _halo_plan(points, copy_to, copy_from, none, none, _NO_FLOAT[:0], 1)
+        if found is None:
+            self._plannable = False
+            return None
+        self._planned_kernel = _fast_halo_planned_kernel.resolve()
+        plan = self._fill_plans[copy_to.size > 0] = (found, with_rows)
+        return plan
+
     def _prepare_mpi_fill(self) -> None:
         """Flatten the local copies and interpolation rows for the compiled kernel."""
         self._apply_kernel = _fast_halo_apply_kernel.resolve()
@@ -1756,8 +1944,22 @@ class HaloExchange:
             scratch = (
                 self._copy_scratch if self._copy_scratch is not None else _NO_SCRATCH
             )
+            plan = None
+            if self._plannable:
+                plan = self._fill_plans.get(copy_count > 0)
+                if plan is None:
+                    plan = self._fill_plan(
+                        copy_to[:copy_count], copy_from, data, source
+                    )
+            rows_done = False
+            if plan is not None:
+                arguments, rows_done = plan
+                self._planned_kernel(*arguments, source, data)
+                copy_count = 0
             try:
-                if self._fill_mode == "compact":
+                if rows_done:
+                    pass
+                elif self._fill_mode == "compact":
                     self._apply_kernel(
                         self._fill_ndim,
                         source,
@@ -2068,6 +2270,7 @@ class Restriction:
             and xp.get_backend() == "numpy"
             and not xp.is_gpu(flat_field(hierarchy, name).data)
             and _fast_restrict_kernel.selected() == "cpp"
+            and _fast_restrict_plan_kernel.selected() == "cpp"
         ):
             self._direct = ()
             return
@@ -2080,24 +2283,6 @@ class Restriction:
                 rows = fast_geometry(hierarchy, name)
             except Exception:  # noqa: BLE001 -- no compiled fast kernel: general path
                 rows = None
-        if rows is not None and rows.get("restrict_direct"):
-            _, meta_boxes, meta_levels, _, _, _ = _patch_meta(hierarchy)
-            self._direct = (
-                hierarchy.ndim,
-                meta_levels,
-                meta_boxes.reshape(-1),
-                hierarchy.refinement_ratio,
-                _padded(hierarchy.base_shape, 1),
-                _padded(
-                    tuple(
-                        int(on) for on in staggering(spec["centering"], hierarchy.ndim)
-                    ),
-                    0,
-                ),
-                int(spec["halo"]),
-                flat_field(hierarchy, name).offsets,
-            )
-            return
         if rows is not None and rows["single"]:
             targets = rows["restrict_target"]
             sample_flat = rows["restrict_sample_flat"]
@@ -2421,7 +2606,7 @@ class Restriction:
             if not self._direct:
                 spec = self._hierarchy._field_specs[self._name]
                 _, meta_boxes, meta_levels, _, _, _ = _patch_meta(self._hierarchy)
-                self._direct = (
+                self._direct = _restriction_plan(
                     self._hierarchy.ndim,
                     meta_levels,
                     meta_boxes.reshape(-1),
@@ -2439,20 +2624,10 @@ class Restriction:
                     int(spec["halo"]),
                     flat_field(self._hierarchy, self._name).offsets,
                 )
-            ndim, levels, boxes_flat, ratio, base_shape, nodal, width, offsets = (
-                self._direct
-            )
             if self._restrict_apply is None:
                 self._restrict_apply = _fast_restrict_kernel.resolve()
             self._restrict_apply(
-                ndim,
-                levels,
-                boxes_flat,
-                ratio,
-                base_shape,
-                nodal,
-                width,
-                offsets,
+                *self._direct,
                 data,
                 0 if level is None else level + 1,
             )
