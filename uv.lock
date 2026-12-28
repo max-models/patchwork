@@ -3973,7 +3973,7 @@ wheels = [
 [[package]]
 name = "plasma-plots"
 version = "0.4.1"
-source = { git = "https://github.com/max-models/plasma-plots?branch=devel#10d64e1f975e4199bb1ee60787a0055c5c02473f" }
+source = { git = "https://github.com/max-models/plasma-plots?branch=devel#4fe054f6396bf769f48dacca8059179b867d8e9a" }
 dependencies = [
     { name = "ipywidgets" },
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
