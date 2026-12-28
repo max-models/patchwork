@@ -71,6 +71,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   only the values owned by other ranks. It copied every moving node through the host, with
   its patch and node numbers, at each call.
   On one rank it does the same, instead of a loop over the patches.
+- The CUDA versions of `cell_keys`, `owner_masks` and `owner_points` (`cell_key`, `owner_mask`, `owner`)
+  divide only next to a lattice plane, with the same result. The `finest_spacing` argument of these kernels
+  holds the inverse spacings after the spacings; the host versions read only the spacings.
 - `AMRHierarchy.deposit` and `interpolate` at the linear degree take markers on the GPU in one CUDA
   kernel call, as on the host, and on one rank they do not wait for the device: 4 to 12 times as fast
   for 1 to 4 million markers. The `spacing` argument of the kernels `scatter_patches_*` and

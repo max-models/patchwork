@@ -299,7 +299,8 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
   `mesh/regrid.py`; `AMRHierarchy._new_patch`, `rebalance`.
 - Particle location, migration -> `AMRHierarchy.locate`, `owner`, `owner_mask`,
   `migrate`; kernels `kernels/locate_points/`, `owner_points/`, `owner_masks/`. Marker
-  sort keys -> `AMRHierarchy.cell_key`, kernel `kernels/cell_keys/`.
+  sort keys -> `AMRHierarchy.cell_key`, kernel `kernels/cell_keys/`. The three share
+  `kernels/fine_lattice.hpp` (C++) and `fine_lattice.cuh` (CUDA).
 - Charge deposit / field gather on patches -> `AMRHierarchy.deposit`, `interpolate`,
   `node_grid`; kernels `scatter_patches_*` (patchwork, linear), `scatter_blocks`,
   `gather_blocks`; `mesh/accumulate.py`.

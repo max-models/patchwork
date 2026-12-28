@@ -14,6 +14,21 @@ __device__ __forceinline__ long long patch_deposit_marker() {
     return (group * gridDim.x + blockIdx.x) * 4 + threadIdx.x % 4;
 }
 
+// The cell and `part` = local - cell of a position in finest cells that was multiplied by
+// the inverse spacing: true if it is so far inside a cell of the domain that a division
+// gives the same cell.
+__device__ __forceinline__ bool patch_clear(
+    double local, long long cells, long long& cell, double& part
+) {
+    // saturates; for NaN part is NaN or the cell negative
+    const int near = (int)local;
+    part = local - (double)near;
+    // the product is within 2 eps * cells of the quotient; the margin is over twice that
+    const float inside = (float)part, margin = fmaxf(1.0e-6f, 1.0e-15f * (float)cells);
+    cell = near;
+    return cell >= 0 && cell < cells && inside > margin && 1.0f - inside > margin;
+}
+
 // The position in finest cells, the cell and `part` = position - cell; false outside the
 // domain or for NaN, and on a periodic axis `reach` or more cells away. The rule of `place`
 // in scatter_patches.hpp and of the locate_points and owner_points kernels, with the same
@@ -25,13 +40,7 @@ __device__ __forceinline__ bool patch_place(
     int periodic, double reach, double& local, long long& cell, double& part
 ) {
     local = (x - low) * inverse;
-    // saturates; for NaN part is NaN or the cell negative
-    const int near = (int)local;
-    part = local - (double)near;
-    // the product is within 2 eps * cells of the quotient; the margin is over twice that
-    const float inside = (float)part, margin = fmaxf(1.0e-6f, 1.0e-15f * (float)cells);
-    cell = near;
-    if (cell >= 0 && cell < cells && inside > margin && 1.0f - inside > margin) return true;
+    if (patch_clear(local, cells, cell, part)) return true;
     if (periodic && !(x >= low && x < high)) {
         const double length = high - low;
         if (!(fabs((x - low) / spacing) < reach)) return false;
