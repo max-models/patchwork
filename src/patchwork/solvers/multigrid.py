@@ -78,6 +78,7 @@ from patchwork.solvers.backends import (
 )
 from patchwork.solvers.device_cycle import DeviceCycle, fits
 from patchwork.solvers.reuse import LevelChange
+from patchwork.solvers.warm_start import SolutionHistory
 from patchwork.spaces.boundaries import Dirichlet
 from patchwork.spaces.mass import index_type
 from patchwork.spaces.moves import (
@@ -1228,6 +1229,7 @@ class CompositeMultigrid(VCycle):
         hierarchies: The hierarchies of the coarse spaces, the finest first.
         iterations: The Krylov iterations of the last solve.
         residuals: The relative residual after each iteration of the last solve.
+        history: The solutions that the next solve starts from (``warm_start``).
     """
 
     @staticmethod
@@ -1403,11 +1405,13 @@ class CompositeMultigrid(VCycle):
         coarsest_unknowns: int = COARSEST_UNKNOWNS,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
+        warm_start: int = 0,
         _moved: tuple[CompositeMultigrid, SystemChange] | None = None,
     ) -> None:
         """Build the coarse spaces and their interpolations, then the levels."""
         self.rtol = float(rtol)
         self.max_iterations = int(max_iterations)
+        self.history = SolutionHistory(warm_start)
         self._reference: sparse.csr_matrix | None = None
         self._diagonal_map: sparse.csr_matrix | None = None
         self._diagonal_positions: np.ndarray | None = None
@@ -1493,6 +1497,7 @@ class CompositeMultigrid(VCycle):
     def _take(self, operator: sparse.csr_matrix, change: np.ndarray | None) -> None:
         """The levels of ``operator``: the reference's plus a diagonal ``change``, or new."""
         self.matrix = operator
+        self.history.clear()
         self._system = None
         if change is None:
             self._reference = operator
@@ -1673,23 +1678,22 @@ class CompositeMultigrid(VCycle):
             f"iterations (relative residual {self.residuals[-1]:.2e})"
         )
 
-    def _conjugate_gradients(self, b: np.ndarray) -> np.ndarray:
-        """Preconditioned CG from zero on the host, each step one compiled kernel."""
+    def _conjugate_gradients(
+        self, b: np.ndarray, size: float, norm: float
+    ) -> np.ndarray:
+        """Preconditioned CG from zero on the host, each step one compiled kernel.
+
+        ``size`` is the norm of ``b``, ``norm`` the one that the tolerance refers to.
+        """
         from patchwork.kernels.csr_cg_step import kernel
 
-        norm = float(np.linalg.norm(b))
         x = np.zeros(b.size)
-        self.residuals = []
-        if norm == 0.0:
-            self.iterations = 0
-            return x
         # on the threads of the compiled cycle; beside SciPy's cycle on one
         threads = _usable(self.num_threads) if self._compiled is not None else 1
         matrix = self.matrix
         residual = np.array(b)
         direction, image = np.zeros(b.size), np.zeros(b.size)
         sums = np.zeros(3)
-        size = norm  # of the residual
         for iteration in range(1, self.max_iterations + 1):
             z = self._scaled_cycle(residual, size)
             kernel(
@@ -1704,16 +1708,11 @@ class CompositeMultigrid(VCycle):
                 return x
         raise self._not_converged()
 
-    def _device_conjugate_gradients(self, b: Any) -> Any:
+    def _device_conjugate_gradients(self, b: Any, norm: float) -> Any:
         """Preconditioned CG from zero on the device, for a CuPy ``b``."""
         module = xp.get_array_module(b)
         product = self._device_product
-        norm = float(module.linalg.norm(b))
         x = module.zeros(b.size)
-        self.residuals = []
-        if norm == 0.0:
-            self.iterations = 0
-            return x
         residual = b.copy()
         z = self.cycle(residual)
         direction = z.copy()
@@ -1734,22 +1733,18 @@ class CompositeMultigrid(VCycle):
             rz = rz_next
         raise self._not_converged()
 
-    def _gmres(self, b: np.ndarray) -> np.ndarray:
+    def _gmres(self, b: np.ndarray, size: float, norm: float) -> np.ndarray:
         """Right-preconditioned GMRES (SciPy) from zero, for a non-symmetric operator."""
-        norm = np.linalg.norm(b)
-        self.residuals = []
-        if norm == 0.0:
-            self.iterations = 0
-            return np.zeros(b.size)
         x, info = scipy.sparse.linalg.gmres(
             self.matrix,
             b,
-            rtol=self.rtol,
+            rtol=self.rtol * (norm / size),
             atol=0.0,
             restart=50,
             maxiter=self.max_iterations,
             M=self.as_linear_operator(),
-            callback=self.residuals.append,
+            # SciPy's value is relative to ``b``
+            callback=lambda value: self.residuals.append(value * (size / norm)),
             callback_type="pr_norm",
         )
         self.iterations = len(self.residuals)
@@ -1778,14 +1773,25 @@ class CompositeMultigrid(VCycle):
             return xp.to_cupy(self.solve(xp.to_numpy(b)))
         if self.singular:
             b = b - b.mean()
+        self.iterations = 0
+        self.residuals = []
+        norm = float(module.linalg.norm(b))
+
+        def krylov(rest: Any, size: float) -> Any:
+            if not self.symmetric:
+                return self._gmres(rest, size, norm)
+            if on_gpu:
+                return self._device_conjugate_gradients(rest, norm)
+            return self._conjugate_gradients(rest, size, norm)
+
+        def product(x: Any) -> Any:
+            return self._device_product(x) if on_gpu else self.matrix @ x
+
+        if norm == 0.0:
+            return module.zeros(b.size)
         threads = self.num_threads if self._compiled is not None and not on_gpu else 1
         with _blas_limited(threads):
-            if not self.symmetric:
-                x = self._gmres(b)
-            elif on_gpu:
-                x = self._device_conjugate_gradients(b)
-            else:
-                x = self._conjugate_gradients(b)
+            x = self.history.solve(b, norm, self.rtol, product, krylov)
         if self.singular:
             volumes = self._volumes
             if on_gpu:
@@ -1802,6 +1808,11 @@ class MultigridBackend(Backend):
     relative: a direct solver's answer to about ``rtol`` times the condition
     number. With `NodalPoisson.set_coefficient` the interpolations are kept
     and only the Galerkin operators are built again.
+
+    ``warm_start=k`` starts each solve from the combination of the last ``k`` solutions
+    with the smallest residual (`SolutionHistory`): fewer iterations for a source that
+    changes smoothly in time, hardly any for the noise of particles. A solution then
+    depends on the solves before it, within the tolerance; a new operator forgets them.
     """
 
     name = "multigrid"
@@ -1815,6 +1826,7 @@ class MultigridBackend(Backend):
         coarsest_unknowns: int = COARSEST_UNKNOWNS,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
+        warm_start: int = 0,
     ) -> None:
         """The options of `CompositeMultigrid`."""
         self.options: dict[str, Any] = {
@@ -1824,6 +1836,7 @@ class MultigridBackend(Backend):
             "coarsest_unknowns": coarsest_unknowns,
             "smoother": smoother,
             "num_threads": num_threads,
+            "warm_start": warm_start,
         }
 
     def unsupported(self, system: LinearSystem) -> str | None:

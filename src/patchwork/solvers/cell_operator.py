@@ -123,6 +123,7 @@ from patchwork.solvers.reuse import (
     require_layout,
     require_scalars,
 )
+from patchwork.solvers.warm_start import SolutionHistory
 from patchwork.spaces.boundaries import (
     FACES,
     INNER,
@@ -622,6 +623,7 @@ class CellMultigrid:
         coarsest_unknowns: int = 65536,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
+        warm_start: int = 0,
         _moved: tuple[CellMultigrid, CellSystemChange] | None = None,
     ) -> None:
         """Build the coarse spaces, interpolations and Galerkin operators."""
@@ -633,6 +635,8 @@ class CellMultigrid:
             raise ValueError("max_iterations must be at least 1")
         self.matrix = sparse.csr_matrix(system.matrix, dtype=float)
         self.symmetric = bool(system.symmetric)
+        #: The solutions that the next solve starts from (``warm_start``).
+        self.history = SolutionHistory(warm_start)
         self.iterations = 0
         self.updates = 0
         self.residuals: list[float] = []
@@ -685,6 +689,7 @@ class CellMultigrid:
         ``rtol``.
         """
         self.symmetric = bool(system.symmetric)
+        self.history.clear()
         self.matrix = sparse.csr_matrix(system.matrix, dtype=float)
         self.vcycle.matrix = self.matrix  # pyright: ignore[reportAttributeAccessIssue]
         self.vcycle.take_levels([self.matrix])
@@ -780,8 +785,11 @@ class CellMultigrid:
         terms = abs(self.matrix) @ np.abs(solution) + np.abs(b)
         return ROUNDING * float(np.finfo(float).eps) * float(np.linalg.norm(terms))
 
-    def _gmres(self, b: np.ndarray, norm: float) -> np.ndarray:
-        """Right-preconditioned GMRES from zero on the true residual."""
+    def _gmres(self, b: np.ndarray, size: float, norm: float) -> np.ndarray:
+        """Right-preconditioned GMRES from zero on the true residual.
+
+        ``size`` is the norm of ``b``, ``norm`` the one that the tolerance refers to.
+        """
         restart = max(1, min(50, self.max_iterations))
         cycles = max(1, (self.max_iterations + restart - 1) // restart)
         counted = [0]
@@ -801,8 +809,7 @@ class CellMultigrid:
             matvec=lambda vector: self.matrix @ product(vector),
             dtype=float,
         )
-        solution = np.zeros_like(b)
-        residual, size = b, norm
+        solution, residual = np.zeros_like(b), b
         for _ in range(cycles):
             y, _ = scipy.sparse.linalg.gmres(
                 preconditioned,
@@ -826,7 +833,7 @@ class CellMultigrid:
             f"(relative residual {self.last_residual:.2e})"
         )
 
-    def _gmres_on_device(self, b: Any, norm: float) -> Any:
+    def _gmres_on_device(self, b: Any, size: float, norm: float) -> Any:
         """`_gmres` for a CuPy ``b``: the same restarts and the same test of the residual."""
         restart = max(1, min(50, self.max_iterations))
         cycles = max(1, (self.max_iterations + restart - 1) // restart)
@@ -839,7 +846,7 @@ class CellMultigrid:
             self.last_residual = value / norm
             self.residuals.append(self.last_residual)
 
-        solution, residual, size = module.zeros_like(b), b, norm
+        solution, residual = module.zeros_like(b), b
         for _ in range(cycles):
             y = gmres_cycle(
                 lambda vector: product(cycle.cycle(vector)),
@@ -881,10 +888,14 @@ class CellMultigrid:
         self.last_residual = 0.0 if norm == 0.0 else 1.0
         if norm == 0.0:
             return module.zeros_like(b)
-        if self.symmetric:
-            solution = self._conjugate_gradients(b, norm)
-        else:
-            solution = self._gmres_on_device(b, norm)
+
+        def krylov(rest: Any, size: float) -> Any:
+            if self.symmetric:
+                return self._conjugate_gradients(rest, norm)
+            return self._gmres_on_device(rest, size, norm)
+
+        product = self._device_product(self._device_vcycle())
+        solution = self.history.solve(b, norm, self.rtol, product, krylov)
         return module.ldexp(solution, module.int32(exponent))
 
     def _solve_real(self, right_hand_side: np.ndarray) -> np.ndarray:
@@ -899,11 +910,16 @@ class CellMultigrid:
         self.last_residual = 0.0 if norm == 0.0 else 1.0
         if norm == 0.0:
             return np.zeros_like(b)
-        with one_blas_thread():
+
+        def krylov(rest: np.ndarray, size: float) -> np.ndarray:
             if self.symmetric:
-                solution = self._conjugate_gradients(b, norm)
-            else:
-                solution = self._gmres(b, norm)
+                return self._conjugate_gradients(rest, norm)
+            return self._gmres(rest, size, norm)
+
+        with one_blas_thread():
+            solution = self.history.solve(
+                b, norm, self.rtol, self.matrix.__matmul__, krylov
+            )
         return np.ldexp(solution, exponent)
 
     def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
@@ -927,6 +943,11 @@ class CellMultigridBackend:
     Refuses mapped hierarchies, and more than one rank unless `CellOperator` can take
     its compiled solver, which then runs on rank 0; the complex operators
     fall back to the LU in `CellOperator`.
+
+    ``warm_start=k`` starts each solve from the combination of the last ``k`` solutions
+    with the smallest residual (`SolutionHistory`): fewer iterations for a source that
+    changes smoothly in time, hardly any for the noise of particles. A solution then
+    depends on the solves before it, within the tolerance; a new operator forgets them.
     """
 
     name = "multigrid"
@@ -939,6 +960,7 @@ class CellMultigridBackend:
         coarsest_unknowns: int = 65536,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
+        warm_start: int = 0,
     ) -> None:
         """Keep the options of `CellMultigrid`."""
         self.rtol = float(rtol)
@@ -947,6 +969,7 @@ class CellMultigridBackend:
         self.coarsest_unknowns = int(coarsest_unknowns)
         self.smoother = smoother
         self.num_threads = num_threads
+        self.warm_start = warm_start
 
     def unsupported(self, system: CellSystem) -> str | None:
         """Mapped hierarchies, complex systems, several ranks and a cancelled diagonal."""
@@ -985,6 +1008,7 @@ class CellMultigridBackend:
             coarsest_unknowns=self.coarsest_unknowns,
             smoother=self.smoother,
             num_threads=self.num_threads,
+            warm_start=self.warm_start,
             _moved=_moved,
         )
 
@@ -2325,6 +2349,7 @@ class CellOperator:
             "rtol": float(getattr(options, "rtol", 1.0e-10)),
             "max_iterations": int(getattr(options, "max_iterations", 200)),
             "smoothing_steps": int(getattr(options, "smoothing_steps", 1)),
+            "warm_start": int(getattr(options, "warm_start", 0)),
             # the other ranks assemble too, and wait on their cores while rank 0 solves
             "num_threads": threads_per_rank(comm) if _ranks(comm) > 1 else None,
         }
@@ -2696,7 +2721,7 @@ class CellOperator:
         if load is not None:
             solver.prepare_rhs(np.real(load))
         result = solver.solve_prepared()
-        if not solver.iterations and np.any(solver._b):
+        if not solver.iterations and not solver.warm and np.any(solver._b):
             raise NotConvergedError("the norm of the right-hand side underflows")
         if load is not None and np.any(np.imag(load)):
             # the prescribed values are real: they are in the real part only

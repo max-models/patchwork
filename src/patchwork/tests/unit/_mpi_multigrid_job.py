@@ -260,6 +260,33 @@ def owned() -> None:
     )
 
 
+def check_warm_start(what: str, build, **kwargs) -> None:
+    """Solves of a moving source from the last solutions: fewer iterations, the same answer."""
+    split, serial = (
+        NodalPoisson(build(comm), backend=backend, **kwargs)
+        for comm, backend in (
+            (
+                WORLD,
+                DistributedMultigridBackend(
+                    gathered_unknowns=60, num_threads=1, rtol=1e-12, warm_start=3
+                ),
+            ),
+            (MPI.COMM_SELF, MultigridBackend(num_threads=1, rtol=1e-12)),
+        )
+    )
+    x = split.nodes.coordinates.T
+    place = numbers(split, serial)
+    counts = []
+    for step in range(6):
+        source = np.exp(-sum((c - 0.4 - 0.005 * step) ** 2 for c in x) / 0.05)
+        found = split.solve(source)
+        counts.append(split.solver.iterations)
+        expected = serial.solve(source[place])
+        error = np.abs(found[place] - expected).max() / np.abs(expected).max()
+        check(error < 1e-9, f"{what}: step {step} differs by {error:.2e}")
+    check(max(counts[4:]) < counts[0], f"{what}: iterations {counts}")
+
+
 def cases() -> None:
     owned()
     faces = {"x_lower": Neumann(0.3), "x_upper": Dirichlet(lambda x, y: 1.0 + y)}
@@ -374,6 +401,9 @@ def cases() -> None:
     check_default_smoother(
         "default 3D", box, faces={"z_lower": Neumann(0.3)}, gathered=200
     )
+
+    check_warm_start("a nested mesh, warm", lambda c: rectangle(c, patches=NESTED))
+    check_warm_start("a singular mesh, warm", rectangle, faces=neumann)
 
     solver = NodalPoisson(
         rectangle(WORLD), backend=DistributedMultigridBackend(max_iterations=1)

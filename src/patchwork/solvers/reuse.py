@@ -172,6 +172,8 @@ def copy_solver(solver: Any) -> Any:
         copy_cycle(new.vcycle)
     else:
         copy_cycle(new)
+    if hasattr(new, "history"):
+        new.history = new.history.copied()
     return new
 
 

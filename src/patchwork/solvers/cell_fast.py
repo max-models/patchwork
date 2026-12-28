@@ -28,6 +28,7 @@ from patchwork.kernels.cell_solve import kernel as solve_kernel
 from patchwork.kernels.cell_solve.cell_solve_numpy import coarsest_solve
 from patchwork.kernels.cell_transfer import kernel as transfer_kernel
 from patchwork.kernels.cell_vector import kernel as vector_kernel
+from patchwork.solvers.warm_start import SolutionHistory
 from patchwork.spaces.boundaries import Dirichlet, Neumann
 
 _ddot: Any = getattr(blas, "ddot")  # noqa: B009
@@ -624,6 +625,7 @@ class CompiledCellSolver:
         restart: int = 4,
         omega: float = 0.82,
         num_threads: int | None = None,
+        warm_start: int = 0,
     ) -> None:
         """Assemble the levels and multigrid buffers.
 
@@ -657,6 +659,10 @@ class CompiledCellSolver:
         self.residuals: list[float] = []
         self.last_residual = 0.0
         self.updates = 0
+        #: The solutions that the next solve starts from (``warm_start``).
+        self.history = SolutionHistory(warm_start)
+        #: Whether the last solve took none of its own iterations: the guess was enough.
+        self.warm = False
         self._workspace_ready = False
         self.num_threads = num_threads
         with _threads(num_threads):
@@ -693,6 +699,7 @@ class CompiledCellSolver:
             self.condition_specs = condition_specs
         if boundary_mask is not None:
             self.boundary_mask = int(boundary_mask)
+        self.history.clear()
         with _threads(self.num_threads):
             self._build(diffusion)
         self.updates += 1
@@ -1113,9 +1120,43 @@ class CompiledCellSolver:
                 )
         return self._dense_to_leaf(self._x)
 
+    def _solve_warm(self) -> np.ndarray:
+        """`_solve_prepared` from the solutions kept in `history`."""
+        self._ensure_workspace()
+        whole, rtol = self._b, self.rtol
+        norm = float(np.linalg.norm(whole))
+        if norm == 0.0 or not np.isfinite(norm):
+            return self._solve_prepared()
+        self.iterations, self.residuals = 0, []
+        self.last_residual = 0.0
+        self.warm = True
+
+        def product(x: np.ndarray) -> np.ndarray:
+            image = np.zeros_like(x)
+            self._apply_outer(x, image)
+            return image
+
+        def krylov(rest: np.ndarray, size: float) -> np.ndarray:
+            self.warm = False
+            self._b, self.rtol = rest, rtol * (norm / size)
+            try:
+                self._solve_prepared()
+            finally:
+                self._b, self.rtol = whole, rtol
+                self.last_residual *= size / norm
+                self.residuals = [self.last_residual]
+            return self._x
+
+        return self._dense_to_leaf(
+            self.history.solve(whole, norm, rtol, product, krylov)
+        )
+
     def solve_prepared(self) -> np.ndarray:
         """Solve the right-hand side in `prepare_rhs`; return the leaf solution."""
+        self.warm = False
         with _threads(self.num_threads):
+            if self.history.size:
+                return self._solve_warm()
             return self._solve_prepared()
 
     def solve_leaf(self, load: np.ndarray) -> np.ndarray:
