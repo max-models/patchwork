@@ -27,11 +27,14 @@
     "section": "examples",
     "groups": {
       "showcase": {
-        "description": "Plasmas, flows, fires, shocks and crystals, each computed on adaptive patches in one notebook."
+        "description": "Plasmas, beams, flows, fires, shocks and crystals, each computed on adaptive patches in one notebook."
       },
       "showcase/plasma": {
         "label": "Plasma",
         "lead": true
+      },
+      "showcase/beams": {
+        "label": "Beams"
       },
       "showcase/fluids": {
         "label": "Fluids and fire"
