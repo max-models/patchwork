@@ -163,6 +163,7 @@ def test_2d_disk_manufactured_converges_and_conserves() -> None:
     assert min(max_orders) > 1.4
 
 
+@pytest.mark.slow
 def test_3d_sphere_manufactured_converges_and_conserves() -> None:
     previous = None
     previous_n = None

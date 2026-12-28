@@ -37,7 +37,14 @@ def test_one_rank_passes_the_3d_job() -> None:
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
-@pytest.mark.parametrize("ranks", [2, 3, 4])
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        pytest.param(2, marks=pytest.mark.slow),
+        3,
+        pytest.param(4, marks=pytest.mark.slow),
+    ],
+)
 def test_the_3d_job_on_several_ranks(ranks: int) -> None:
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"

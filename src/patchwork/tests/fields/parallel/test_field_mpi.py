@@ -443,6 +443,7 @@ def _own_markers(field: Field, positions: np.ndarray) -> np.ndarray:
     return mine
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("decomposition", "periodic"),
     [

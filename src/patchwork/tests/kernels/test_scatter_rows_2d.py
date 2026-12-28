@@ -37,6 +37,7 @@ def _reference(positions, values, geometry):
     return field.reshape(-1)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("implementation", ["cpp", "pyccel", "numpy"])
 @pytest.mark.parametrize("periodic", [(0, 0), (0, 1), (1, 0), (1, 1)])
 def test_every_version_matches_scatter_linear_2d(implementation, periodic):

@@ -1,10 +1,10 @@
 name: Test Pytest
 
 # A pull request into devel runs the fast tests on the newest Python, the MPI tests on two ranks
-# and, if it touches the solvers, the shorter files of the PETSc tests. Every job has to end within
-# a few minutes there: longer tests are marked "slow" or run at night. A pull request into main and the nightly run of
-# devel run all of them on every Python and on two and four ranks. See shared_plan.yml and
-# shared_pytest.yml in the Python template of max-models.
+# and, if it touches the solvers or the mesh, the tests that start mpirun, with PETSc. Every job
+# has to end within a few minutes there: longer tests are marked "slow". A pull request into main
+# and the nightly run of devel run all of them on every Python and on more numbers of ranks. See
+# shared_plan.yml and shared_pytest.yml in the Python template of max-models.
 
 on:
   push:
@@ -36,7 +36,7 @@ jobs:
       contents: read
     uses: max-models/template-python/.github/workflows/shared_plan.yml@devel
     with:
-      # what the PETSc job tests
+      # what the mpirun jobs test
       paths: >-
         src/patchwork/solvers src/patchwork/mesh src/patchwork/spaces src/patchwork/tests/unit
         pyproject.toml uv.lock .github/workflows/test_pytest.yml
@@ -54,14 +54,43 @@ jobs:
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
-  # The distributed solve (NodalPoisson(backend="petsc")) and the other MPI tests under
-  # mpirun: PETSc, petsc4py and Open MPI from conda-forge, which has binaries (the petsc
-  # extra from PyPI builds PETSc from source).
-  pytest-petsc:
+  # The tests that start mpirun themselves: "petsc" has the distributed solves
+  # (NodalPoisson(backend="petsc")), "mesh" the patches, files and multigrid on several ranks.
+  # PETSc, petsc4py and Open MPI come from conda-forge, which has binaries (the petsc extra from
+  # PyPI builds PETSc from source). A light run has one number of ranks per test, the others are
+  # marked slow. The serial tests of the files with "::" run in the job above.
+  mpirun:
+    name: mpirun (${{ matrix.group }})
     needs: plan
     if: needs.plan.outputs.touched == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: petsc
+            tests: >-
+              test_distributed.py
+              test_centered_scheme.py
+              test_block_poisson.py
+              test_mapped_bodies.py
+              test_curl_curl.py
+              test_distributed_nodal_3d.py
+              test_owned.py
+          - group: mesh
+            tests: >-
+              test_mpi.py
+              test_distributed_multigrid.py::test_the_ranks_give_what_the_serial_multigrid_gives
+              test_distributed_multigrid.py::test_the_ranks_agree_with_single_precision_values_in_the_serial_cycle
+              test_distributed_multigrid.py::test_no_rank_sets_up_the_whole_mesh
+              test_distributed_transfers.py
+              test_reuse.py::test_rebuild_on_placed_hierarchies_under_mpi
+              test_joined_poisson.py::test_several_ranks_give_what_one_rank_gives
+              test_threads.py::test_the_kernels_used_between_ranks_start_the_threads_too
+              test_threads.py::test_ranks_with_threads_agree_also_when_oversubscribed
+              test_cell_backends.py::test_iterative_backends_refuse_more_than_one_rank
+              test_cut_cell_solvers.py::test_cut_cell_distributed_solve_and_markers
     defaults:
       run:
         shell: bash -el {0}
@@ -96,10 +125,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/patchwork/kernels
-          key: kernels-petsc-${{ steps.cpu.outputs.model }}-${{ hashFiles('src/**/kernels/**', 'uv.lock') }}
-          restore-keys: kernels-petsc-${{ steps.cpu.outputs.model }}-
+          key: kernels-${{ matrix.group }}-${{ steps.cpu.outputs.model }}-${{ hashFiles('src/**/kernels/**', 'uv.lock') }}
+          restore-keys: kernels-${{ matrix.group }}-${{ steps.cpu.outputs.model }}-
 
-      - name: Run the PETSc and MPI tests
+      - name: Run the tests
         env:
           OMP_NUM_THREADS: "1"
           # Open MPI's UCX cannot open the network card of some runners (Azure MANA:
@@ -108,23 +137,11 @@ jobs:
           OMPI_MCA_pml: ob1
           OMPI_MCA_osc: ^ucx
           SELECT: ${{ needs.plan.outputs.level == 'full' && 'slow or not slow' || 'not slow' }}
-          # five minutes each, one mpirun after the other: only in a full run
-          LONG: >-
-            ${{ needs.plan.outputs.level == 'full'
-            && 'src/patchwork/tests/unit/test_mpi.py src/patchwork/tests/unit/test_block_poisson.py' || '' }}
+          TESTS: ${{ matrix.tests }}
         run: |
           python -c "from petsc4py import PETSc; print(PETSc.Sys.getVersion())"
-          python -m pytest -ra -m "$SELECT" --durations=20 $LONG \
-            src/patchwork/tests/unit/test_distributed.py \
-            src/patchwork/tests/unit/test_distributed_multigrid.py \
-            src/patchwork/tests/unit/test_centered_scheme.py \
-            src/patchwork/tests/unit/test_mapped_bodies.py \
-            src/patchwork/tests/unit/test_curl_curl.py \
-            src/patchwork/tests/unit/test_reuse.py \
-            src/patchwork/tests/unit/test_joined_poisson.py \
-            src/patchwork/tests/unit/test_distributed_nodal_3d.py \
-            src/patchwork/tests/unit/test_owned.py
-
+          cd src/patchwork/tests/unit
+          python -m pytest -ra -m "$SELECT" --durations=20 $TESTS
 
   # The same fields and kernel tests under mpiexec: the parallel ones check that fields and
   # deposits do not depend on the number of ranks. A light run has only those (marked "mpi").
@@ -202,18 +219,18 @@ jobs:
   # The one check that a PR into devel requires: it fails unless every job above passed.
   tests-ok:
     if: always()
-    needs: [plan, pytest, pytest-petsc, mpi, no-direct-references]
+    needs: [plan, pytest, mpirun, mpi, no-direct-references]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Check that every job passed
         env:
           RESULTS: ${{ toJSON(needs) }}
-          # a pull request that does not touch the solvers skips PETSc, a scheduled run without new
+          # a pull request that does not touch the solvers skips mpirun, a scheduled run without new
           # commits all tests
           MAY_SKIP: >-
             no-direct-references
-            ${{ needs.plan.outputs.touched == 'false' && 'pytest-petsc' || '' }}
+            ${{ needs.plan.outputs.touched == 'false' && 'mpirun' || '' }}
             ${{ needs.plan.outputs.level == 'none' && 'pytest mpi' || '' }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
@@ -224,7 +241,7 @@ jobs:
   # An issue when the full tests of devel fail, closed when they pass again.
   report:
     if: always() && github.event_name != 'pull_request' && !contains(fromJSON('["light", "none"]'), needs.plan.outputs.level)
-    needs: [plan, pytest, pytest-petsc, mpi, no-direct-references]
+    needs: [plan, pytest, mpirun, mpi, no-direct-references]
     permissions:
       actions: read
       issues: write

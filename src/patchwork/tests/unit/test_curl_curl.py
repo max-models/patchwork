@@ -240,7 +240,10 @@ def test_auto_takes_ams_for_real_and_the_lu_for_complex_coefficients() -> None:
 
 
 @pytest.mark.skipif(shutil.which("mpirun") is None, reason="needs mpirun")
-@pytest.mark.parametrize("ranks", [2, 3])
+@pytest.mark.parametrize(
+    "ranks",
+    [pytest.param(2, marks=pytest.mark.slow), 3],
+)
 def test_split_solves_and_owned_transports_give_what_one_rank_gives(
     ranks: int,
 ) -> None:

@@ -143,6 +143,7 @@ def test_scatter_spline_parallel(ndim, periodic, degree) -> None:
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("ndim", [2, 3])
 @pytest.mark.parametrize("periodic_x", [0, 1])
 @pytest.mark.parametrize("ordering", ["sorted", "unsorted"])

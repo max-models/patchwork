@@ -22,7 +22,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("ranks", [2, 3, 4])
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        pytest.param(2, marks=pytest.mark.slow),
+        3,
+        pytest.param(4, marks=pytest.mark.slow),
+    ],
+)
 def test_patches_on_some_ranks_give_what_one_rank_gives(ranks: int) -> None:
     """Placement, gathers, both solvers and the plot (see the job's docstring)."""
     env = os.environ.copy()
@@ -40,7 +47,15 @@ def test_patches_on_some_ranks_give_what_one_rank_gives(ranks: int) -> None:
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
 
 
-@pytest.mark.parametrize("ranks", [1, 2, 3, 4])
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        pytest.param(1, marks=pytest.mark.slow),
+        pytest.param(2, marks=pytest.mark.slow),
+        3,
+        pytest.param(4, marks=pytest.mark.slow),
+    ],
+)
 def test_distributed_deposit_and_gather_traffic(ranks: int) -> None:
     """One fused call and one sparse neighbour step on 1 to 4 ranks (see the job)."""
     env = os.environ.copy()
@@ -57,7 +72,14 @@ def test_distributed_deposit_and_gather_traffic(ranks: int) -> None:
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
 
 
-@pytest.mark.parametrize("ranks", [1, 2, 3])
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        pytest.param(1, marks=pytest.mark.slow),
+        pytest.param(2, marks=pytest.mark.slow),
+        3,
+    ],
+)
 def test_gpu_deposit_gather_and_accumulation(ranks: int) -> None:
     """On fake CuPy as on the host, also on ranks without patches (see the job)."""
     env = os.environ.copy()
@@ -84,65 +106,77 @@ def test_gpu_deposit_gather_and_accumulation(ranks: int) -> None:
     )
 
 
-@pytest.mark.parametrize("ranks", [2, 3, 4])
-@pytest.mark.parametrize(
-    "tests",
-    [
-        "test_halos.py",
-        "test_mpi_halos.py",
-        "test_short_periodic.py",
-        "test_staggered.py",
-        "test_regrid.py",
-        "test_transfer.py",
-        "test_box_index.py",
-        "test_quadtree.py",
-        "test_markers.py",
-        "test_particles.py",
-        "test_reflux.py",
-        "test_time.py",
-        "test_line_patches.py",
-        "test_line.py",
-        "test_3d.py",
-        "test_output.py",
-    ],
-)
-def test_halos_and_regridding_under_mpi(tests: str, ranks: int) -> None:
-    """These test files on every rank, with patches on one, some and all ranks."""
+MESH_TESTS = [
+    "test_halos.py",
+    "test_mpi_halos.py",
+    "test_short_periodic.py",
+    "test_staggered.py",
+    "test_regrid.py",
+    "test_transfer.py",
+    "test_box_index.py",
+    "test_quadtree.py",
+    "test_markers.py",
+    "test_particles.py",
+    "test_reflux.py",
+    "test_time.py",
+    "test_line_patches.py",
+    "test_line.py",
+    "test_3d.py",
+    "test_output.py",
+]
+
+
+def _run_under_mpi(ranks: int, *tests: str) -> None:
+    """Run these test files on every rank, all in one ``mpirun``: a launch takes seconds."""
     env = os.environ.copy()
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
-    path = Path(__file__).with_name(tests)
     result = subprocess.run(
-        [
-            MPIRUN,
-            "-n",
-            str(ranks),
-            "--oversubscribe",
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            str(path),
-        ],
+        # `timeout` ends the ranks too, which wait for each other if a test fails on one
+        ["timeout", "-k", "5", "600", MPIRUN, "-n", str(ranks), "--oversubscribe"]
+        + [sys.executable, "-m", "pytest", "-v", "--tb=short", "-p", "no:cacheprovider"]
+        + [str(Path(__file__).with_name(name)) for name in tests],
         capture_output=True,
         text=True,
-        timeout=300,
+        timeout=620,
         check=False,
         env=env,
     )
+    assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-2000:]
 
-    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        pytest.param(2, marks=pytest.mark.slow),
+        3,
+        pytest.param(4, marks=pytest.mark.slow),
+    ],
+)
+def test_halos_and_regridding_under_mpi(ranks: int) -> None:
+    """The mesh tests on every rank, with patches on one, some and all ranks."""
+    _run_under_mpi(ranks, *MESH_TESTS)
 
 
+@pytest.mark.slow
 def test_halos_with_more_ranks_than_fine_patches() -> None:
     """The halo tests on 8 ranks: in 2D only 4 of them hold patches."""
-    test_halos_and_regridding_under_mpi("test_mpi_halos.py", 8)
+    _run_under_mpi(8, "test_mpi_halos.py")
 
 
-@pytest.mark.parametrize("placement", ["all", "balanced", "hilbert"])
-@pytest.mark.parametrize(("saved", "loaded"), [(1, 2), (2, 1), (2, 3), (3, 2)])
+@pytest.mark.parametrize(
+    ("saved", "loaded", "placement"),
+    [
+        (2, 3, "hilbert"),
+        (3, 2, "balanced"),
+        *(
+            pytest.param(saved, loaded, placement, marks=pytest.mark.slow)
+            for saved, loaded in [(1, 2), (2, 1), (2, 3), (3, 2)]
+            for placement in ["all", "balanced", "hilbert"]
+            if (saved, loaded, placement) not in [(2, 3, "hilbert"), (3, 2, "balanced")]
+        ),
+    ],
+)
 def test_a_restart_on_another_number_of_ranks(
     tmp_path: Path, saved: int, loaded: int, placement: str
 ) -> None:
@@ -164,9 +198,26 @@ def test_a_restart_on_another_number_of_ranks(
         assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr
 
 
-@pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize(
-    "place", ["open", "mesh", "dataset", "block", "close", "20000", "gather"]
+    ("place", "rank"),
+    [
+        ("block", 1),
+        ("gather", 0),
+        *(
+            pytest.param(place, rank, marks=pytest.mark.slow)
+            for place in [
+                "open",
+                "mesh",
+                "dataset",
+                "block",
+                "close",
+                "20000",
+                "gather",
+            ]
+            for rank in [0, 1]
+            if (place, rank) not in [("block", 1), ("gather", 0)]
+        ),
+    ],
 )
 def test_a_save_that_fails_on_one_rank_ends_the_job(
     tmp_path: Path, place: str, rank: int

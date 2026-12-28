@@ -224,6 +224,7 @@ def _line_cases(periodic, dtype, count):
     }
 
 
+@pytest.mark.slow
 @dtypes
 @counts
 @pytest.mark.parametrize("periodic", [False, True])
@@ -542,6 +543,7 @@ def test_block_transfers(shape, threads):
     _compare("block_restrict", [*args, coarse])
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("threads", [1, 3])
 @pytest.mark.parametrize("sweeps", [1, 2])
 @pytest.mark.parametrize("index", [np.int32, np.int64])

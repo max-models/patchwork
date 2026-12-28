@@ -333,6 +333,7 @@ def test_the_seam_belongs_to_the_first_cell(name, version):
     np.testing.assert_allclose(field, 1.0, rtol=1e-14)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("periodic", [False, True])
 def test_non_finite_positions(version, periodic):
@@ -491,6 +492,7 @@ def test_markers_of_two_element_types_are_refused(name):
         kernel(*args, *line.geometry)
 
 
+@pytest.mark.slow
 def test_the_threaded_deposits_are_the_serial_ones():
     """Above 20000 markers on 4 threads, each with its own grid, against pieces below it."""
     code = """

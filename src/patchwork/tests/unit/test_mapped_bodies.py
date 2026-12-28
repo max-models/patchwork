@@ -126,6 +126,7 @@ def test_second_order_in_a_tokamak(mass, where):
     assert np.log2(errors[0] / errors[1]) > 1.85
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("name", "most"), [(None, 3.5), ("tokamak", 2.0)])
 def test_the_error_is_close_to_that_without_a_body(name, most):
     """At 1e3, for random places of the surface: at most ``most`` times the error of the mesh."""
@@ -138,6 +139,7 @@ def test_the_error_is_close_to_that_without_a_body(name, most):
         assert rms(solver, difference) < most * rms(plain, without)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name", [None, "tokamak"])
 def test_second_order_at_a_ratio_of_1e6(name):
     """The median over places of the surface: single ones can have a much larger error."""

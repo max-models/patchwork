@@ -458,7 +458,10 @@ def test_petsc_goes_on_when_the_true_residual_is_too_large() -> None:
     or importlib.util.find_spec("petsc4py") is None,
     reason="needs mpirun, mpi4py and petsc4py",
 )
-@pytest.mark.parametrize("ranks", [2, 4])
+@pytest.mark.parametrize(
+    "ranks",
+    [pytest.param(2, marks=pytest.mark.slow), 4],
+)
 def test_auto_solves_a_strong_anisotropy_on_several_ranks(ranks: int) -> None:
     """At 1e6 the algebraic multigrid stops far from the solution or does not converge."""
     job = Path(__file__).with_name("_mpi_anisotropic_job.py")

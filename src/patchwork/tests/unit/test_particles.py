@@ -444,6 +444,7 @@ def test_mapped_hierarchy_and_composite_nodes_deposit_the_same() -> None:
     np.testing.assert_allclose(nodes.from_patches("q"), deposited, atol=1e-14)
 
 
+@pytest.mark.slow
 @SERIAL
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_openmp_builds_and_threads_agree(ndim: int, tmp_path: Path) -> None:
