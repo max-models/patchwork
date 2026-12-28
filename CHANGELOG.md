@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `nodes_of_patches(patches)` of `CompositeNodes` and `DistributedNodes`: the node numbers of any number of patches in one
+  exchange. `patch_nodes` of `DistributedNodes` is collective, so ranks with different numbers of patches waited for each other.
 - `AMRHierarchy.to_xarray(level=..., composite=True)`: the whole domain on the grid of one level, each cell with the value of
   the finest patch around it, for pictures of a solution. `AMRHierarchy.corners` gives the corners of all patches, their
   outlines in plasma-plots.
@@ -79,6 +81,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `main`. A failure outside of pull requests opens an issue.
 - CI: the tests of a pull request into `devel` are split over three jobs that keep the compiled kernels, and the two longest
   files of the PETSc tests run at night only.
+- CI: a push to `devel` runs only the notebooks that changed and shows the last outputs of the others; all of them run every
+  night.
 - The file of `AMRHierarchy.save` holds one dataset per field (`fields/<name>`, with the start of every
   patch in `offsets/<name>`), not one per patch and field. With five fields on
   4160 patches of 8 x 8 cells a save takes 0.055 s instead of 0.89 s and a load 0.33 s instead of 1.4 s.
