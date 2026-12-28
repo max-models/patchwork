@@ -34,7 +34,10 @@ order before the coarse correction and in reverse after it. With a coarsest leve
 `DENSE_COARSEST` unknowns the whole V-cycle is then one compiled kernel
 (``multigrid_vcycle``), each colour in parallel over OpenMP threads
 (``num_threads``, by default ``OMP_NUM_THREADS`` or the usable cores) with a result
-that does not depend on their number. An operator that differs from the last one only on its
+that does not depend on their number. Its matrices have 4-byte columns and single-precision
+values, since reading them from memory is what limits it on several threads, and it only
+preconditions; the vectors and the conjugate gradients (kernel ``csr_cg_step``, on the same
+threads) are double. An operator that differs from the last one only on its
 diagonal (the reaction of a Newton step: `NodalPoisson.set_reaction`,
 `CompositeMultigrid.update_diagonal`) gets its first coarse operator from a
 precomputed linear map of the diagonal change, not from a new Galerkin product.
@@ -51,6 +54,7 @@ The whole system is on every rank, as with ``"lu"``;
 
 from __future__ import annotations
 
+import os
 from copy import copy
 from typing import TYPE_CHECKING, Any
 
@@ -69,6 +73,7 @@ from patchwork.solvers.backends import (
     LinearSystem,
     one_blas_thread,
 )
+from patchwork.solvers.device_cycle import DeviceCycle, fits
 from patchwork.solvers.reuse import LevelChange
 from patchwork.spaces.boundaries import Dirichlet
 from patchwork.spaces.mass import index_type
@@ -109,19 +114,36 @@ SMOOTHERS = ("chebyshev", "gauss-seidel")
 #: The compiled V-cycle inverts the coarsest operator densely up to this size.
 DENSE_COARSEST = 2000
 
+#: The values of the compiled V-cycle's matrices. It only preconditions, so single precision
+#: costs no accuracy, and a cycle reads half as much memory (`VCycle._value_type`).
+CYCLE_VALUES: type = np.float32
+
+#: Diagonals outside this range keep double values in the compiled V-cycle.
+SINGLE_RANGE = (1.0e-30, 1.0e30)
+
 #: The threads of the one block the CUDA V-cycle runs in.
 CUDA_BLOCK = 256
 
 
 def _num_threads() -> int:
     """The compiled V-cycle's OpenMP threads: ``OMP_NUM_THREADS``, else the usable cores."""
-    import os
-
     value = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
     if value.isdigit() and int(value) > 0:
         return int(value)
     affinity = getattr(os, "sched_getaffinity", None)
     return len(affinity(0)) if affinity is not None else os.cpu_count() or 1
+
+
+#: Whether this process was forked from another one, whose OpenMP threads it does not have.
+_FORKED = [False]
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=lambda: _FORKED.__setitem__(0, True))
+
+
+def _usable(threads: int) -> int:
+    """``threads``, or one in a forked process, where libgomp would wait for them for ever."""
+    return 1 if _FORKED[0] else threads
 
 
 def _blas_limited(threads: int) -> Any:
@@ -346,20 +368,23 @@ def _lattice_prolongations(
 def _concatenated(
     structures: Sequence[tuple[np.ndarray, np.ndarray]],
     values: Iterable[np.ndarray],
+    index: type = np.int64,
+    kind: type = np.float64,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """CSR matrices one after the other, for the ``multigrid_vcycle`` kernel.
 
     ``structures`` holds each matrix's row pointers and columns, ``values`` its
     values, one matrix at a time (a generator keeps a single matrix's values
     besides the result). Returns the row pointers (absolute positions), the
-    start of each matrix's pointers, the columns and the values.
+    start of each matrix's pointers, the columns (of type ``index``) and the values
+    (of type ``kind``).
     """
     rows = sum(int(pointer.size) for pointer, _ in structures)
     entries = sum(int(pointer[-1]) for pointer, _ in structures)
     pointers = np.empty(rows, dtype=np.int64)
     starts = np.empty(len(structures), dtype=np.int64)
-    columns = np.empty(entries, dtype=np.int64)
-    data = np.empty(entries)
+    columns = np.empty(entries, dtype=index)
+    data = np.empty(entries, dtype=kind)
     row = position = 0
     for k, ((pointer, column), value) in enumerate(
         zip(structures, values, strict=True)
@@ -747,6 +772,19 @@ def _moved_galerkin(
     return result, rows
 
 
+def _dense_inverse(coarsest: sparse.csr_matrix, singular: bool) -> np.ndarray:
+    """The inverse of the coarsest operator, as `VCycle._coarsest_solve` applies it."""
+    matrix = coarsest.toarray()
+    if not singular:
+        return np.linalg.inv(matrix)
+    # x[1:] = A[1:, 1:]^-1 (b[1:] - mean(b)), x[0] = 0
+    dense = np.zeros_like(matrix)
+    inverse = np.linalg.inv(matrix[1:, 1:])
+    dense[1:, 1:] = inverse
+    dense[1:, :] -= inverse.sum(axis=1)[:, None] / matrix.shape[0]
+    return dense
+
+
 class VCycle:
     """The V-cycle of given levels: their Galerkin operators, smoothers and compiled kernel.
 
@@ -785,11 +823,37 @@ class VCycle:
         self._orders: list[np.ndarray] = []
         # where each renumbered level's values are in its operator's data
         self._renumbering: list[np.ndarray] = []
+        #: The type of its values, the interpolations and the restrictions.
         self._transfer: tuple | None = None
+        self._has_orphans: bool | None = None
         self._compiled: dict[str, Any] | None = None
         self._device_host: tuple[dict[str, Any], tuple] | None = None
+        # the Chebyshev cycle on the device, made at the first CuPy vector
+        self._device_cycle: DeviceCycle | None = None
         # device copies of the kernel's arguments and of the operator, for CuPy vectors
         self._device = DeviceOperators()
+
+    def _value_type(self, operators: list[sparse.csr_matrix]) -> type:
+        """The type of the matrices' values in the compiled cycle: `CYCLE_VALUES` or double.
+
+        Double where a diagonal is outside `SINGLE_RANGE` or not finite, and with
+        `_orphans`, whose `ORPHAN_DIAGONAL` is not far above the round-off of single
+        precision.
+        """
+        if CYCLE_VALUES is np.float64:
+            return np.float64
+        if self._has_orphans is None:
+            self._has_orphans = self.nodal and any(
+                bool(_orphans(p).any()) for p in self.interpolations
+            )
+        if self._has_orphans:
+            return np.float64
+        low, high = SINGLE_RANGE
+        for matrix in operators:
+            size = np.abs(matrix.diagonal())
+            if not (size.min() >= low and size.max() <= high):  # NaN too
+                return np.float64
+        return CYCLE_VALUES
 
     def _compiled_arguments(
         self,
@@ -807,21 +871,16 @@ class VCycle:
         sources = self._renumbering
         sizes = [int(np.shape(m)[0]) for m in operators]
         offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
-        coarsest = operators[-1].toarray()
-        n = coarsest.shape[0]
-        dense = np.zeros((n, n))
-        if self.singular:  # the coarsest level keeps its numbering
-            # x[1:] = A[1:, 1:]^-1 (b[1:] - mean(b)), x[0] = 0, as `_coarsest_solve`
-            inverse = np.linalg.inv(coarsest[1:, 1:])
-            dense[1:, 1:] = inverse
-            dense[1:, :] -= inverse.sum(axis=1)[:, None] / n
-        else:
-            dense = np.linalg.inv(coarsest)
+        index, kind = index_type(max(sizes)), self._value_type(operators)
+        # the coarsest level keeps its numbering
+        dense = _dense_inverse(operators[-1], self.singular)
         if previous is not None:
             # the pattern of the last arguments: only the values are new
             pointers, starts, columns, _ = previous["a"]
             values = np.concatenate(
-                [m.data[source] for m, source in zip(operators, sources, strict=True)]
+                [m.data[source] for m, source in zip(operators, sources, strict=True)],
+                dtype=kind,
+                casting="same_kind",
             )
             a = (pointers, starts, columns, values)
         else:
@@ -836,18 +895,24 @@ class VCycle:
                     m.data[source]
                     for m, (_, _, source) in zip(operators, structures, strict=True)
                 ),
+                index,
+                kind,
             )
-        if self._transfer is None:
+        if self._transfer is None or self._transfer[0] is not kind:
             orders = self._orders
             interpolations = [
                 sparse.csr_matrix(p[orders[k]][:, orders[k + 1]])
                 for k, p in enumerate(self.interpolations)
             ]
-            prolongations = _concatenated(*_csr_parts(interpolations))
+            prolongations = _concatenated(*_csr_parts(interpolations), index, kind)
             interpolations = [sparse.csr_matrix(p.T) for p in interpolations]
-            self._transfer = (prolongations, _concatenated(*_csr_parts(interpolations)))
+            self._transfer = (
+                kind,
+                prolongations,
+                _concatenated(*_csr_parts(interpolations), index, kind),
+            )
             del interpolations
-        p, r = self._transfer
+        _, p, r = self._transfer
         total = int(offsets[-1])
         colours = (
             previous["colours"]
@@ -867,6 +932,11 @@ class VCycle:
                 else (np.zeros(total), np.zeros(total), np.zeros(total))
             ),
             "colours": colours,
+            "order": (
+                previous["order"]
+                if previous is not None
+                else self._orders[0].astype(index)
+            ),
         }
 
     def take_levels(
@@ -938,6 +1008,7 @@ class VCycle:
         previous = self._compiled if same else None
         self._compiled = None
         self._device_host = None
+        self._device_cycle = None
         # one level is the coarsest solve alone: nothing to cycle over
         if (
             gauss_seidel
@@ -983,14 +1054,33 @@ class VCycle:
         copies = self._device.array("vcycle", self._device_host[1])
         return {**arguments, **dict(zip(keys, copies, strict=True))}
 
+    def _on_device(self) -> DeviceCycle | None:
+        """The Chebyshev cycle on the device, or ``None`` where the host runs it."""
+        if self.smoother != "chebyshev" or self.num_levels == 1:
+            return None
+        if self._device_cycle is None:
+            matrices = [level.matrix for level in self.levels]
+            if not fits([*matrices, *self.interpolations]):
+                return None
+            coarsest = self._coarsest_operator
+            self._device_cycle = DeviceCycle(
+                self.levels,
+                self.interpolations,
+                _dense_inverse(coarsest, self.singular)
+                if np.shape(coarsest)[0] <= DENSE_COARSEST
+                else self._coarsest_solve,
+            )
+        return self._device_cycle
+
     def cycle(self, right_hand_side: np.ndarray) -> np.ndarray:
         """One V-cycle from zero: the preconditioner applied to ``right_hand_side``.
 
         With ``smoother="gauss-seidel"`` and a small coarsest level, the compiled
         ``multigrid_vcycle`` kernel. A CuPy ``right_hand_side`` gets a CuPy result:
         the kernel's CUDA version (one thread block of ``CUDA_BLOCK`` threads, the
-        operators copied to the device once), or with another smoother a cycle on
-        the host and two copies.
+        operators copied to the device once), or with Chebyshev smoothing a
+        `DeviceCycle`. Only one level, or a coarsest level too large for the compiled
+        Gauss--Seidel cycle, is a cycle on the host and two copies.
         """
         module = xp.get_array_module(right_hand_side)
         on_gpu = xp.is_gpu(right_hand_side)
@@ -999,25 +1089,24 @@ class VCycle:
         if arguments is None:
             if not on_gpu:
                 return self._cycle(0, b)
+            on_device = self._on_device()
+            if on_device is not None:
+                return on_device(b)
             return xp.to_cupy(self._cycle(0, xp.to_numpy(b)))
         from patchwork.kernels.multigrid_vcycle import kernel
 
-        order = self._orders[0]
         launch = {}
         if on_gpu:
             arguments = self._device_arguments()
-            order = self._device.array("order", order)
             launch = {"grid": 1, "block": CUDA_BLOCK}
-        renumbered = module.empty_like(b)
+        x = module.empty(b.shape)
         kernel(
             arguments["levels"], arguments["offsets"], *arguments["a"],
             *arguments["p"], *arguments["r"], arguments["coarse"],
-            *arguments["colours"], self.smoothing_steps, self.num_threads,
-            module.ascontiguousarray(b[order]), renumbered, *arguments["work"],
+            *arguments["colours"], self.smoothing_steps, _usable(self.num_threads),
+            arguments["order"], module.ascontiguousarray(b), x, *arguments["work"],
             **launch,
         )  # fmt: skip
-        x = module.empty_like(b)
-        x[order] = renumbered
         return x
 
 
@@ -1477,7 +1566,10 @@ class CompositeMultigrid(VCycle):
         self._take(operator, self._diagonal_change(operator))
 
     def _device_product(self, x: Any) -> Any:
-        """``self.matrix @ x`` for a CuPy ``x``: a segment sum over the stored entries."""
+        """``self.matrix @ x`` for a CuPy ``x``: by the cycle's kernel, else a segment sum."""
+        on_device = self._on_device()
+        if on_device is not None:
+            return on_device.product(x, xp.get_array_module(x).empty_like(x))
         return self._device.product("matrix", self.matrix, x)
 
     @property
@@ -1494,11 +1586,46 @@ class CompositeMultigrid(VCycle):
             dtype=float,  # pyright: ignore[reportCallIssue] (else SciPy runs a cycle to find it)
         )
 
+    def _not_converged(self) -> RuntimeError:
+        """The error of a CG that used up its iterations."""
+        return RuntimeError(
+            f"the multigrid solve did not converge in {self.max_iterations} "
+            f"iterations (relative residual {self.residuals[-1]:.2e})"
+        )
+
     def _conjugate_gradients(self, b: np.ndarray) -> np.ndarray:
-        """Preconditioned CG from zero, on the device for a CuPy ``b``."""
+        """Preconditioned CG from zero on the host, each step one compiled kernel."""
+        from patchwork.kernels.csr_cg_step import kernel
+
+        norm = float(np.linalg.norm(b))
+        x = np.zeros(b.size)
+        self.residuals = []
+        if norm == 0.0:
+            self.iterations = 0
+            return x
+        # on the threads of the compiled cycle; beside SciPy's cycle on one
+        threads = _usable(self.num_threads) if self._compiled is not None else 1
+        matrix = self.matrix
+        residual = np.array(b)
+        direction, image = np.zeros(b.size), np.zeros(b.size)
+        sums = np.zeros(3)
+        for iteration in range(1, self.max_iterations + 1):
+            z = self.cycle(residual)
+            kernel(
+                matrix.indptr, matrix.indices, matrix.data, threads,
+                np.ascontiguousarray(z), direction, image, x, residual, sums,
+            )  # fmt: skip
+            relative = float(np.sqrt(sums[2])) / norm
+            self.residuals.append(relative)
+            if relative <= self.rtol:
+                self.iterations = iteration
+                return x
+        raise self._not_converged()
+
+    def _device_conjugate_gradients(self, b: Any) -> Any:
+        """Preconditioned CG from zero on the device, for a CuPy ``b``."""
         module = xp.get_array_module(b)
-        on_gpu = xp.is_gpu(b)
-        product = self.matrix.__matmul__ if not on_gpu else self._device_product
+        product = self._device_product
         norm = float(module.linalg.norm(b))
         x = module.zeros(b.size)
         self.residuals = []
@@ -1523,10 +1650,7 @@ class CompositeMultigrid(VCycle):
             rz_next = residual @ z
             direction = z + (rz_next / rz) * direction
             rz = rz_next
-        raise RuntimeError(
-            f"the multigrid solve did not converge in {self.max_iterations} "
-            f"iterations (relative residual {self.residuals[-1]:.2e})"
-        )
+        raise self._not_converged()
 
     def _gmres(self, b: np.ndarray) -> np.ndarray:
         """Right-preconditioned GMRES (SciPy) from zero, for a non-symmetric operator."""
@@ -1574,7 +1698,12 @@ class CompositeMultigrid(VCycle):
             b = b - b.mean()
         threads = self.num_threads if self._compiled is not None and not on_gpu else 1
         with _blas_limited(threads):
-            x = self._conjugate_gradients(b) if self.symmetric else self._gmres(b)
+            if not self.symmetric:
+                x = self._gmres(b)
+            elif on_gpu:
+                x = self._device_conjugate_gradients(b)
+            else:
+                x = self._conjugate_gradients(b)
         if self.singular:
             volumes = self._volumes
             if on_gpu:

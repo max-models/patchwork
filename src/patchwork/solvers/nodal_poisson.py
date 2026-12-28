@@ -26,8 +26,8 @@ across it is the exact flux between the two cells.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -93,6 +93,7 @@ from patchwork.spaces.moves import (
     transposed_rows,
 )
 from patchwork.spaces.nodes import CompositeNodes
+from patchwork.spaces.owned import raised_on_all
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
@@ -114,27 +115,6 @@ def _collective_error(comm: Any, error: str | None) -> None:
         error = next((item for item in errors if item is not None), None)
     if error is not None:
         raise ValueError(error)
-
-
-@contextmanager
-def _raised_on_all(comm: Any, what: str) -> Iterator[None]:
-    """Raise on every rank if the block raises on one; the block does not communicate.
-
-    Each rank assembles its own part, with the caller's functions at its own points: an
-    error on some of them must not leave the others waiting. Collective.
-    """
-    error: Exception | None = None
-    try:
-        yield
-    except Exception as problem:  # noqa: BLE001 - raised again below, on all ranks
-        error = problem
-    if comm.Get_size() > 1:
-        texts = comm.allgather(None if error is None else repr(error))
-        if error is None and any(text is not None for text in texts):
-            rank = next(k for k, text in enumerate(texts) if text is not None)
-            raise RuntimeError(f"rank {rank} could not {what}: {texts[rank]}")
-    if error is not None:
-        raise error
 
 
 def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
@@ -159,10 +139,38 @@ def _pinned_nodes(nodes: CompositeNodes, pinned: Any) -> np.ndarray:
     return np.unique(pinned)
 
 
+def _on_own_part(
+    hierarchy: AMRHierarchy,
+    *,
+    backend: Any,
+    nodes: Any = None,
+    mass: str = "lumped",
+    metric: str = "cartesian",
+    coefficient: Any = None,
+    edge_coefficient: Any = None,
+    reaction: Any = None,
+    **_: Any,
+) -> bool:
+    """Whether a `NodalPoisson` with these arguments numbers only this rank's part of the mesh."""
+    return bool(
+        nodes is None
+        and hierarchy.comm.Get_size() > 1
+        and backend_of(backend).distributed
+        and not hierarchy.mapped
+        and not hierarchy.graded
+        and mass == "lumped"
+        and metric == "cartesian"
+        # an array is given in the numbering of the whole mesh
+        and np.ndim(coefficient if coefficient is not None else 0.0) == 0
+        and edge_coefficient is None
+        and np.ndim(reaction if reaction is not None else 0.0) == 0
+    )
+
+
 def _pinned_nodes_distributed(nodes: Any, pinned: Any) -> np.ndarray:
     """``pinned`` of all ranks as int64 global node numbers of non-hanging nodes. Collective."""
     comm = nodes.hierarchy.comm
-    with _raised_on_all(comm, "take its pinned nodes"):
+    with raised_on_all(comm, "take its pinned nodes"):
         pinned = np.asarray(pinned)
         if pinned.size and not np.issubdtype(pinned.dtype, np.integer):
             raise TypeError(f"pinned must be integer node numbers, got {pinned.dtype}")
@@ -1453,10 +1461,10 @@ class NodalPoisson:
         )
 
     def _on_all_ranks(self, what: str) -> AbstractContextManager[None]:
-        """`_raised_on_all` where the ranks set up one solver together."""
+        """`raised_on_all` where the ranks set up one solver together."""
         comm = self.nodes.hierarchy.comm
         together = self.backend.distributed and comm.Get_size() > 1
-        return _raised_on_all(comm, what) if together else nullcontext()
+        return raised_on_all(comm, what) if together else nullcontext()
 
     def _reaction_of(self, reaction: np.ndarray | float | None) -> np.ndarray | None:
         """The reaction coefficient on all nodes, or None."""
@@ -1815,9 +1823,12 @@ class NodalPoisson:
         row_local = self._row_local
         T_local = nodes.local_reduction
         P_local = sparse.csr_matrix(T_local[:, row_local].T)
-        with _raised_on_all(nodes.hierarchy.comm, "assemble its rows"):
+        with raised_on_all(nodes.hierarchy.comm, "assemble its rows"):
             operator, wall_local = self._operator_local()
-            reduced = sparse.csr_matrix(P_local @ operator @ T_local)
+            if nodes.local_hanging.any():
+                reduced = sparse.csr_matrix(P_local @ operator @ T_local)
+            else:  # `T_local` is the identity
+                reduced = operator[row_local]
             del operator
         coo = reduced.tocoo()
         column = self._unknown_index_local[coo.col]
@@ -1848,7 +1859,7 @@ class NodalPoisson:
         nodes = cast(DistributedNodes, self.nodes)
         comm = nodes.hierarchy.comm
         L = nodes.local_count
-        with _raised_on_all(comm, "classify its nodes"):
+        with raised_on_all(comm, "classify its nodes"):
             self._classify_bodies_local()
         assert self._owner is not None
         solid = self._owner >= 0
@@ -1921,7 +1932,7 @@ class NodalPoisson:
         coordinates = nodes.local_coordinates.T
         flux_local = np.zeros(L)
         decided = np.zeros(L, dtype=bool)
-        with _raised_on_all(comm, "evaluate its boundary values"):
+        with raised_on_all(comm, "evaluate its boundary values"):
             for face, condition in self._faces.items():
                 if isinstance(condition, Dirichlet):
                     on_face = nodes.face_nodes(face)
@@ -2110,20 +2121,21 @@ class NodalPoisson:
         self.metric = metric
         self.mass = mass
         self.backend = backend_of(backend)
-        self._distributed_local = bool(
-            nodes is None
-            and hierarchy.comm.Get_size() > 1
-            and self.backend.distributed
-            and not hierarchy.mapped
-            and not hierarchy.graded
-            and mass == "lumped"
-            and metric == "cartesian"
-            # an array is given in the numbering of the whole mesh
-            and np.ndim(coefficient if coefficient is not None else 0.0) == 0
-            and edge_coefficient is None
-            and np.ndim(reaction if reaction is not None else 0.0) == 0
+        self._distributed_local = _on_own_part(
+            hierarchy,
+            backend=self.backend,
+            nodes=nodes,
+            mass=mass,
+            metric=metric,
+            coefficient=coefficient,
+            edge_coefficient=edge_coefficient,
+            reaction=reaction,
         )
         self._device = DeviceOperators()  # the maps on the GPU, for CuPy sources
+        # the hanging nodes' numbers, kept so that they are copied to the GPU once
+        self._hanging: tuple[CompositeNodes | DistributedNodes, np.ndarray] | None = (
+            None
+        )
         self._moved: tuple[NodalPoisson, NodeChange] | None = None
         #: The rows of the operator assembled last: fewer than all after a `rebuild`
         #: that kept the others.
@@ -2450,12 +2462,12 @@ class NodalPoisson:
             # the callers' node arrays are in the whole numbering
             if "nodes" not in defaults:
                 defaults["nodes"] = CompositeNodes(hierarchy)
-        new = NodalPoisson(hierarchy, **defaults)
-        if own and not new._distributed_local:
+        if own and not _on_own_part(hierarchy, **defaults):
             raise ValueError(
                 f"the {' and '.join(own)} array is on this rank's part of the mesh and the "
                 "new solver has the whole numbering: pass it again to rebuild"
             )
+        new = NodalPoisson(hierarchy, **defaults)
         if "coefficient" in own:
             new.set_coefficient(own["coefficient"])
         if "reaction" in own:
@@ -2557,7 +2569,9 @@ class NodalPoisson:
             potential[device.array("unknowns", self._unknowns)] = solution
         if self._has_hanging:
             assert self._reduction_rows is not None
-            hanging = device.array("hanging", np.nonzero(self.nodes.hanging)[0])
+            if self._hanging is None or self._hanging[0] is not self.nodes:
+                self._hanging = (self.nodes, np.nonzero(self.nodes.hanging)[0])
+            hanging = device.array("hanging", self._hanging[1])
             potential[hanging] = device.product(
                 "reduction", self._reduction_rows, potential
             )

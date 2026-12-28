@@ -54,7 +54,7 @@ def _case(ndim: int, periodic: tuple[bool, ...] = ()) -> dict:
         patch_map[sl] = index
     sl = (slice(2, 3),) + tuple(slice(None) for _ in range(ndim - 1))
     patch_map[sl] = -2
-    spacing = 1.0 / cells
+    spacing = np.concatenate([1.0 / cells, 1.0 * cells])  # and the inverses
     return {
         "ndim": ndim,
         "cells": cells,
@@ -85,7 +85,7 @@ def _markers(case: dict, n: int = 500, dtype: type = float, seed: int = 1):
     points[:count, 0] = walls[:count]
     if case["periodic"].any() and n > count + 3:
         points[count : count + 3, 0] = [cells[0] + 0.25, -0.25, 0.0]
-    points = points.T * spacing[:, None]
+    points = points.T * spacing[: case["ndim"], None]
     values = rng.normal(size=n)
     values[::11] = 0.0
     values[1::17] = -2.0
@@ -211,7 +211,7 @@ def test_empty_and_single_marker():
         assert empty[12].size == 0 and empty[13][0] == 0
         # put the single marker inside patch 0 on every axis
         point = np.array([[0.37], [0.37], [0.37]][:ndim])
-        point *= case["spacing"][:, None]
+        point *= case["spacing"][:ndim, None]
         expected = _gather_args(case, point)
         _run(name, "cpp", expected)
         assert np.isfinite(expected[12][0])
@@ -237,7 +237,7 @@ def test_subnormal_and_huge_periodic_positions(ndim):
     for x in (-small, -2.0 * small, -1e-16, 0.0, 1e100, 1e300, -1e300, np.nan, np.inf):
         cells = [x] + [0.37] * (ndim - 1)
         points = np.ascontiguousarray(
-            np.array(cells)[:, None] * spacing[:, None], dtype=float
+            np.array(cells)[:, None] * spacing[:ndim, None], dtype=float
         )
         expected = _gather_args(case, points)
         _run(name, "cpp", expected)

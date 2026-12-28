@@ -5,7 +5,6 @@
 #include <utility>
 #include <vector>
 
-#include "../cell_level_apply/cell_level_apply_cpp.cpp"
 #include "../cell_transfer/cell_transfer_cpp.cpp"
 
 namespace {
@@ -30,301 +29,382 @@ struct LevelView {
     int64_t cinv_m;
 };
 
-template <typename T>
-inline void apply_level_view(
-    const LevelView<T>& lv, const T* x, const T* b, T* out,
-    int mode, double omega, int64_t arithmetic, int64_t symmetric) {
-    cell_level_apply<T>(
-        lv.cf, nullptr, lv.sx, nullptr, lv.sy, nullptr,
-        lv.diag, nullptr, lv.inv, nullptr, const_cast<T*>(x), nullptr,
-        const_cast<T*>(b), nullptr, out, nullptr,
-        int64_t(lv.n), int64_t(lv.P), arithmetic, symmetric, mode, omega);
+// The loops over a run of cells: functions of their own, so that the compiler knows that
+// the output overlaps no input and keeps the constants in registers.
+
+// The first Jacobi step, from zero.
+template <typename F, typename B>
+inline void jacobi_run(F* __restrict__ out, const B* __restrict__ b,
+                       const F* __restrict__ d, F omega, int64_t count) {
+#pragma omp simd
+    for (int64_t j = 0; j < count; ++j) out[j] = omega * F(b[j]) / d[j];
 }
 
-template <typename F, typename D, int MODE>
-inline void apply_top_mixed(
-    const LevelView<F>& lv, const F* x, const D* b, F* out,
-    double omega, int64_t arithmetic, int64_t symmetric) {
-    const int n = lv.n;
-    const int lo = n / 4;
-    const int hi = 3 * n / 4;
-    const F omf = F(omega);
-    const F* dgl_all = lv.diag;
-    const F* sxl_all = lv.sx;
-    const F* syl_all = lv.sy;
-    const F* xl_all = x;
-    const F* inv_all = lv.diag;
-    if constexpr (MODE == 3) {
-        for_each_patch_rows(n, lv.P, [&](int64_t l, int64_t first, int64_t last) {
-            const int64_t off = l * n * n;
-            const F* __restrict__ dl = dgl_all + off;
-            const D* __restrict__ bl = b + off;
-            F* __restrict__ ol = out + off;
-            if (l + 1 == lv.P) {
-                for (int64_t k = first * n; k < last * n; ++k)
-                    ol[k] = omf * F(bl[k]) / dl[k];
-                return;
-            }
-            for (int64_t i = first; i < last; ++i) {
-                const int64_t row = i * n;
-                if (i >= lo && i < hi) {
-                    for (int j = 0; j < lo; ++j)
-                        ol[row + j] = omf * F(bl[row + j]) / dl[row + j];
-                    for (int j = hi; j < n; ++j)
-                        ol[row + j] = omf * F(bl[row + j]) / dl[row + j];
-                } else {
-                    for (int j = 0; j < n; ++j)
-                        ol[row + j] = omf * F(bl[row + j]) / dl[row + j];
-                }
-            }
-        });
+// The residual (Residual) or a weighted Jacobi step at the cells [first, last) of a row of
+// n cells; sx, sy and d start at the row.
+template <bool Residual, typename F, typename B>
+inline void stencil_run(
+    F* __restrict__ out, const B* __restrict__ b, const F* __restrict__ d,
+    const F* __restrict__ sx, const F* __restrict__ sy, const F* __restrict__ up,
+    const F* __restrict__ at, const F* __restrict__ down, F omega, int64_t n,
+    int64_t first, int64_t last) {
+#pragma omp simd
+    for (int64_t j = first; j < last; ++j) {
+        const F value = d[j] * at[j] - sx[j - n] * up[j] - sx[j] * down[j]
+            - sy[j - 1] * at[j - 1] - sy[j] * at[j + 1];
+        if constexpr (Residual) out[j] = F(b[j]) - value;
+        else out[j] = at[j] + omega * (F(b[j]) - value) / d[j];
+    }
+}
+
+// The operator at the cells [first, last), away from the sides of the patch.
+template <typename D, typename X>
+inline void operator_run(
+    D* __restrict__ out, const D* __restrict__ sx, const D* __restrict__ sy,
+    const X* __restrict__ in, D reaction, int64_t n, int64_t first, int64_t last) {
+#pragma omp simd
+    for (int64_t id = first; id < last; ++id) {
+        const D d = reaction + sx[id - n] + sx[id] + sy[id - 1] + sy[id];
+        out[id] = d * D(in[id]) - sx[id - n] * D(in[id - n]) - sx[id] * D(in[id + n])
+            - sy[id - 1] * D(in[id - 1]) - sy[id] * D(in[id + 1]);
+    }
+}
+
+// Adds the products of two pairs of vectors.
+template <typename D>
+struct Products {
+    const D *a, *c, *d, *e;
+
+    void operator()(int64_t first, int64_t last, CellSums& total) const {
+        const D *const a_ = a, *const c_ = c, *const d_ = d, *const e_ = e;
+        double one = 0.0, two = 0.0;
+#pragma omp simd reduction(+ : one, two)
+        for (int64_t i = first; i < last; ++i) {
+            one += double(a_[i]) * double(c_[i]);
+            two += double(d_[i]) * double(e_[i]);
+        }
+        total.one += one;
+        total.two += two;
+    }
+
+    void cell(int64_t i, CellSums& total) const {
+        total.one += double(a[i]) * double(c[i]);
+        total.two += double(d[i]) * double(e[i]);
+    }
+};
+
+// p = r + beta p - omega v
+template <typename D>
+inline void combine_run(D* __restrict__ p, const D* __restrict__ r,
+                        const D* __restrict__ v, D beta, D omega, int64_t count) {
+#pragma omp simd
+    for (int64_t i = 0; i < count; ++i) p[i] = r[i] + beta * p[i] - omega * v[i];
+}
+
+template <typename D>
+inline void subtract_run(D* __restrict__ r, const D* __restrict__ v, D alpha,
+                         int64_t count) {
+#pragma omp simd
+    for (int64_t i = 0; i < count; ++i) r[i] -= alpha * v[i];
+}
+
+// The end of an iteration: x and r, and the sums of r r and b r.
+template <typename F, typename D>
+inline void finish_run(
+    D* __restrict__ x, D* __restrict__ r, const F* __restrict__ step,
+    const F* __restrict__ second, const D* __restrict__ t, const D* __restrict__ b,
+    D alpha, D omega, int64_t count, CellSums& total) {
+    double one = 0.0, two = 0.0;
+#pragma omp simd reduction(+ : one, two)
+    for (int64_t i = 0; i < count; ++i) {
+        x[i] += alpha * D(step[i]) + omega * D(second[i]);
+        const D left = r[i] - omega * t[i];
+        r[i] = left;
+        one += double(left) * double(left);
+        two += double(b[i]) * double(left);
+    }
+    total.one += one;
+    total.two += two;
+}
+
+// One row of the residual (Residual) or of a weighted Jacobi step, without the coarse-fine
+// faces. `up`, `at` and `down` are the rows i - 1, i and i + 1 of x.
+template <bool Residual, typename F, typename B>
+inline void stencil_row(
+    const LevelView<F>& lv, int64_t l, int64_t i, const F* __restrict__ up,
+    const F* __restrict__ at, const F* __restrict__ down, const B* b_all, F* out_all,
+    F omega) {
+    const int64_t n = lv.n, row = (l * n + i) * n;
+    const F* __restrict__ d = lv.diag + row;
+    const F* __restrict__ sx = lv.sx + row;
+    const F* __restrict__ sy = lv.sy + row;
+    const B* __restrict__ b = b_all + row;
+    F* __restrict__ out = out_all + row;
+    auto put = [&](int64_t j, F value) {
+        if constexpr (Residual) out[j] = F(b[j]) - value;
+        else out[j] = at[j] + omega * (F(b[j]) - value) / d[j];
+    };
+    auto edge_cell = [&](int64_t j) {
+        F value = d[j] * at[j];
+        if (i > 0) value -= sx[j - n] * up[j];
+        if (i + 1 < n) value -= sx[j] * down[j];
+        if (j > 0) value -= sy[j - 1] * at[j - 1];
+        if (j + 1 < n) value -= sy[j] * at[j + 1];
+        put(j, value);
+    };
+    if (i == 0 || i == n - 1) {
+        for (int64_t j = 0; j < n; ++j) edge_cell(j);
         return;
     }
-    for_each_patch_rows(n, lv.P, [&](int64_t l, int64_t first, int64_t last) {
-        const int64_t off = l * n * n;
-        const F* __restrict__ dl = dgl_all + off;
-        const F* __restrict__ sxl = sxl_all + off;
-        const F* __restrict__ syl = syl_all + off;
-        const F* __restrict__ xl = xl_all + off;
-        const D* __restrict__ bl = b + off;
-        F* __restrict__ ol = out + off;
-        const bool ring = (l + 1 < lv.P);
-        const int inner_first = std::max(int(first), 1);
-        const int inner_last = std::min(int(last), n - 1);
-        if (n >= 2) {
-            for (int i = inner_first; i < inner_last; ++i) {
-                const int64_t row = int64_t(i) * n;
-                if (ring && i >= lo && i < hi) {
-                    for (int j = 1; j < lo; ++j) {
-                        const int64_t id = row + j;
-                        const F base = dl[id] * xl[id]
-                            - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
-                            - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
-                        if constexpr (MODE == 1) ol[id] = F(bl[id]) - base;
-                        else ol[id] = xl[id] + omf * (F(bl[id]) - base) / dl[id];
-                    }
-                    for (int j = hi; j + 1 < n; ++j) {
-                        const int64_t id = row + j;
-                        const F base = dl[id] * xl[id]
-                            - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
-                            - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
-                        if constexpr (MODE == 1) ol[id] = F(bl[id]) - base;
-                        else ol[id] = xl[id] + omf * (F(bl[id]) - base) / dl[id];
-                    }
-                } else {
-                    for (int j = 1; j + 1 < n; ++j) {
-                        const int64_t id = row + j;
-                        const F base = dl[id] * xl[id]
-                            - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
-                            - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
-                        if constexpr (MODE == 1) ol[id] = F(bl[id]) - base;
-                        else ol[id] = xl[id] + omf * (F(bl[id]) - base) / dl[id];
-                    }
-                }
-            }
-            for (int k = 0; k < 2; ++k) {
-                const int i = (k == 0) ? 0 : (n - 1);
-                if (i < first || i >= last) continue;
-                const int64_t row = int64_t(i) * n;
-                for (int j = 0; j < n; ++j) {
-                    const int64_t id = row + j;
-                    F v = dl[id] * xl[id];
-                    if (i > 0) v -= sxl[id - n] * xl[id - n];
-                    if (i + 1 < n) v -= sxl[id] * xl[id + n];
-                    if (j > 0) v -= syl[id - 1] * xl[id - 1];
-                    if (j + 1 < n) v -= syl[id] * xl[id + 1];
-                    if constexpr (MODE == 1) ol[id] = F(bl[id]) - v;
-                    else ol[id] = xl[id] + omf * (F(bl[id]) - v) / dl[id];
-                }
-            }
-            for (int k = 0; k < 2; ++k) {
-                const int j = (k == 0) ? 0 : (n - 1);
-                for (int i = inner_first; i < inner_last; ++i) {
-                    const int64_t id = int64_t(i) * n + j;
-                    F v = dl[id] * xl[id]
-                        - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n];
-                    if (j > 0) v -= syl[id - 1] * xl[id - 1];
-                    if (j + 1 < n) v -= syl[id] * xl[id + 1];
-                    if constexpr (MODE == 1) ol[id] = F(bl[id]) - v;
-                    else ol[id] = xl[id] + omf * (F(bl[id]) - v) / dl[id];
-                }
-            }
-        } else {
-            for (int64_t k = 0; k < int64_t(n) * n; ++k) {
-                if constexpr (MODE == 1) ol[k] = F(bl[k]) - xl[k];
-                else ol[k] = xl[k] + omf * (F(bl[k]) - xl[k]) / dl[k];
-            }
-        }
-    });
-    // on one thread: neighbouring faces add to the same coarse cells
-    for_each_cf_face_compact<F>(n, lv.P, lv.cf, arithmetic,
-        [&](int64_t f, int64_t iid, int64_t c, int64_t b_, int64_t a,
-            F S, int64_t lower) {
+    auto inner = [&](int64_t first, int64_t last) {
+        stencil_run<Residual>(out, b, d, sx, sy, up, at, down, omega, n, first, last);
+    };
+    const int64_t lo = n / 4, hi = 3 * n / 4;
+    edge_cell(0);
+    if (l + 1 < lv.P && i >= lo && i < hi) {
+        inner(1, lo);
+        inner(hi, n - 1);
+    } else {
+        inner(1, n - 1);
+    }
+    edge_cell(n - 1);
+}
+
+// The coarse-fine faces of `stencil_row`: patch l is written to out + l n^2, the finest
+// patch to last + l n^2.
+template <bool Residual, typename F>
+inline void stencil_faces(
+    const LevelView<F>& lv, const F* x, F* out, F* last, F omega,
+    int64_t arithmetic, int64_t symmetric) {
+    const int64_t finest = int64_t(lv.P - 1) * lv.n * lv.n;
+    const F* const diag = lv.diag;
+    auto put = [=](int64_t id, F value) {
+        if constexpr (Residual) (id < finest ? out : last)[id] -= value;
+        else out[id] -= omega * value / diag[id];
+    };
+    // symmetric faces on one thread: neighbours add to the same coarse cells
+    const int threads = symmetric != 0 ? 1 : PatchRows(lv.n, lv.P).threads;
+    for_each_cf_face_compact<F>(lv.n, lv.P, lv.cf, arithmetic,
+        [&](int64_t f, int64_t iid, int64_t c, int64_t b, int64_t a, F S, int64_t lower) {
             if (symmetric != 0) {
                 const F Ssym = F(2.0 / 3.0) * S;
                 const F wc = F(15.0 / 16.0);
                 const F wb = lower ? F(5.0 / 32.0) : F(-3.0 / 32.0);
                 const F wa = lower ? F(-3.0 / 32.0) : F(5.0 / 32.0);
-                const F diff = x[f] - wc * x[c] - wb * x[b_] - wa * x[a];
-                const F t = Ssym * diff;
-                const F vals[4] = {
-                    t - Ssym * x[f],
-                    -wc * t - Ssym * wc * wc * x[c],
-                    -wb * t - Ssym * wb * wb * x[b_],
-                    -wa * t - Ssym * wa * wa * x[a],
-                };
-                const int64_t rows[4] = {f, c, b_, a};
-                for (int q = 0; q < 4; ++q) {
-                    if constexpr (MODE == 1) out[rows[q]] -= vals[q];
-                    else out[rows[q]] -= omf * vals[q] / inv_all[rows[q]];
-                }
+                const F t = Ssym * (x[f] - wc * x[c] - wb * x[b] - wa * x[a]);
+                put(f, t - Ssym * x[f]);
+                put(c, -wc * t - Ssym * wc * wc * x[c]);
+                put(b, -wb * t - Ssym * wb * wb * x[b]);
+                put(a, -wa * t - Ssym * wa * wa * x[a]);
             } else {
                 const F wb = lower ? F(1.0 / 12.0) : F(-1.0 / 20.0);
                 const F wa = lower ? F(-1.0 / 20.0) : F(1.0 / 12.0);
                 const F fl = S * (F(-0.2) * x[iid] - F(1.0 / 3.0) * x[f]
-                                  + F(0.5) * x[c] + wb * x[b_] + wa * x[a]);
-                const F vf = -fl - F(1.0 / 3.0) * S * x[f];
-                const F vc = fl - F(0.5) * S * x[c];
-                if constexpr (MODE == 1) {
-                    out[f] -= vf;
-                    out[c] -= vc;
-                } else {
-                    out[f] -= omf * vf / inv_all[f];
-                    out[c] -= omf * vc / inv_all[c];
-                }
+                                  + F(0.5) * x[c] + wb * x[b] + wa * x[a]);
+                put(f, -fl - F(1.0 / 3.0) * S * x[f]);
+                put(c, fl - F(0.5) * S * x[c]);
             }
-        });
+        }, threads);
 }
 
-template <typename T>
-inline T* vcycle_view(
-    LevelView<T>* levels, int idx, int nlevels, T* b,
+// A weighted Jacobi step from x to out, or the residual of x, as `stencil_faces` writes it.
+template <bool Residual, typename F, typename B>
+inline void stencil(
+    const LevelView<F>& lv, const F* x, const B* b, F* out, F* last, F omega,
+    int64_t arithmetic, int64_t symmetric) {
+    const int64_t n = lv.n;
+    for_each_patch_rows(n, lv.P, [&](int64_t l, int64_t first, int64_t end) {
+        F* to = l + 1 < lv.P ? out : last;
+        for (int64_t i = first; i < end; ++i) {
+            const F* at = x + (l * n + i) * n;
+            stencil_row<Residual>(lv, l, i, at - n, at, at + n, b, to, omega);
+        }
+    });
+    stencil_faces<Residual>(lv, x, out, last, omega, arithmetic, symmetric);
+}
+
+// The first Jacobi step, from zero, into x and its residual, in one pass over the memory.
+// The rows of x next to a thread's own are computed a second time, in a buffer of its own.
+template <typename F, typename B>
+inline void smooth_and_residual(
+    const LevelView<F>& lv, const B* b, F* x, F* out, F* last, F omega,
+    int64_t arithmetic, int64_t symmetric) {
+    const int64_t n = lv.n;
+    const PatchRows rows(n, lv.P);
+    for_each_patch_rows(n, lv.P, [&](int64_t l, int64_t first, int64_t end) {
+        std::vector<F> beside(static_cast<size_t>(2 * n), F(0.0));
+        auto smooth = [&](int64_t i, F* to) {
+            const int64_t row = (l * n + i) * n;
+            rows.runs(l, i, i + 1, [&](int64_t begin, int64_t stop) {
+                jacobi_run(to + (begin - row), b + begin, lv.diag + begin, omega,
+                           stop - begin);
+            });
+            return static_cast<const F*>(to);
+        };
+        F* own = x + l * n * n;
+        F* to = l + 1 < lv.P ? out : last;
+        const F* up = first > 0 ? smooth(first - 1, beside.data()) : nullptr;
+        const F* at = smooth(first, own + first * n);
+        for (int64_t i = first; i < end; ++i) {
+            const F* down = nullptr;
+            if (i + 1 < end) down = smooth(i + 1, own + (i + 1) * n);
+            else if (i + 1 < n) down = smooth(i + 1, beside.data() + n);
+            stencil_row<true>(lv, l, i, up, at, down, b, to, omega);
+            up = at;
+            at = down;
+        }
+    });
+    stencil_faces<true>(lv, static_cast<const F*>(x), out, last, omega, arithmetic, symmetric);
+}
+
+// One V-cycle for the right-hand side b of level idx, from zero; returns the buffer of the
+// level that holds the result.
+template <typename F, typename B>
+inline F* vcycle(
+    LevelView<F>* levels, int idx, int nlevels, const B* b,
     int64_t arithmetic, int64_t symmetric, double omega,
     int64_t smoothing_steps, int64_t extra_smoothing) {
-    LevelView<T>& lv = levels[idx];
+    LevelView<F>& lv = levels[idx];
     if (idx + 1 == nlevels) {
-        const T* cinv = lv.cinv;
+        const F* cinv = lv.cinv;
         const int m = lv.dense;
-        T* out = lv.buf0;
+        F* out = lv.buf0;
         for (int i = 0; i < m; ++i) {
-            T sum = T(0.0);
-            const T* row = cinv + int64_t(i) * m;
-            for (int j = 0; j < m; ++j) sum += row[j] * b[j];
-            out[i] = sum;
+            B sum = B(0.0);
+            const F* row = cinv + int64_t(i) * m;
+            for (int j = 0; j < m; ++j) sum += B(row[j]) * b[j];
+            out[i] = F(sum);
         }
         return out;
     }
-    T* x = lv.buf0;
-    T* work = lv.buf1;
+    F* x = lv.buf0;
+    F* work = lv.buf1;
+    const F om = F(omega);
+    const int64_t n = lv.n;
     const int extra = (extra_smoothing != 0 && idx >= 2 && smoothing_steps > 0) ? 1 : 0;
     const int nu = int(smoothing_steps) + extra;
-    if (nu >= 1) {
-        apply_level_view(lv, b, b, x, 3, omega, arithmetic, symmetric);
+    LevelView<F>& child = levels[idx + 1];
+    F* child_b = child.rhs;
+    // The next level keeps all patches but the finest: their residual goes there at once.
+    F* const outside = child.kind == 0 ? child_b : work;
+    // one pass saves memory traffic, but costs time where the level is in the cache anyway
+    if (nu == 1 && PatchRows(n, lv.P).cells >= CELL_MIN_PARALLEL) {
+        smooth_and_residual(lv, b, x, outside, work, om, arithmetic, symmetric);
+    } else {
+        // the first step from zero; without any the cycle starts at zero
+        const PatchRows rows(n, lv.P);
+        for_each_patch_rows(n, lv.P, [&](int64_t l, int64_t first, int64_t end) {
+            rows.runs(l, first, end, [&](int64_t begin, int64_t stop) {
+                if (nu > 0)
+                    jacobi_run(x + begin, b + begin, lv.diag + begin, om, stop - begin);
+                else
+                    std::fill(x + begin, x + stop, F(0.0));
+            });
+        });
         for (int s = 1; s < nu; ++s) {
-            apply_level_view(lv, x, b, work, 2, omega, arithmetic, symmetric);
+            stencil<false>(lv, x, b, work, work, om, arithmetic, symmetric);
             std::swap(x, work);
         }
+        stencil<true>(lv, x, b, outside, work, om, arithmetic, symmetric);
     }
-    apply_level_view(lv, x, b, work, 1, omega, arithmetic, symmetric);
-    LevelView<T>& child = levels[idx + 1];
-    T* child_b = child.rhs;
     if (child.kind == 0) {
-        cell_transfer<T>(work, nullptr, child_b, nullptr, lv.n, lv.P, 1);
+        const F* finest = work + int64_t(lv.P - 1) * n * n;
+        F* parent = child_b + int64_t(lv.P - 2) * n * n;
+        for_each_patch_rows(n, 1, [&](int64_t, int64_t first, int64_t end) {
+            for (int64_t i = std::max(first, n / 4); i < std::min(end, 3 * n / 4); ++i)
+                std::fill(parent + i * n + n / 4, parent + i * n + 3 * n / 4, F(0.0));
+            restrict_child<F>(finest, parent, n, first, end);
+        });
     } else {
-        cell_transfer<T>(work, nullptr, child_b, nullptr, lv.n, 1, 3);
+        cell_transfer<F>(work, nullptr, child_b, nullptr, n, 1, 3);
     }
-    T* child_x = vcycle_view(levels, idx + 1, nlevels, child_b,
-                             arithmetic, symmetric, omega, smoothing_steps,
-                             extra_smoothing);
-    if (child.kind == 0) {
-        cell_transfer<T>(child_x, nullptr, x, nullptr, lv.n, lv.P, 4);
-    } else {
-        cell_transfer<T>(child_x, nullptr, x, nullptr, lv.n, 1, 5);
-    }
-    apply_level_view(lv, x, b, work, 2, omega, arithmetic, symmetric);
+    F* child_x = vcycle<F, F>(levels, idx + 1, nlevels, child_b, arithmetic, symmetric,
+                              omega, smoothing_steps, extra_smoothing);
+    if (child.kind == 0) cell_transfer<F>(child_x, nullptr, x, nullptr, n, lv.P, 4);
+    else cell_transfer<F>(child_x, nullptr, x, nullptr, n, 1, 5);
+    stencil<false>(lv, x, b, work, work, om, arithmetic, symmetric);
     for (int s = 0; s < extra; ++s) {
-        apply_level_view(lv, work, b, x, 2, omega, arithmetic, symmetric);
+        stencil<false>(lv, work, b, x, x, om, arithmetic, symmetric);
         std::swap(x, work);
     }
     return work;
 }
 
-template <typename D>
-inline void outer_apply_dynamic(
-    const D* cf, const D* sx, const D* sy, const D* side,
-    int n, int P, int64_t arithmetic, int64_t symmetric,
-    int64_t boundary_mask, double reaction, double vol0,
-    const D* in, D* out) {
-    const int64_t nc = int64_t(n) * n;
-    const int lo = n / 4;
-    const int hi = 3 * n / 4;
-    for_each_patch_rows(n, P, [&](int64_t l, int64_t first, int64_t last) {
+// out = A in on the cells outside the holes, and the sums that `add(first, last, sums)` and
+// `add.cell(id, sums)` take over the finished cells. The cells next to a coarse-fine face get their last
+// terms after the rows, so they are summed at the end.
+template <typename D, typename X, typename Add>
+inline CellSums outer_apply(
+    const PatchRows& rows, const D* cf, const D* sx, const D* sy, const D* side,
+    int64_t arithmetic, int64_t symmetric, int64_t boundary_mask,
+    double reaction, double vol0, const X* in, D* out, Add&& add) {
+    const int64_t n = rows.n, P = rows.npatches;
+    const int64_t nc = n * n;
+    const int64_t lo = n / 4;
+    const int64_t hi = 3 * n / 4;
+    // Call body(first, last) for the runs of row i that no coarse-fine face changes later.
+    auto finished = [&](int64_t l, int64_t i, auto&& body) {
+        const bool outside = l > 0, beside = l + 1 < P && i >= lo - 1 && i <= hi;
+        if (outside && (i == 0 || i == n - 1)) return;
+        const int64_t row = (l * n + i) * n;
+        const int64_t first = row + (outside ? 1 : 0), last = row + n - (outside ? 1 : 0);
+        if (beside) {
+            if (first < row + lo - 1) body(first, row + lo - 1);
+            if (row + hi + 1 < last) body(row + hi + 1, last);
+        } else if (first < last) {
+            body(first, last);
+        }
+    };
+    CellSums total = sum_patch_rows(rows, [&](int64_t l, int64_t begin, int64_t end,
+                                                  CellSums& sums) {
         const double vol = std::ldexp(vol0, -2 * int(l));
-        const D* sxl = sx + l * nc;
-        const D* syl = sy + l * nc;
-        const D* xl = in + l * nc;
-        D* ol = out + l * nc;
+        const D* __restrict__ sxl = sx + l * nc;
+        const D* __restrict__ syl = sy + l * nc;
+        const X* __restrict__ xl = in + l * nc;
+        D* __restrict__ ol = out + l * nc;
         const D rv = D(reaction * vol);
-        const bool ring = (l + 1 < P);
-        const int inner_first = std::max(int(first), 1);
-        const int inner_last = std::min(int(last), n - 1);
-        auto diag_at = [&](int i, int j) -> D {
-            const int64_t id = int64_t(i) * n + j;
-            D d = rv;
-            if (i > 0) d += sxl[id - n];
-            if (i + 1 < n) d += sxl[id];
-            if (j > 0) d += syl[id - 1];
-            if (j + 1 < n) d += syl[id];
-            if (l == 0) {
-                if ((boundary_mask & 1) && i == 0) d += D(2.0) * side[j];
-                if ((boundary_mask & 2) && i == n - 1)
-                    d += D(2.0) * side[n + j];
-                if ((boundary_mask & 4) && j == 0)
-                    d += D(2.0) * side[2 * n + i];
-                if ((boundary_mask & 8) && j == n - 1)
-                    d += D(2.0) * side[3 * n + i];
-            }
-            return d;
-        };
-        auto cell_fast = [&](int i, int j) {
-            const int64_t id = int64_t(i) * n + j;
-            const D d = rv + sxl[id - n] + sxl[id] + syl[id - 1] + syl[id];
-            ol[id] = d * xl[id]
-                   - sxl[id - n] * xl[id - n] - sxl[id] * xl[id + n]
-                   - syl[id - 1] * xl[id - 1] - syl[id] * xl[id + 1];
-        };
-        auto cell = [&](int i, int j) {
-            const int64_t id = int64_t(i) * n + j;
-            D v = diag_at(i, j) * xl[id];
-            if (i > 0) v -= sxl[id - n] * xl[id - n];
-            if (i + 1 < n) v -= sxl[id] * xl[id + n];
-            if (j > 0) v -= syl[id - 1] * xl[id - 1];
-            if (j + 1 < n) v -= syl[id] * xl[id + 1];
-            ol[id] = v;
-        };
-        if (n >= 2) {
-            for (int i = inner_first; i < inner_last; ++i) {
-                if (ring && i >= lo && i < hi) {
-                    for (int j = 1; j < lo; ++j) cell_fast(i, j);
-                    for (int j = hi; j + 1 < n; ++j) cell_fast(i, j);
-                } else {
-                    for (int j = 1; j + 1 < n; ++j) cell_fast(i, j);
+        for (int64_t i = begin; i < end; ++i) {
+            auto edge_cell = [&](int64_t j) {
+                const int64_t id = i * n + j;
+                D d = rv;
+                if (i > 0) d += sxl[id - n];
+                if (i + 1 < n) d += sxl[id];
+                if (j > 0) d += syl[id - 1];
+                if (j + 1 < n) d += syl[id];
+                if (l == 0) {
+                    if ((boundary_mask & 1) && i == 0) d += D(2.0) * side[j];
+                    if ((boundary_mask & 2) && i == n - 1) d += D(2.0) * side[n + j];
+                    if ((boundary_mask & 4) && j == 0) d += D(2.0) * side[2 * n + i];
+                    if ((boundary_mask & 8) && j == n - 1) d += D(2.0) * side[3 * n + i];
                 }
+                D v = d * D(xl[id]);
+                if (i > 0) v -= sxl[id - n] * D(xl[id - n]);
+                if (i + 1 < n) v -= sxl[id] * D(xl[id + n]);
+                if (j > 0) v -= syl[id - 1] * D(xl[id - 1]);
+                if (j + 1 < n) v -= syl[id] * D(xl[id + 1]);
+                ol[id] = v;
+            };
+            if (i == 0 || i == n - 1) {
+                for (int64_t j = 0; j < n; ++j) edge_cell(j);
+            } else {
+                auto inner = [&](int64_t first, int64_t last) {
+                    operator_run(ol, sxl, syl, xl, rv, n, i * n + first, i * n + last);
+                };
+                edge_cell(0);
+                if (l + 1 < P && i >= lo && i < hi) {
+                    inner(1, lo);
+                    inner(hi, n - 1);
+                } else {
+                    inner(1, n - 1);
+                }
+                edge_cell(n - 1);
             }
-            for (int k = 0; k < 2; ++k) {
-                const int i = (k == 0) ? 0 : (n - 1);
-                if (i < first || i >= last) continue;
-                for (int j = 0; j < n; ++j) cell(i, j);
-            }
-            for (int k = 0; k < 2; ++k) {
-                const int j = (k == 0) ? 0 : (n - 1);
-                for (int i = inner_first; i < inner_last; ++i) cell(i, j);
-            }
-        } else {
-            for (int64_t id = 0; id < nc; ++id) ol[id] = diag_at(0, 0) * xl[id];
+            finished(l, i, [&](int64_t first, int64_t last) { add(first, last, sums); });
         }
     });
-    // Add the full coarse-fine terms (including their diagonal).
+    if (P < 2) return total;
+    // Add the full coarse-fine terms (including their diagonal), symmetric ones on one
+    // thread: neighbouring faces add to the same coarse cells.
     for_each_cf_face_compact<D>(n, P, cf, arithmetic,
         [&](int64_t f, int64_t iid, int64_t c, int64_t b, int64_t a,
             D S, int64_t lower) {
@@ -333,7 +413,7 @@ inline void outer_apply_dynamic(
                 const D wc = D(15.0 / 16.0);
                 const D wb = lower ? D(5.0 / 32.0) : D(-3.0 / 32.0);
                 const D wa = lower ? D(-3.0 / 32.0) : D(5.0 / 32.0);
-                const D diff = in[f] - wc * in[c] - wb * in[b] - wa * in[a];
+                const D diff = D(in[f]) - wc * D(in[c]) - wb * D(in[b]) - wa * D(in[a]);
                 const D t = Ssym * diff;
                 out[f] += t;
                 out[c] -= wc * t;
@@ -342,64 +422,42 @@ inline void outer_apply_dynamic(
             } else {
                 const D wb = lower ? D(1.0 / 12.0) : D(-1.0 / 20.0);
                 const D wa = lower ? D(-1.0 / 20.0) : D(1.0 / 12.0);
-                const D fl = S * (D(-0.2) * in[iid] - D(1.0 / 3.0) * in[f]
-                                  + D(0.5) * in[c] + wb * in[b] + wa * in[a]);
+                const D fl = S * (D(-0.2) * D(in[iid]) - D(1.0 / 3.0) * D(in[f])
+                                  + D(0.5) * D(in[c]) + wb * D(in[b]) + wa * D(in[a]));
                 out[f] -= fl;
                 out[c] += fl;
             }
-        });
-}
-
-template <typename F, typename D>
-inline F* vcycle_top(
-    LevelView<F>* levels, int nlevels, const D* b,
-    int64_t arithmetic, int64_t symmetric, double omega,
-    int64_t smoothing_steps, int64_t extra_smoothing) {
-    LevelView<F>& lv = levels[0];
-    if (nlevels == 1) {
-        const F* cinv = lv.cinv;
-        const int m = lv.dense;
-        F* out = lv.buf0;
-        for (int i = 0; i < m; ++i) {
-            D sum = D(0.0);
-            const F* row = cinv + int64_t(i) * m;
-            for (int j = 0; j < m; ++j) sum += D(row[j]) * b[j];
-            out[i] = F(sum);
+        }, symmetric != 0 ? 1 : rows.threads);
+    // what `finished` left out: the outer cells of a finer patch, and those around the hole
+    const CellSums faces = sum_patch_rows(rows, [&](int64_t l, int64_t begin, int64_t end,
+                                                  CellSums& sums) {
+        const int64_t outside = l > 0 ? 1 : 0;
+        for (int64_t i = begin; i < end; ++i) {
+            const int64_t row = (l * n + i) * n;
+            if (outside && (i == 0 || i == n - 1)) {
+                rows.runs(l, i, i + 1, [&](int64_t first, int64_t last) {
+                    add(first, last, sums);
+                });
+                continue;
+            }
+            if (outside) {
+                add.cell(row, sums);
+                add.cell(row + n - 1, sums);
+            }
+            if (l + 1 == P || i < lo - 1 || i > hi) continue;
+            const int64_t left = std::max(lo - 1, outside);
+            const int64_t right = std::min(hi, n - 1 - outside);
+            if (i >= lo && i < hi) {
+                if (left < lo) add.cell(row + left, sums);
+                if (right >= hi) add.cell(row + right, sums);
+            } else {
+                add(row + left, row + right + 1, sums);
+            }
         }
-        return out;
-    }
-    F* x = lv.buf0;
-    F* work = lv.buf1;
-    const int extra = (extra_smoothing != 0 && smoothing_steps > 0) ? 1 : 0;
-    const int nu = int(smoothing_steps) + extra;
-    if (nu >= 1) {
-        apply_top_mixed<F, D, 3>(lv, nullptr, b, x, omega, arithmetic, symmetric);
-        for (int s = 1; s < nu; ++s) {
-            apply_top_mixed<F, D, 2>(lv, x, b, work, omega, arithmetic, symmetric);
-            std::swap(x, work);
-        }
-    }
-    apply_top_mixed<F, D, 1>(lv, x, b, work, omega, arithmetic, symmetric);
-    LevelView<F>& child = levels[1];
-    F* child_b = child.rhs;
-    if (child.kind == 0) {
-        cell_transfer<F>(work, nullptr, child_b, nullptr, lv.n, lv.P, 1);
-    } else {
-        cell_transfer<F>(work, nullptr, child_b, nullptr, lv.n, 1, 3);
-    }
-    F* child_x = vcycle_view(levels, 1, nlevels, child_b, arithmetic,
-                             symmetric, omega, smoothing_steps, extra_smoothing);
-    if (child.kind == 0) {
-        cell_transfer<F>(child_x, nullptr, x, nullptr, lv.n, lv.P, 4);
-    } else {
-        cell_transfer<F>(child_x, nullptr, x, nullptr, lv.n, 1, 5);
-    }
-    apply_top_mixed<F, D, 2>(lv, x, b, work, omega, arithmetic, symmetric);
-    for (int s = 0; s < extra; ++s) {
-        apply_top_mixed<F, D, 2>(lv, work, b, x, omega, arithmetic, symmetric);
-        std::swap(x, work);
-    }
-    return work;
+    });
+    total.one += faces.one;
+    total.two += faces.two;
+    return total;
 }
 
 }  // namespace
@@ -449,59 +507,60 @@ void cell_solve(
         lv.cinv = row[12] ? data + row[12] : nullptr;
         lv.cinv_m = row[13];
     }
-    const int threads = patchwork_threads::team(m, CELL_MIN_PARALLEL);
+    PatchRows rows(n, npatches);
+    rows.threads = patchwork_threads::team(m, CELL_MIN_PARALLEL);
+    // Calls body(first, last) with runs of cells outside the holes, which stay zero.
     auto each = [&](auto&& body) {
-        patchwork_threads::split(m, threads, [&](int64_t first, int64_t last) {
-            for (int64_t i = first; i < last; ++i) body(i);
+        for_each_patch_rows(rows, [&](int64_t l, int64_t first, int64_t last) {
+            rows.runs(l, first, last, body);
         });
     };
-    // Two sums of body(i, first_sum, second_sum) over the cells. The threads' shares are
-    // added in their order, so a thread count always gives the same bits.
     auto sums = [&](auto&& body) {
-        std::pair<double, double> total{0.0, 0.0};
-        if (threads == 1) {
-            for (int64_t i = 0; i < m; ++i) body(i, total.first, total.second);
-            return total;
-        }
-        struct alignas(64) Share { double one = 0.0, two = 0.0; };
-        std::vector<Share> shares(static_cast<size_t>(threads));
-        patchwork_threads::split(threads, threads, [&](int64_t begin, int64_t end) {
-            for (int64_t share = begin; share < end; ++share) {
-                double one = 0.0, two = 0.0;
-                const int64_t last = m * (share + 1) / threads;
-                for (int64_t i = m * share / threads; i < last; ++i) body(i, one, two);
-                shares[share] = {one, two};
-            }
+        return sum_patch_rows(rows, [&](int64_t l, int64_t begin, int64_t end,
+                                        CellSums& total) {
+            rows.runs(l, begin, end, [&](int64_t first, int64_t last) {
+                body(first, last, total);
+            });
         });
-        for (const Share& share : shares) {
-            total.first += share.one;
-            total.second += share.two;
-        }
-        return total;
     };
-    auto outer_apply = [&](const D* in, D* out) {
-        outer_apply_dynamic<D>(
-            outer_cf, outer_sx, outer_sy, outer_side, int(n), int(npatches),
-            arithmetic, symmetric, boundary_mask, reaction, vol0, in, out);
+    auto apply = [&](const auto* in, D* out, auto&& add) {
+        return outer_apply<D>(rows, outer_cf, outer_sx, outer_sy, outer_side, arithmetic,
+                              symmetric, boundary_mask, reaction, vol0, in, out, add);
     };
-    auto precondition = [&](const D* source, D* target) {
-        F* result = vcycle_top<F, D>(levels, nl, source, arithmetic,
-                                     symmetric, omega, smoothing_steps,
-                                     extra_smoothing);
-        each([&](int64_t i) { target[i] = D(result[i]); });
+    auto products = [](const D* a, const D* c, const D* d, const D* e) {
+        return Products<D>{a, c, d, e};
     };
+    // The cycle's result stays in its buffer. The second one of an iteration goes to the
+    // memory of z, so that both are there for one update of x.
+    std::vector<F> own;
+    F* spare = reinterpret_cast<F*>(z);
+    if (sizeof(F) > sizeof(D)) {
+        own.resize(static_cast<size_t>(m));
+        spare = own.data();
+    }
+    for (int64_t l = 0; l + 1 < npatches; ++l)
+        for (int64_t i = n / 4; i < 3 * n / 4; ++i)
+            std::fill(spare + (l * n + i) * n + n / 4, spare + (l * n + i) * n + 3 * n / 4,
+                      F(0.0));
+    auto precondition = [&](const D* source) {
+        F* result = vcycle<F, D>(levels, 0, nl, source, arithmetic, symmetric, omega,
+                                 smoothing_steps, extra_smoothing);
+        if (nl == 1 || result == levels[0].buf0) std::swap(levels[0].buf0, spare);
+        else std::swap(levels[0].buf1, spare);
+        return static_cast<const F*>(result);
+    };
+    // work = b - A x; its norm
     auto true_residual = [&](D* work) {
-        outer_apply(x, work);
-        each([&](int64_t i) { work[i] = b[i] - work[i]; });
+        const auto add = products(work, work, work, work);
+        apply(static_cast<const D*>(x), work, add);
+        return std::sqrt(sums([&](int64_t first, int64_t last, CellSums& total) {
+            for (int64_t i = first; i < last; ++i) work[i] = b[i] - work[i];
+            add(first, last, total);
+        }).one);
     };
-    auto dot = [&](const D* a, const D* c) {
-        return sums([&](int64_t i, double& sum, double&) {
-            sum += double(a[i]) * double(c[i]);
-        }).first;
-    };
-    auto norm = [&](const D* a) { return std::sqrt(dot(a, a)); };
-    each([&](int64_t i) { x[i] = D(0.0); });
-    double bnorm = norm(b);
+    std::fill(x, x + m, D(0.0));
+    const double square = sums(products(b, b, b, b)).one;
+    const double bnorm = std::sqrt(square);
     stats[0] = 0.0;
     stats[1] = 1.0;
     stats[2] = 0.0;
@@ -511,9 +570,12 @@ void cell_solve(
         stats[2] = 1.0;
         return;
     }
-    each([&](int64_t i) { r[i] = b[i]; });
+    each([&](int64_t first, int64_t last) {
+        std::copy(b + first, b + last, r + first);
+        std::copy(b + first, b + last, p + first);
+    });
     double rho = 1.0, alpha = 1.0, om = 1.0;
-    double rho_current = bnorm * bnorm;
+    double rho_current = square;
     int64_t iterations = 0;
     double last_rel = 1.0;
     bool converged = false;
@@ -525,61 +587,59 @@ void cell_solve(
             failed = true;
             break;
         }
-        if (iterations == 1) {
-            each([&](int64_t i) { p[i] = r[i]; });
-        } else {
+        if (iterations > 1) {
             if (om == 0.0 || !std::isfinite(om)) { failed = true; break; }
             double beta = (rho_new / rho) * (alpha / om);
             if (!std::isfinite(beta)) { failed = true; break; }
             const D bd = D(beta);
             const D bdom = D(beta * om);
-            each([&](int64_t i) { p[i] = r[i] + bd * p[i] - bdom * v[i]; });
+            each([&](int64_t first, int64_t last) {
+                combine_run(p + first, r + first, v + first, bd, bdom, last - first);
+            });
         }
-        precondition(p, z);
-        outer_apply(z, v);
-        double denom = dot(b, v);
+        const F* step = precondition(p);
+        const double denom = apply(step, v, products(b, v, b, v)).one;
         if (denom == 0.0 || !std::isfinite(denom)) { failed = true; break; }
         alpha = rho_new / denom;
-        if (alpha != 0.0) each([&](int64_t i) { x[i] += D(alpha) * z[i]; });
-        each([&](int64_t i) { r[i] -= D(alpha) * v[i]; });
-        precondition(r, z);
-        outer_apply(z, t);
-        const auto [tt, ts] = sums([&](int64_t i, double& square, double& product) {
-            const double ti = double(t[i]);
-            square += ti * ti;
-            product += ti * double(r[i]);
+        const D ad = D(alpha);
+        each([&](int64_t first, int64_t last) {
+            subtract_run(r + first, v + first, ad, last - first);
         });
-        if (tt == 0.0 || !std::isfinite(tt)) { failed = true; break; }
+        const F* second = precondition(r);
+        const CellSums both = apply(second, t, products(t, t, t, r));
+        const double tt = both.one, ts = both.two;
         om = ts / tt;
-        if (!std::isfinite(om)) { failed = true; break; }
-        if (om != 0.0) each([&](int64_t i) { x[i] += D(om) * z[i]; });
-        const auto [r2, rho_next] = sums([&](int64_t i, double& square, double& product) {
-            const D ri = r[i] - D(om) * t[i];
-            r[i] = ri;
-            square += double(ri) * double(ri);
-            product += double(b[i]) * double(ri);
+        if (tt == 0.0 || !std::isfinite(tt) || !std::isfinite(om)) {
+            each([&](int64_t first, int64_t last) {
+                for (int64_t i = first; i < last; ++i) x[i] += ad * D(step[i]);
+            });
+            failed = true;
+            break;
+        }
+        const D od = D(om);
+        const CellSums next = sums([&](int64_t first, int64_t last, CellSums& total) {
+            finish_run(x + first, r + first, step + first, second + first, t + first,
+                       b + first, ad, od, last - first, total);
         });
         rho = rho_new;
-        rho_current = rho_next;
+        rho_current = next.two;
         if (om == 0.0) { failed = true; break; }
-        const double rnorm = std::sqrt(r2);
+        const double rnorm = std::sqrt(next.one);
         if (rnorm <= rtol * bnorm) {
-            true_residual(t);
-            const double rel = norm(t) / bnorm;
+            const double rel = true_residual(t) / bnorm;
             last_rel = rel;
             if (rel <= rtol) { converged = true; break; }
-            each([&](int64_t i) {
-                r[i] = t[i];
-                p[i] = D(0.0);
-                v[i] = D(0.0);
+            each([&](int64_t first, int64_t last) {
+                std::copy(t + first, t + last, r + first);
+                std::fill(p + first, p + last, D(0.0));
+                std::fill(v + first, v + last, D(0.0));
             });
-            rho_current = dot(b, t);
+            rho_current = sums(products(b, t, b, t)).one;
             rho = alpha = om = 1.0;
         }
     }
     if (!converged) {
-        true_residual(t);
-        last_rel = norm(t) / bnorm;
+        last_rel = true_residual(t) / bnorm;
     }
     stats[0] = double(iterations);
     stats[1] = last_rel;

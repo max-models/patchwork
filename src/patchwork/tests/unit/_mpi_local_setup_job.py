@@ -241,31 +241,88 @@ def tiny() -> None:
 
 
 def many_patches() -> None:
-    """The setup takes no time of cells times patches: as fast as from the whole numbering."""
-    step, shape = 4, (256, 256)
+    """Thousands of small patches take no more time than with the whole numbering.
 
-    def mesh() -> AMRHierarchy:
+    The build, and the first reading of a field, which looks for the patches that share
+    nodes, also across the periodic faces.
+    """
+
+    def flat(step: int, **kwargs) -> AMRHierarchy:
+        shape = (256, 256)
         return AMRHierarchy(
-            base_shape=shape,
-            base_boxes=boxes(shape, step),
+            base_shape=shape, base_boxes=boxes(shape, step), comm=WORLD, **kwargs
+        )
+
+    def nested() -> AMRHierarchy:
+        """256 patches on each of four levels."""
+        mesh = AMRHierarchy(
+            base_shape=(128, 128),
+            base_boxes=boxes((128, 128), 8),
             placement="balanced",
             comm=WORLD,
         )
+        for level in range(1, 4):
+            low = 64 * 2**level - 64
+            for box in boxes((128, 128), 8):
+                mesh.add_patch(
+                    level=level, box=tuple((a + low, b + low) for a, b in box)
+                )
+        return mesh
 
-    def seconds(whole: bool) -> float:
+    def cubes() -> AMRHierarchy:
+        shape = (64, 64, 64)
+        return AMRHierarchy(
+            base_shape=shape,
+            base_boxes=boxes(shape, 4),
+            placement="balanced",
+            periodic=(True, True, True),
+            comm=WORLD,
+        )
+
+    def seconds(call) -> float:
+        WORLD.Barrier()
+        start = time.perf_counter()
+        call()
+        WORLD.Barrier()
+        return WORLD.allreduce(time.perf_counter() - start, op=MPI.MAX)
+
+    def build(mesh: AMRHierarchy, whole: bool) -> None:
+        nodes = CompositeNodes(mesh) if whole else None
+        NodalPoisson(mesh, backend=backend(), nodes=nodes)
+
+    def faster(what: str, limit: float, pairs: list) -> None:
+        # one after the other: a busy machine slows both
+        own, all_nodes = np.min(pairs, axis=0)
+        text = f"{what}: {own:.3f} s, with all nodes {all_nodes:.3f} s"
+        check(own < limit * all_nodes, text)
+
+    periodic = {"placement": "balanced", "periodic": (True, True)}
+    for what, mesh in (
+        ("4096 patches", lambda: flat(4, placement="balanced")),
+        ("4096 patches on all ranks", lambda: flat(4)),
+        ("4096 periodic patches", lambda: flat(4, **periodic)),
+        ("1024 patches on four levels", nested),
+    ):
+        times = []
+        for _ in range(3):
+            pair = [(mesh(), whole) for whole in (False, True)]
+            times.append([seconds(lambda p=p: build(*p)) for p in pair])
+        faster(what, 1.5, times)
+    for what, mesh in (
+        ("a field on 4096 periodic patches", lambda: flat(4, **periodic)),
+        (
+            "a field on 4096 periodic patches on all ranks",
+            lambda: flat(4, periodic=(True, True)),
+        ),
+        ("a field on 4096 periodic boxes", cubes),
+    ):
         times = []
         for _ in range(2):
-            hierarchy = mesh()
-            WORLD.Barrier()
-            start = time.perf_counter()
-            nodes = CompositeNodes(hierarchy) if whole else None
-            NodalPoisson(hierarchy, backend=backend(), nodes=nodes)
-            WORLD.Barrier()
-            times.append(time.perf_counter() - start)
-        return WORLD.allreduce(min(times), op=MPI.MAX)
-
-    local, whole = seconds(False), seconds(True)
-    check(local < 4 * whole, f"4096 patches: {local:.2f} s, all nodes {whole:.2f} s")
+            here = mesh()
+            here.allocate_field("rho", centering="node")
+            spaces = DistributedNodes(here), CompositeNodes(here)
+            times.append([seconds(lambda n=n: n.from_patches("rho")) for n in spaces])
+        faster(what, 1.5, times)
 
 
 def raises(what: str, error, build, text: str = "") -> None:
@@ -310,8 +367,57 @@ def fields() -> None:
     def beside(comm) -> AMRHierarchy:
         return plane(comm, periodic=(True, False), patches=((1, ((56, 64), (12, 32))),))
 
+    def fourfold(comm) -> AMRHierarchy:
+        """Refined by four on both sides of a seam, and a patch around the other period."""
+        mesh = AMRHierarchy(
+            base_shape=(16, 16),
+            base_boxes=boxes((16, 16), 8),
+            refinement_ratio=4,
+            periodic=(True, True),
+            comm=comm,
+        )
+        mesh.add_patch(level=1, box=((0, 16), (0, 64)))
+        mesh.add_patch(level=1, box=((56, 64), (8, 40)))
+        mesh.add_patch(level=2, box=((0, 64), (0, 256)))
+        return mesh
+
+    def thin(comm) -> AMRHierarchy:
+        """One cell along a periodic axis: a patch is on both sides of its own seam."""
+        mesh = AMRHierarchy(
+            base_shape=(16, 1),
+            base_boxes=boxes((16, 1), 4),
+            placement="balanced",
+            periodic=(True, True),
+            comm=comm,
+        )
+        mesh.add_patch(level=1, box=((0, 8), (0, 2)))
+        return mesh
+
+    def small(comm) -> AMRHierarchy:
+        """Many patches of two levels, some beside the seams."""
+        mesh = AMRHierarchy(
+            base_shape=(24, 24),
+            base_boxes=boxes((24, 24), 2),
+            placement="balanced",
+            periodic=(True, True),
+            comm=comm,
+        )
+        for k, box in enumerate(boxes((48, 48), 4)):
+            if k % 3:
+                mesh.add_patch(level=1, box=box)
+        return mesh
+
     meshes = {
         "patches in turn": plane,
+        "ratio four on a seam": fourfold,
+        "one cell across": thin,
+        "small patches": small,
+        "split patches": lambda c: AMRHierarchy(
+            base_shape=(16, 12),
+            base_boxes=boxes((16, 12), 6),
+            periodic=(True, True),
+            comm=c,
+        ),
         "all on one rank": lambda c: plane(c, spread=False),
         "a seam": seam,
         "a patch around the period": around,
@@ -522,12 +628,13 @@ def changes() -> None:
             new,
             serial.rebuild(plane(MPI.COMM_SELF), faces=other),
         )
-        raises(
-            f"a {name} for the whole numbering",
-            ValueError,
-            lambda: solver.rebuild(plane(WORLD), backend="lu"),
-            "pass it again",
-        )
+        with no_whole_nodes():  # refused before anything is built
+            raises(
+                f"a {name} for the whole numbering",
+                ValueError,
+                lambda: solver.rebuild(plane(WORLD), backend="lu"),
+                "pass it again",
+            )
         for s in (solver, serial):
             getattr(s, f"set_{name}")(None)
     solver.close()

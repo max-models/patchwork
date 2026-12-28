@@ -16,7 +16,7 @@ these nodes is `patchwork.solvers.nodal_poisson.NodalPoisson`.
 from __future__ import annotations
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
@@ -117,6 +117,93 @@ def _deposit_kernel(ndim: int) -> Any:
     else:
         from patchwork.kernels.deposit_nodes_3d import kernel
     return kernel
+
+
+def paint_cells(
+    leaf: np.ndarray, lower: np.ndarray, span: np.ndarray, numbers: np.ndarray
+) -> None:
+    """Write the ``numbers`` of leaf cells on the finest-lattice cells of ``leaf`` they cover."""
+    ndim = lower.shape[1]
+    for size in np.unique(span):
+        cells = np.nonzero(span == size)[0]
+        offsets = np.arange(int(size))
+        index = []
+        for axis in range(ndim):
+            # the cells along the first axis, the span along each axis after
+            shape = [1] * (ndim + 1)
+            shape[axis + 1] = int(size)
+            index.append(
+                lower[cells, axis].reshape(-1, *[1] * ndim) + offsets.reshape(shape)
+            )
+        leaf[tuple(index)] = numbers[cells].reshape(-1, *[1] * ndim)
+
+
+def logical_points(hierarchy: AMRHierarchy, points: Any) -> Any:
+    """Logical coordinates ``(ndim, k)`` of physical points (the same on uniform axes)."""
+    if not (hierarchy.graded or hierarchy.mapped):
+        return points
+    module = xp.get_array_module(points)
+    return module.stack(
+        [
+            module.asarray(row, dtype=float)
+            for row in hierarchy.logical_points(tuple(points))
+        ]
+    ).reshape(points.shape)
+
+
+def deposit_points(
+    hierarchy: AMRHierarchy,
+    points: Any,
+    charges: Any,
+    maps: Callable[[bool], tuple[Any, ...]],
+    count_nodes: int,
+    *,
+    patches: Any = None,
+    logical: bool = False,
+) -> Any:
+    """The charges of ``points`` on ``count_nodes`` nodes by the compiled deposit kernels.
+
+    See `CompositeNodes.deposit` for the arguments. ``maps`` gives the arrays that describe
+    the leaf cells to the kernels, on the device if its argument is True.
+    """
+    module = xp.get_array_module(points, charges)
+    on_gpu = any(map(xp.is_gpu, (points, charges)))
+    if on_gpu:
+        # the CUDA kernel reads float32 as well: no float64 copy of the markers
+        points, charges = (_real(module.asarray(a)) for a in (points, charges))
+    else:
+        # the host kernels are double; `as_points` keeps float32 for the inverse map only
+        points = (
+            module.asarray(points, dtype=float)
+            if logical
+            else hierarchy.as_points(module.asarray(points))
+        )
+        charges = module.asarray(charges, dtype=float)
+    charges = charges.reshape(-1)
+    count = charges.shape[0]
+    if count > points.shape[1]:
+        raise ValueError(f"{points.shape[1]} points but {count} charges")
+    charge = module.zeros(count_nodes)
+    if patches is None:
+        patches = module.empty(count, dtype=np.int64)
+    elif patches.shape != (count,) or patches.dtype != np.int64:
+        raise ValueError(
+            f"patches must be an int64 array of {count}, got "
+            f"{patches.dtype} {patches.shape}"
+        )
+    if count:
+        if count < points.shape[1] and (hierarchy.graded or not _has_c_strides(points)):
+            points = points[:, :count]  # copied anyway: only the points needed
+        # one pass of the compiled kernel, the same cells and weights
+        deposit_nodes = _deposit_kernel(hierarchy.ndim)
+        deposit_nodes(
+            _c_order(points if logical else logical_points(hierarchy, points)),
+            _c_order(charges),
+            *maps(on_gpu),
+            patches,
+            charge,
+        )
+    return charge
 
 
 def _deposit_rules() -> dict:
@@ -974,37 +1061,18 @@ class CompositeNodes:
     def _leaf_cells(self) -> np.ndarray:
         """The leaf cell that covers every cell of the finest lattice."""
         if self._leaf_map is None:
-            ndim = self.ndim
-            leaf = np.full(
-                tuple(self._cells), -1, dtype=index_type(max(self.cell_span.size, 1))
+            count = self.cell_span.size
+            kind = index_type(max(count, 1))
+            leaf = np.full(tuple(self._cells), -1, dtype=kind)
+            paint_cells(
+                leaf, self.cell_lower, self.cell_span, np.arange(count, dtype=kind)
             )
-            for span in np.unique(self.cell_span):
-                cells = np.nonzero(self.cell_span == span)[0]
-                offsets = np.arange(int(span))
-                index = []
-                for axis in range(ndim):
-                    # the cells along the first axis, the span along each axis after
-                    shape = [1] * (ndim + 1)
-                    shape[axis + 1] = int(span)
-                    index.append(
-                        self.cell_lower[cells, axis].reshape(-1, *[1] * ndim)
-                        + offsets.reshape(shape)
-                    )
-                leaf[tuple(index)] = cells.reshape(-1, *[1] * ndim)
             self._leaf_map = leaf
         return self._leaf_map
 
     def _logical(self, points: np.ndarray) -> np.ndarray:
         """Logical coordinates ``(ndim, k)`` of physical points (the same on uniform axes)."""
-        if not (self.hierarchy.graded or self.hierarchy.mapped):
-            return points
-        module = xp.get_array_module(points)
-        return module.stack(
-            [
-                module.asarray(row, dtype=float)
-                for row in self.hierarchy.logical_points(tuple(points))
-            ]
-        ).reshape(points.shape)
+        return logical_points(self.hierarchy, points)
 
     def arm_lengths(self, nodes: np.ndarray, axis: int, step: np.ndarray) -> np.ndarray:
         """Physical distances from ``nodes`` to the lattice points ``step`` away along ``axis``.
@@ -1473,54 +1541,15 @@ class CompositeNodes:
             and _metal_takes(np.size(charges), self.num_nodes)
         ):
             return self._deposit_metal(points, np.asarray(charges), patches)
-        module = xp.get_array_module(points, charges)
-        on_gpu = any(
-            map(
-                xp.is_gpu,
-                (
-                    points,
-                    charges,
-                ),
-            )
+        return deposit_points(
+            self.hierarchy,
+            points,
+            charges,
+            lambda on_device: self._deposit_maps(on_device=on_device),
+            self.num_nodes,
+            patches=patches,
+            logical=logical,
         )
-        if on_gpu:
-            # the CUDA kernel reads float32 as well: no float64 copy of the markers
-            points, charges = (_real(module.asarray(a)) for a in (points, charges))
-        else:
-            # the host kernels are double; `as_points` keeps float32 for the inverse map only
-            points = (
-                module.asarray(points, dtype=float)
-                if logical
-                else self.hierarchy.as_points(module.asarray(points))
-            )
-            charges = module.asarray(charges, dtype=float)
-        charges = charges.reshape(-1)
-        count = charges.shape[0]
-        if count > points.shape[1]:
-            raise ValueError(f"{points.shape[1]} points but {count} charges")
-        charge = module.zeros(self.num_nodes)
-        if patches is None:
-            patches = module.empty(count, dtype=np.int64)
-        elif patches.shape != (count,) or patches.dtype != np.int64:
-            raise ValueError(
-                f"patches must be an int64 array of {count}, got "
-                f"{patches.dtype} {patches.shape}"
-            )
-        if count:
-            if count < points.shape[1] and (
-                self.hierarchy.graded or not _has_c_strides(points)
-            ):
-                points = points[:, :count]  # copied anyway: only the points needed
-            # one pass of the compiled kernel, the same cells and weights
-            deposit_nodes = _deposit_kernel(self.ndim)
-            deposit_nodes(
-                _c_order(points if logical else self._logical(points)),
-                _c_order(charges),
-                *self._deposit_maps(on_device=on_gpu),
-                patches,
-                charge,
-            )
-        return charge
 
     @property
     def owned(self) -> np.ndarray:

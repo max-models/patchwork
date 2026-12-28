@@ -18,14 +18,17 @@ needs:
 
 The public attributes `owned`, `num_nodes`, `coordinates`, `lattice`,
 `hanging`, `volumes` ... are the global ones when they do not cost a full node
-space to answer, and otherwise are computed on demand. `deposit`, `deposit_owned`,
-`fetch`, `node_sum`, `evaluation` and `reduction` build a full `CompositeNodes` at their
-first call; `from_patches` and `to_patches` work from the rank's own patches.
+space to answer, and otherwise are computed on demand. `deposit_owned`, `fetch`,
+`node_sum`, `from_patches` and `to_patches` work from the rank's own part and what the
+other ranks hold of the nodes it names. `deposit`, `evaluation` and `reduction` do so too,
+but their results have the size of the whole mesh. All of them are collective.
 """
 
 from __future__ import annotations
 
 import itertools
+import mmap
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
@@ -34,13 +37,58 @@ import scipy.sparse as sparse
 
 from patchwork.mesh.hierarchy import field_blocks
 from patchwork.spaces.boundaries import INNER, faces_of
-from patchwork.spaces.leaf_lattice import LeafLattice, lattice_keys, sorted_unique
+from patchwork.spaces.leaf_lattice import (
+    LeafLattice,
+    alike,
+    lattice_keys,
+    sorted_unique,
+    unique_places,
+)
+from patchwork.spaces.owned import (
+    Fetch,
+    RankSum,
+    _LocalView,
+    _to_owners,
+    raised_on_all,
+)
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
-    from patchwork.spaces.nodes import CompositeNodes
 
 _MAX_RANK = np.iinfo(np.int64).max
+#: What the deposit kernels give as the patch of a point off this rank's leaf cells.
+_ELSEWHERE = -2
+#: The largest finest lattice, in cells, with one map of all levels for the deposit (32 MB).
+_SHARED_MAP = 1 << 22
+
+
+def sparse_zeros(shape: tuple[int, ...]) -> np.ndarray:
+    """int64 zeros that take memory only near the entries written, page by page.
+
+    NumPy asks for huge pages for a large array, of 2 MB each: a few cells of every row of
+    a lattice would then take the memory of the whole lattice.
+    """
+    count = int(np.prod(shape))
+    if not count or not hasattr(mmap, "MADV_NOHUGEPAGE"):  # not Linux
+        return np.zeros(shape, dtype=np.int64)
+    pages = mmap.mmap(-1, 8 * count, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    try:
+        pages.madvise(mmap.MADV_NOHUGEPAGE)
+    except OSError:  # a kernel without huge pages
+        pass
+    return np.frombuffer(pages, dtype=np.int64).reshape(shape)
+
+
+class _LeafMap:
+    """The leaf cells of the finest lattice, looked up in the patches' boxes: their number, or -1."""
+
+    def __init__(self, leaf: LeafLattice) -> None:
+        self.leaf = leaf
+        self.shape = tuple(leaf.cells.tolist())
+
+    def __getitem__(self, index: tuple[np.ndarray, ...]) -> np.ndarray:
+        patches = self.leaf.patches_at(np.column_stack(index))
+        return np.where(patches >= 0, np.ravel_multi_index(index, self.shape), -1)
 
 
 class DistributedNodes:
@@ -53,54 +101,74 @@ class DistributedNodes:
         row = (rows - leaf.lower[patches, 0]) // leaf.spans[patches]
         return self._row_ranks[self._row_starts[patches] + row]
 
-    def _own_grids(
-        self,
-    ) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-        """The nodes and leaf cells of every part of a patch this rank holds.
+    def _own_grids(self) -> list[tuple[np.ndarray, ...]]:
+        """The nodes and leaf cells of the parts of patches this rank holds.
 
-        For each: the patch, the first cell, which of the cells are leaf cells, the keys
-        of the nodes ``shape + 1``, and how each node lies: 0 at no leaf cell of the part,
-        2 between leaf cells of the part only, 1 at some of them.
+        The parts of one shape together, ``k`` of them: which of the rank's parts they are,
+        their patches, their first cells ``(k, ndim)``, which of their cells ``(k, *shape)``
+        are leaf cells, the keys of their nodes ``(k, *(shape + 1))``, and how each node
+        lies: 0 at no leaf cell of the part, 2 between leaf cells of the part only, 1 at
+        some of them.
         """
         leaf, grids = self._leaf, []
-        for number, patch in enumerate(self._patches):
-            if self.rank not in patch.ranks:
-                continue
-            box = np.array(patch.box, dtype=np.int64)
-            rows = np.array_split(np.arange(*patch.box[0]), len(patch.ranks))
-            rows = rows[patch.ranks.index(self.rank)]
-            if not rows.size:
-                continue
-            box[0] = rows[0], rows[-1] + 1
-            first, last, span = box[:, 0], box[:, 1], leaf.spans[number]
-            leaves = np.ones(last - first, dtype=bool)
-            # the patches of the next level hold all finer ones
-            finer = leaf.levels == patch.level + 1
-            low = np.maximum(leaf.lower[finer] // span, first) - first
-            high = np.minimum(leaf.upper[finer] // span, last) - first
-            for k in np.flatnonzero(np.all(low < high, axis=1)):
-                leaves[tuple(map(slice, low[k], high[k]))] = False
-            around = np.pad(leaves, 1)
-            some = every = around
-            keys = np.zeros((1,) * self.ndim, dtype=np.int64)
+        numbers, row, rows = self._own_parts
+        spans = leaf.spans[numbers, None]
+        first, last = leaf.lower[numbers] // spans, leaf.upper[numbers] // spans
+        first[:, 0] += row
+        last[:, 0] = first[:, 0] + rows
+        shapes = last - first
+        groups = alike(shapes)
+        # which cells the patches of the next level cover: they hold all finer ones
+        cells = [np.ones((same.size, *shapes[same[0]]), dtype=bool) for same in groups]
+        view: list[np.ndarray] = [np.zeros(0)] * numbers.size
+        for same, leaves in zip(groups, cells, strict=True):
+            for part, block in zip(same.tolist(), leaves, strict=True):
+                view[part] = block
+        for level in range(leaf.finest):
+            parts = np.flatnonzero(leaf.levels[numbers] == level)
+            part, finer, _ = leaf.touching(
+                (first * spans)[parts], (last * spans)[parts], [level + 1]
+            )
+            part = parts[part]
+            low = np.maximum(leaf.lower[finer] // spans[part], first[part])
+            high = np.minimum(leaf.upper[finer] // spans[part], last[part])
+            inside = np.all(low < high, axis=1)
+            part, low, high = part[inside], low[inside], high[inside]
+            for k, start, stop in zip(
+                part.tolist(),
+                (low - first[part]).tolist(),
+                (high - first[part]).tolist(),
+                strict=True,
+            ):
+                view[k][tuple(map(slice, start, stop))] = False
+        for same, leaves in zip(groups, cells, strict=True):
+            some = every = np.pad(leaves, [(0, 0)] + [(1, 1)] * self.ndim)
+            planes = []
             for axis in range(self.ndim):
-                below = (slice(None),) * axis + (slice(None, -1),)
-                above = (slice(None),) * axis + (slice(1, None),)
+                below = (slice(None),) * (axis + 1) + (slice(None, -1),)
+                above = (slice(None),) * (axis + 1) + (slice(1, None),)
                 some = some[below] | some[above]
                 every = every[below] & every[above]
-                planes = np.arange(first[axis], last[axis] + 1) * span
+                plane = first[same, axis, None] + np.arange(shapes[same[0], axis] + 1)
+                plane *= spans[same]
                 if self._periodic[axis]:
-                    planes %= self._cells[axis]
-                shape = [1] * self.ndim
-                shape[axis] = -1
-                keys = keys * (int(self._cells[axis]) + 1) + planes.reshape(shape)
-            grids.append((number, first, leaves, keys, some.astype(np.int8) + every))
+                    plane %= self._cells[axis]
+                planes.append(plane)
+            keys = leaf.grid_keys(planes)
+            lies = some.astype(np.int8) + every
+            grids.append((same, numbers[same], first[same], leaves, keys, lies))
         return grids
 
-    def _cells_at(self, points: np.ndarray) -> tuple[np.ndarray, ...]:
-        """The leaf cells with a corner at each point: point, lower corner, patch and rank."""
+    def _cells_at(
+        self, points: np.ndarray, patches: np.ndarray | None = None
+    ) -> tuple[np.ndarray, ...]:
+        """The leaf cells with a corner at each point: point, lower corner, patch and rank.
+
+        ``patches`` is `LeafLattice.around` of the points, if it is known.
+        """
         leaf = self._leaf
-        patches = leaf.around(points)
+        if patches is None:
+            patches = leaf.around(points)
         point, corner = np.nonzero(patches >= 0)
         patch = patches[point, corner].astype(np.int64)
         span = leaf.spans[patch]
@@ -117,10 +185,6 @@ class DistributedNodes:
         np.minimum.at(owner, point, ranks)
         return owner
 
-    def _leaf_patch_of(self, points: np.ndarray) -> np.ndarray:
-        """A patch next to every node: the last in the list."""
-        return self._leaf.around(points).max(axis=1)
-
     def _hanging_from(self, keys: np.ndarray) -> np.ndarray:
         """The keys of the hanging nodes that take a value from one of the nodes ``keys``."""
         leaf = self._leaf
@@ -129,8 +193,9 @@ class DistributedNodes:
         # a hanging node is at a corner of its cell from what it hangs from, and that at
         # one of a coarser cell: in all less than twice the largest cell at the node
         points = leaf.points(keys)
-        reach = 2 * leaf.largest_spans(points)[:, None]
-        number = self._leaf_patch_of(points)
+        around = leaf.around(points)
+        reach = 2 * leaf.spans_of(around).max(axis=1)[:, None]
+        number = around.max(axis=1)
         order = np.argsort(number, kind="stable")
         starts = np.flatnonzero(np.diff(number[order], prepend=-1))
         lower = np.minimum.reduceat((points - reach)[order], starts)
@@ -248,12 +313,13 @@ class DistributedNodes:
         outer = sorted_unique(
             np.concatenate([none, *(keys[at == 1] for *_, keys, at in grids)])
         )
-        outer_owner = (
-            np.zeros(outer.size, dtype=np.int64)
-            if self.rank == 0
-            else self._owners(leaf.points(outer))
-        )
-        mine = outer[outer_owner == self.rank]
+        points = leaf.points(outer)
+        around = leaf.around(points)
+        point, *beside = self._cells_at(points, around)
+        outer_owner = np.full(outer.size, _MAX_RANK, dtype=np.int64)
+        np.minimum.at(outer_owner, point, beside[-1])
+        owned = outer_owner == self.rank
+        mine = outer[owned]
         # in the order of the keys: the node order within a rank
         self._owned_keys = np.sort(np.concatenate((inner, mine)), kind="stable")
         counts = self.comm.allgather(int(self._owned_keys.size))
@@ -263,26 +329,43 @@ class DistributedNodes:
 
         # the halo: the other ranks' cells around the owned nodes and around the nodes
         # that hang from them, whose equations go to the rows of the owned ones
-        free = mine[~leaf.hanging(leaf.points(mine))]
-        reached = np.concatenate((mine, self._hanging_from(free)))
-        _, beside, beside_patch, ranks = self._cells_at(
-            leaf.points(sorted_unique(reached))
-        )
+        beside = [part[owned[point]] for part in beside]
+        if leaf.finest > 0:
+            hangs = leaf.hanging(points[owned], around[owned])
+            reached = np.setdiff1d(
+                self._hanging_from(mine[~hangs]), mine, assume_unique=True
+            )
+            _, *more = self._cells_at(leaf.points(reached))
+            beside = [np.concatenate(pair) for pair in zip(beside, more, strict=True)]
+        beside_lower, beside_patch, ranks = beside
         others = np.flatnonzero(ranks != self.rank)
         others = others[
-            np.unique(leaf.keys(beside[others]), return_index=True)[1]
+            np.unique(leaf.keys(beside_lower[others]), return_index=True)[1]
         ]  # a leaf cell is known by its lower corner
-        lowers = [
-            (first + np.argwhere(leaves)) * leaf.spans[number]
-            for number, first, leaves, _, _ in grids
-        ]
-        owned_cells = sum(len(lower) for lower in lowers)
-        patches = [
-            np.full(len(lower), grid[0])
-            for lower, grid in zip(lowers, grids, strict=True)
-        ]
-        lower = np.concatenate((*lowers, beside[others]))
-        patch = np.concatenate((*patches, beside_patch[others]))
+        # the cells of one part after the other
+        counts = np.zeros(self._own_parts[0].size, dtype=np.int64)
+        for parts, _, _, leaves, *_ in grids:
+            counts[parts] = np.count_nonzero(leaves.reshape(parts.size, -1), axis=1)
+        starts = np.cumsum(counts) - counts
+        owned_cells = int(counts.sum())
+        lower = np.empty((owned_cells + others.size, ndim), dtype=np.int64)
+        patch = np.empty(owned_cells + others.size, dtype=np.int64)
+        lower[owned_cells:] = beside_lower[others]
+        patch[owned_cells:] = beside_patch[others]
+        places: list[Any] = []
+        for parts, numbers, first, leaves, _, _ in grids:
+            part, *cell = np.nonzero(leaves)
+            place: Any = slice(starts[parts[0]], starts[parts[0]] + part.size)
+            span = leaf.spans[numbers[0]]
+            if parts.size > 1:
+                count = counts[parts]
+                before = starts[parts] - np.cumsum(count) + count
+                place = before[part] + np.arange(part.size)
+                span = leaf.spans[numbers][part]
+            places.append(place)
+            patch[place] = numbers[part]
+            for axis, along in enumerate(cell):
+                lower[place, axis] = (along + first[part, axis]) * span
         rank = np.concatenate((np.full(owned_cells, self.rank), ranks[others]))
         span = leaf.spans[patch]
 
@@ -295,7 +378,10 @@ class DistributedNodes:
         looked_up = sorted_unique(np.concatenate((outer, halo_corners)))
         masters, rows = leaf.reduction(looked_up)
         keys_sorted = np.sort(
-            np.concatenate((inner, np.union1d(looked_up, masters))), kind="stable"
+            np.concatenate(
+                (inner, sorted_unique(np.concatenate((looked_up, masters))))
+            ),
+            kind="stable",
         )
         coords_sorted = leaf.points(keys_sorted)
         self.local_keys = keys_sorted
@@ -330,23 +416,23 @@ class DistributedNodes:
         self._local_cells = lower.shape[0]
         self.cell_corners = np.empty((self._local_cells, 2**ndim), dtype=np.int64)
         owners = np.full(L, _MAX_RANK, dtype=np.int64)
-        start = 0
-        for _, _, leaves, keys, at in grids:
+        for place, (_, _, _, leaves, keys, at) in zip(places, grids, strict=True):
             numbers = np.searchsorted(keys_sorted, keys.reshape(-1)).reshape(keys.shape)
             owners[numbers[at == 2]] = self.rank
-            count = np.count_nonzero(leaves)
             for k, corner in enumerate(self._corners):
                 shifted = numbers[
-                    tuple(
-                        slice(c, c + n)
-                        for c, n in zip(corner, leaves.shape, strict=True)
+                    (
+                        slice(None),
+                        *(
+                            slice(c, c + n)
+                            for c, n in zip(corner, leaves.shape[1:], strict=True)
+                        ),
                     )
                 ]
-                self.cell_corners[start : start + count, k] = shifted[leaves]
-            start += count
-        self.cell_corners[start:] = np.searchsorted(keys_sorted, halo_corners).reshape(
-            -1, 2**ndim
-        )
+                self.cell_corners[place, k] = shifted[leaves]
+        self.cell_corners[owned_cells:] = np.searchsorted(
+            keys_sorted, halo_corners
+        ).reshape(-1, 2**ndim)
         owners[np.searchsorted(keys_sorted, outer)] = outer_owner
         unknown = np.flatnonzero(owners == _MAX_RANK)
         owners[unknown] = self._owners(coords_sorted[unknown])
@@ -411,27 +497,37 @@ class DistributedNodes:
         self.mapped = False
         self.logical_lower: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
         self.logical_span: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
-        self._full_to_dist = np.zeros(0, dtype=np.int64)
-        self._dist_to_full = np.zeros(0, dtype=np.int64)
         self._patches = list(hierarchy.patches)
         self._leaf = leaf = LeafLattice(hierarchy)
         self._spans = leaf.spans
-        # the rank of every row of cells of every patch, one patch after the other
-        self._row_ranks = np.concatenate(
-            [
-                np.repeat(
-                    np.array(patch.ranks, dtype=np.int64),
-                    [c.size for c in np.array_split(np.arange(n), len(patch.ranks))],
-                )
-                for patch in self._patches
-                for n in patch.shape[:1]
-            ]
+        # the parts of the patches on their ranks, as `np.array_split` cuts the rows of cells
+        patches = self._patches
+        parts = np.array([len(patch.ranks) for patch in patches])
+        ranks = np.fromiter(
+            itertools.chain.from_iterable(patch.ranks for patch in patches),
+            dtype=np.int64,
         )
-        rows = np.array([patch.shape[0] for patch in self._patches])
+        number = np.repeat(np.arange(parts.size), parts)
+        place = np.arange(ranks.size) - np.repeat(np.cumsum(parts) - parts, parts)
+        rows = (leaf.upper[:, 0] - leaf.lower[:, 0]) // leaf.spans
+        least, more = np.divmod(rows[number], parts[number])
+        count = least + (place < more)
+        # the rank of every row of cells of every patch, one patch after the other
+        self._row_ranks = np.repeat(ranks, count)
         self._row_starts = np.cumsum(rows) - rows
+        #: The parts this rank holds: the patch, the first row of it and the rows.
+        own = np.flatnonzero((ranks == self.rank) & (count > 0))
+        self._own_parts = (
+            number[own],
+            (place * least + np.minimum(place, more))[own],
+            count[own],
+        )
         self._numbers = {(p.level, p.box): k for k, p in enumerate(self._patches)}
         #: Where `from_patches` takes and sends the values, for the blocks it was made for.
         self._reads: tuple[Any, ...] | None = None
+        #: What `deposit` and `deposit_owned` need, made at their first call.
+        self._maps: list[tuple[Any, ...]] | None = None
+        self._deposit_plan: tuple[Any, ...] | None = None
         self._corners = leaf.corners
         self._build()
 
@@ -490,8 +586,12 @@ class DistributedNodes:
     def owned_positions(self, global_ids: np.ndarray) -> np.ndarray:
         """Position in its owner's owned block (global id minus the block offset)."""
         ids = np.asarray(global_ids, dtype=np.int64)
-        owner = np.searchsorted(self._node_offsets, ids, side="right") - 1
-        return ids - self._node_offsets[owner]
+        return ids - self._node_offsets[self.owners_of(ids)]
+
+    def owners_of(self, global_ids: np.ndarray) -> np.ndarray:
+        """The rank that owns each of the nodes ``global_ids``."""
+        ids = np.asarray(global_ids, dtype=np.int64)
+        return np.searchsorted(self._node_offsets, ids, side="right") - 1
 
     @property
     def owned_numbers(self) -> np.ndarray:
@@ -507,7 +607,7 @@ class DistributedNodes:
     ) -> np.ndarray:
         """Values of arbitrary global nodes from their owners' ``values_owned`` (collective)."""
         ids = np.asarray(global_ids, dtype=np.int64)
-        owners = np.searchsorted(self._node_offsets, ids, side="right") - 1
+        owners = self.owners_of(ids)
         values = np.asarray(values_owned)
         result = np.empty(ids.size, dtype=values.dtype)
         requests, places = [], []
@@ -624,39 +724,6 @@ class DistributedNodes:
         """Local indices of the non-hanging owned nodes (in ``owned`` order)."""
         return self._owned_local[~self.local_hanging[self._owned_local]]
 
-    # Compatibility API with a full CompositeNodes --------------------------------#
-    def _full_maps(self) -> None:
-        """A full `CompositeNodes` and the permutations between its numbering and the distributed one."""
-        if getattr(self, "_full_nodes", None) is not None:
-            return
-        from patchwork.spaces.nodes import CompositeNodes
-
-        full = CompositeNodes(self.hierarchy)
-        our_lattice = self.lattice
-        our_keys = lattice_keys(our_lattice, self._cells)
-        order = np.argsort(our_keys)
-        sorted_our = our_keys[order]
-        full_keys = lattice_keys(full.lattice, self._cells)
-        pos = np.searchsorted(sorted_our, full_keys)
-        if np.any(pos >= sorted_our.size) or np.any(
-            sorted_our[np.minimum(pos, sorted_our.size - 1)] != full_keys
-        ):
-            raise RuntimeError("the distributed and full node numbering disagree")
-        full_to_dist = order[pos].astype(np.int64)
-        dist_to_full = np.empty_like(full_to_dist)
-        dist_to_full[full_to_dist] = np.arange(full_to_dist.size, dtype=np.int64)
-        self._full_nodes = full
-        self._full_to_dist = full_to_dist
-        self._dist_to_full = dist_to_full
-
-    def _require_full(self) -> CompositeNodes:
-        """The full `CompositeNodes` of the compatibility paths, built if needed."""
-        self._full_maps()
-        full: CompositeNodes | None = getattr(self, "_full_nodes", None)
-        if full is None:  # pragma: no cover - `_full_maps` sets it
-            raise RuntimeError("the full nodes were not built")
-        return full
-
     @property
     def owned_index(self) -> np.ndarray:
         """Every node's place in its owner's ``owned`` (-1 hanging), global node order."""
@@ -736,42 +803,47 @@ class DistributedNodes:
         patch's rows go to its ranks in increasing order. Collective.
         """
         leaf = self._leaf
-        chosen, points = [], [np.zeros((0, self.ndim), dtype=np.int64)]
+        numbers, blocks = [], []
+        chosen: list[np.ndarray] = []
         for patch in self.hierarchy.local_patches:
             number = self._numbers[patch.level, patch.box]
             members, replicated = layouts[number]
+            chosen.append(np.zeros(0, dtype=np.int64))
             if replicated and members[0][0] != self.rank:
-                chosen.append(np.zeros(0, dtype=np.int64))
+                numbers.append(-1)
+                blocks.append(((0, 0),) * self.ndim)
                 continue
-            block = dict(members)[self.rank]
-            axes = [
-                (lo + np.arange(*bounds)) * leaf.spans[number]
-                for (lo, _), bounds in zip(patch.box, block, strict=True)
-            ]
-            mine = np.ones([axis.size for axis in axes], dtype=bool)
-            # the nodes of the later patches, and of their periodic images
-            shifts = [
-                (0, n, -n) if periodic else (0,)
-                for n, periodic in zip(self._cells, self._periodic, strict=True)
-            ]
-            for image in itertools.product(*shifts):
-                shift = np.array(image, dtype=np.int64)
-                low = leaf.lower[number + 1 :] - shift
-                high = leaf.upper[number + 1 :] - shift
-                start = [np.searchsorted(a, low[:, k]) for k, a in enumerate(axes)]
-                stop = [
-                    np.searchsorted(a, high[:, k], side="right")
-                    for k, a in enumerate(axes)
-                ]
-                start, stop = np.column_stack(start), np.column_stack(stop)
-                for k in np.flatnonzero(np.all(start < stop, axis=1)):
-                    mine[tuple(map(slice, start[k], stop[k]))] = False
-            index = np.nonzero(mine)
-            chosen.append(np.flatnonzero(mine))
-            at = [axis[i] for axis, i in zip(axes, index, strict=True)]
-            points.append(leaf.wrap(np.column_stack(at)))
+            numbers.append(number)
+            blocks.append(dict(members)[self.rank])
+        number = np.array(numbers, dtype=np.int64)
+        held = np.flatnonzero(number >= 0)
+        bounds = np.array(blocks, dtype=np.int64).reshape(-1, self.ndim, 2)
+        shape = bounds[..., 1] - bounds[..., 0]
+        span = leaf.spans[number, None]
+        first = leaf.lower[number] + bounds[..., 0] * span
+        mine = [np.ones(sides, dtype=bool) for sides in shape.tolist()]
+        # the nodes of the later patches, and of their periodic images
+        block, later, shift = leaf.touching(
+            first[held], (first + (shape - 1) * span)[held], range(leaf.finest + 1)
+        )
+        block = held[block]
+        after = later > number[block]
+        block, later, shift = block[after], later[after], shift[after]
+        low = leaf.lower[later] - shift - first[block]
+        high = leaf.upper[later] - shift - first[block]
+        start = np.maximum(-(-low // span[block]), 0)
+        stop = np.maximum(high // span[block] + 1, 0)
+        for k, begin, end in zip(
+            block.tolist(), start.tolist(), stop.tolist(), strict=True
+        ):
+            mine[k][tuple(map(slice, begin, end))] = False
+        points = [np.zeros((0, self.ndim), dtype=np.int64)]
+        for k in held.tolist():
+            chosen[k] = np.flatnonzero(mine[k])
+            at = np.column_stack(np.unravel_index(chosen[k], mine[k].shape))
+            points.append(leaf.wrap(first[k] + at * span[k]))
         ids = self._global_ids_of_coords(np.concatenate(points))
-        owners = np.searchsorted(self._node_offsets, ids, side="right") - 1
+        owners = self.owners_of(ids)
         sent = [np.flatnonzero(owners == owner) for owner in range(self.size)]
         arrived = self.comm.alltoall(
             [ids[s] - self._node_offsets[q] for q, s in enumerate(sent)]
@@ -786,10 +858,9 @@ class DistributedNodes:
         """
         if name not in self.hierarchy.field_names:
             raise KeyError(f"the hierarchy has no field {name!r}")
-        if name in self.hierarchy.field_names:
-            centering = self.hierarchy.centering(name)
-            if centering != "node":
-                raise ValueError(f"field {name!r} is {centering}-centered, not node")
+        centering = self.hierarchy.centering(name)
+        if centering != "node":
+            raise ValueError(f"field {name!r} is {centering}-centered, not node")
         layouts = self.hierarchy._schedule("blocks", name, field_blocks)
         if self._reads is None or self._reads[0] != layouts:
             self._reads = (layouts, *self._plan_reads(layouts))
@@ -811,6 +882,165 @@ class DistributedNodes:
         result = self.gather_owned_field(owned)
         return xp.to_cupy(result) if any(map(xp.is_gpu, blocks)) else result
 
+    # Points ---------------------------------------------------------------------#
+    def _level_maps(self) -> list[tuple[Any, ...]]:
+        """The arguments of the deposit kernels for the local leaf cells, level by level.
+
+        As those of `CompositeNodes`. Each level is on its own lattice: a map of the finest
+        one would take the memory of the whole mesh on every rank. Where that is little
+        (`_SHARED_MAP`) all levels share it, one pass over the points instead of one per
+        level. One more cell, number 0, lies where the map has no local cell: its corners are
+        a node after the local ones, its patch is `_ELSEWHERE`.
+        """
+        if self._maps is None:
+            from patchwork.spaces.nodes import paint_cells
+
+            levels = []
+            spans, counts = np.unique(self.cell_span, return_counts=True)
+            # the level with the most cells first; one without cells if there are none
+            units = spans[np.argsort(-counts, kind="stable")]
+            shared = np.prod(self._cells, dtype=float) <= _SHARED_MAP
+            if shared or not units.size:
+                units = np.ones(1, dtype=np.int64)
+            for unit in units:
+                here = np.flatnonzero(shared | (self.cell_span == unit))
+                lower, span = (
+                    self.cell_lower[here] // unit,
+                    self.cell_span[here] // unit,
+                )
+                cells = self._cells // unit
+                leaf = sparse_zeros(tuple(cells.tolist()))
+                paint_cells(leaf, lower, span, np.arange(1, here.size + 1))
+                outside = np.full((1, 2**self.ndim), self.local_count)
+                levels.append(
+                    (
+                        self._origin,
+                        self._spacing * unit,
+                        cells,
+                        np.asarray(self._periodic, dtype=np.int64),
+                        leaf,
+                        np.vstack((outside, self.cell_corners[here])),
+                        np.vstack((np.zeros_like(outside[:, : self.ndim]), lower)),
+                        np.concatenate(([1], span)),
+                        np.concatenate(([_ELSEWHERE], self.cell_patch[here])),
+                    )
+                )
+            self._maps = levels
+        return self._maps
+
+    def _maps_on(self, level: int, maps: tuple[Any, ...], on_device: bool) -> Any:
+        """The ``maps`` of a level for the kernels, on the device if asked."""
+        if on_device:
+            copies = self.hierarchy._device_copies
+            return copies.get(("deposit", id(self), level), maps)
+        return maps
+
+    def _point_corners(
+        self, points: np.ndarray, *, logical: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The leaf cells of any points ``(ndim, k)``, from the patches' boxes.
+
+        Returns the patch of every point (as `CompositeNodes.deposit` gives it), the keys of
+        the corners of its leaf cell and their weights ``(k, 2**ndim)``, zero outside.
+        """
+        from patchwork.kernels.deposit_nodes_1d.deposit_nodes_1d_numpy import (
+            cells_across_walls,
+        )
+        from patchwork.spaces.nodes import logical_points
+
+        ndim, cells = self.ndim, self._cells
+        if points.shape[0] != ndim:
+            raise ValueError(
+                f"points of a {ndim}D mesh are ({ndim}, k), got {points.shape}"
+            )
+        if not logical:
+            points = logical_points(self.hierarchy, points)
+        position = (points - self._origin[:, None]) / self._spacing[:, None]
+        valid = ((position > -1.0e300) & (position < 1.0e300)).all(axis=0)
+        cell, local = [], []
+        for axis in range(ndim):
+            safe = np.where(valid, position[axis], 0.0)
+            if self._periodic[axis]:
+                safe = safe - cells[axis] * np.floor(safe / cells[axis])
+            else:
+                valid &= (safe >= 0.0) & (safe <= cells[axis])
+            index = np.floor(np.clip(safe, 0, cells[axis])).astype(np.int64)
+            cell.append(np.minimum(index, cells[axis] - 1))
+            local.append(safe)
+        leaf_map = _LeafMap(self._leaf)
+        number = leaf_map[tuple(cell)]
+        inside = valid & (number >= 0)
+        patch = np.full(valid.size, -1, dtype=np.int64)
+        patch[inside] = self._leaf.patches_at(np.column_stack(cell)[inside])
+        number[~valid] = 0  # takes no leaf cell across a wall
+        cells_across_walls(
+            number, cell, local, leaf_map, self._origin, self._spacing, cells,
+            self._periodic,
+        )  # fmt: skip
+        valid &= number >= 0
+        at = np.column_stack(np.unravel_index(number[valid], leaf_map.shape))
+        span = self._spans[self._leaf.patches_at(at)]
+        lower = at // span[:, None] * span[:, None]
+        keys = np.zeros((valid.size, 1 << ndim), dtype=np.int64)
+        keys[valid] = self._leaf.keys(
+            self._corner_points(lower, span).reshape(-1, ndim)
+        ).reshape(-1, 1 << ndim)
+        weights = np.zeros(keys.shape)
+        part = np.ones((lower.shape[0], 1))
+        for axis in range(ndim):
+            fraction = ((local[axis][valid] - lower[:, axis]) / span)[:, None]
+            part = np.hstack((part * (1.0 - fraction), part * fraction))
+        weights[valid] = part
+        return patch, keys, weights
+
+    def _numbers_of(self, keys: np.ndarray) -> np.ndarray:
+        """Global numbers of the nodes with the unique ``keys``, on any rank. Collective."""
+        return self._global_ids_of_coords(self._leaf.points(keys))
+
+    def _deposit_local(
+        self, points: Any, charges: Any, patches: Any, logical: bool
+    ) -> tuple[Any, np.ndarray, np.ndarray]:
+        """This rank's points on the local nodes, and those off the local cells by key.
+
+        Returns the charges on the local nodes (of the array type of the points), and the
+        keys of the corners of the other points' leaf cells with the charges there.
+        """
+        from patchwork.spaces.nodes import deposit_points
+
+        module = xp.get_array_module(points, charges)
+        if patches is None:
+            patches = module.empty(int(np.size(charges)), dtype=np.int64)
+        charge: Any = 0.0
+        away: Any = slice(None)
+        # every level takes the points that those before it have left
+        for level, maps in enumerate(self._level_maps()):
+            some, found = points, patches
+            if level:
+                some = module.asarray(points)[:, away]
+                found = module.empty(away.size, dtype=np.int64)
+            charge = charge + deposit_points(
+                self.hierarchy,
+                some,
+                module.asarray(charges).reshape(-1)[away],
+                partial(self._maps_on, level, maps),
+                self.local_count + 1,
+                patches=found,
+                logical=logical,
+            )
+            if level:
+                patches[away] = found
+            away = module.nonzero(patches == _ELSEWHERE)[0]
+            if not away.size:
+                return charge[:-1], np.zeros(0, dtype=np.int64), np.zeros(0)
+        far = np.asarray(xp.to_numpy(module.asarray(points)[:, away]), dtype=float)
+        value = xp.to_numpy(module.asarray(charges).reshape(-1)[away])
+        found, keys, weights = self._point_corners(far, logical=logical)
+        patches[away] = module.asarray(found)
+        used = weights != 0.0
+        corners, place = unique_places(keys[used])
+        weights = (weights * np.asarray(value, dtype=float)[:, None])[used]
+        return charge[:-1], corners, np.bincount(place, weights, corners.size)
+
     def deposit(
         self,
         points: np.ndarray,
@@ -819,137 +1049,150 @@ class DistributedNodes:
         patches: np.ndarray | None = None,
         logical: bool = False,
     ) -> np.ndarray:
-        """The deposited charges on all nodes, in the distributed numbering."""
-        values = self._require_full().deposit(
-            points, charges, patches=patches, logical=logical
-        )
-        result = np.empty(self.total_nodes, dtype=values.dtype)
-        result[self._full_to_dist] = values
+        """The charges of this rank's points on all nodes, in the distributed numbering.
+
+        The arguments of `CompositeNodes.deposit`. Collective: a point may be off this
+        rank's cells, on nodes that only another rank can number.
+        """
+        with raised_on_all(self.comm, "deposit its points"):
+            charge, keys, more = self._deposit_local(points, charges, patches, logical)
+        numbers = self._numbers_of(keys)
+        module = xp.get_array_module(charge)
+        result = module.zeros(self.total_nodes)
+        result[module.asarray(self.global_ids)] = charge
+        result[module.asarray(numbers)] += module.asarray(more)
         return result
+
+    def _plan_deposit(self) -> tuple[Any, ...]:
+        """The nodes this rank's own cells reach, ``T^T`` to them, and the sum on their owners.
+
+        Collective.
+        """
+        transposed = sparse.csr_matrix(self.local_reduction.T)
+        # the rank's own cells come before those of the halo
+        own = int(np.count_nonzero(self.cell_ranks == self.rank))
+        reached = np.zeros(self.local_count)
+        reached[self.cell_corners[:own]] = 1.0
+        inside = transposed @ reached > 0.0
+        support = np.flatnonzero(inside)
+        view = _LocalView(self)
+        plan = _to_owners(view, self.global_ids[support])
+        return support, transposed, plan, ~inside, view
+
+    def _add_on_owners(self, keys: np.ndarray, values: np.ndarray) -> np.ndarray:
+        """The sum over the ranks of ``values`` at nodes, on those this rank holds. Collective."""
+        owners = self._owners(self._leaf.points(keys))
+        parts = [np.flatnonzero(owners == rank) for rank in range(self.size)]
+        arrived = self.comm.alltoall([(keys[part], values[part]) for part in parts])
+        at = np.searchsorted(self._owned_keys, np.concatenate([k for k, _ in arrived]))
+        weights = np.concatenate([v for _, v in arrived])
+        return np.bincount(at, weights, self._owned_keys.size).astype(float)
 
     def deposit_owned(
         self, points: Any, charges: Any, *, patches: Any = None
     ) -> np.ndarray:
-        """The deposited charge on this rank's non-hanging owned nodes."""
-        full = self._require_full()
-        values = full.deposit_owned(points, charges, patches=patches)
-        full_owned = full.owned
-        dist_ids = self._full_to_dist[full_owned]
-        # order the full owned values as this rank's owned nodes
-        order = np.argsort(dist_ids)
-        ordered_ids = dist_ids[order]
-        owned = self.owned
-        if not np.array_equal(ordered_ids, owned):
-            raise RuntimeError("owned node numbering mismatch")
-        return np.asarray(values)[order]
+        """The charge of every rank's points on this rank's `owned` nodes; collective.
 
-    def _wanted_ids(self, wanted: Any) -> np.ndarray:
-        """Validate node numbers in the distributed numbering."""
-        ids = np.asarray(wanted, dtype=np.int64).reshape(-1)
-        bad = (ids < 0) | (ids >= self.total_nodes)
-        if bad.any():
-            raise IndexError(
-                f"node {int(ids[bad][0])} is not one of the {self.total_nodes} nodes"
+        As `CompositeNodes.deposit_owned`. Points on this rank's cells go by one exchange,
+        made for the mesh at the first call; those that have not migrated yet by a second
+        one, when any rank has some.
+        """
+        if self._deposit_plan is None:
+            self._deposit_plan = self._plan_deposit()
+        support, transposed, plan, outside, view = self._deposit_plan
+        with raised_on_all(self.comm, "deposit its points"):
+            charge, keys, more = self._deposit_local(points, charges, patches, False)
+        reduced = transposed @ np.asarray(xp.to_numpy(charge), dtype=float)
+        result = plan(reduced[support])
+        # charge on nodes that only the halo cells reach, and of points farther away
+        stray = np.flatnonzero(outside & (reduced != 0.0))
+        if self.comm.allreduce(int(stray.size + keys.size)) > 0:
+            masters, rows = self._leaf.reduction(keys)
+            result = result + self._add_on_owners(
+                np.concatenate((self.local_keys[stray], masters)),
+                np.concatenate((reduced[stray], rows.T @ more)),
             )
-        return ids
+        return view.unpack(result)
 
-    def fetch(self, wanted: Any) -> Any:
-        """A fetch of the values at ``wanted`` (distributed node numbers)."""
-        wanted_ids = self._wanted_ids(wanted)
-        full = self._require_full()
-        serial_wanted = self._dist_to_full[wanted_ids].astype(np.int64)
-        full_fetch = full.fetch(serial_wanted)
-        # from this rank's full owned order to the distributed owned order
-        full_owned = full.owned
-        dist_ids = self._full_to_dist[full_owned]
-        positions = np.searchsorted(self.owned, dist_ids)
-        dist_nodes_owned = self.owned
+    def reduction_rows(
+        self, numbers: np.ndarray
+    ) -> tuple[np.ndarray, sparse.csr_matrix]:
+        """The rows of ``T`` of any nodes, from their owners. Collective.
 
-        class _Fetch:
-            def __init__(self) -> None:
-                self.wanted = wanted_ids
-                self.needed = full_fetch.needed
+        Returns the global numbers of the nodes they use, increasing, and the weights on
+        these.
+        """
+        numbers = np.asarray(numbers, dtype=np.int64)
+        owners = self.owners_of(numbers)
+        order = np.argsort(owners, kind="stable")
+        bounds = np.searchsorted(owners[order], np.arange(self.size + 1))
+        asked = self.comm.alltoall(
+            [numbers[order[a:b]] for a, b in zip(bounds[:-1], bounds[1:], strict=True)]
+        )
+        replies = []
+        for ids in asked:
+            rows = self.local_reduction[self.local_numbers(ids)]
+            replies.append(
+                (np.diff(rows.indptr), self.global_ids[rows.indices], rows.data)
+            )
+        # in the order of the owners
+        counts, columns, data = (
+            np.concatenate(parts)
+            for parts in zip(*self.comm.alltoall(replies), strict=True)
+        )
+        used, column = np.unique(columns, return_inverse=True)
+        place = (np.repeat(order, counts), column.reshape(-1))
+        shape = (numbers.size, used.size)
+        return used, sparse.csr_matrix((data, place), shape=shape)
 
-            def __call__(self, values: Any) -> np.ndarray:
-                values = np.ascontiguousarray(np.asarray(values, dtype=float)).reshape(
-                    -1
-                )
-                if values.size != dist_nodes_owned.size:
-                    raise ValueError(
-                        f"expected the values of the {dist_nodes_owned.size} owned nodes, "
-                        f"got {values.size}"
-                    )
-                return full_fetch(values[positions])
+    def fetch(self, wanted: Any) -> Fetch:
+        """The `Fetch` of the nodes ``wanted`` from their owners; collective.
 
-        return _Fetch()
+        As `CompositeNodes.fetch`, with the numbers of this space.
+        """
+        return Fetch(self, wanted)
 
-    def node_sum(self, support: Any) -> Any:
-        """A rank sum of values on ``support`` (distributed node numbers)."""
-        support_ids = self._wanted_ids(support)
-        if np.unique(support_ids).size != support_ids.size:
-            raise ValueError("the support of a sum names a node twice")
-        full = self._require_full()
-        serial_support = self._dist_to_full[support_ids].astype(np.int64)
-        plan = full.node_sum(serial_support)
-        full_owned = full.owned
-        dist_ids = self._full_to_dist[full_owned]
-        positions = np.searchsorted(self.owned, dist_ids)
-        owned_count = self.owned.size
+    def node_sum(self, support: Any) -> RankSum:
+        """The `RankSum` of this rank's values on the nodes ``support``; collective.
 
-        class _Sum:
-            def __init__(self) -> None:
-                self.support = support_ids
-
-            def __call__(self, values: Any) -> np.ndarray:
-                values = np.ascontiguousarray(np.asarray(values, dtype=float)).reshape(
-                    -1
-                )
-                if values.size != support_ids.size:
-                    raise ValueError(
-                        f"expected the values of the {support_ids.size} support nodes, "
-                        f"got {values.size}"
-                    )
-                return plan(values)
-
-            def to_owned(self, values: Any) -> np.ndarray:
-                values = np.ascontiguousarray(np.asarray(values, dtype=float)).reshape(
-                    -1
-                )
-                if values.size != support_ids.size:
-                    raise ValueError(
-                        f"expected the values of the {support_ids.size} support nodes, "
-                        f"got {values.size}"
-                    )
-                result = plan.to_owned(values)
-                # full owned order -> distributed owned order
-                out = np.empty(owned_count, dtype=result.dtype)
-                out[positions] = result
-                return out
-
-        return _Sum()
+        As `CompositeNodes.node_sum`, with the numbers of this space.
+        """
+        return RankSum(self, support)
 
     def evaluation(self, points: np.ndarray) -> sparse.csr_matrix:
-        """The composite interpolant at points, with columns in distributed node numbers."""
-        full = self._require_full()
-        matrix = full.evaluation(points).tocoo()
-        columns = self._full_to_dist[matrix.col]
-        return sparse.csr_matrix(
-            (matrix.data, (matrix.row, columns)),
-            shape=(int(points.shape[1]), self.total_nodes),
+        """The composite interpolant at ``points`` ``(ndim, k)``, on all nodes: ``(k, n)``.
+
+        As `CompositeNodes.evaluation`, with the numbers of this space. Collective: a point
+        may be off this rank's cells.
+        """
+        with raised_on_all(self.comm, "locate its points"):
+            points = self.hierarchy.as_points(np.asarray(points))
+            _, keys, weights = self._point_corners(points)
+        used = weights != 0.0
+        nodes, place = unique_places(keys[used])
+        starts = np.concatenate(([0], np.cumsum(used.sum(axis=1))))
+        matrix = sparse.csr_matrix(
+            (weights[used], self._numbers_of(nodes)[place], starts),
+            shape=(points.shape[1], self.total_nodes),
         )
+        matrix.sum_duplicates()  # a periodic axis one cell wide: a node twice
+        return matrix
 
     @property
     def reduction(self) -> sparse.csr_matrix:
-        """The interpolation T in distributed global node numbers (collective, full)."""
+        """The interpolation T of all nodes, in their global numbers (collective, cached)."""
         cached = getattr(self, "_global_reduction", None)
         if cached is None:
-            full = self._require_full()
-            T = sparse.csr_matrix(full.reduction)
-            # renumber rows and columns: serial -> distributed
-            # T_dist[i_dist, j_dist] = T_serial[dist_to_full[i_dist], dist_to_full[j_dist]]
-            T = T[self._dist_to_full][:, self._dist_to_full].tocsr()
-            self._global_reduction = T
-            cached = T
+            rows = self.local_reduction[self._owned_local]
+            columns = self.global_ids[rows.indices]
+            parts = self.comm.allgather((np.diff(rows.indptr), columns, rows.data))
+            counts, columns, data = map(np.concatenate, zip(*parts, strict=True))
+            starts = np.concatenate(([0], np.cumsum(counts)))
+            cached = sparse.csr_matrix(
+                (data, columns, starts), shape=(self.total_nodes,) * 2
+            )
+            cached.sort_indices()
+            self._global_reduction = cached
         return cached
 
     @property

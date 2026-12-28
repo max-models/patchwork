@@ -33,6 +33,7 @@ Prints ``MPI_JOB_OK`` on rank 0 if all checks pass; a failed check aborts the jo
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from typing import Any
 
 import numpy as np
@@ -241,13 +242,15 @@ def _case(layout: str, ranks: int, periodic: bool = False) -> None:
 
     recorder = Recorder(WORLD)
     mesh = _mesh(layout, recorder, ranks, periodic)
-    solver = NodalPoisson(
-        _mesh(layout, WORLD, ranks, periodic),
-        backend=PetscBackend(rtol=1e-12),
-        **conditions,
-    )
+    from patchwork.tests.unit._mpi_local_setup_job import no_whole_nodes
+
+    with no_whole_nodes() if SIZE > 1 else nullcontext():
+        solver = NodalPoisson(
+            _mesh(layout, WORLD, ranks, periodic),
+            backend=PetscBackend(rtol=1e-12),
+            **conditions,
+        )
     nodes = solver.nodes
-    check(not hasattr(nodes, "_full_nodes"), f"{what}: no full nodes in the setup")
     order = _node_order(nodes, serial)
     to_dist = _serial_to_dist(order)
     check(

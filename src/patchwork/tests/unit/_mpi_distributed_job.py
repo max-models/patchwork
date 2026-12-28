@@ -18,6 +18,7 @@ from patchwork import (
     Neumann,
     NodalPoisson,
 )
+from patchwork.tests.unit._mpi_local_setup_job import no_whole_nodes
 
 WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
@@ -89,15 +90,12 @@ def ell(comm, placed: bool) -> AMRHierarchy:
 
 def compare(distributed: AMRHierarchy, serial: AMRHierarchy, what: str, **kwargs):
     """The PETSc solve on ``distributed`` against SuperLU on ``serial``."""
-    solver = NodalPoisson(distributed, backend="petsc", **kwargs)
+    with no_whole_nodes():
+        solver = NodalPoisson(distributed, backend="petsc", **kwargs)
     reference = NodalPoisson(serial, **kwargs)
     nodes = solver.nodes
     order = node_order(solver, reference)
     check(nodes.local_count < nodes.num_nodes, f"{what}: a local node set")
-    check(
-        not hasattr(nodes, "_full_nodes"),
-        f"{what}: the solver did not build the full nodes",
-    )
     check(
         nodes._local_cells <= reference.nodes.cell_span.size,
         f"{what}: local cells {nodes._local_cells} of {reference.nodes.cell_span.size}",

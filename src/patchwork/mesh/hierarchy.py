@@ -170,6 +170,36 @@ def _coarsen_box(box: IndexBox, ratio: int) -> IndexBox:
     return tuple((lo // ratio, hi // ratio) for lo, hi in box)
 
 
+def _device_rows(flat: Sequence[Any]) -> Any:
+    """Equally long device arrays as the rows of one: a view if they are rows of a matrix."""
+    width = flat[0].size
+    if len(flat) == 1:
+        return flat[0].reshape(1, width)
+    base = flat[0].base
+    if base is not None and base.flags.c_contiguous and base.dtype == flat[0].dtype:
+        # one allocation, known by its address
+        same = all(
+            array.base is not None
+            and array.base.data.ptr == base.data.ptr
+            and array.dtype == base.dtype
+            and array.flags.c_contiguous
+            for array in flat
+        )
+        starts = [(a.data.ptr - base.data.ptr) // base.dtype.itemsize for a in flat]
+        step = starts[1] - starts[0]
+        if (
+            same
+            and step >= width
+            and base.size % step == 0
+            and starts[0] % step + width <= step
+            and all(b - a == step for a, b in itertools.pairwise(starts))
+        ):
+            row, first = divmod(starts[0], step)
+            matrix = base.reshape(-1, step)
+            return matrix[row : row + len(flat), first : first + width]
+    return xp.get_array_module(*flat).stack(flat)
+
+
 def field_blocks(
     hierarchy: AMRHierarchy, name: str
 ) -> dict[int, tuple[list[tuple[int, IndexBox]], bool]]:
@@ -308,6 +338,22 @@ def _transfer_scratch(role: str, size: int, *, zero: bool) -> np.ndarray:
     return cached if size else cached[:0]
 
 
+def host_copies(source: Any, target: Any) -> tuple[Any, Any]:
+    """``source`` and an array to fill for ``target``, both on the host.
+
+    Arrays on the host are returned themselves. For a ``target`` on the device the second
+    is a new array of zeros: `to_target` copies it there once it is filled.
+    """
+    filled = np.zeros(target.shape, target.dtype) if xp.is_gpu(target) else target
+    return xp.to_numpy(source), filled
+
+
+def to_target(filled: np.ndarray, target: Any) -> None:
+    """Copy what `host_copies` gave for ``target`` into it, if that is on the device."""
+    if filled is not target:
+        target[...] = xp.to_cupy(filled)
+
+
 _FLAT_FIELD: Any = None
 
 
@@ -333,10 +379,7 @@ def _transfer_distributed_2d(
         if old_flat is None:
             old_flat = _FLAT_FIELD(old, name)
         new_flat = new_flats[name]
-        old_data = old_flat.data
-        new_data = new_flat.data
-        if not isinstance(old_data, np.ndarray) or not isinstance(new_data, np.ndarray):
-            return False
+        old_data, new_data = host_copies(old_flat.data, new_flat.data)
         old_meta = None if old_cache is None else old_cache.get(name)
         if old_meta is None:
             old_meta = _fast_dist_meta_2d(old, name)
@@ -388,6 +431,7 @@ def _transfer_distributed_2d(
             new_data[:] = new_full[begin:end]
         else:
             new_data.fill(0.0)
+        to_target(new_data, new_flat.data)
     return True
 
 
@@ -2191,7 +2235,6 @@ class AMRHierarchy:
                 raw = host.get("cpp")
                 _FAST_TRANSFER_KERNEL = raw
             if serial:
-                moved = False
                 old_boxes, old_levels = _grid_meta(self)
                 boxes_meta, levels_meta, _ = new._fast_transfer_meta
                 ratio = int(new.refinement_ratio)
@@ -2200,11 +2243,7 @@ class AMRHierarchy:
                 for name in names:
                     old_flat = flat_field(self, name)
                     new_flat = new._flats[name]
-                    old_data, new_data = old_flat.data, new_flat.data
-                    if not isinstance(old_data, np.ndarray) or not isinstance(
-                        new_data, np.ndarray
-                    ):
-                        break
+                    old_data, new_data = host_copies(old_flat.data, new_flat.data)
                     if old_halos is not None and name in old_halos:
                         halo = old_halos[name]
                     else:
@@ -2226,12 +2265,7 @@ class AMRHierarchy:
                         base_y,
                         ratio,
                     )
-                else:
-                    moved = True
-                if not moved:
-                    from patchwork.mesh.transfer import transfer
-
-                    transfer(self, new, names)
+                    to_target(new_data, new_flat.data)
             else:
                 moved = _transfer_distributed_2d(self, new, names, raw)
                 if not moved:
@@ -2901,6 +2935,10 @@ class AMRHierarchy:
         times=...)``). ``"balanced"`` with a cost is the greedy knapsack
         (`knapsack_ranks`): the most even, without locality. Collective over ``comm``; this hierarchy is left as
         it is, except for the restriction of conservative fields.
+
+        The boxes are made on the host, also for fields on the GPU. For 2D cell-centered
+        float64 fields on a Cartesian mesh that is not periodic the values are moved there
+        too: each field is copied to the host once, and the new one back.
         """
         global \
             _COMBINE_TAGS, \
@@ -3284,6 +3322,9 @@ class AMRHierarchy:
             len(self.patches),
         )
         lower, upper, periodic, spacing, cells = self._locator()[:5]
+        spacing = np.concatenate(
+            [spacing, 1.0 / spacing]
+        )  # the CUDA version multiplies
         ratio = self.refinement_ratio
         edges = [int(cells[axis]) for axis in range(self.ndim)]
         spans = [ratio ** (finest - patch.level) for patch in self.patches]
@@ -3486,7 +3527,8 @@ class AMRHierarchy:
         """The fast owner-map inputs for field ``name``, or None for the general path.
 
         Returns ``(lower, upper, periodic, finest_spacing, finest_cells,
-        block_shift, owner_map)``: the finest lattice's geometry and the owner
+        block_shift, owner_map)``: the finest lattice's geometry (its spacings and
+        then their inverses) and the owner
         rank of every block of ``2**block_shift`` finest cells (-1 where no
         patch or no block holds the cell). The blocks are as large as all patch
         and rank-block boundaries allow; patches of finer levels overwrite the
@@ -3509,6 +3551,9 @@ class AMRHierarchy:
             self._marker_cache[key] = ()
             return None
         lower, upper, periodic, spacing, cells = self._locator()[:5]
+        spacing = np.concatenate(
+            [spacing, 1.0 / spacing]
+        )  # the CUDA version multiplies
         finest = self.max_level
         ratio = self.refinement_ratio
         spans = [ratio ** (finest - patch.level) for patch in self.patches]
@@ -3729,7 +3774,13 @@ class AMRHierarchy:
         return tuple(np.asarray(array) for array in received)
 
     def _point_matrix(self, flat: tuple) -> Any:
-        """The coordinates as one contiguous ``(ndim, k)`` array, without a copy when possible."""
+        """The coordinates as one ``(ndim, k)`` array, without a copy when possible.
+
+        Contiguous on the host. On the device the rows may be further apart than their
+        length, as those of a store with room for more markers are.
+        """
+        if xp.is_gpu(flat[0]):
+            return _device_rows(flat)
         if flat and isinstance(flat[0].base, np.ndarray):
             base = flat[0].base
             width = flat[0].size
@@ -3964,7 +4015,9 @@ class AMRHierarchy:
                 patch_map[tuple(inside)] = lid
         # the lower bounds, then the upper ones
         origin = np.asarray([*self.lower_bound, *self.upper_bound], dtype=float)
+        # and the inverses after the spacings
         spacing = np.asarray(self.spacing(finest), dtype=float)
+        spacing = np.concatenate([spacing, 1.0 / spacing])
         periodic = np.asarray(self.periodic, dtype=np.int64)
         result = (
             origin,
@@ -3981,6 +4034,39 @@ class AMRHierarchy:
         )
         self._marker_cache[key] = result
         return result
+
+    def _marker_pass(self, name: str, arrays: Sequence[Any]) -> tuple | None:
+        """The tables of `_deposit_tables` on the side, host or device, of the markers.
+
+        ``arrays`` are the marker arrays. None also when some of them, or the field,
+        are not on the device while others are. The device copies are made once and
+        dropped with the tables.
+        """
+        device = [xp.is_gpu(values) for values in arrays]
+        if any(device) and not all(device):
+            return None
+        tables = self._deposit_tables(name)
+        if tables is None or not any(device):
+            return tables
+        if not xp.is_gpu(tables[-1].data):
+            return None
+        key = "device:" + name
+        if key not in self._marker_cache:
+            self._marker_cache[key] = tuple(
+                xp.to_cupy(table) if isinstance(table, np.ndarray) else table
+                for table in tables[:-1]
+            )
+        return (*self._marker_cache[key], tables[-1])
+
+    def _misplaced(self, status: Any) -> int:
+        """The markers of all ranks that a kernel found on a wrong rank (collective).
+
+        On one rank there are none, and the count is not read: that would wait for the
+        device.
+        """
+        if self.comm.Get_size() == 1:
+            return 0
+        return self.comm.allreduce(int(status[0]), op=MPI.SUM)
 
     def _grid(self, patch: Patch, first: Sequence[int], shape: Sequence[int]) -> Any:
         """The `patchwork.BlockGrid` of ``shape`` nodes of ``patch`` from node ``first`` on."""
@@ -4277,8 +4363,8 @@ class AMRHierarchy:
         this rank, for `regrid` and `rebalance` (sum them over the ranks first).
 
         Markers and charges on the device (CuPy, with the fields allocated on the
-        CuPy backend) are deposited there: the compiled pass runs the CUDA version of
-        ``scatter_blocks``.
+        CuPy backend) are deposited there, by the CUDA versions of the same kernels. On one
+        rank the call does not wait for the device.
 
         On a mapped hierarchy the weights are the ones of the logical cell. A charge is
         the same number in both coordinates, so the map's Jacobian does not enter: it
@@ -4303,12 +4389,11 @@ class AMRHierarchy:
             raise ValueError(f"{size} points but {charge.size} charges")
         if (
             times is None
-            and not any(map(xp.is_gpu, (*flat, charge)))
             and _built_in(shape)
             and shape.degree == 1
             and np.dtype(spec["dtype"]) == np.dtype(float)
         ):
-            tables = self._deposit_tables(name)
+            tables = self._marker_pass(name, (*flat, charge))
             if tables is not None:
                 from patchwork.kernels.scatter_patches_1d import (
                     kernel as scatter_patches_1d,
@@ -4340,13 +4425,13 @@ class AMRHierarchy:
                 )[self.ndim - 1]
                 if reset:
                     flat_data.data[...] = 0.0
-                status = np.zeros(1, dtype=np.int64)
+                status = module.zeros(1, dtype=np.int64)
                 if size:
                     if (self.graded or self.mapped) and not logical:
                         points = self._point_matrix(self.logical_points(tuple(flat)))
                     else:
                         points = self._point_matrix(flat)
-                    values = np.ascontiguousarray(charge, dtype=float)
+                    values = module.ascontiguousarray(charge)
                     scatter_patches(
                         points,
                         values,
@@ -4363,10 +4448,7 @@ class AMRHierarchy:
                         flat_data.data,
                         status,
                     )
-                wrong = int(status[0])
-                if self.comm.Get_size() > 1:
-                    wrong = self.comm.allreduce(wrong, op=MPI.SUM)
-                if wrong:
+                if self._misplaced(status):
                     raise ValueError(
                         "markers must be on the rank that owns them "
                         "(see owner and migrate)"
@@ -4459,7 +4541,7 @@ class AMRHierarchy:
         degree, the fold at the patch edges included.
 
         ``times`` collects the seconds spent per patch, as in `deposit`. Markers on
-        the device are interpolated there (the CUDA version of ``gather_blocks``).
+        the device are interpolated there, by the CUDA versions of the same kernels.
 
         On a mapped hierarchy the value at the logical point is returned, the transpose
         of `deposit`. That is right for a scalar and for the physical (Cartesian)
@@ -4475,12 +4557,11 @@ class AMRHierarchy:
         module = xp.get_array_module(*flat)
         if (
             times is None
-            and not any(map(xp.is_gpu, flat))
             and _built_in(weights)
             and weights.degree == 1
             and np.dtype(self._field_specs[name]["dtype"]) == np.dtype(float)
         ):
-            tables = self._deposit_tables(name)
+            tables = self._marker_pass(name, flat)
             if tables is not None:
                 from patchwork.kernels.gather_patches_1d import (
                     kernel as gather_patches_1d,
@@ -4512,8 +4593,8 @@ class AMRHierarchy:
                 )[self.ndim - 1]
                 size = flat[0].size
                 # the kernel writes every entry, zeros included
-                values = np.empty(size)
-                status = np.zeros(1, dtype=np.int64)
+                values = module.empty(size)
+                status = module.zeros(1, dtype=np.int64)
                 if size:
                     if (self.graded or self.mapped) and not logical:
                         points = self._point_matrix(self.logical_points(tuple(flat)))
@@ -4535,10 +4616,7 @@ class AMRHierarchy:
                         values,
                         status,
                     )
-                wrong = int(status[0])
-                if self.comm.Get_size() > 1:
-                    wrong = self.comm.allreduce(wrong, op=MPI.SUM)
-                if wrong:
+                if self._misplaced(status):
                     raise ValueError(
                         "markers must be on the rank that owns them "
                         "(see owner and migrate)"

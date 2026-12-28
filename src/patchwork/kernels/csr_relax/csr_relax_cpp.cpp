@@ -11,5 +11,6 @@ extern "C" void csr_relax(
     int64_t low, int64_t high, int64_t num_threads,
     double* b, const int64_t* /*b_shape*/,
     double* x, const int64_t* /*x_shape*/) {
-    patchwork_csr::relax({ptr, idx, val}, low, high, num_threads, b, x);
+    const patchwork_csr::Matrix<> a{ptr, idx, val};
+    patchwork_csr::relax(a, low, high, num_threads, b, x);
 }

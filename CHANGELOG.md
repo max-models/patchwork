@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The docs have a Showcase page: eleven notebooks with animations (wildfire, milk in coffee, Kelvin-Helmholtz,
+  Rayleigh-Taylor, a smoke ring at a wall, a drop splash, shock diamonds, a tsunami, Turing patterns, a snowflake and a
+  Mandelbrot zoom), each with its NumPy solver on patches and a check of the result.
 - `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
   `mass="centered"` on any, together with a tensor coefficient. The nodes behind the surface get mirrored
   values (`patchwork.spaces.ghosts`). It is second order in `TokamakMap`, also where a patch ends on the
@@ -68,12 +71,43 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The version of the format is 2; files of version 1 are refused. The ranks send rank 0 runs of 4 MB
   instead of one patch at a time.
 - `AMRHierarchy.load` names the file when it is cut short or its header is damaged.
+- The compiled solver behind `CellOperator(backend="multigrid")` on nested 2D patches makes fewer passes over the
+  memory: a solve with 655 360 cells takes 74 instead of 104 ms on 4 threads and 138 instead of 181 on one. On a mesh of
+  5760 cells it is 8 to 10 % (0.07 ms) slower. The arithmetic is the same up to rounding, which can move the end of the
+  iterations by one.
+- `NodalPoisson` with `MultigridBackend(smoother="gauss-seidel")` solves faster on the host, and `CellOperator` with
+  `CellMultigridBackend(smoother="gauss-seidel")` uses the same cycle: the matrices of the
+  V-cycle have 4-byte columns and single-precision values, and the conjugate gradients run in a compiled kernel on the
+  same threads. The iterations and the solution stay the same. Double values are kept for a diagonal outside 1e-30 to 1e30
+  and with bodies that leave coarse nodes without a fine one. On several threads the sums of the conjugate gradients
+  round differently for each number of threads. The default smoother uses the same kernel for the conjugate gradients, on
+  one thread, and takes the same time as before.
 - `NodalPoisson` refuses a coefficient that is not positive (a tensor that is not positive definite), not finite or
   complex, and checks the symmetry of a tensor relative to its size, also for entries as small as a permittivity.
 - `accumulate_halos` on the GPU with several ranks adds the copies of a node on the device and sends
   only the values owned by other ranks. It copied every moving node through the host, with
   its patch and node numbers, at each call.
   On one rank it does the same, instead of a loop over the patches.
+- The CUDA versions of `cell_keys`, `owner_masks` and `owner_points` (`cell_key`, `owner_mask`, `owner`)
+  divide only next to a lattice plane, with the same result. The `finest_spacing` argument of these kernels
+  holds the inverse spacings after the spacings; the host versions read only the spacings.
+- `CellOperator.solve` takes a CuPy source and gives a CuPy solution; before, it raised. The multigrid solves it on
+  the GPU, by CG or a GMRES of its own, also in 1D and 3D, with bodies and with several patches: 0.66 million cells in
+  2D take 21 ms on an RTX PRO 4000. The first such solve assembles the operator on the host. The other backends,
+  complex values and cut cells are solved on the host, with copies.
+- `NodalPoisson(backend="multigrid")` runs its default V-cycle (Chebyshev smoothing) on the GPU for a CuPy source,
+  with the new kernels `csr_chebyshev` and `csr_combine`; before, every iteration cycled on the host. A solve
+  with 0.65 million unknowns in 2D takes 15 instead of 670 ms on an RTX PRO 4000, with 0.69 million in 3D 21 instead of 970.
+- `gradient_tags` and `regrid` of 2D cell-centered float64 fields on the GPU take the compiled path of host fields: each
+  field is copied to the host as a whole and the new one back, instead of patch by patch. A regrid of 11 patches on 5
+  levels takes 0.19 instead of 6.5 ms on an RTX PRO 4000. `regrid` also takes its `tags`, `cost` and `forbid` as CuPy
+  arrays, which raised.
+- The halo fill and the restriction (per level) of float64 fields on the GPU are one kernel launch each on one
+  rank, instead of six: 20 to 26 µs per call on an RTX PRO 4000 instead of 39 to 63.
+- `AMRHierarchy.deposit` and `interpolate` at the linear degree take markers on the GPU in one CUDA
+  kernel call, as on the host, and on one rank they do not wait for the device: 4 to 12 times as fast
+  for 1 to 4 million markers. The `spacing` argument of the kernels `scatter_patches_*` and
+  `gather_patches_*` holds the inverse spacings after the spacings, which the CUDA versions multiply with.
 - The halo fill and the restriction on the GPU make their stencils and weights once instead of at
   every call, and sum the samples of a point in one reduction instead of a matrix product.
 - The setup of a `CellOperator` on many patches is about three times as fast (860 to 250 ms
@@ -93,11 +127,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   for the numbering of the whole mesh on every rank. `set_coefficient` works on several ranks, with
   a value per leaf cell of the rank's `solver.nodes`, and an error on one rank during the setup
   is raised on all. `solve("rho", "phi")` reads the field from the rank's own patches.
-  `DistributedNodes.deposit`, `deposit_owned`, `fetch`, `node_sum` and `evaluation` still build
-  the whole numbering at their first call.
+  `DistributedNodes.deposit`, `deposit_owned`, `fetch`, `node_sum`, `evaluation` and `reduction`
+  work from the rank's part too, without the whole numbering, and are collective: on that 3D
+  mesh with 64^3 base cells the first `deposit_owned` and `fetch` on 4 ranks add 49 MB to the
+  peak memory of a rank, before 419 MB. A wrong node number on one rank is raised on all.
   On a 3-level 3D mesh of 0.75 million nodes (64^3 base) the largest peak memory of one rank falls
   from 861 to 529 MB on 4 ranks and from 1209 to 913 MB on 2, and the build takes 1.8 instead of
   2.2 s on 4 ranks; with 3.2 million nodes on 4 ranks 1.7 instead of 3.3 GB and 14 instead of 23 s.
+  With thousands of small patches the build takes about as long as with the whole numbering, and the
+  first `solve("rho", "phi")` after a new layout no longer grows with the square of the patches.
 - The compiled halo exchange and restriction kernels run on all OpenMP threads
   (`OMP_NUM_THREADS`) from about 10,000 values on, with the same values to the last bit at every
   thread count. Smaller ones stay on one thread.
@@ -113,6 +151,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CellMultigridBackend(smoothing_steps=0)` on nested 2D patches starts each cycle at zero, not at what the last one
+  left; and the NumPy version of the solver kernel takes the arithmetic mean at coarse-fine faces when asked to.
+- A solve with `MultigridBackend(smoother="gauss-seidel")` on several threads in a process forked from Python waited forever if the parent had solved before.
+  It now runs on one thread there.
+- The halo fill of nodes, faces and edges on the GPU left it open which copy a shared halo node kept where several
+  patches write it. Now the last one counts, as on the host. Only patches that disagreed at a node gave a different value.
+  On several ranks the copies within a rank still have no fixed order on the GPU.
 - `CompositeNodes.deposit(..., logical=True)` takes float32 points on a mapped hierarchy: they reached the host kernel
   unconverted, which raised a `TypeError`.
 - The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any

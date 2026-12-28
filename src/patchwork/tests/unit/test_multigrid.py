@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -580,3 +584,192 @@ def test_a_box_with_two_balls_matches_the_lu(smoother: str) -> None:
         lu = NodalPoisson(mesh, reaction=1.0, embedded=bodies, backend="lu")
         assert np.abs(potential - lu.solve(source)).max() < 1.0e-8
         assert solver.solver.iterations <= 13
+
+
+GAUSS_SEIDEL = {"smoother": "gauss-seidel", "coarsest_unknowns": 100}
+
+
+def _varying(nodes: CompositeNodes) -> np.ndarray:
+    """A coefficient per leaf cell whose operators have no exact single-precision values."""
+    x, y = nodes.cell_centers.T
+    return 1.0 + 0.7 * np.sin(5.0 * x) * np.cos(3.0 * y)
+
+
+def _refined(**options) -> NodalPoisson:
+    mesh = _nested(32, 2)
+    backend = MultigridBackend(**{**GAUSS_SEIDEL, **options})
+    solver = NodalPoisson(mesh, backend=backend)
+    solver.set_coefficient(_varying(solver.nodes))
+    return solver
+
+
+def _types(multigrid) -> tuple:
+    arguments = multigrid._compiled
+    assert {arguments[k][2].dtype for k in "apr"} == {arguments["order"].dtype}
+    (values,) = {arguments[k][3].dtype for k in "apr"}
+    return arguments["order"].dtype, values
+
+
+def test_the_compiled_cycle_agrees_to_round_off_with_both_index_types(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Above the limit of 4-byte indices it takes 8 bytes; in double it is the uncompiled cycle."""
+    from patchwork.solvers import multigrid as module
+
+    monkeypatch.setattr(module, "CYCLE_VALUES", np.float64)
+    narrow = _refined().solver
+    monkeypatch.setattr(module, "index_type", lambda n: np.int32 if n < 9 else np.int64)
+    wide = _refined().solver
+    assert _types(narrow) == (np.int32, np.float64)
+    assert _types(wide) == (np.int64, np.float64)
+    b = np.random.default_rng(8).standard_normal(narrow.matrix.shape[0])
+    found = narrow.cycle(b)
+    # not always the same bits: the compiler fuses multiply-adds differently on some processors
+    assert np.allclose(found, wide.cycle(b), rtol=0, atol=1e-14 * abs(found).max())
+    assert np.allclose(
+        found, narrow._cycle(0, b), rtol=0, atol=1e-13 * abs(found).max()
+    )
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_single_precision_values_in_the_cycle_do_not_change_the_solution(
+    periodic: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The matrices of the cycle only precondition: the same iterations and answer."""
+    mesh = _nested(32, 2, periodic=(periodic, periodic))
+    results = []
+    for values in (np.float32, np.float64):
+        monkeypatch.setattr("patchwork.solvers.multigrid.CYCLE_VALUES", values)
+        solver = NodalPoisson(mesh, backend=MultigridBackend(**GAUSS_SEIDEL))
+        solver.set_coefficient(_varying(solver.nodes))
+        assert solver.solver.singular == periodic
+        assert _types(solver.solver) == (np.int32, values)
+        b = np.random.default_rng(8).standard_normal(solver.solver.matrix.shape[0])
+        cycle = solver.solver.cycle(b)
+        results.append((solver.solve(_source(solver)), solver.solver.iterations, cycle))
+    (single, count, cycle), (double, expected, reference) = results
+    assert count == expected
+    assert np.allclose(single, double, rtol=0, atol=1e-9 * abs(double).max())
+    difference = abs(cycle - reference).max() / abs(reference).max()
+    assert 1e-12 < difference < 1e-4  # it did run in single precision
+
+
+@pytest.mark.parametrize("jump", [1e3, 1e6, 1e9])
+def test_single_precision_values_hold_at_a_jump_of_the_coefficient(
+    jump: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A disc that conducts ``jump`` times better: at most one iteration more."""
+    results = []
+    for values in (np.float32, np.float64):
+        monkeypatch.setattr("patchwork.solvers.multigrid.CYCLE_VALUES", values)
+        solver = _refined()
+        x, y = solver.nodes.cell_centers.T
+        inside = (x - 0.5) ** 2 + (y - 0.5) ** 2 < 0.05
+        solver.set_coefficient(np.where(inside, jump, 1.0))
+        assert _types(solver.solver)[1] == values
+        results.append((solver.solve(_source(solver)), solver.solver.iterations))
+    (single, count), (double, expected) = results
+    assert abs(count - expected) <= 1
+    assert np.allclose(single, double, rtol=0, atol=1e-9 * abs(double).max())
+
+
+def test_values_beyond_single_precision_and_orphans_keep_double() -> None:
+    """New coefficients on one pattern: the transfers follow the type of the operators."""
+    solver = _refined()
+    multigrid = solver.solver
+    coefficient = _varying(solver.nodes)
+    source = _source(solver)
+    expected = solver.solve(source)
+    iterations = multigrid.iterations
+    for scale, values in ((1e-35, np.float64), (1.0, np.float32), (1e35, np.float64)):
+        solver.set_coefficient(scale * coefficient)
+        assert solver.solver is multigrid
+        assert _types(multigrid) == (np.int32, values)
+        found = scale * solver.solve(source)
+        assert np.allclose(found, expected, rtol=0, atol=1e-9 * abs(expected).max())
+        assert multigrid.iterations == iterations
+    broken = multigrid._reference.copy()
+    broken.setdiag(np.nan)
+    assert multigrid._value_type([broken]) is np.float64
+    backend = MultigridBackend(**GAUSS_SEIDEL)
+    assert _types(_box_3d((24, 12, 12), backend=backend).solver)[1] == np.float64
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_read_only_arrays_are_taken(smoother: str) -> None:
+    backend = MultigridBackend(**{**GAUSS_SEIDEL, "smoother": smoother})
+    multigrid = NodalPoisson(_nested(32, 1), backend=backend).solver
+    b = np.ones(multigrid.matrix.shape[0])
+    expected, cycle = multigrid.solve(b), multigrid.cycle(b)
+    matrix = multigrid.matrix
+    for array in (b, matrix.data, matrix.indices, matrix.indptr):
+        array.flags.writeable = False
+    assert np.array_equal(multigrid.solve(b), expected)
+    assert np.array_equal(multigrid.cycle(b), cycle)
+
+
+def test_a_threaded_solve_gives_the_serial_one() -> None:
+    """Above the rows from which the conjugate gradients take the threads."""
+    solver = NodalPoisson(_nested(96, 2), backend=MultigridBackend(**GAUSS_SEIDEL))
+    solver.set_coefficient(_varying(solver.nodes))
+    multigrid = solver.solver
+    assert multigrid.matrix.shape[0] > 8192
+    source = _source(solver)
+    b = np.random.default_rng(9).standard_normal(multigrid.matrix.shape[0])
+    results = []
+    for threads in (1, 2, 4):
+        multigrid.num_threads = threads
+        potential = solver.solve(source)
+        results.append((potential, multigrid.iterations, multigrid.cycle(b)))
+        assert np.array_equal(potential, solver.solve(source))  # the bits repeat
+    for potential, iterations, cycle in results[1:]:
+        assert iterations == results[0][1]
+        assert np.array_equal(cycle, results[0][2])
+        scale = abs(results[0][0]).max()
+        assert np.allclose(potential, results[0][0], rtol=0, atol=1e-12 * scale)
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_a_valid_source_is_solved_after_a_nan(smoother: str) -> None:
+    backend = MultigridBackend(**{**GAUSS_SEIDEL, "smoother": smoother})
+    solver = NodalPoisson(_nested(32, 1), backend=backend)
+    source = _source(solver)
+    expected = solver.solve(source)
+    broken = source.copy()
+    broken[solver.free[0]] = np.nan
+    with pytest.raises(RuntimeError, match="did not converge"):
+        solver.solve(broken)
+    assert np.array_equal(solver.solve(source), expected)
+
+
+FORK = """
+import os
+import signal
+import numpy as np
+from patchwork.tests.unit import test_multigrid as t
+
+solver = t.NodalPoisson(
+    t._nested(96, 2), backend=t.MultigridBackend(**t.GAUSS_SEIDEL, num_threads=2)
+)
+source = t._source(solver)
+expected = solver.solve(source)
+child = os.fork()
+if child == 0:
+    signal.alarm(20)  # ends a child that waits for ever
+    found = solver.solve(source)
+    os._exit(0 if np.allclose(found, expected, rtol=0, atol=1e-10) else 1)
+print("FORKED", os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks")
+def test_a_forked_child_solves_after_a_threaded_solve() -> None:
+    done = subprocess.run(
+        [sys.executable, "-c", FORK],
+        env={**os.environ, "OMP_NUM_THREADS": "2"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert "FORKED 0" in done.stdout, done.stderr

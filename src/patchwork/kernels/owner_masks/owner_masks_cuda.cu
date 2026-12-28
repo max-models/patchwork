@@ -3,13 +3,7 @@
 #include <cunumpy/array_view.cuh>
 #include <cunumpy/index.cuh>
 
-__device__ __forceinline__ double owner_masks_wrap(double x, double low, double high, double length) {
-    // as the C++ version: fmod is exact and nothing is multiplied
-    double rest = fmod(x - low, length);
-    if (rest < 0.0) rest += length;
-    double wrapped = low + rest;
-    return wrapped > high ? high : wrapped;
-}
+#include "patchwork/kernels/fine_lattice.cuh"
 
 extern "C" __global__ void owner_masks(
     Array1D<double> x,
@@ -26,54 +20,12 @@ extern "C" __global__ void owner_masks(
     long long rank,
     Array1D<bool> owned
 ) {
-    long long count = x.shape[0];
-    CUNUMPY_THREAD_1D(point, count);
-    long long cells0 = finest_cells(0), cells1 = finest_cells(1), cells2 = finest_cells(2);
-    long long fine_x = 0, fine_y = 0, fine_z = 0;
-    double value = x(point);
-    double low = lower(0), high = upper(0);
-    if (periodic(0) == 1 && !(value >= low && value < high))
-        value = owner_masks_wrap(value, low, high, high - low);
-    bool inside = (value >= low && value <= high);
-    if (inside) {
-        fine_x = (long long)((value - low) / finest_spacing(0));
-        if (fine_x > cells0 - 1) fine_x = cells0 - 1;
-    }
-    if (inside && ndim > 1) {
-        value = y(point);
-        low = lower(1);
-        high = upper(1);
-        if (periodic(1) == 1 && !(value >= low && value < high))
-            value = owner_masks_wrap(value, low, high, high - low);
-        inside = (value >= low && value <= high);
-        if (inside) {
-            fine_y = (long long)((value - low) / finest_spacing(1));
-            if (fine_y > cells1 - 1) fine_y = cells1 - 1;
-        }
-    }
-    if (inside && ndim > 2) {
-        value = z(point);
-        low = lower(2);
-        high = upper(2);
-        if (periodic(2) == 1 && !(value >= low && value < high))
-            value = owner_masks_wrap(value, low, high, high - low);
-        inside = (value >= low && value <= high);
-        if (inside) {
-            fine_z = (long long)((value - low) / finest_spacing(2));
-            if (fine_z > cells2 - 1) fine_z = cells2 - 1;
-        }
-    }
-    bool mine = false;
-    if (inside) {
-        long long map_y = cells1 >> block_shift;
-        if (map_y < 1) map_y = 1;
-        long long map_z = cells2 >> block_shift;
-        if (map_z < 1) map_z = 1;
-        long long owner = owner_map(
-            ((fine_x >> block_shift) * map_y + (fine_y >> block_shift)) * map_z
-            + (fine_z >> block_shift)
-        );
-        mine = owner >= 0 && owner == rank;
-    }
-    owned(point) = mine;
+    CUNUMPY_THREAD_1D(point, x.shape[0]);
+    long long fine[3];
+    const bool inside = lattice_point(x, y, z, point, ndim, lower, upper, periodic,
+                                      finest_spacing, finest_cells, fine);
+    // the map holds -1 where no patch is
+    long long owner = -1;
+    if (inside) owner = owner_map(lattice_block(fine, finest_cells, block_shift));
+    owned(point) = owner >= 0 && owner == rank;
 }

@@ -30,7 +30,12 @@ from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.mesh.halos import _Points, _weighted_sum
-from patchwork.mesh.hierarchy import _grid_meta, staggering
+from patchwork.mesh.hierarchy import (
+    _grid_meta,
+    host_copies,
+    staggering,
+    to_target,
+)
 from patchwork.mesh.schedules import Placement, flat_field
 
 if TYPE_CHECKING:
@@ -742,17 +747,14 @@ def transfer_cells_2d(
         for name in names:
             old_flat = flat_field(old, name)
             new_flat = flat_field(new, name)
-            old_data, new_data = old_flat.data, new_flat.data
-            if not isinstance(old_data, np.ndarray) or not isinstance(
-                new_data, np.ndarray
-            ):
-                return False
+            old_data, new_data = host_copies(old_flat.data, new_flat.data)
             old_halo = old_patches[0].field(name).layout.halo
             new_halo = new_patches[0].field(name).layout.halo
             transfers.append(
                 (
                     old_data,
                     new_data,
+                    new_flat.data,
                     np.ascontiguousarray(old_flat.offsets, dtype=np.int64),
                     np.ascontiguousarray(new_flat.offsets, dtype=np.int64),
                     int(old_halo[0]),
@@ -764,6 +766,7 @@ def transfer_cells_2d(
         for (
             old_data,
             new_data,
+            target,
             old_offsets,
             new_offsets,
             old_hx,
@@ -788,6 +791,7 @@ def transfer_cells_2d(
                 base_y,
                 ratio,
             )
+            to_target(new_data, target)
         return True
     except Exception:  # noqa: BLE001 -- the general Python transfer stands in
         return False

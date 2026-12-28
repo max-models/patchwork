@@ -46,7 +46,7 @@ src/patchwork/
     cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, interface measures/quadrature, markers
     transfer.py          StaggeredTransfer: edge and face values to and from patch fields
     leaf_lattice.py      LeafLattice: leaf cells, nodes, hanging nodes and interpolation at any lattice points, from the patch boxes
-    distributed_nodes.py DistributedNodes: the nodes and leaf cells of a rank's patches and halos
+    distributed_nodes.py DistributedNodes: the nodes and leaf cells of a rank's patches and halos, deposit and transfers on them
     owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
@@ -62,6 +62,8 @@ src/patchwork/
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
     reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
+    device_cycle.py      DeviceCycle: the Chebyshev V-cycle on the GPU, a list of bound launches
+    device_krylov.py     gmres_cycle: GMRES on the device with one read per iteration (CellMultigrid)
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG
     poisson.py           solve_poisson: the older cell-centred 2D solve
   fields/                fields on uniform grids: field.py, weighting.py, edges.py,
@@ -69,12 +71,13 @@ src/patchwork/
                          _types.py, _method_checks.py
   kernels/               compiled kernels of the fields and of the AMR spaces, one folder each
     locate_points/  cell_keys/  owner_points/  owner_masks/  deposit_nodes/
-    deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/  gather_blocks/  multigrid_vcycle/
+    deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/  gather_blocks/  multigrid_vcycle/  csr_cg_step/
     gather_linear_*  scatter_linear_*  gather_quadratic_* ...  scatter_patches_*  gather_patches_*
                          (catalog.py lists the field kernels)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
 examples/                short scripts, each saves a PNG next to itself
-tutorials/               01..23 Jupyter notebooks, published as the docs' examples
+tutorials/               01..27 Jupyter notebooks, published as the docs' examples
+  showcase/              animated examples (wildfire, splash, snowflake, ...) of the docs' Showcase page
 docs/                    Astro/Starlight site; hand pages in docs/src/content/docs/
 benchmarks/              amrex/ (vs AMReX), time/ (time driver vs AMReX and the explicit loop),
                          quadtree/, scaling/ (fluidplasma MHD step)
@@ -105,7 +108,8 @@ Mesh (`src/patchwork/mesh/`):
   `Placement`), executed as gathers and scatters on the field's flat array per rank
   (`flat_field`; the patch arrays live in it) with one sparse exchange: `_FastIndexPlan` on
   whole-domain non-periodic hierarchies (`fast_capable`), else `mpiarray.IndexPlan`.
-  Used by `exchange_halos` and `restrict`.
+  Used by `exchange_halos` and `restrict`. On the device, one rank and float64, `_DeviceRows` runs
+  each as one bound launch of the kernel `kernels/flat_rows` (C++, NumPy, CUDA).
 - `gradient_tags`, `function_tags`, `marker_tags`, `marker_counts`, `cluster`,
   `quadtree_boxes`, `curve_ranks`, `knapsack_ranks`, `box_costs` (`mesh/regrid.py`);
   `transfer` (`mesh/transfer.py`) moves the fields from the old to the new hierarchy.
@@ -180,7 +184,8 @@ Solvers (`src/patchwork/solvers/`):
   default, on a mapped hierarchy). Options `cut_cells=`/`cut_boundary=` (and the
   cut-cell backend options) delegate to `CutCellOperator`; `backend` is `auto`
   (default; LU up to `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid`
-  (`CellMultigrid`), `amg` or `petsc`. Methods `solve`, `apply`, `set_diffusion`,
+  (`CellMultigrid`), `amg` or `petsc`. A CuPy source is solved on the device by the
+  multigrid; next to the compiled solver a general operator is made for it. Methods `solve`, `apply`, `set_diffusion`,
   `set_reaction`, `set_conditions`, `floating_values`, `face_gradients`,
   `gradient`, `curl`, `close`, `rebuild`; reuse counters `solver_setups`,
   `solver_updates`, `condition_updates`. The layout signature and invalidation
@@ -262,7 +267,8 @@ Multigrid (`solvers/multigrid.py`): `coarser_hierarchies` drops levels and then 
 the base level; prolongations come from `CompositeNodes.evaluation`, coarse operators
 are Galerkin products; Chebyshev or Gauss-Seidel smoothing, LU on the coarsest level;
 the V-cycle preconditions CG (GMRES with embedded bodies). The cycle itself can run as
-the `multigrid_vcycle` kernel. `solvers/distributed_multigrid.py` splits the levels above
+the `multigrid_vcycle` kernel (Gauss-Seidel, single-precision matrices), with the CG steps in `csr_cg_step`, or on the GPU as `DeviceCycle` (Chebyshev; kernels
+`csr_chebyshev` and `csr_combine`). `solvers/distributed_multigrid.py` splits the levels above
 `GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, each rank's box of every level
 from `LeafLattice` without any `CompositeNodes`, `_Level` per level, ghosts by
 persistent messages in `_Halo`, `scipy.sparse` single-precision Chebyshev by default or kernels
@@ -299,7 +305,8 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
   `mesh/regrid.py`; `AMRHierarchy._new_patch`, `rebalance`.
 - Particle location, migration -> `AMRHierarchy.locate`, `owner`, `owner_mask`,
   `migrate`; kernels `kernels/locate_points/`, `owner_points/`, `owner_masks/`. Marker
-  sort keys -> `AMRHierarchy.cell_key`, kernel `kernels/cell_keys/`.
+  sort keys -> `AMRHierarchy.cell_key`, kernel `kernels/cell_keys/`. The three share
+  `kernels/fine_lattice.hpp` (C++) and `fine_lattice.cuh` (CUDA).
 - Charge deposit / field gather on patches -> `AMRHierarchy.deposit`, `interpolate`,
   `node_grid`; kernels `scatter_patches_*` (patchwork, linear), `scatter_blocks`,
   `gather_blocks`; `mesh/accumulate.py`.
@@ -375,7 +382,8 @@ Kernel folders (46 in the catalog, plus 2 host-only): `gather_/scatter_` x `line
 `quadratic_`, `spline_` x `1d/2d/3d`; `gather_edges_{1,2,3}d`, `deposit_paths_{1,2,3}d`
 (Whitney); `gather_edges_spline_*`, `deposit_paths_spline_*` (degree 1-3 edges);
 `gather_forms_spline_*`, `scatter_forms_spline_*` (faces and cells); `scatter_patches_1d/2d/3d`
-(linear deposit into the flat node arrays of many patches from a finest-lattice patch map;
+(linear deposit into the flat node arrays of many patches from a finest-lattice patch map, also for
+markers on the GPU; `patch_cell.cuh` has the shared CUDA code;
 C++, Pyccel, NumPy, CUDA) and `gather_patches_1d/2d/3d` (its transpose, reading the same
 arrays); `*_line_1d` (node and
 edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometry`); and the host-only
