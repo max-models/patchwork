@@ -53,6 +53,7 @@ from patchwork.kernels.fast_index_transfer import kernel as _fast_index_transfer
 from patchwork.kernels.fast_local_halo import kernel as _fast_local_halo_kernel
 from patchwork.kernels.fast_restrict import kernel as _fast_restrict_kernel
 from patchwork.kernels.fast_restrict_means import kernel as _fast_restrict_means_kernel
+from patchwork.kernels.fast_restrict_plan import kernel as _fast_restrict_plan_kernel
 from patchwork.kernels.flat_rows import kernel as _flat_rows_kernel
 from patchwork.kernels.row_sum import kernel as _row_sum_kernel
 from patchwork.kernels.uniform_row_sum import kernel as _uniform_row_sum_kernel
@@ -194,22 +195,72 @@ try:
 except Exception:  # noqa: BLE001 -- no compiled kernel: the row apply path runs
     pass
 
-# Load and warm the direct restriction kernel once, with the module.
+
+def _restriction_plan(
+    ndim: int,
+    levels: np.ndarray,
+    boxes: np.ndarray,
+    ratio: int,
+    base_shape: np.ndarray,
+    nodal: np.ndarray,
+    width: int,
+    offsets: np.ndarray,
+) -> tuple:
+    """The arguments of ``fast_restrict`` before the field: the patch pairs of the mesh."""
+    counts = np.zeros(3, dtype=np.int64)
+    top = int(levels.max(initial=0))
+    # mostly enough: every fine patch over one coarse patch per corner
+    size = (levels.size << ndim, top, top * (int(base_shape[0]) * ratio**top + 2))
+    while True:
+        pairs, groups, slabs = (
+            np.empty(max(entries * count, 1), dtype=np.int64)
+            for entries, count in zip((10, 6, 1), size, strict=True)
+        )
+        _fast_restrict_plan_kernel(
+            ndim,
+            levels,
+            boxes,
+            ratio,
+            base_shape,
+            nodal,
+            width,
+            offsets,
+            pairs,
+            groups,
+            slabs,
+            counts,
+        )
+        found = tuple(int(count) for count in counts)
+        if all(a <= b for a, b in zip(found, size, strict=True)):
+            break
+        size = found
+    # copies of the parts in use: the plan is kept as long as the mesh
+    return (
+        ndim,
+        ratio,
+        nodal,
+        pairs[: max(10 * found[0], 1)].copy(),
+        groups[: 6 * found[1]].copy(),
+        slabs[: max(found[2], 1)].copy(),
+    )
+
+
+# Load and warm the direct restriction kernels once, with the module.
 try:
     _fast_restrict_kernel.selected()
-    _restrict_data = np.zeros(16, dtype=np.float64)
-    _restrict_levels = np.array([0, 1], dtype=np.int64)
-    _restrict_boxes = np.array([0, 2, 0, 1, 0, 1, 0, 4, 0, 1, 0, 1], dtype=np.int64)
+    _fast_restrict_plan_kernel.selected()
     _fast_restrict_kernel(
-        1,
-        _restrict_levels,
-        _restrict_boxes,
-        2,
-        np.array([2, 1, 1], dtype=np.int64),
-        np.zeros(3, dtype=np.int64),
-        1,
-        np.array([0, 8], dtype=np.int64),
-        _restrict_data,
+        *_restriction_plan(
+            1,
+            np.array([0, 1], dtype=np.int64),
+            np.array([0, 2, 0, 1, 0, 1, 0, 4, 0, 1, 0, 1], dtype=np.int64),
+            2,
+            np.array([2, 1, 1], dtype=np.int64),
+            np.zeros(3, dtype=np.int64),
+            1,
+            np.array([0, 8], dtype=np.int64),
+        ),
+        np.zeros(16, dtype=np.float64),
         0,
     )
 except Exception:  # noqa: BLE001 -- no compiled kernel: fall back
@@ -2068,6 +2119,7 @@ class Restriction:
             and xp.get_backend() == "numpy"
             and not xp.is_gpu(flat_field(hierarchy, name).data)
             and _fast_restrict_kernel.selected() == "cpp"
+            and _fast_restrict_plan_kernel.selected() == "cpp"
         ):
             self._direct = ()
             return
@@ -2421,7 +2473,7 @@ class Restriction:
             if not self._direct:
                 spec = self._hierarchy._field_specs[self._name]
                 _, meta_boxes, meta_levels, _, _, _ = _patch_meta(self._hierarchy)
-                self._direct = (
+                self._direct = _restriction_plan(
                     self._hierarchy.ndim,
                     meta_levels,
                     meta_boxes.reshape(-1),
@@ -2439,20 +2491,10 @@ class Restriction:
                     int(spec["halo"]),
                     flat_field(self._hierarchy, self._name).offsets,
                 )
-            ndim, levels, boxes_flat, ratio, base_shape, nodal, width, offsets = (
-                self._direct
-            )
             if self._restrict_apply is None:
                 self._restrict_apply = _fast_restrict_kernel.resolve()
             self._restrict_apply(
-                ndim,
-                levels,
-                boxes_flat,
-                ratio,
-                base_shape,
-                nodal,
-                width,
-                offsets,
+                *self._direct,
                 data,
                 0 if level is None else level + 1,
             )

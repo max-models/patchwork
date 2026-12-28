@@ -3,13 +3,11 @@
 
 def fast_restrict(
     ndim: int,
-    levels: "int[:]",
-    boxes: "int[:]",
     ratio: int,
-    base_shape: "int[:]",
     nodal: "int[:]",
-    width: int,
-    offsets: "int[:]",
+    pairs: "int[:]",
+    groups: "int[:]",
+    slabs: "int[:]",
     data: "float[:]",
     only_fine_level: int,
 ) -> None:
