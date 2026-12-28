@@ -188,6 +188,7 @@ def test_a_marker_on_the_wall_of_the_disc_is_inside() -> None:
     assert CompositeNodes(mesh).from_patches("q").sum() == pytest.approx(400.0)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mapping", [ColellaMap(2, amplitude=0.1), CoreDiscMap(2)])
 def test_the_inverse_of_a_point_does_not_depend_on_the_others(mapping) -> None:
     """The owner of a marker is found in other batches than its deposit."""

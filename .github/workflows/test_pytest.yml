@@ -1,5 +1,10 @@
 name: Test Pytest
 
+# A pull request into devel runs the fast tests on the newest Python, the MPI tests on two ranks
+# and, if it touches the solvers, the PETSc tests. A pull request into main and the nightly run of
+# devel run all of them on every Python and on two and four ranks. See shared_plan.yml and
+# shared_pytest.yml in the Python template of max-models.
+
 on:
   push:
     branches:
@@ -7,6 +12,16 @@ on:
       - devel
   # any base: a stacked pull request targets the branch below it
   pull_request:
+  schedule:
+    - cron: "23 1 * * *" # does nothing if devel did not change
+  workflow_dispatch: # all tests, on any branch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # A PR to main or a push to main (the release) uses PyPI versions only; devel uses the
@@ -14,42 +29,34 @@ env:
   UV_NO_SOURCES: ${{ (github.base_ref || github.ref_name) == 'main' }}
 
 jobs:
+  plan:
+    permissions:
+      actions: read
+      contents: read
+    uses: max-models/template-python/.github/workflows/shared_plan.yml@devel
+    with:
+      # what the PETSc job tests
+      paths: >-
+        src/patchwork/solvers src/patchwork/mesh src/patchwork/spaces src/patchwork/tests/unit
+        pyproject.toml uv.lock .github/workflows/test_pytest.yml
+
   pytest:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Set up uv and Python ${{ matrix.python-version }}
-        uses: astral-sh/setup-uv@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-          enable-cache: true
-
-      - name: Install project
-        run: uv sync --extra test
-
-      - name: Run tests with coverage
-        run: uv run pytest --cov --cov-report=xml --cov-report=term .
-
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage.xml
-          flags: python-${{ matrix.python-version }}
-          fail_ci_if_error: false
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
+    uses: max-models/template-python/.github/workflows/shared_pytest.yml@devel
+    with:
+      level: ${{ needs.plan.outputs.level }}
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   # The distributed solve (NodalPoisson(backend="petsc")) and the other MPI tests under
   # mpirun: PETSc, petsc4py and Open MPI from conda-forge, which has binaries (the petsc
   # extra from PyPI builds PETSc from source).
   pytest-petsc:
+    needs: plan
+    if: needs.plan.outputs.touched == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash -el {0}
@@ -80,9 +87,10 @@ jobs:
           # on one machine the shared-memory transport of ob1 is all the tests need
           OMPI_MCA_pml: ob1
           OMPI_MCA_osc: ^ucx
+          SELECT: ${{ needs.plan.outputs.level == 'full' && 'slow or not slow' || 'not slow' }}
         run: |
           python -c "from petsc4py import PETSc; print(PETSc.Sys.getVersion())"
-          python -m pytest -ra \
+          python -m pytest -ra -m "$SELECT" \
             src/patchwork/tests/unit/test_distributed.py \
             src/patchwork/tests/unit/test_distributed_multigrid.py \
             src/patchwork/tests/unit/test_centered_scheme.py \
@@ -97,13 +105,15 @@ jobs:
 
 
   # The same fields and kernel tests under mpiexec: the parallel ones check that fields and
-  # deposits do not depend on the number of ranks.
+  # deposits do not depend on the number of ranks. A light run has only those (marked "mpi").
   mpi:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        ranks: [2, 4]
+        ranks: ${{ fromJSON(needs.plan.outputs.level == 'full' && '[2, 4]' || '[2]') }}
 
     # a rank that waits for another forever would hold the runner for six hours
     timeout-minutes: 30
@@ -133,9 +143,11 @@ jobs:
           uv pip install --no-binary mpi4py mpi4py
 
       - name: Run the fields and kernel tests under mpiexec -n ${{ matrix.ranks }}
+        env:
+          SELECT: ${{ needs.plan.outputs.level == 'full' && '--with-mpi' || '--only-mpi' }}
         run: |
           mpiexec -n ${{ matrix.ranks }} --oversubscribe .venv/bin/python -m pytest -q \
-            -p no:cacheprovider --with-mpi -o faulthandler_timeout=600 \
+            -p no:cacheprovider "$SELECT" -o faulthandler_timeout=600 \
             src/patchwork/tests/fields src/patchwork/tests/kernels
 
       - name: Run the MPI example
@@ -166,16 +178,32 @@ jobs:
   # The one check that a PR into devel requires: it fails unless every job above passed.
   tests-ok:
     if: always()
-    needs: [pytest, pytest-petsc, mpi, no-direct-references]
+    needs: [plan, pytest, pytest-petsc, mpi, no-direct-references]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Check that every job passed
         env:
           RESULTS: ${{ toJSON(needs) }}
-          MAY_SKIP: "no-direct-references"
+          # a pull request that does not touch the solvers skips PETSc, a scheduled run without new
+          # commits all tests
+          MAY_SKIP: >-
+            no-direct-references
+            ${{ needs.plan.outputs.touched == 'false' && 'pytest-petsc' || '' }}
+            ${{ needs.plan.outputs.level == 'none' && 'pytest mpi' || '' }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$RESULTS" | jq -e --arg skip "$MAY_SKIP" 'all(to_entries[];
             .value.result == "success"
             or (.value.result == "skipped" and (.key | IN($skip | split(" ")[]))))' > /dev/null
+
+  # An issue when the full tests of devel fail, closed when they pass again.
+  report:
+    if: always() && github.event_name != 'pull_request' && !contains(fromJSON('["light", "none"]'), needs.plan.outputs.level)
+    needs: [plan, pytest, pytest-petsc, mpi, no-direct-references]
+    permissions:
+      actions: read
+      issues: write
+    uses: max-models/template-python/.github/workflows/shared_failure_issue.yml@devel
+    with:
+      results: ${{ toJSON(needs) }}

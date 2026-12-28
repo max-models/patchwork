@@ -72,6 +72,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- CI: a pull request into `devel` runs the tests not marked `slow` on Python 3.13, the MPI tests on two ranks, the PETSc tests
+  if it touches the solvers, and only the notebooks it changes. All tests run every night on `devel` and on pull requests into
+  `main`. A failure outside of pull requests opens an issue.
 - The file of `AMRHierarchy.save` holds one dataset per field (`fields/<name>`, with the start of every
   patch in `offsets/<name>`), not one per patch and field. With five fields on
   4160 patches of 8 x 8 cells a save takes 0.055 s instead of 0.89 s and a load 0.33 s instead of 1.4 s.

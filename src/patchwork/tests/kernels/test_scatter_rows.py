@@ -344,6 +344,7 @@ for dtype in (np.float64, np.float32):
 """
 
 
+@pytest.mark.slow
 def test_without_a_compiler_the_numpy_version_runs(tmp_path):
     """And LINEAR takes scatter_linear_3d."""
     code = """
@@ -371,6 +372,7 @@ np.testing.assert_allclose(field.ravel(), expected, rtol=1e-12, atol=1e-12)
     )
 
 
+@pytest.mark.slow
 def test_grids_beyond_32_bit_indices(tmp_path):
     """The 64-bit indices, for grids too large to test: built to start at two nodes."""
     _cpp()

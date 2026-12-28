@@ -176,6 +176,7 @@ def _run(kernel, arguments: tuple) -> list:
     return [a for a in copies if isinstance(a, np.ndarray) and a.dtype == float]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name", sorted(KERNEL_CASES))
 def test_the_compiled_block_kernels_give_what_the_numpy_ones_give(name: str) -> None:
     """Every kernel on every level, every mode, Pyccel against NumPy."""

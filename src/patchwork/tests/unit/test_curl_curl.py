@@ -42,6 +42,7 @@ def error(solver: CurlCurl, potential: np.ndarray, exact: np.ndarray) -> float:
     return float(np.sqrt(abs(difference @ solver.edges.mass() @ difference)))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mass", ["lumped", "consistent"])
 def test_curl_curl_converges_on_refined_patches(mass: str) -> None:
     errors = []

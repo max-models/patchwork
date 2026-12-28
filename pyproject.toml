@@ -77,7 +77,7 @@ docs = [
   # the Profiling section (make profiling)
   "scope-profiler[pproc,site]>=0.10.0",
 ]
-test = [ "hypothesis", "methodcard[symbolic]", "pytest", "pytest-cov", "pytest-mpi", "simgeometry>=0.2.1", "patchwork-amr[plot,amg,hdf5]" ]
+test = [ "hypothesis", "methodcard[symbolic]", "pytest", "pytest-cov", "pytest-mpi", "pytest-xdist", "simgeometry>=0.2.1", "patchwork-amr[plot,amg,hdf5]" ]
 
 [project.urls]
 Source = "https://github.com/max-models/patchwork"
@@ -130,6 +130,7 @@ testpaths = [ "src" ]
 addopts = "-ra"
 markers = [
   "convergence: an order-of-accuracy test of a method card",
+  "slow: takes seconds; left out of the pull requests into devel",
   "mpi: tests run under mpiexec with --with-mpi (pytest-mpi)",
 ]
 

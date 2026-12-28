@@ -78,6 +78,7 @@ def test_bounded_axes_leave_the_last_edges_empty(ndim, periodic):
             assert np.all(last == 0.0)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("ndim", "periodic"), CASES)
 def test_numpy_and_pyccel_kernels_agree(ndim, periodic):
     grid = _grid(ndim, periodic, seed=4)

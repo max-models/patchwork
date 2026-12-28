@@ -211,6 +211,7 @@ def test_a_plane_surface_is_exact(cut, fraction):
     np.testing.assert_allclose(found[outside], linear(x, y)[outside], atol=1.0e-9)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name", [None, "tokamak"])
 def test_three_dimensions(name):
     """A ball in a box and in a torus."""

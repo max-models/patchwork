@@ -576,6 +576,7 @@ def test_every_pyccel_kernel_has_a_compiled_version():
         assert (folder / name / f"{name}_cpp.cpp").is_file(), name
 
 
+@pytest.mark.slow
 def test_every_cpp_kernel_builds_where_there_is_a_compiler():
     """The tests of a version skip when it is not available: a failed build fails here."""
     if emulation_compiler() is None:

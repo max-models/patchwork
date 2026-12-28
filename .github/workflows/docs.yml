@@ -2,7 +2,8 @@ name: Docs
 
 # The Astro + Starlight site in docs/: hand-written pages, the executed notebooks and the API
 # reference. Built on every push and pull request with the shared workflow of
-# max-models/maxpages; deployed to GitHub Pages from devel.
+# max-models/maxpages; deployed to GitHub Pages from devel. A pull request into devel runs only
+# the notebooks it changes; the push to devel runs all of them.
 
 on:
   push:
@@ -87,3 +88,14 @@ jobs:
           echo "$RESULTS" | jq -e --arg skip "$MAY_SKIP" 'all(to_entries[];
             .value.result == "success"
             or (.value.result == "skipped" and (.key | IN($skip | split(" ")[]))))' > /dev/null
+
+  # An issue when the build or the deployment of devel fails, closed when it works again.
+  report:
+    if: always() && github.event_name != 'pull_request'
+    needs: [docs]
+    permissions:
+      actions: read
+      issues: write
+    uses: max-models/template-python/.github/workflows/shared_failure_issue.yml@devel
+    with:
+      results: ${{ toJSON(needs) }}

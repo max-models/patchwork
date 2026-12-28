@@ -137,6 +137,7 @@ def check(count, asked):
     assert not failed, f"other than NumPy (kernel and version: arguments): {failed}"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("asked", "given", "count"),
     [

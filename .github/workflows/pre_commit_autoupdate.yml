@@ -15,3 +15,14 @@ permissions:
 jobs:
   pre-commit:
     uses: max-models/template-python/.github/workflows/shared_pre_commit_autoupdate.yml@devel
+
+  # An issue when the update fails, closed when it works again.
+  report:
+    if: always()
+    needs: [pre-commit]
+    permissions:
+      actions: read
+      issues: write
+    uses: max-models/template-python/.github/workflows/shared_failure_issue.yml@devel
+    with:
+      results: ${{ toJSON(needs) }}
