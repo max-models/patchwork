@@ -78,10 +78,7 @@ export default defineDocs({
 		{ label: 'Showcase', slug: 'showcase' },
 		{
 			label: 'Examples',
-			items: [
-				{ autogenerate: { directory: 'examples' } },
-				{ label: 'Scripts', items: [{ autogenerate: { directory: 'example-scripts' } }] },
-			],
+			items: [{ autogenerate: { directory: 'examples' } }],
 		},
 		{
 			label: 'Guides',

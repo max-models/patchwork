@@ -373,9 +373,10 @@ src/patchwork/fields/
   tests/unit/            Field, weightings, edges, splines, clamped, density, evaluate, method cards
   tests/kernels/         catalog/Pyccel builds, C++ against NumPy, CUDA emulated on the CPU, Metal, threaded and C scatters
   tests/parallel/        test_field_mpi.py: results independent of the number of ranks
-examples/                01-18 example scripts (rendered as docs pages), mpi/deposit_on_ranks.py
-tutorials/               notebooks: getting_started, gather_and_scatter, mpi_and_halos, kernels
-docs/                    Astro/Starlight site; tools/examples.py renders examples/; hero.py; live demo
+examples/                mpi/deposit_on_ranks.py
+tutorials/               notebooks: getting_started, gather_and_scatter, mpi_and_halos, kernels,
+                         prescribed_fields, and fields/ with one topic each (deposits, filters, edges, faces, kernels)
+docs/                    Astro/Starlight site; hero.py; live demo
 scripts/check_pypi_dependencies.py   CI check that main pulls max-models deps from PyPI
 ```
 
@@ -505,8 +506,6 @@ into the physical one.
   threaded scatter), `parallel/test_field_mpi.py` (marked `mpi`; run with
   `mpiexec -n 2 python -m pytest --with-mpi`). CI runs serially and under `mpiexec -n 2` and
   `-n 4`, plus `examples/mpi/deposit_on_ranks.py` under MPI.
-- `examples/NN_*.py` (the numbered field scripts): scripts whose first docstring line is the docs title; `make docs-examples`
-  (`docs/tools/examples.py`) runs them and publishes their plots.
 - `tutorials/*.ipynb` (including the field notebooks): executed and converted into docs pages by starlight-notebooks
   (`make docs-notebooks`).
 - `docs/`: hand-written pages under `docs/src/content/docs/` (getting started, development,

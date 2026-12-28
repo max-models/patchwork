@@ -10,6 +10,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `AMRHierarchy.to_xarray(level=..., composite=True)`: the whole domain on the grid of one level, each cell with the value of
   the finest patch around it, for pictures of a solution. `AMRHierarchy.corners` gives the corners of all patches, their
   outlines in plasma-plots.
+- Eighteen tutorials on fields in `tutorials/fields/`, with interactive figures: deposits, weightings, filters, velocity
+  moments, test particles, edge currents, fields on faces and the kernels. They replace the numbered scripts of `examples/`
+  and the Scripts pages of the docs.
 - The docs have a Showcase page: eleven notebooks with interactive films (wildfire, milk in coffee, Kelvin-Helmholtz,
   Rayleigh-Taylor, a smoke ring at a wall, a drop splash, shock diamonds, a tsunami, Turing patterns, a snowflake and a
   Mandelbrot zoom), each with its NumPy solver on patches and a check of the result.
