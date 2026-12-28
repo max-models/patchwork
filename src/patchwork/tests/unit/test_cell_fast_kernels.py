@@ -21,6 +21,7 @@ from patchwork.kernels.cell_level_apply import kernel as apply_kernel
 from patchwork.kernels.cell_level_setup import kernel as setup_kernel
 from patchwork.kernels.cell_transfer import kernel as transfer_kernel
 from patchwork.kernels.cell_vector import kernel as vector_kernel
+from patchwork.solvers import cell_fast, cell_operator
 from patchwork.solvers.cell_fast import NotConvergedError
 from patchwork.solvers.cell_operator import CellMultigridBackend
 
@@ -811,3 +812,110 @@ def test_a_solve_that_stalls_above_rounding_is_refused(
         monkeypatch.setattr(solver, "_attainable", lambda: 0.0)
         with pytest.raises(NotConvergedError):
             solver.solve_prepared()
+
+
+def _wavy_diffusion(mesh: AMRHierarchy) -> np.ndarray:
+    x, y = CompositeCells(mesh).centers.T
+    return 1.0 + 0.5 * np.sin(2.0 * np.pi * x) * np.sin(3.0 * np.pi * y)
+
+
+@pytest.mark.parametrize("implementation", ["cpp", "numpy"])
+@pytest.mark.parametrize("reaction", [1.0, -60.0])
+@pytest.mark.parametrize("n", [16, 20])
+def test_the_coarsest_solve_is_exact(
+    monkeypatch: pytest.MonkeyPatch, n: int, reaction: float, implementation: str
+) -> None:
+    """With no level but the coarsest one, a single iteration solves to single precision."""
+    monkeypatch.setattr(cell_fast, "uniform_sizes", lambda n: [])
+    monkeypatch.setattr(cell_operator, "FAST_MULTIGRID_MIN_CELLS", 0)
+    mesh = AMRHierarchy(base_shape=(n, n))
+    options = {"diffusion": _wavy_diffusion(mesh), "reaction": reaction}
+    source = np.random.default_rng(n).random(n * n)
+    with xp.kernels.use_host_kernel_implementation(implementation):
+        operator = CellOperator(
+            mesh,
+            backend=CellMultigridBackend(rtol=1.0e-4, max_iterations=1),
+            **options,
+        )
+        found = operator.solve(source)
+        assert cell_fast.solve_kernel.selected() == implementation
+    (level,) = operator.solver.levels
+    assert level["band"] == (20 if n == 20 else 0)
+    assert operator.iterations == 1
+    exact = CellOperator(mesh, backend="lu", **options)
+    np.testing.assert_allclose(found, exact.solve(source), rtol=0, atol=1e-5)
+    # the Python cycle too; the operator is the matrix of the LU
+    load = np.random.default_rng(1).random(n * n)
+    alone = operator.solver._vcycle(0, load).astype(float)
+    # without pivoting the factor of an indefinite matrix loses up to two digits
+    atol = 1e-4 if reaction > 0 else 1e-3
+    np.testing.assert_allclose(exact.matrix @ alone, load, rtol=0, atol=atol)
+
+
+def test_a_band_factor_goes_on_after_a_pivot_of_zero() -> None:
+    """Two cells per row that only see each other: the matrix is singular."""
+    n = 4
+    sx, sy = np.zeros((2, n * n), dtype=np.float32)
+    sy[0::2] = 1.0
+    sy[3::4] = 5.0  # beyond the last cell of a row: not part of the matrix
+    factor = cell_fast.band_factor(np.ones(n * n, dtype=np.float32), sx, sy, n)
+    assert np.isfinite(factor).all()
+    np.testing.assert_array_equal(factor[0::2, 0], 1.0)
+    np.testing.assert_allclose(factor[1::2, 0], 1.0 / np.finfo(np.float32).eps)
+
+
+@pytest.mark.parametrize(
+    ("n", "coarsest", "band"), [(228, 57, 57), (240, 15, 0), (256, 4, 0)]
+)
+def test_auto_keeps_the_compiled_solver_with_a_large_coarsest_level(
+    n: int, coarsest: int, band: int
+) -> None:
+    mesh = AMRHierarchy(base_shape=(n, n))
+    options = {"diffusion": _wavy_diffusion(mesh), "reaction": 1.0}
+    operator = CellOperator(mesh, **options)
+    assert operator._fast_mode
+    last = operator.solver.levels[-1]
+    assert (last["n"], last["band"]) == (coarsest, band)
+    assert last["coarse_inv"].size == coarsest**2 * (band + 1 if band else coarsest**2)
+    source = np.random.default_rng(1).random(n * n)
+    found = operator.solve(source)
+    assert operator.iterations <= 9
+    exact = CellOperator(mesh, backend="lu", **options).solve(source)
+    np.testing.assert_allclose(found, exact, rtol=0, atol=1e-9 * np.abs(exact).max())
+
+
+def test_a_change_of_the_operator_factorizes_the_coarsest_level_again() -> None:
+    mesh = _mesh(100)
+    operator = CellOperator(mesh)
+    first = operator.solver.levels[-1]["coarse_inv"].copy()
+    for change, options in (
+        (lambda: operator.set_reaction(50.0), {"reaction": 50.0}),
+        (
+            lambda: operator.set_diffusion(_wavy_diffusion(mesh)),
+            {"reaction": 50.0, "diffusion": _wavy_diffusion(mesh)},
+        ),
+    ):
+        change()
+        assert operator._fast_mode
+        factor = operator.solver.levels[-1]["coarse_inv"]
+        assert np.abs(factor - first).max() > 1e-3
+        fresh = CellOperator(mesh, **options)
+        np.testing.assert_array_equal(factor, fresh.solver.levels[-1]["coarse_inv"])
+        np.testing.assert_array_equal(operator.solve(1.0), fresh.solve(1.0))
+        first = factor.copy()
+
+
+@pytest.mark.parametrize("reaction", [-60.0, 1e-2, 1e-6])
+def test_hard_reactions_with_a_banded_coarsest_level(reaction: float) -> None:
+    """An indefinite operator, and no flux with a reaction that single precision loses."""
+    n = 100
+    mesh = AMRHierarchy(base_shape=(n, n))
+    faces = {}
+    if reaction > 0:
+        faces = {f: Neumann(0.0) for f in ("x_lower", "x_upper", "y_lower", "y_upper")}
+    source = np.random.default_rng(1).random(n * n)
+    operator = CellOperator(mesh, faces=faces, reaction=reaction)
+    assert operator._fast_mode
+    assert operator.solver.levels[-1]["band"] == 25
+    exact = CellOperator(mesh, faces=faces, reaction=reaction, backend="lu")
+    np.testing.assert_allclose(operator.solve(source), exact.solve(source), rtol=1e-5)

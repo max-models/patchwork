@@ -27,7 +27,7 @@ struct LevelView {
     T* buf1;
     T* rhs;
     T* cinv;
-    int64_t cinv_m;
+    int band;  // cells in the band below the diagonal of the factor in cinv, 0 for a dense inverse
 };
 
 // The loops over a run of cells: functions of their own, so that the compiler knows that
@@ -258,6 +258,35 @@ inline void smooth_and_residual(
     stencil_faces<true>(lv, static_cast<const F*>(x), out, last, omega, arithmetic, symmetric);
 }
 
+// y -= factor * c and the sum of c * y over the band below the diagonal.
+template <typename F>
+inline void band_subtract(F* __restrict__ y, const F* __restrict__ c, F factor, int count) {
+#pragma omp simd
+    for (int k = 0; k < count; ++k) y[k] -= c[k] * factor;
+}
+
+template <typename F>
+inline F band_product(const F* __restrict__ y, const F* __restrict__ c, int count) {
+    F sum = F(0.0);
+#pragma omp simd reduction(+ : sum)
+    for (int k = 0; k < count; ++k) sum += c[k] * y[k];
+    return sum;
+}
+
+// Solve L D L^T x = b. Column j of the factor holds 1 / D_j and the `band` entries of L below it.
+template <typename F, typename B>
+inline void band_solve(const F* factor, int m, int band, const B* b, F* x) {
+    const int64_t stride = int64_t(band) + 1;
+    for (int j = 0; j < m; ++j) x[j] = F(b[j]);
+    for (int j = 0; j < m; ++j)
+        band_subtract(x + j + 1, factor + j * stride + 1, x[j], std::min(band, m - 1 - j));
+    for (int j = m - 1; j >= 0; --j) {
+        const F* column = factor + j * stride;
+        x[j] = x[j] * column[0]
+            - band_product(x + j + 1, column + 1, std::min(band, m - 1 - j));
+    }
+}
+
 // One V-cycle for the right-hand side b of level idx, from zero; returns the buffer of the
 // level that holds the result.
 template <typename F, typename B>
@@ -270,6 +299,10 @@ inline F* vcycle(
         const F* cinv = lv.cinv;
         const int m = lv.dense;
         F* out = lv.buf0;
+        if (lv.band > 0) {
+            band_solve(cinv, m, lv.band, b, out);
+            return out;
+        }
         for (int i = 0; i < m; ++i) {
             B sum = B(0.0);
             const F* row = cinv + int64_t(i) * m;
@@ -506,7 +539,7 @@ void cell_solve(
         lv.buf1 = data + row[10];
         lv.rhs = row[11] ? data + row[11] : nullptr;
         lv.cinv = row[12] ? data + row[12] : nullptr;
-        lv.cinv_m = row[13];
+        lv.band = int(row[14]);
     }
     PatchRows rows(n, npatches);
     rows.threads = patchwork_threads::team(m, CELL_MIN_PARALLEL);
