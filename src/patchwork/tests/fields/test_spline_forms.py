@@ -139,6 +139,7 @@ def test_the_cells_of_the_divergence_gather_the_divergence_of_the_face_field(
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize(("ndim", "periodic"), [(1, False), (2, True), (3, False)])
 def test_cells_and_faces_are_adjoint_and_compiled_like_numpy(degree, ndim, periodic):

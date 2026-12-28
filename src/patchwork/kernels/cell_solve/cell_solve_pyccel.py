@@ -36,5 +36,10 @@ def cell_solve(
     vol0: float,
     boundary_mask: int,
 ) -> None:
-    """Solve the dense composite system in place into ``x`` and write ``stats``."""
+    """Solve the dense composite system in place into ``x`` and write ``stats``.
+
+    ``stats`` holds the iterations, the relative residual, 1 if it is at most ``rtol``, and
+    why the solve ended otherwise: 1 for a breakdown, 2 if a restart from the true residual
+    did not halve it, 0 at ``max_iterations``.
+    """
     raise RuntimeError("the compiled cell_solve kernel is unavailable")

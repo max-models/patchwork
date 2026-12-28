@@ -100,6 +100,7 @@ def _previous(values, axis, periodic):
     )[tuple(slice(0, -1) if a == axis else slice(None) for a in range(values.ndim))]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 def test_clamped_axes_keep_the_charge_and_conserve_it_along_paths(ndim, degree):
@@ -202,6 +203,7 @@ def test_clamped_faces_of_the_curl_gather_the_curl_of_the_edge_field(degree):
     np.testing.assert_allclose(field / area[:, None], curl, atol=1e-5)
 
 
+@pytest.mark.slow
 def test_the_clamped_form_kernels_match_numpy():
     rng, grid, size, _, points = _clamped_case(3, 3, seed=9)
     for form, components in ((1, 3), (2, 3), (3, 1)):

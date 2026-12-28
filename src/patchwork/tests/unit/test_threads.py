@@ -51,6 +51,7 @@ def _job(threads: int, ranks: int = 0, *arguments: str) -> str:
     return lines[0]
 
 
+@pytest.mark.slow
 def test_halos_and_restriction_do_not_depend_on_the_threads(monkeypatch) -> None:
     """To the last bit: cells and nodes, 1D to 3D, small and large, periodic or not."""
     serial = _job(0)

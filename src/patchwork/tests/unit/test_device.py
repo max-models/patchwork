@@ -416,6 +416,7 @@ def test_the_multigrid_solve_stays_on_the_device() -> None:
     kernel_testing.run_in_fake_cupy_subprocess(SOLVE_CHECK, timeout=900)
 
 
+@pytest.mark.slow
 def test_the_default_multigrid_solve_on_the_device_gives_what_the_host_one_gives() -> (
     None
 ):
@@ -431,6 +432,7 @@ def test_the_default_multigrid_solve_on_the_device_gives_what_the_host_one_gives
     assert "DEVICE_SOLVE_OK 54 cases" in done.stdout
 
 
+@pytest.mark.slow
 def test_the_cell_solve_on_the_device_gives_what_the_host_one_gives() -> None:
     done = kernel_testing.run_in_fake_cupy_subprocess(
         "import cunumpy as xp\n"

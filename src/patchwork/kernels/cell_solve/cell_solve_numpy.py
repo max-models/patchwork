@@ -117,14 +117,14 @@ def cell_solve(
         child = views[idx + 1]
         child_b = child["rhs"]
         if child["kind"] == 0:
-            _transfer(work, child_b, lv["n"], lv["P"], 1)
+            _transfer(work, child_b, lv["n"], lv["P"], 1, boundary_mask)
         else:
-            _transfer(work, child_b, lv["n"], 1, 3)
+            _transfer(work, child_b, lv["n"], 1, 3, boundary_mask)
         child_x = vcycle(idx + 1, child_b)
         if child["kind"] == 0:
-            _transfer(child_x, xx, lv["n"], lv["P"], 4)
+            _transfer(child_x, xx, lv["n"], lv["P"], 4, boundary_mask)
         else:
-            _transfer(child_x, xx, lv["n"], 1, 5)
+            _transfer(child_x, xx, lv["n"], 1, 5, boundary_mask)
         apply_level(lv, xx, bb, work, 2, omega)
         for _ in range(extra):
             apply_level(lv, work, bb, xx, 2, omega)
@@ -256,7 +256,8 @@ def cell_solve(
     iterations = 0
     last_rel = 1.0
     converged = False
-    failed = False
+    failed = stalled = False
+    restarted_at = np.inf
     while iterations < int(max_iterations):
         iterations += 1
         rho_new = float(np.dot(b, r))
@@ -308,15 +309,19 @@ def cell_solve(
             if rel <= rtol:
                 converged = True
                 break
+            if rel > 0.5 * restarted_at:
+                stalled = True
+                break
+            restarted_at = rel
             r[:] = t
             p[:] = 0.0
             v[:] = 0.0
             rho = alpha = om = 1.0
-    if not converged:
+    if not converged and not stalled:
         outer_apply(x, t)
         t[:] = b - t
         last_rel = float(np.linalg.norm(t)) / bnorm
     stats[0] = float(iterations)
     stats[1] = last_rel
     stats[2] = 1.0 if converged else 0.0
-    stats[3] = 1.0 if failed else 0.0
+    stats[3] = 1.0 if failed else 2.0 if stalled else 0.0

@@ -126,6 +126,11 @@ def central_nested_eligible(
 MAX_COMPILED_ITERATIONS = 60
 
 
+#: The residual, in units of the rounding error of its terms, at which a multigrid
+#: solve ends although it is above ``rtol``. An LU leaves about 0.3 to 0.5.
+ROUNDING = 4.0
+
+
 class NotConvergedError(RuntimeError):
     """The compiled solver did not reach its tolerance."""
 
@@ -750,14 +755,16 @@ class CompiledCellSolver:
         child = self.levels[idx + 1]
         child_b = child["rhs"]
         if child["kind"] == "composite":
-            transfer_kernel(work, child_b, level["n"], level["P"], 1)
+            transfer_kernel(
+                work, child_b, level["n"], level["P"], 1, self.boundary_mask
+            )
         else:
-            transfer_kernel(work, child_b, level["n"], 1, 3)
+            transfer_kernel(work, child_b, level["n"], 1, 3, self.boundary_mask)
         child_x = self._vcycle(idx + 1, child_b)
         if child["kind"] == "composite":
-            transfer_kernel(child_x, x, level["n"], level["P"], 4)
+            transfer_kernel(child_x, x, level["n"], level["P"], 4, self.boundary_mask)
         else:
-            transfer_kernel(child_x, x, level["n"], 1, 5)
+            transfer_kernel(child_x, x, level["n"], 1, 5, self.boundary_mask)
         self._apply_level(level, x, b, work, 2, self.omega)
         for _ in range(extra):
             self._apply_level(level, work, b, x, 2, self.omega)
@@ -945,6 +952,19 @@ class CompiledCellSolver:
             f"iterations (relative residual {self.last_residual:.2e})"
         )
 
+    def _attainable(self) -> float:
+        """The relative residual that rounding leaves in the solution, a direct solve's.
+
+        ``|A| |x|`` is ``2 D |x| - A |x|`` with the diagonal ``D``, up to the few positive
+        couplings at the coarse-fine faces.
+        """
+        size = np.abs(self._x)
+        product = np.zeros_like(size)
+        self._apply_outer(size, product)
+        terms = 2.0 * self._outer_diag_full() * size - product + np.abs(self._b)
+        error = ROUNDING * float(np.finfo(float).eps) * float(np.linalg.norm(terms))
+        return error / float(np.linalg.norm(self._b))
+
     def solve_prepared(self) -> np.ndarray:
         """Solve the right-hand side in `prepare_rhs`; return the leaf solution."""
         self._ensure_workspace()
@@ -981,8 +1001,11 @@ class CompiledCellSolver:
         self.iterations = int(round(float(self._stats[0])))
         self.last_residual = float(self._stats[1])
         self.residuals = [self.last_residual]
-        if self._stats[2] < 0.5:
-            if self._stats[3] >= 0.5 and self.iterations < self.max_iterations:
+        converged, reason = self._stats[2] >= 0.5, int(self._stats[3])
+        if reason == 2:  # the residual stopped falling above the tolerance
+            converged = self.last_residual <= self._attainable()
+        if not converged:
+            if reason == 1 and self.iterations < self.max_iterations:
                 self._gmres_right(self._b, self.max_iterations - self.iterations)
             else:
                 raise NotConvergedError(

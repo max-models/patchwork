@@ -52,7 +52,7 @@ for n, p in ((4, 1), (12, 3), (124, 1), (128, 1), (128, 3), (256, 3)):
             for _ in range(3):
                 a = np.random.default_rng(mode).random(first).astype(dtype)
                 b = np.random.default_rng(mode + 9).random(second).astype(dtype)
-                transfer_kernel(a, b, n, p, mode)
+                transfer_kernel(a, b, n, p, mode, 5)
                 take(a, b)
         for symmetric in (0, 1):
             parts = [np.zeros(dense, dtype=dtype) for _ in range(4)]
@@ -118,7 +118,7 @@ def kernels(n):
         for mode in range(4)
     }
     calls |= {
-        f"transfer {mode}": lambda mode=mode: transfer_kernel(a, out, n, p, mode)
+        f"transfer {mode}": lambda mode=mode: transfer_kernel(a, out, n, p, mode, 15)
         for mode in range(6)
     }
     calls |= {
@@ -187,6 +187,7 @@ def _run(threads: str, job: str = JOB):
     return json.loads(result.stdout.splitlines()[-1])
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(emulation_compiler() is None, reason="no C++ compiler")
 def test_the_cell_kernels_and_the_solver_do_not_depend_on_the_threads(
     monkeypatch,

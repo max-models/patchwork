@@ -74,6 +74,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The tutorials are in one folder per topic (`tutorials/solvers/`, `tutorials/markers/`, ...), which are the categories of the
   docs' Examples, and the home page starts with films of the showcase. The addresses of the pages are the same.
+- CI: a pull request into `devel` runs the tests not marked `slow` on Python 3.13, the MPI tests on two ranks, the PETSc tests
+  if it touches the solvers, and only the notebooks it changes. All tests run every night on `devel` and on pull requests into
+  `main`. A failure outside of pull requests opens an issue.
 - The file of `AMRHierarchy.save` holds one dataset per field (`fields/<name>`, with the start of every
   patch in `offsets/<name>`), not one per patch and field. With five fields on
   4160 patches of 8 x 8 cells a save takes 0.055 s instead of 0.89 s and a load 0.33 s instead of 1.4 s.
@@ -85,6 +88,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   instead of 612 and 361 instead of 1141; the restriction in 2D takes 12 instead of 48 µs (256² cells) and 10 instead of 89
   (nodes) on 4 threads. The restriction finds the patches that lie over each other once per mesh, which makes the first
   call 40 to 60 µs longer. After 20 fills of a mesh its schedule is brought into a shorter form, which takes 0.5 to 3 ms once.
+- `regrid` of 2D cell-centered float64 fields is faster on large meshes, with the same patches and the same bits: with
+  4320 patches on 11 levels it takes 51 instead of 220 ms with the field on an RTX PRO 4000. The
+  clustering keeps masks of the part of a level around its tags instead of the whole level (tags in opposite corners still
+  need all of it), and the move of the fields finds the patches over a new one without comparing all pairs.
 - The compiled solver behind `CellOperator(backend="multigrid")` on nested 2D patches makes fewer passes over the
   memory: a solve with 655 360 cells takes 74 instead of 104 ms on 4 threads and 138 instead of 181 on one. On a mesh of
   5760 cells it is 8 to 10 % (0.07 ms) slower. The arithmetic is the same up to rounding, which can move the end of the
@@ -168,6 +175,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CellOperator(backend="multigrid")` on nested 2D patches needs at most 11 iterations with no flux on some or all sides (160 x 160 cells, 3
+  levels, a reaction of 1), not 19 to 60; without a fixed side a small reaction still takes more, 15 at 1e-4. The cause: the correction of the coarser levels was mirrored at every side as for a fixed value. A solve also
+  ends where rounding stops the residual above the tolerance, as in the general multigrid. It used to go on to 60 iterations
+  and then solve again with the general one; with 3 levels of 512 x 512 cells such a solve takes 0.10 s instead of 0.87 s.
 - `AMRHierarchy.to_xarray`, `Patch.local_cell_centers` and the other coordinates of a patch compute only the nodes of the patch: they built
   all nodes of its level, which for 30 nested levels are more than fit in memory.
 - `CellMultigridBackend(smoothing_steps=0)` on nested 2D patches starts each cycle at zero, not at what the last one

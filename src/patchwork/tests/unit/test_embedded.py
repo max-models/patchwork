@@ -102,6 +102,7 @@ def test_disc_converges_second_order_and_matches_area() -> None:
     assert min(orders) > 2.0
 
 
+@pytest.mark.slow
 def test_sphere_and_cylinder_converge_second_order_3d() -> None:
     sphere_volume = 4.0 / 3.0 * np.pi * 0.3**3
     for n in (8, 16, 32):

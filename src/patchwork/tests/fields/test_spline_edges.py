@@ -42,6 +42,7 @@ def _case(ndim, periodic, seed=0, n=200, reach=3.0):
     return grid, start, end, charges, edges
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("ndim", "periodic"), CASES)
 def test_degree_one_is_whitney(ndim, periodic):
     grid, start, end, charges, edges = _case(ndim, periodic)
@@ -113,6 +114,7 @@ def test_the_current_is_the_transpose_of_the_gather(degree, ndim, periodic):
     assert float(np.sum(current * edges)) == pytest.approx(work, rel=1e-6, abs=1e-9)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize(("ndim", "periodic"), CASES)
 def test_compiled_edge_kernels_match_numpy(degree, ndim, periodic):

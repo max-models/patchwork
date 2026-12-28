@@ -296,6 +296,7 @@ def test_the_deposit_keeps_the_charge_and_is_the_transpose(name, degree) -> None
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("degree", "order"), [(2, 2), (3, 3)])
 @pytest.mark.parametrize("name", list(SHAPES))
 def test_the_gathered_gradient_converges(name, degree, order) -> None:
