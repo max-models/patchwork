@@ -6,10 +6,15 @@ refined, periodic, singular and odd meshes, with bodies, in 1D, 2D, r-z and 3D, 
 new coefficient and after new reactions; and the owned deposit, solve, fetch and node sum
 (`patchwork.spaces.owned`). Prints ``MPI_JOB_OK`` on rank 0 if all checks
 pass; a failed check aborts the job.
+
+The cycles agree to round-off with double values in the compiled one. With the argument
+``single`` it keeps its single-precision values, as for users: the cycles then agree to
+1e-5, the solutions as closely as in double.
 """
 
 from __future__ import annotations
 
+import sys
 import traceback
 
 import cunumpy as xp
@@ -27,12 +32,11 @@ from patchwork import (
 )
 from patchwork.solvers import multigrid
 
-# the serial cycle in double precision, so that both agree to round-off
-multigrid.CYCLE_VALUES = np.float64
-
 WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
 RANK = WORLD.Get_rank()
+#: How closely the cycles agree, by the values of the compiled one.
+CYCLE_TOLERANCE = {np.float64: 1e-10, np.float32: 1e-5}
 
 
 def check(condition: bool, message: str) -> None:
@@ -78,7 +82,10 @@ def check_pair(what: str, split: NodalPoisson, serial: NodalPoisson) -> None:
     expected = reference.cycle(values[serial.unknowns])
     found = cycled(split, serial, values)
     error = np.abs(found - expected).max() / np.abs(expected).max()
-    check(error < 1e-10, f"{what}: the cycle differs by {error:.2e}")
+    check(
+        error < CYCLE_TOLERANCE[multigrid.CYCLE_VALUES],
+        f"{what}: the cycle differs by {error:.2e}",
+    )
     check(
         np.array_equal(WORLD.bcast(found, root=0), found),
         f"{what}: rank {RANK} has another cycle than rank 0",
@@ -201,7 +208,8 @@ def reactions(what: str, split: NodalPoisson, serial: NodalPoisson) -> None:
         found = cycled(split, serial, values)
         error = np.abs(found - expected).max() / abs(expected).max()
         check(
-            error < 1e-10, f"{what}: the cycle with a reaction differs by {error:.2e}"
+            error < CYCLE_TOLERANCE[multigrid.CYCLE_VALUES],
+            f"{what}: the cycle with a reaction differs by {error:.2e}",
         )
         found = cycled(
             split, serial, values, lambda b: split.solver.solve(b, rtol=1e-3)
@@ -252,7 +260,7 @@ def owned() -> None:
     )
 
 
-def main() -> None:
+def cases() -> None:
     owned()
     faces = {"x_lower": Neumann(0.3), "x_upper": Dirichlet(lambda x, y: 1.0 + y)}
     pair = compare("a rectangle", rectangle, faces=faces, steps=2)
@@ -378,9 +386,18 @@ def main() -> None:
         print("MPI_JOB_OK", flush=True)
 
 
+def main(values: type = np.float64) -> None:
+    """Every case, with ``values`` in the matrices of the compiled cycle."""
+    before, multigrid.CYCLE_VALUES = multigrid.CYCLE_VALUES, values
+    try:
+        cases()
+    finally:
+        multigrid.CYCLE_VALUES = before
+
+
 if __name__ == "__main__":
     try:
-        main()
+        main(np.float32 if "single" in sys.argv[1:] else np.float64)
     except BaseException:
         traceback.print_exc()
         WORLD.Abort(1)

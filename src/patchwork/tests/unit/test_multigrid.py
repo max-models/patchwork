@@ -653,6 +653,25 @@ def test_single_precision_values_in_the_cycle_do_not_change_the_solution(
     assert 1e-12 < difference < 1e-4  # it did run in single precision
 
 
+@pytest.mark.parametrize("jump", [1e3, 1e6, 1e9])
+def test_single_precision_values_hold_at_a_jump_of_the_coefficient(
+    jump: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A disc that conducts ``jump`` times better: at most one iteration more."""
+    results = []
+    for values in (np.float32, np.float64):
+        monkeypatch.setattr("patchwork.solvers.multigrid.CYCLE_VALUES", values)
+        solver = _refined()
+        x, y = solver.nodes.cell_centers.T
+        inside = (x - 0.5) ** 2 + (y - 0.5) ** 2 < 0.05
+        solver.set_coefficient(np.where(inside, jump, 1.0))
+        assert _types(solver.solver)[1] == values
+        results.append((solver.solve(_source(solver)), solver.solver.iterations))
+    (single, count), (double, expected) = results
+    assert abs(count - expected) <= 1
+    assert np.allclose(single, double, rtol=0, atol=1e-9 * abs(double).max())
+
+
 def test_values_beyond_single_precision_and_orphans_keep_double() -> None:
     """New coefficients on one pattern: the transfers follow the type of the operators."""
     solver = _refined()
@@ -673,6 +692,19 @@ def test_values_beyond_single_precision_and_orphans_keep_double() -> None:
     assert multigrid._value_type([broken]) is np.float64
     backend = MultigridBackend(**GAUSS_SEIDEL)
     assert _types(_box_3d((24, 12, 12), backend=backend).solver)[1] == np.float64
+
+
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_read_only_arrays_are_taken(smoother: str) -> None:
+    backend = MultigridBackend(**{**GAUSS_SEIDEL, "smoother": smoother})
+    multigrid = NodalPoisson(_nested(32, 1), backend=backend).solver
+    b = np.ones(multigrid.matrix.shape[0])
+    expected, cycle = multigrid.solve(b), multigrid.cycle(b)
+    matrix = multigrid.matrix
+    for array in (b, matrix.data, matrix.indices, matrix.indptr):
+        array.flags.writeable = False
+    assert np.array_equal(multigrid.solve(b), expected)
+    assert np.array_equal(multigrid.cycle(b), cycle)
 
 
 def test_a_threaded_solve_gives_the_serial_one() -> None:

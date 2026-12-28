@@ -27,9 +27,10 @@ SETUP_JOB = JOB.with_name("_mpi_local_setup_job.py")
 MPIRUN = shutil.which("mpirun")
 
 
-def test_one_rank_gives_what_the_serial_multigrid_gives(capsys) -> None:
+@pytest.mark.parametrize("values", [np.float32, np.float64])
+def test_one_rank_gives_what_the_serial_multigrid_gives(capsys, values) -> None:
     """Every case of the job, in this process: the split levels without neighbours."""
-    _mpi_multigrid_job.main()
+    _mpi_multigrid_job.main(values)
     assert "MPI_JOB_OK" in capsys.readouterr().out
 
 
@@ -49,7 +50,7 @@ def test_with_cupy_as_the_active_backend() -> None:
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
 
 
-def _run(job: Path, ranks: int, backend: str = "numpy") -> None:
+def _run(job: Path, ranks: int, backend: str = "numpy", *arguments: str) -> None:
     """Run ``job`` under ``mpirun``; a rank that waits for another ends at the time limit."""
     assert MPIRUN is not None
     env = os.environ.copy()
@@ -59,7 +60,15 @@ def _run(job: Path, ranks: int, backend: str = "numpy") -> None:
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
     result = subprocess.run(
-        [MPIRUN, "-n", str(ranks), "--oversubscribe", sys.executable, str(job)],
+        [
+            MPIRUN,
+            "-n",
+            str(ranks),
+            "--oversubscribe",
+            sys.executable,
+            str(job),
+            *arguments,
+        ],  # fmt: skip
         capture_output=True,
         text=True,
         timeout=300,
@@ -84,6 +93,12 @@ def test_the_ranks_give_what_the_serial_multigrid_gives(
 ) -> None:
     """The same cycle on any number of ranks; see the job's docstring."""
     _run(JOB, ranks, backend)
+
+
+@needs_mpirun
+def test_the_ranks_agree_with_single_precision_values_in_the_serial_cycle() -> None:
+    """As users run it: the cycles agree to 1e-5, the solutions as in double."""
+    _run(JOB, 2, "numpy", "single")
 
 
 @needs_mpirun
