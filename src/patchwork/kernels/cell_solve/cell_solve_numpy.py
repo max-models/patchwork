@@ -1,5 +1,7 @@
 """The NumPy version of the compiled structured cell Krylov solver."""
 
+from typing import Any
+
 import numpy as np
 from scipy.linalg import get_blas_funcs
 
@@ -20,7 +22,7 @@ def coarsest_solve(factor, cells, band, b):
     if not band:
         return factor.reshape((cells, cells)) @ b
     columns = factor.reshape((cells, band + 1)).T  # as BLAS stores a lower band
-    solve = get_blas_funcs("tbsv", (factor,))
+    solve: Any = get_blas_funcs("tbsv", (factor,))
     x = solve(band, columns, b.astype(factor.dtype), lower=1, diag=1)
     return solve(band, columns, x * columns[0], lower=1, diag=1, trans=1)
 
