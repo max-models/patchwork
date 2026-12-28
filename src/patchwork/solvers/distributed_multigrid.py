@@ -107,6 +107,9 @@ SINGLE_SUM = 1e-10
 #: The iterations after which GMRES starts again.
 RESTART = 50
 
+#: The rows of a rank from which a kernel takes the scalar products.
+KERNEL_ROWS = 4096
+
 #: Power iterations for the largest eigenvalue of the Jacobi-preconditioned operator.
 POWER_ITERATIONS = 20
 
@@ -1606,8 +1609,10 @@ class DistributedMultigrid:
 
     def _dot(self, a: np.ndarray, b: np.ndarray) -> np.float64:
         """The scalar product over the ranks; ``a`` may be single precision."""
-        total = np.zeros(1)
-        if a.size:  # the kernels take no empty arrays
+        if a.size < KERNEL_ROWS:  # the call of a kernel takes longer than the sum
+            total = np.array([a @ b], dtype=float)
+        else:
+            total = np.empty(1)
             cg_dot(self.num_threads, a, b, total)
         return self._sum(total)[0]  # NumPy's: a division by it gives NaN, no error
 
@@ -1670,8 +1675,8 @@ class DistributedMultigrid:
 
     def _initial(
         self, b: np.ndarray, reference: float, rtol: float
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        """The starting guess of a Krylov solve (FMG or zero) and its residual."""
+    ) -> tuple[np.ndarray, np.ndarray | None, float]:
+        """The starting guess of a Krylov solve (FMG or zero), its residual and the residual's norm."""
         if self.initial_guess == "fmg" and self.num_distributed:
             x = self._fmg_guess(b, reference)
             residual = b - self._product(x)
@@ -1679,9 +1684,9 @@ class DistributedMultigrid:
             if norm <= rtol * reference:
                 self.residuals.append(norm / reference)
                 self.iterations = 1
-                return x, None
-            return x, residual
-        return np.zeros_like(b), b.copy()
+                return x, None, norm
+            return x, residual, norm
+        return np.zeros_like(b), b.copy(), reference
 
     def _conjugate_gradients(
         self,
@@ -1690,13 +1695,13 @@ class DistributedMultigrid:
         rtol: float,
         x: np.ndarray,
         residual: np.ndarray,
+        size: float,
     ) -> np.ndarray:
-        """Preconditioned CG from the initial guess ``x`` and residual ``b - A x``."""
+        """Preconditioned CG from ``x``, its residual ``b - A x`` and the residual's norm ``size``."""
         threads = self.num_threads
         image, square = np.empty_like(b), np.zeros(1)
         # the own part of the vector that the products read
         self._direction = direction = self.levels[0].vector[: b.size]
-        size = float(np.sqrt(self._dot(residual, residual)))
         before = 0.0
         for _ in range(self.max_iterations):
             scale = self._scale(size)
@@ -1722,9 +1727,10 @@ class DistributedMultigrid:
         rtol: float,
         x: np.ndarray,
         residual: np.ndarray,
+        size: float,
     ) -> np.ndarray:
         """Right-preconditioned GMRES from ``x``, which stops on the true residual."""
-        beta = float(np.sqrt(self._sum([residual @ residual])[0]))
+        beta = size
         while len(self.residuals) < self.max_iterations:
             size = min(RESTART, self.max_iterations - len(self.residuals))
             basis = np.empty((size + 1, b.size))
@@ -1828,12 +1834,12 @@ class DistributedMultigrid:
             reference = float(np.sqrt(self._sum([b @ b])[0]))
             if reference == 0.0:
                 return np.zeros_like(b)
-            start, residual = self._initial(b, reference, rtol)
+            start, residual, size = self._initial(b, reference, rtol)
             if residual is None:
                 x = start
             else:
                 krylov = self._conjugate_gradients if self.symmetric else self._gmres
-                x = krylov(b, reference, rtol, start, residual)
+                x = krylov(b, reference, rtol, start, residual, size)
             if self.singular:
                 volumes = self._own_volumes
                 mean, volume = self._sum([volumes @ x, volumes.sum()])
