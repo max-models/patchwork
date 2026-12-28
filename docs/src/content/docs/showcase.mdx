@@ -1,13 +1,14 @@
 ---
 title: Showcase
-description: Animations of fires, flows, shocks and crystals, each computed on adaptive patches in one notebook.
+description: Interactive films of fires, flows, shocks and crystals, each computed on adaptive patches in one notebook.
 tableOfContents: false
 ---
 
 import GalleryGrid from '@max-models/maxpages/components/GalleryGrid.astro';
 
-Each card opens a notebook with an animation, the equations, all of the code and a check of the result. The solvers
-are written in NumPy in the notebooks themselves; Patchwork gives them the mesh: the patches and their halos, regridding,
+Each card opens a notebook with an interactive film, the equations, all of the code and a check of the result. A film
+plays and has a slider for the time; zoom into it, read off the values under the cursor, or click on *patches* in its legend to
+hide their edges. The solvers are written in NumPy in the notebooks themselves; Patchwork gives them the mesh: the patches and their halos, regridding,
 fluxes that agree between coarse and fine cells, and Poisson's equation. Each runs in about two minutes or less on one core.
 
 <GalleryGrid

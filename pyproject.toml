@@ -69,6 +69,8 @@ docs = [
   "matplotlib>=3.10.9",
   "nbclient>=0.11.0",
   "nbformat>=5.11.1",
+  # the interactive figures of the tutorials
+  "plotly",
   # the shapes of the tutorials
   "simgeometry>=0.2.1",
   # the Profiling section (make profiling)
@@ -145,6 +147,7 @@ cunumpy = { git = "https://github.com/max-models/cunumpy", branch = "devel" }
 maybempi = { git = "https://github.com/max-models/maybempi", branch = "devel" }
 methodcard = { git = "https://github.com/max-models/methodcard", branch = "devel" }
 mpiarray = { git = "https://github.com/max-models/mpiarray", branch = "devel" }
+plasma-plots = { git = "https://github.com/max-models/plasma-plots", branch = "devel" }
 scope-profiler = { git = "https://github.com/max-models/scope-profiler", branch = "devel" }
 simgeometry = { git = "https://github.com/max-models/simgeometry", branch = "devel" }
 

@@ -625,7 +625,7 @@ class Patch:
         for axis, ((i0, _), (b0, b1)) in enumerate(
             zip(self.box, layout.index_bounds, strict=True)
         ):
-            nodes = hierarchy.node_positions(self.level, axis)[i0 + b0 : i0 + b1 + 1]
+            nodes = hierarchy._nodes_between(self.level, axis, i0 + b0, i0 + b1)
             axes.append(0.5 * (nodes[:-1] + nodes[1:]))
         return tuple(np.meshgrid(*axes, indexing="ij"))
 
@@ -646,28 +646,26 @@ class Patch:
         ):
             if on_nodes:
                 axes.append(
-                    hierarchy.node_positions(self.level, axis)[i0 + b0 : i0 + b1]
+                    hierarchy._nodes_between(self.level, axis, i0 + b0, i0 + b1 - 1)
                 )
             else:
-                nodes = hierarchy.node_positions(self.level, axis)[
-                    i0 + b0 : i0 + b1 + 1
-                ]
+                nodes = hierarchy._nodes_between(self.level, axis, i0 + b0, i0 + b1)
                 axes.append(0.5 * (nodes[:-1] + nodes[1:]))
         return tuple(np.meshgrid(*axes, indexing="ij"))
 
     def node_coordinates(self, hierarchy: AMRHierarchy) -> tuple[Any, ...]:
         """Coordinates of the nodes of the whole patch along each axis (1D arrays)."""
         return tuple(
-            hierarchy.node_positions(self.level, axis)[i0 : i1 + 1].copy()
+            hierarchy._nodes_between(self.level, axis, i0, i1).copy()
             for axis, (i0, i1) in enumerate(self.box)
         )
 
     def physical_bounds(self, hierarchy: AMRHierarchy) -> PhysicalBounds:
         """Physical interval (1D) or rectangle (2D) occupied by this patch."""
         return tuple(
-            (
-                float(hierarchy.node_positions(self.level, axis)[i0]),
-                float(hierarchy.node_positions(self.level, axis)[i1]),
+            tuple(
+                float(hierarchy._nodes_between(self.level, axis, i, i)[0])
+                for i in (i0, i1)
             )
             for axis, (i0, i1) in enumerate(self.box)
         )
@@ -1331,6 +1329,28 @@ class AMRHierarchy:
         """Whether a coordinate map takes the logical grid to the physical domain."""
         return self.map is not None and not self.map.is_identity
 
+    def _nodes_between(self, level: int, axis: int, first: int, last: int) -> Any:
+        """`node_positions` from node ``first`` to node ``last``, both included.
+
+        It computes only these: all nodes of a deep level can be more than fit in memory.
+        """
+        import numpy as np
+
+        cached = self._positions.get((level, axis))
+        if cached is not None:
+            return cached[first : last + 1]
+        index = np.arange(first, last + 1)
+        logical = self.bounds[axis][0] + index * self.spacing(level)[axis]
+        nodes = np.array(
+            logical if self.mapped else self.to_physical(axis, logical), dtype=float
+        )
+        if not self.mapped and self.axis_nodes[axis] is not None:
+            # the base nodes to the last bit: the end nodes lie on the bounds
+            ratio = self.refinement_ratio**level
+            base = index % ratio == 0
+            nodes[base] = np.asarray(self.axis_nodes[axis])[index[base] // ratio]
+        return nodes
+
     def node_positions(self, level: int, axis: int) -> Any:
         """Positions of the nodes of ``level`` along ``axis``: ``n + 1`` values.
 
@@ -1342,21 +1362,10 @@ class AMRHierarchy:
         them the nodes of finer levels evenly spaced (the map from the logical to the
         physical coordinate is linear in every base cell). Kept per level and axis.
         """
-        import numpy as np
-
         key = (level, axis)
         cached = self._positions.get(key)
         if cached is None:
-            count = self.level_shape(level)[axis]
-            logical = (
-                self.bounds[axis][0] + np.arange(count + 1) * self.spacing(level)[axis]
-            )
-            cached = np.array(
-                logical if self.mapped else self.to_physical(axis, logical), dtype=float
-            )
-            if not self.mapped and self.axis_nodes[axis] is not None:
-                # the base nodes to the last bit: the end nodes lie on the bounds
-                cached[:: self.refinement_ratio**level] = self.axis_nodes[axis]
+            cached = self._nodes_between(level, axis, 0, self.level_shape(level)[axis])
             cached.setflags(write=False)
             self._positions[key] = cached
         return cached
@@ -2161,6 +2170,7 @@ class AMRHierarchy:
         patch: Patch | None = None,
         fields: str | Sequence[str] | None = None,
         length_units: str | None = None,
+        composite: bool = False,
         root: int | None = None,
     ) -> xr.Dataset | None:
         """The fields of one ``level``, or of one ``patch``, as an ``xarray.Dataset``.
@@ -2174,8 +2184,13 @@ class AMRHierarchy:
 
         A level is one array over the smallest box around its patches, NaN where it has no
         patch (integer fields become floats there); where patches share a node it has the
-        value of the first of them in `patches`. Collective, like `gather`: with ``root``
-        the other ranks get ``None``. Needs xarray (``patchwork-amr[xarray]``).
+        value of the first of them in `patches`. With ``composite`` it covers the whole
+        domain instead: where the level has no patch, each cell has the value of the finest
+        coarser cell around it, as for a picture of the solution. That is for cell-centred
+        fields, and the level itself needs no patches.
+
+        Collective, like `gather`: with ``root`` the other ranks get ``None``. Needs xarray
+        (``patchwork-amr[xarray]``).
         """
         from patchwork.mesh.output import to_xarray
 
@@ -2185,8 +2200,20 @@ class AMRHierarchy:
             patch=patch,
             fields=fields,
             length_units=length_units,
+            composite=composite,
             root=root,
         )
+
+    def corners(self) -> np.ndarray:
+        """The lower and the upper corner of every patch, an ``(n, 2 ndim)`` array.
+
+        The rows are ``x0, y0, x1, y1`` in 2D, in the order of `patches`, base patches
+        included: the outlines of the patches, as ``plasma_plots`` draws them over a field
+        (``overlays={"cells": mesh.corners()}``). The positions are those of
+        `node_positions`, logical ones on a mapped hierarchy.
+        """
+        bounds = [patch.physical_bounds(self) for patch in self.patches]
+        return np.array([[ends[i] for i in (0, 1) for ends in box] for box in bounds])
 
     def _unchanged_raw_boxes(
         self,

@@ -7,7 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- The docs have a Showcase page: eleven notebooks with animations (wildfire, milk in coffee, Kelvin-Helmholtz,
+- `AMRHierarchy.to_xarray(level=..., composite=True)`: the whole domain on the grid of one level, each cell with the value of
+  the finest patch around it, for pictures of a solution. `AMRHierarchy.corners` gives the corners of all patches, their
+  outlines in plasma-plots.
+- The docs have a Showcase page: eleven notebooks with interactive films (wildfire, milk in coffee, Kelvin-Helmholtz,
   Rayleigh-Taylor, a smoke ring at a wall, a drop splash, shock diamonds, a tsunami, Turing patterns, a snowflake and a
   Mandelbrot zoom), each with its NumPy solver on patches and a check of the result.
 - `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
@@ -145,6 +148,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `AMRHierarchy.to_xarray`, `Patch.local_cell_centers` and the other coordinates of a patch compute only the nodes of the patch: they built
+  all nodes of its level, which for 30 nested levels are more than fit in memory.
 - `CellMultigridBackend(smoothing_steps=0)` on nested 2D patches starts each cycle at zero, not at what the last one
   left; and the NumPy version of the solver kernel takes the arithmetic mean at coarse-fine faces when asked to.
 - A solve with `MultigridBackend(smoother="gauss-seidel")` on several threads in a process forked from Python waited forever if the parent had solved before.

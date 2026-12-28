@@ -556,6 +556,79 @@ def test_a_level_as_a_dataset() -> None:
     )
 
 
+def test_the_whole_domain_from_the_finest_cells() -> None:
+    """Every cell has the value of the finest patch around it, up to the level asked for."""
+    mesh = build(COMM)
+    expected = np.full(mesh.level_shape(2), np.nan)
+    for patch in sorted(mesh.patches, key=lambda patch: patch.level):
+        for index, value in np.ndenumerate(mesh.gather(patch, "n")):
+            scale = 2 ** (2 - patch.level)
+            cell = [
+                (lo + i) * scale for (lo, _), i in zip(patch.box, index, strict=True)
+            ]
+            expected[tuple(slice(c, c + scale) for c in cell)] = value
+    data = mesh.to_xarray(level=2, fields=["n", "count"], composite=True)
+    np.testing.assert_array_equal(data["n"], expected)
+    assert np.isnan(expected).any()  # the corner that the base leaves out
+    assert data["count"].dtype == float
+    assert data["n"].attrs == mesh.to_xarray(level=2, fields="n")["n"].attrs
+    # a coarser picture leaves the finer patches out, a finer one needs none there
+    coarse = mesh.to_xarray(level=1, fields="n", composite=True)["n"]
+    fine = mesh.to_xarray(level=1, fields="n")["n"]
+    np.testing.assert_array_equal(
+        coarse.sel(x=fine.x, y=fine.y).where(fine.notnull()), fine
+    )
+    assert mesh.to_xarray(level=4, fields="n", composite=True).sizes["x"] == 256
+    if SIZE > 1:
+        only = mesh.to_xarray(level=2, fields="n", composite=True, root=0)
+        assert (only is None) == (RANK != 0)
+    with pytest.raises(ValueError, match="'phi' has the centering 'node'"):
+        mesh.to_xarray(level=1, fields="phi", composite=True)
+    with pytest.raises(ValueError, match="needs a level"):
+        mesh.to_xarray(patch=mesh.patches[0], fields="n", composite=True)
+
+
+def test_the_corners_of_the_patches() -> None:
+    mesh = AMRHierarchy((4, 8), bounds=((-1.0, 1.0), (0.0, 2.0)), comm=COMM)
+    mesh.add_patch(1, ((2, 6), (4, 12)))
+    np.testing.assert_allclose(mesh.corners(), [[-1, 0, 1, 2], [-0.5, 0.5, 0.5, 1.5]])
+    assert AMRHierarchy((4,), comm=COMM).corners().shape == (1, 2)
+
+
+def test_a_patch_deep_down_needs_only_its_own_nodes() -> None:
+    """All nodes of level 40 would be 128 TB."""
+    mesh = AMRHierarchy((16,), comm=COMM)
+    for level in range(1, 41):
+        mesh.add_patch(level, ((0, 16),))
+    mesh.allocate_field("n")
+    mesh.allocate_field("phi", centering="node")
+    patch, h = mesh.patches_at_level(40)[0], 2.0**-44
+    data = mesh.to_xarray(patch=patch)
+    np.testing.assert_allclose(data["x"], (np.arange(16) + 0.5) * h, rtol=1e-13)
+    np.testing.assert_allclose(data["x_node"], np.arange(17) * h, rtol=1e-13)
+    assert mesh.corners()[-1].tolist() == [0.0, 16 * h]
+    if patch.is_local:
+        (x,) = patch.local_cell_centers(mesh, "n")
+        assert set(x) <= set(data["x"].values)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_the_nodes_of_a_patch_are_those_of_its_level(cached: bool) -> None:
+    nodes = np.array([0.0, 0.1, 0.3, 0.7, 1.5])
+    mesh = AMRHierarchy((4, 4), axis_nodes=(nodes, None), comm=COMM)
+    mesh.add_patch(1, ((0, 8), (2, 6)))
+    patch = mesh.add_patch(2, ((4, 14), (6, 10)))
+    if cached:
+        for axis in range(2):
+            mesh.node_positions(2, axis)
+    own = patch.node_coordinates(mesh)
+    for axis, (low, high) in enumerate(patch.box):
+        np.testing.assert_array_equal(
+            own[axis], mesh.node_positions(2, axis)[low : high + 1]
+        )
+    assert own[0][0] == nodes[1]
+
+
 def test_datasets_of_other_geometries() -> None:
     mesh = AMRHierarchy(**GEOMETRIES["rz"], comm=COMM)
     mesh.allocate_field("n")
