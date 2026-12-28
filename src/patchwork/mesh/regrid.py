@@ -334,9 +334,6 @@ def _tag_layout(hierarchy: AMRHierarchy, key: tuple, nlevels: int) -> tuple:
 def _prepare_tag_meta(hierarchy: AMRHierarchy, name: str) -> tuple | None:
     """The tag kernel inputs of a hierarchy field, for the cached fast path."""
     flat = flat_field(hierarchy, name)
-    data = flat.data
-    if not isinstance(data, np.ndarray) or xp.is_gpu(data):
-        return None
     boxes, levels = _grid_meta(hierarchy)
     fast_halos = getattr(hierarchy, "_fast_halos", None)
     if fast_halos is not None and name in fast_halos:
@@ -416,7 +413,8 @@ def _gradient_tags_2d(
             patch_word_offsets,
             compact_total,
         ) = meta
-        data = flat.data
+        # found on the host: a field on the device is copied as a whole
+        data = xp.to_numpy(flat.data)
         shapes, tag_offsets, _total, _spans, _wo, _wt = cached
         words = np.zeros(max(compact_total, 1), dtype=np.int64)
         present = np.empty(1, dtype=np.int64)
@@ -1054,7 +1052,7 @@ def combine_tags(
         if int(level) != level or level < 0:
             raise ValueError(f"tags are given per level, not for {level!r}")
         shape = hierarchy.level_shape(int(level))
-        array = np.ascontiguousarray(np.asarray(values, dtype=bool))
+        array = np.ascontiguousarray(xp.to_numpy(values), dtype=bool)
         if array.shape != shape:
             raise ValueError(
                 f"tags of level {level} have the shape {array.shape}, not {shape}"
@@ -1077,11 +1075,13 @@ def _forbidden_cells(
         return None
     shape = hierarchy.level_shape(level)
     if callable(forbid):
-        values = np.asarray(forbid(*_centres(hierarchy, level)), dtype=bool)
+        values = np.asarray(
+            xp.to_numpy(forbid(*_centres(hierarchy, level))), dtype=bool
+        )
         return np.ascontiguousarray(np.broadcast_to(values, shape))
     if level not in forbid:
         return None
-    values = np.asarray(forbid[level], dtype=bool)
+    values = np.asarray(xp.to_numpy(forbid[level]), dtype=bool)
     if values.shape != shape:
         raise ValueError(
             f"forbid of level {level} has the shape {values.shape}, not {shape}"
@@ -1739,7 +1739,7 @@ def box_costs(
         values = cost.get(level)
         if values is None:
             values = np.zeros(shape)
-        values = np.asarray(values, dtype=float)
+        values = np.asarray(xp.to_numpy(values), dtype=float)
         if values.shape != shape:
             raise ValueError(
                 f"cost of level {level} has the shape {values.shape}, not {shape}"
