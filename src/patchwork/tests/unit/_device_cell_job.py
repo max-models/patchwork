@@ -311,6 +311,32 @@ def changes(compiled: bool) -> None:
         assert alone._beside[0] is made  # not assembled again
 
 
+def indefinite() -> None:
+    """``"auto"`` leaves a multigrid that breaks down on the device, ``"multigrid"`` raises."""
+    # the compiled solver takes -60, the general multigrid beside it does not
+    for reaction, compiled in ((-60.0, True), (-1000.0, False)):
+        operator = CellOperator(mesh_of(2, 1, 100), reaction=reaction)
+        assert type(operator.solver) is CompiledCellSolver
+        f = source_of(operator)
+        host = CellOperator(mesh_of(2, 1, 100), reaction=reaction, backend="lu")
+        expected = host.solve(f)
+        wrong = f.copy()
+        wrong[7] = np.nan
+        raises(RuntimeError, "the multigrid", operator, xp.to_cupy(wrong))
+        for _ in range(2):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                close_to(operator.solve(xp.to_cupy(f)), expected, reaction)
+            assert any("on the host" in str(w.message) for w in caught)
+        assert operator._fast_mode == compiled
+        close_to(xp.to_cupy(operator.solve(f)), expected, "a host source")
+    given = operator_of(
+        mesh_of(2, 1, 32), diffusion=1.0, reaction=-1000.0, coarsest=2000
+    )
+    f = source_of(given)
+    raises(RuntimeError, "broke down", given, xp.to_cupy(f))
+
+
 def coarsest() -> None:
     """More levels than on the host below a large coarsest one, or none."""
     limit, multigrid.DENSE_COARSEST = multigrid.DENSE_COARSEST, 100
@@ -424,6 +450,7 @@ def main() -> None:
     bodies()
     changes(compiled=False)
     changes(compiled=True)
+    indefinite()
     coarsest()
     on_the_host()
     other_cycles()

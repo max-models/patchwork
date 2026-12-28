@@ -202,6 +202,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CellOperator` with `backend="auto"` solves strongly indefinite operators (a large negative reaction, such as -1000 on 100 x 100
+  cells): once its multigrid does not converge it goes on with the LU, also for CuPy sources, where it raised. A source with NaN
+  or infinity still raises and no longer replaces the compiled solver on one rank.
 - `BlockFFTBackend` solves a 3D grid with fewer than two nodes per rank along the axis of its lines, where the blocks' own cut
   of that axis has them: 65 x 64 x 64 nodes were refused from 33 ranks on. `refuses` takes the blocks' process grid (`grid`).
 - `CellOperator` with no flux on all sides and a tiny reaction (1e-6 on 96 x 96 cells) stopped with `Singular matrix` when it

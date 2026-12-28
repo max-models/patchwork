@@ -681,7 +681,7 @@ class CellMultigrid:
             image = product(direction)
             curvature = float(direction @ image)
             if not np.isfinite(curvature) or curvature <= 0.0:
-                raise RuntimeError(
+                raise NotConvergedError(
                     "the multigrid-preconditioned CG solve broke down "
                     f"(curvature {curvature!r}, relative residual "
                     f"{self.last_residual:.2e})"
@@ -701,7 +701,7 @@ class CellMultigrid:
                 break
             direction = z + (rz_next / rz) * direction
             rz = rz_next
-        raise RuntimeError(
+        raise NotConvergedError(
             "the multigrid solve did not converge in "
             f"{self.max_iterations} iterations "
             f"(relative residual {self.last_residual:.2e})"
@@ -756,7 +756,7 @@ class CellMultigrid:
             self.last_residual = size / norm
             if size <= max(self.rtol * norm, self._attainable(solution, b)):
                 return solution
-        raise RuntimeError(
+        raise NotConvergedError(
             "the multigrid solve did not converge in "
             f"{self.iterations} iterations "
             f"(relative residual {self.last_residual:.2e})"
@@ -799,7 +799,7 @@ class CellMultigrid:
                 return solution
             if not np.isfinite(size):
                 break
-        raise RuntimeError(
+        raise NotConvergedError(
             "the multigrid solve did not converge in "
             f"{self.iterations} iterations "
             f"(relative residual {self.last_residual:.2e})"
@@ -932,7 +932,8 @@ class CellAutoBackend:
 
     On a mapped hierarchy or a complex operator it takes the LU. On several ranks too,
     unless `CellOperator` can take its compiled multigrid, which it does above
-    `AUTO_LU_UNKNOWNS_ON_RANKS`.
+    `AUTO_LU_UNKNOWNS_ON_RANKS`. Where the multigrid does not converge, `CellOperator`
+    goes on with the LU.
     """
 
     name = "auto"
@@ -1174,6 +1175,8 @@ class CellOperator:
     for every iterative backend (documented rule); mapped hierarchies
     refuse the iterative backends with a clear error and
     ``"auto"`` takes the LU there, as on small meshes.
+    On one rank ``"auto"`` goes on with the LU once `CellMultigrid` does not converge, as on
+    strongly indefinite operators (a large negative reaction); ``"multigrid"`` raises there.
 
     On several ranks every rank holds the whole operator and solves with its own LU.
     Only where the compiled multigrid fits (one centred ``n x n`` patch per level, a
@@ -2461,6 +2464,8 @@ class CellOperator:
         self._solver_backend_name: str | None = None
         self._chosen_backend: Any = None
         self._system: CellSystem | None = None
+        #: Whether `CellMultigrid` failed on this operator: ``"auto"`` takes the LU instead.
+        self._multigrid_failed = False
         self._fast_mode = False
         self._fast: CompiledCellSolver | None = None
         self._fast_options: dict[str, Any] | None = None
@@ -2650,6 +2655,8 @@ class CellOperator:
             else:
                 result = self._fast_unknowns(values, load)  # type: ignore[arg-type]
         except NotConvergedError:
+            if _ranks(comm) == 1 and not np.all(np.isfinite(solver._b)):
+                raise  # the source is at fault, not the solver
             # large jumps of the coefficient, or values outside the range of its
             # float32 levels: the general multigrid (on several ranks the LU of
             # `CellAutoBackend`) takes them, from here on
@@ -2921,6 +2928,8 @@ class CellOperator:
         """The backend for ``system``: ``"auto"`` chooses, complex falls back to LU."""
         backend: Any = self.backend
         if backend.name == "auto":
+            if self._multigrid_failed:
+                return backend.lu  # type: ignore[attr-defined]
             return backend.choose(system)  # type: ignore[attr-defined]
         if self._is_lu(backend):
             return backend
@@ -3302,6 +3311,22 @@ class CellOperator:
             return real + 1j * imag
         return solver.solve(np.ascontiguousarray(right_hand_side))
 
+    def _may_leave_multigrid(self, right_hand_side: Any) -> bool:
+        """Whether ``"auto"`` goes on with the LU after `CellMultigrid` failed.
+
+        Not for a right-hand side with NaN or infinity, which no solver takes.
+        """
+        finite = xp.get_array_module(right_hand_side).isfinite(right_hand_side)
+        return isinstance(self.backend, CellAutoBackend) and bool(finite.all())
+
+    def _leave_multigrid(self) -> None:
+        """Take the LU from here on; the compiled solver stays until it fails itself."""
+        with self._all_or_nothing():
+            self._multigrid_failed = True
+            self._beside = None
+            if not self._fast_mode:
+                self._new_matrix()
+
     def _ready_iterative(self) -> None:
         """Set the iterative solver up, or give it the current matrix."""
         if self.solver is None:
@@ -3364,6 +3389,8 @@ class CellOperator:
         self._check_layout()
         if _ranks(self.cells.hierarchy.comm) > 1:
             return None  # its multigrid runs on one rank
+        if self._multigrid_failed:
+            return None
         if self._fast_mode:
             return self._general_operator()
         if not self._num_unknowns or not isinstance(
@@ -3452,12 +3479,19 @@ class CellOperator:
             load = load * volumes
         right_hand_side = constant.copy()
         right_hand_side[: operator.free.size] += load if free is None else load[free]
-        solver = operator.solver
+        unknowns = None
         try:
-            unknowns = solver.solve(right_hand_side)
+            unknowns = operator.solver.solve(right_hand_side)
+        except NotConvergedError:
+            if not self._may_leave_multigrid(right_hand_side):
+                raise
         finally:
-            self.iterations = int(solver.iterations)
+            self.iterations = int(operator.solver.iterations)
             self.last_solve = "iterative"
+        if unknowns is None:
+            del operator
+            self._leave_multigrid()
+            return self._solve_on_device(source, potential, integrated, charge)
         if free is None:
             result = unknowns
         else:
@@ -3535,10 +3569,17 @@ class CellOperator:
             self._ready_iterative()
             try:
                 unknowns = self._solve_iterative(right_hand_side)
+            except NotConvergedError:
+                if not self._may_leave_multigrid(right_hand_side):
+                    raise
             finally:
                 self.iterations = int(getattr(self.solver, "iterations", 0))
                 self.last_solve = "iterative"
-        elif self._num_unknowns:
+            if unknowns is None:
+                # outside the handler, whose traceback keeps the multigrid alive
+                self._leave_multigrid()
+        if self._num_unknowns and unknowns is None:
+            self.last_solve = "direct"
             if self._factorization is None and self._preconditioner is not None:
                 unknowns = self._preconditioned(right_hand_side)
             if unknowns is None and self._factorization is None:
