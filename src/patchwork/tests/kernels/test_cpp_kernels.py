@@ -365,9 +365,10 @@ def test_csr_cg_step(rows, index, threads):
         _compare("csr_cg_step", args, 1e-12)
         args = _run("csr_cg_step", "cpp", args)
         image, x, residual, sums = args[-4:]
-        np.testing.assert_allclose(residual, b - matrix @ x, rtol=0, atol=1e-12)
+        size = max(1.0, *(np.abs(v).max(initial=0.0) for v in (b, x, image)))
+        np.testing.assert_allclose(residual, b - matrix @ x, rtol=0, atol=1e-13 * size)
         np.testing.assert_allclose(sums[2], residual @ residual, rtol=1e-12)
-        np.testing.assert_allclose(image, matrix @ args[5], rtol=0, atol=1e-13)
+        np.testing.assert_allclose(image, matrix @ args[5], rtol=0, atol=1e-14 * size)
         args[4] = residual / 2.5
     assert rows < 2 or sums[2] < before
 
