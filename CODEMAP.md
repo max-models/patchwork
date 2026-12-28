@@ -72,6 +72,7 @@ src/patchwork/
   kernels/               compiled kernels of the fields and of the AMR spaces, one folder each
     locate_points/  cell_keys/  owner_points/  owner_masks/  deposit_nodes/
     deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/  gather_blocks/  multigrid_vcycle/  csr_cg_step/
+    csr_apply/  csr_relax/  csr_smooth/  cg_update/  (the multigrid split over the ranks)
     gather_linear_*  scatter_linear_*  gather_quadratic_* ...  scatter_patches_*  gather_patches_*
                          (catalog.py lists the field kernels)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
@@ -273,8 +274,8 @@ the `multigrid_vcycle` kernel (Gauss-Seidel, single-precision matrices, and vect
 `csr_chebyshev` and `csr_combine`). `solvers/distributed_multigrid.py` splits the levels above
 `GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, each rank's box of every level
 from `LeafLattice` without any `CompositeNodes`, `_Level` per level, ghosts by
-persistent messages in `_Halo`, `scipy.sparse` single-precision Chebyshev by default or kernels
-`csr_relax` and `csr_apply` for Gauss--Seidel) and runs the levels below on every rank
+persistent messages in `_Halo`; kernels on each rank's threads: `csr_smooth`, single-precision Chebyshev, by
+default or `csr_relax` for Gauss--Seidel, `csr_apply` for products and transfers, `cg_update`) and runs the levels below on every rank
 (`VCycle`).
 
 Kernels (`src/patchwork/kernels/`): each folder has `__init__.py` defining

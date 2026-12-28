@@ -7,13 +7,17 @@ after every colour (``multigrid_vcycle`` runs all colours of all levels on one r
 
 The rows ``[low, high)`` are one colour: they do not couple, so the result does not depend
 on ``num_threads``. ``x`` holds the rank's own values, numbered as the rows, and then its
-ghosts.
+ghosts. ``ptr`` and ``idx`` may be 32-bit.
 """
+
+from typing import TypeVar
+
+I = TypeVar("I", "int32", "int64")  # noqa: E741, F821 -- Pyccel types
 
 
 def csr_relax(
-    ptr: "int[:]",
-    idx: "int[:]",
+    ptr: "I[:]",
+    idx: "I[:]",
     val: "float[:]",
     low: int,
     high: int,

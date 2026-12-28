@@ -7,9 +7,10 @@
 #include "cunumpy/array_view.cuh"
 #include "cunumpy/index.cuh"
 
-extern "C" __global__ void csr_relax(
-    Array1D<long long> ptr,
-    Array1D<long long> idx,
+template <typename Index>
+__global__ void csr_relax(
+    Array1D<Index> ptr,
+    Array1D<Index> idx,
     Array1D<double> val,
     long long low,
     long long high,
