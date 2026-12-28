@@ -2,14 +2,16 @@ name: Docs
 
 # The Astro + Starlight site in docs/: hand-written pages, the executed notebooks and the API
 # reference. Built on every push and pull request with the shared workflow of
-# max-models/maxpages; deployed to GitHub Pages from devel. A pull request into devel runs only
-# the notebooks it changes; the push to devel runs all of them.
+# max-models/maxpages; deployed to GitHub Pages from devel. A pull request into devel and the
+# push to devel run only the notebooks that changed; the nightly run runs all of them.
 
 on:
   push:
     branches: ["main", "devel"]
   # any base: a stacked pull request targets the branch below it
   pull_request:
+  schedule:
+    - cron: "51 1 * * *"
   workflow_dispatch:
 
 permissions:
@@ -29,6 +31,7 @@ jobs:
       extras: docs mpi
       apt-packages: "libopenmpi-dev openmpi-bin"
       pyodide: true
+      nightly: true
       # fetch the profiling runs and write the Profiling section (profiling/profiling.yaml)
       pre-build: make profiling PYTHON=.venv/bin/python
       smoke-paths: |
