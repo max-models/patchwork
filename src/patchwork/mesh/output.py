@@ -13,8 +13,14 @@ The file::
     /levels, /boxes         level and box (cells of the level) of every patch
     /rank_groups            index of each patch's group of ranks in the JSON's "rank_groups"
     /axis_nodes/<axis>      base nodes of a graded axis
-    /patches/<number>/<field>   the values of a field on a patch, without halos
+    /fields/<field>         the values of a field on all patches, without halos, one patch
+                            after another (each in C order)
+    /offsets/<field>        where the values of every patch start in it
     /attributes             attributes: those of the hierarchy (`AMRHierarchy.attrs`)
+
+The patches of one rank follow each other in ``/fields/<field>``, so a rank writes and reads
+long runs of values and not one dataset per patch, of which HDF5 handles some 20,000 in a
+second.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import math
 import os
 import sys
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -31,17 +38,27 @@ import numpy as np
 import scope_profiler as sp
 
 from patchwork._profiling import PROFILE_TAGS
-from patchwork.mesh.hierarchy import AMRHierarchy, IndexBox, Patch, staggering
+from patchwork.mesh.hierarchy import (
+    _GATHER_TAG,
+    AMRHierarchy,
+    IndexBox,
+    Patch,
+    staggering,
+)
 from patchwork.mesh.mapping import MAPS
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     import xarray as xr
 
 FORMAT = "patchwork hierarchy"
 #: The version of the layout of the file; a file of another version is refused.
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+
+
+#: How much of a field is copied, sent, written or read at once, in bytes.
+_RUN_BYTES = 4 * 2**20
 
 
 def _h5py() -> Any:
@@ -159,6 +176,27 @@ def _header(hierarchy: AMRHierarchy, groups: list[tuple[int, ...]]) -> str:
     )
 
 
+def _point_shape(patch: Patch, nodal: Sequence[bool]) -> tuple[int, ...]:
+    """The number of values of a field on a patch, by axis."""
+    return tuple(n + on for n, on in zip(patch.shape, nodal, strict=True))
+
+
+def _starts(hierarchy: AMRHierarchy, centering: str) -> tuple[np.ndarray, int]:
+    """Where the values of every patch start in a field's dataset, and its length.
+
+    The patches are in the order of the first rank that holds them, then of their numbers.
+    """
+    nodal = staggering(centering, hierarchy.ndim)
+    patches = hierarchy._patches
+    sizes = np.array(
+        [math.prod(_point_shape(patch, nodal)) for patch in patches], dtype=np.int64
+    )
+    order = np.argsort([patch.ranks[0] for patch in patches], kind="stable")
+    starts = np.empty_like(sizes)
+    starts[order] = np.cumsum(sizes[order]) - sizes[order]
+    return starts, int(sizes.sum())
+
+
 def _write_mesh(handle: Any, hierarchy: AMRHierarchy, attrs: dict[str, Any]) -> None:
     """Write everything but the fields."""
     handle.attrs["format"] = FORMAT
@@ -174,14 +212,67 @@ def _write_mesh(handle: Any, hierarchy: AMRHierarchy, attrs: dict[str, Any]) -> 
     for axis, nodes in enumerate(hierarchy.axis_nodes):
         if nodes is not None:
             handle[f"axis_nodes/{axis}"] = nodes
+    for name, spec in hierarchy._field_specs.items():
+        starts, _ = _starts(hierarchy, spec["centering"])
+        handle[f"offsets/{_dataset_name(name)}"] = starts
     group = handle.create_group("attributes")
     for key, value in attrs.items():
         group.attrs[key] = value
 
 
-def _dataset_path(number: int, name: str) -> str:
-    """Where the file keeps field ``name`` of the patch with this ``number``."""
-    return f"patches/{number:06d}/{_dataset_name(name)}"
+def _in_rows(patch: Patch, spec: dict[str, Any]) -> bool:
+    """Whether the block of a rank is one piece of the file.
+
+    It is not where several ranks split a patch along another axis than the first.
+    """
+    return len(patch.ranks) == 1 or spec["split"] in (None, 0, (0,), [0])
+
+
+def _own_blocks(
+    hierarchy: AMRHierarchy, name: str, starts: np.ndarray
+) -> Iterator[tuple[int, np.ndarray]]:
+    """The blocks of a field that this rank writes, and where each starts in the file."""
+    rank = hierarchy.comm.Get_rank()
+    spec = hierarchy._field_specs[name]
+    patches = hierarchy._patches
+    mine = [i for i, p in enumerate(patches) if p.is_local and _in_rows(p, spec)]
+    for number in sorted(mine, key=lambda i: starts[i]):
+        array = patches[number].field(name)
+        first = 0
+        if array.layout.distributed:
+            first = array.layout.index_bounds[0][0] * math.prod(array.shape[1:])
+        elif rank != patches[number].ranks[0]:
+            continue  # a copy
+        yield int(starts[number]) + first, xp.to_numpy(array.local)
+
+
+def _runs(
+    blocks: Iterable[tuple[int, np.ndarray]], dtype: np.dtype
+) -> Iterator[tuple[int, np.ndarray]]:
+    """The ``blocks`` in runs of values that follow each other in the file.
+
+    A run has about `_RUN_BYTES` at most. It is valid until the next one is taken.
+    """
+    limit = max(1, _RUN_BYTES // dtype.itemsize)
+    buffer = np.empty(0, dtype)
+    begin = size = 0
+    for start, block in blocks:
+        row = math.prod(block.shape[1:])
+        step = max(1, limit // max(1, row))
+        for first in range(0, len(block), step):
+            part = block[first : first + step]
+            if size and (start != begin + size or size + part.size > len(buffer)):
+                yield begin, buffer[:size]
+                size = 0
+            if not size:
+                begin = start
+                if part.size > len(buffer) or not len(buffer):
+                    buffer = np.empty(max(limit, part.size), dtype)
+            buffer[size : size + part.size].reshape(part.shape)[...] = part
+            size += part.size
+            start += part.size
+    if size:
+        yield begin, buffer[:size]
 
 
 def _abort(comm: Any, error: Exception, path: str) -> NoReturn:
@@ -236,36 +327,74 @@ def _save_parallel(
         # no `with`: after an error it would close the file, and wait for the other ranks
         handle = h5py.File(path, "w", driver="mpio", comm=comm)
         _write_mesh(handle, hierarchy, attrs)
-        for number, patch in enumerate(hierarchy._patches):
-            for name, spec in hierarchy._field_specs.items():
-                nodal = staggering(spec["centering"], hierarchy.ndim)
-                shape = tuple(n + on for n, on in zip(patch.shape, nodal, strict=True))
-                # creating a dataset is collective, writing a block is not
-                dataset = handle.create_dataset(
-                    _dataset_path(number, name), shape=shape, dtype=_dtype(spec)
-                )
-                if not patch.is_local:
-                    continue
-                array = patch.field(name)
-                split = array.layout.distributed
-                if split or comm.Get_rank() == patch.ranks[0]:
-                    block = xp.to_numpy(array.local)
-                    if block.size:
-                        dataset[array.layout.global_slices()] = block
+        for name, spec in hierarchy._field_specs.items():
+            starts, length = _starts(hierarchy, spec["centering"])
+            # creating a dataset is collective, writing a run is not
+            dataset = handle.create_dataset(
+                f"fields/{_dataset_name(name)}", shape=(length,), dtype=_dtype(spec)
+            )
+            for start, run in _runs(_own_blocks(hierarchy, name, starts), _dtype(spec)):
+                dataset[start : start + len(run)] = run
+            for number, patch in enumerate(hierarchy._patches):
+                if patch.is_local and not _in_rows(patch, spec):
+                    whole = patch.field(name).to_numpy()  # collective over its ranks
+                    if comm.Get_rank() == patch.ranks[0]:
+                        start = starts[number]
+                        dataset[start : start + whole.size] = whole.ravel()
         handle.close()
     except Exception as problem:
         _abort(comm, problem, path)
 
 
+def _received_runs(
+    hierarchy: AMRHierarchy, name: str, starts: np.ndarray
+) -> Iterator[tuple[int, np.ndarray]]:
+    """On rank 0 the runs of a field of every rank; the other ranks send theirs.
+
+    Rank 0 has to take all of them.
+    """
+    comm = hierarchy.comm
+    spec = hierarchy._field_specs[name]
+    dtype = _dtype(spec)
+    root = comm.Get_rank() == 0
+    for start, run in _runs(_own_blocks(hierarchy, name, starts), dtype):
+        if root:
+            yield start, run
+        else:
+            comm.Send(np.array([start, len(run)]), dest=0, tag=_GATHER_TAG)
+            comm.Send(run.view(np.uint8), dest=0, tag=_GATHER_TAG)
+    if root:
+        head, buffer = np.empty(2, dtype=np.int64), np.empty(0, dtype)
+        for source in range(1, comm.Get_size()):
+            while True:
+                comm.Recv(head, source=source, tag=_GATHER_TAG)
+                start, length = head.tolist()
+                if not length:
+                    break
+                if length > len(buffer):
+                    buffer = np.empty(length, dtype)
+                run = buffer[:length]
+                comm.Recv(run.view(np.uint8), source=source, tag=_GATHER_TAG)
+                yield start, run
+    else:
+        comm.Send(np.zeros(2, dtype=np.int64), dest=0, tag=_GATHER_TAG)
+    for number, patch in enumerate(hierarchy._patches):
+        if not _in_rows(patch, spec):
+            whole = hierarchy.gather(patch, name, root=0)
+            if root:
+                yield int(starts[number]), whole.ravel()
+
+
 def _save_gathered(
     h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
 ) -> None:
-    """Rank 0 writes the file and receives one field of one patch at a time.
+    """Rank 0 writes the file and receives a few MB of the fields at a time.
 
     An error of the file raises on every rank, one inside a gather ends the job.
     """
     root = hierarchy.comm.Get_rank() == 0
-    handle, error = None, None
+    handle: Any = None
+    error = None
     try:
         if root:
             try:
@@ -274,19 +403,27 @@ def _save_gathered(
             except Exception as problem:  # raised on every rank, together
                 error = problem
         _raise_together(hierarchy.comm, error, "saving the hierarchy")
-        for number, patch in enumerate(hierarchy._patches):
-            for name in hierarchy.field_names:
-                try:
-                    data = hierarchy.gather(patch, name, root=0)
-                except Exception as problem:  # no memory, say: the others wait in it
-                    if hierarchy.comm.Get_size() > 1:
-                        _abort(hierarchy.comm, problem, path)
-                    raise
-                if handle is not None and error is None:
+        for name, spec in hierarchy._field_specs.items():
+            dataset = None
+            try:
+                starts, length = _starts(hierarchy, spec["centering"])
+                for start, run in _received_runs(hierarchy, name, starts):
+                    if error is not None:
+                        continue  # the ranks go on sending: none waits
                     try:
-                        handle[_dataset_path(number, name)] = data
-                    except Exception as problem:  # the gathers go on: no rank waits
+                        if dataset is None:
+                            dataset = handle.create_dataset(
+                                f"fields/{_dataset_name(name)}",
+                                shape=(length,),
+                                dtype=_dtype(spec),
+                            )
+                        dataset[start : start + len(run)] = run
+                    except Exception as problem:
                         error = problem
+            except Exception as problem:  # no memory, say: the others wait in it
+                if hierarchy.comm.Get_size() > 1:
+                    _abort(hierarchy.comm, problem, path)
+                raise
     finally:
         if handle is not None:
             try:
@@ -340,7 +477,22 @@ def _read_header(handle: Any, path: str) -> dict[str, Any]:
             f"{path} has version {version} of the file format, and this patchwork "
             f"reads version {FORMAT_VERSION}"
         )
-    return json.loads(handle["hierarchy"][()].tobytes().decode())
+    try:
+        return json.loads(handle["hierarchy"][()].tobytes().decode())
+    except (KeyError, ValueError) as error:
+        raise ValueError(f"the header of {path} is damaged: {error}") from error
+
+
+def _open(h5py: Any, path: str) -> Any:
+    """The file, open for reading."""
+    try:
+        return h5py.File(path, "r", locking=False)
+    except (FileNotFoundError, PermissionError):
+        raise
+    except OSError as error:  # HDF5 does not name the file
+        raise OSError(
+            f"{path} is not an HDF5 file, or it is damaged: {error}"
+        ) from error
 
 
 def _parameters(entry: dict[str, Any]) -> dict[str, Any]:
@@ -425,20 +577,67 @@ def _plain(value: Any) -> Any:
     return value.item() if isinstance(value, np.generic) else value
 
 
-def _read_field(handle: Any, number: int, patch: Patch, name: str) -> None:
-    """Read this rank's block of a field of one patch."""
-    where = f"field {name!r} on the level-{patch.level} patch {patch.box}"
-    dataset = handle.get(_dataset_path(number, name))
-    if dataset is None:
-        raise KeyError(f"{handle.filename} has no values of {where}")
-    array = patch.field(name)
-    if dataset.shape != tuple(array.shape):
-        raise ValueError(
-            f"{handle.filename} has {dataset.shape} values of {where}, not "
-            f"{tuple(array.shape)}"
+def _read_field(
+    handle: Any, hierarchy: AMRHierarchy, name: str, numbers: dict[Any, int]
+) -> None:
+    """Read this rank's blocks of a field; ``numbers`` are those of the patches in the file."""
+    dataset = handle.get(f"fields/{_dataset_name(name)}")
+    starts = handle.get(f"offsets/{_dataset_name(name)}")
+    if dataset is None or starts is None:
+        raise KeyError(f"{handle.filename} has no values of field {name!r}")
+    starts = starts[()]
+    length = sum(
+        math.prod(
+            _point_shape(p, staggering(hierarchy.centering(name), hierarchy.ndim))
         )
-    if array.local.size:
-        array.local[...] = xp.asarray(dataset[array.layout.global_slices()])
+        for p in hierarchy._patches
+    )
+    if dataset.shape != (length,) or starts.shape != (len(numbers),):
+        raise ValueError(
+            f"{handle.filename} has {dataset.shape} values of field {name!r} and "
+            f"{starts.shape} offsets, not ({length},) and ({len(numbers)},)"
+        )
+    # rows of the patches: where they start in the file, where they go, the part of a row
+    # that this rank holds, and the shape of a whole row
+    limit = max(1, _RUN_BYTES // dataset.dtype.itemsize)
+    pieces = []
+    for patch in hierarchy.local_patches:
+        array = patch.field(name)
+        (first, last), *_ = array.layout.index_bounds
+        part = array.layout.global_slices()[1:]
+        shape = array.shape[1:]
+        row = math.prod(shape)
+        start = int(starts[numbers[patch.level, patch.box]])
+        if start < 0 or start + row * array.shape[0] > length:
+            raise ValueError(
+                f"{handle.filename} has a wrong offset of field {name!r} on the "
+                f"level-{patch.level} patch {patch.box}"
+            )
+        step = max(1, limit // max(1, row))
+        for begin in range(first, last, step):
+            rows = min(step, last - begin)
+            target = array.local[begin - first : begin - first + rows]
+            pieces.append((start + begin * row, target, part, (rows, *shape)))
+    pieces.sort(key=lambda piece: piece[0])
+    buffer = np.empty(0, dataset.dtype)
+    done = 0
+    while done < len(pieces):
+        begin = end = pieces[done][0]
+        run = []
+        while done < len(pieces):
+            start, target, part, shape = pieces[done]
+            size = math.prod(shape)
+            if run and (start != end or end + size - begin > limit):
+                break
+            run.append((start - begin, size, target, part, shape))
+            end += size
+            done += 1
+        if end - begin > len(buffer):
+            buffer = np.empty(max(limit, end - begin), dataset.dtype)
+        dataset.read_direct(buffer, np.s_[begin:end], np.s_[: end - begin])
+        for start, size, target, part, shape in run:
+            values = buffer[start : start + size].reshape(shape)
+            target[...] = xp.asarray(values[(slice(None), *part)])
 
 
 @sp.profile("patchwork.mesh.load", tags=PROFILE_TAGS)
@@ -463,7 +662,7 @@ def load(
     header, options, specs, attrs, patches = {}, {}, {}, {}, []
     try:
         try:
-            handle = h5py.File(path, "r", locking=False)
+            handle = _open(h5py, path)
             header = _read_header(handle, path)
             specs = _read_specs(header, path, fields)
             options = {
@@ -504,9 +703,8 @@ def load(
         hierarchy.attrs = attrs
         numbers = {patch[:2]: number for number, patch in enumerate(patches)}
         try:
-            for patch in hierarchy.local_patches:
-                for name in specs:
-                    _read_field(handle, numbers[patch.level, patch.box], patch, name)
+            for name in specs:
+                _read_field(handle, hierarchy, name, numbers)
         except Exception as problem:
             error = problem
         _raise_together(comm, error, "loading the hierarchy")
