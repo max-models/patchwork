@@ -502,7 +502,7 @@ def test_the_box_green_function_by_images_is_the_inverse_stencil() -> None:
     assert np.abs(stencil @ green - np.eye(len(green))).max() < 1e-10
 
 
-def test_auto_takes_the_fft_with_a_body_on_large_boxes_only(monkeypatch) -> None:
+def test_auto_takes_the_fft_with_a_body_above_the_limit_of_the_lu(monkeypatch) -> None:
     faces = {"x_lower": Dirichlet(0.0)}
     small = NodalPoisson(
         _mesh((16, 16)),
@@ -511,7 +511,7 @@ def test_auto_takes_the_fft_with_a_body_on_large_boxes_only(monkeypatch) -> None
         backend="auto",
     )
     assert not isinstance(small.solver, CapacitanceSolver)
-    monkeypatch.setattr(backends, "CAPACITANCE_MIN_UNKNOWNS", 100)
+    monkeypatch.setattr(backends, "AUTO_LU_UNKNOWNS", 100)
     large = NodalPoisson(
         _mesh((16, 16)),
         faces=faces,
@@ -519,7 +519,7 @@ def test_auto_takes_the_fft_with_a_body_on_large_boxes_only(monkeypatch) -> None
         backend="auto",
     )
     assert isinstance(large.solver, CapacitanceSolver)
-    monkeypatch.setattr(backends, "CAPACITANCE_MAX_ROWS", 3)
+    monkeypatch.setattr(backends, "CAPACITANCE_MAX_ROWS_PER_ROOT", 0.2)
     many = NodalPoisson(
         _mesh((16, 16)),
         faces=faces,

@@ -21,7 +21,7 @@ give the same answer to round-off (or to the tolerance of an iterative one).
   Embedded bodies (2D, 3D, a Dirichlet axis) by a correction of the rows next to
   them (`CapacitanceSolver`): two transforms and a small dense solve.
 - ``"auto"`` (`AutoBackend`): the tridiagonal LU on a line, the FFT
-  where it applies (with bodies on boxes of at least `CAPACITANCE_MIN_UNKNOWNS`
+  where it applies (with bodies on boxes of more than `AUTO_LU_UNKNOWNS`
   unknowns), the LU on a refined mesh up to `AUTO_LU_UNKNOWNS` unknowns, else
   ``"distributed-multigrid"`` (PETSc only for mapped patches, where geometric
   multigrid cannot go). With ``mass="centered"`` it is the LU for a strongly
@@ -877,12 +877,11 @@ class FFTSolver:
 
 
 #: The most corrected rows (`CapacitanceSolver`) for which `AutoBackend` takes the
-#: FFT with a body: its setup and the dense correction grow as their square and cube.
+#: FFT with a body: its setup and the dense correction grow as their square and cube ...
 CAPACITANCE_MAX_ROWS = 4000
-
-#: The fewest unknowns of a box with bodies for which `AutoBackend` takes the FFT and
-#: its correction instead of the LU (2D, a disc: equal near 200^2, 1.6-2x at 513^2).
-CAPACITANCE_MIN_UNKNOWNS = 1 << 16
+#: ... and the most per square root of the unknowns, so that the dense solve costs less than
+#: the multigrid it replaces (a disc in a square: 1 row per root, a ball in a cube: 1 to 2).
+CAPACITANCE_MAX_ROWS_PER_ROOT = 16
 
 #: Differences between the assembled rows and the box stencil below this, relative to
 #: the stencil's largest entry, are round-off of the assembly, not a corrected row.
@@ -1273,7 +1272,7 @@ class AutoBackend(Backend):
     """The fastest exact backend by size and rank count.
 
     On one rank: the tridiagonal LU on a line, the FFT where it applies (with
-    its body correction on large boxes), the LU on a refined mesh up to
+    its body correction above `AUTO_LU_UNKNOWNS` unknowns), the LU on a refined mesh up to
     `AUTO_LU_UNKNOWNS` unknowns, else the geometric multigrid with its rows
     split over the ranks (`"distributed-multigrid"`). A coefficient with
     ``mass="centered"`` gets the LU where the algebraic multigrids fail: in 2D above
@@ -1291,7 +1290,7 @@ class AutoBackend(Backend):
     distributed = True
 
     def __init__(self) -> None:
-        """The direct candidates; with bodies the FFT only on large boxes."""
+        """The direct candidates."""
         self.fft = FFTBackend()
         self.lu = LUBackend()
         #: Why `resolve` chose the backend of the last system; for messages and tests.
@@ -1304,16 +1303,18 @@ class AutoBackend(Backend):
         if self.fft.unsupported(system) is None:
             if not system.bodies:
                 return self.fft, "FFT on a uniform box"
-            if system.unknowns.size >= CAPACITANCE_MIN_UNKNOWNS:
-                parts = self.fft.capacitance_parts(system)
-                if isinstance(parts, str) or parts["rows"].size > CAPACITANCE_MAX_ROWS:
-                    if system.unknowns.size <= AUTO_LU_UNKNOWNS:
-                        return self.lu, "LU (FFT body correction too large)"
-                    return None
-                return self.fft, "FFT with its body correction"
             if system.unknowns.size <= AUTO_LU_UNKNOWNS:
                 return self.lu, "LU (small box with bodies)"
-            return None
+            # against the multigrid on one core: 6 to 30 times faster from 2000
+            # to 60000 unknowns in 2D and 3D, with a faster setup
+            parts = self.fft.capacitance_parts(system)
+            most = min(
+                CAPACITANCE_MAX_ROWS,
+                CAPACITANCE_MAX_ROWS_PER_ROOT * system.unknowns.size**0.5,
+            )
+            if isinstance(parts, str) or parts["rows"].size > most:
+                return None
+            return self.fft, "FFT with its body correction"
         if system.nodes.ndim == 1:
             return self.lu, "LU on a line"
         if system.mass == "centered" and self.lu.unsupported(system) is None:

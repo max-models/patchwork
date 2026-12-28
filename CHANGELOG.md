@@ -77,6 +77,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `backend="auto"` of `NodalPoisson` takes the FFT with its body correction for every uniform box with bodies of more than
+  `AUTO_LU_UNKNOWNS` (2000) unknowns. It took the multigrid below 65,536 unknowns, which is 6 to 30 times slower: 256 x 256
+  cells with two electrodes 14.0 against 2.6 ms per solve. `CAPACITANCE_MIN_UNKNOWNS` is gone;
+  `CAPACITANCE_MAX_ROWS_PER_ROOT` limits the corrected rows on small boxes.
 - `CellOperator` solves operators whose diagonal a negative reaction cancels (-40000 on 100 x 100 cells with no flux on one
   side), which `"auto"` called singular ("neither diffusion nor reaction"). `backend="multigrid"` refuses them with the reason.
 - The LU of `CellOperator` (without cut cells) refuses a negative reaction that is minus an eigenvalue of the diffusion (`ValueError`, from an
