@@ -74,6 +74,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The CUDA versions of `cell_keys`, `owner_masks` and `owner_points` (`cell_key`, `owner_mask`, `owner`)
   divide only next to a lattice plane, with the same result. The `finest_spacing` argument of these kernels
   holds the inverse spacings after the spacings; the host versions read only the spacings.
+- The halo fill and the restriction (per level) of float64 fields on the GPU are one kernel launch each on one
+  rank, instead of six: 20 to 26 µs per call on an RTX PRO 4000 instead of 39 to 63.
 - `AMRHierarchy.deposit` and `interpolate` at the linear degree take markers on the GPU in one CUDA
   kernel call, as on the host, and on one rank they do not wait for the device: 4 to 12 times as fast
   for 1 to 4 million markers. The `spacing` argument of the kernels `scatter_patches_*` and
@@ -121,6 +123,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The halo fill of nodes, faces and edges on the GPU left it open which copy a shared halo node kept where several
+  patches write it. Now the last one counts, as on the host. Only patches that disagreed at a node gave a different value.
+  On several ranks the copies within a rank still have no fixed order on the GPU.
 - `CompositeNodes.deposit(..., logical=True)` takes float32 points on a mapped hierarchy: they reached the host kernel
   unconverted, which raised a `TypeError`.
 - The lumped masses and `NodalPoisson(mass="lumped")` converge at second order on `CoreDiscMap`, `TokamakMap` and any
