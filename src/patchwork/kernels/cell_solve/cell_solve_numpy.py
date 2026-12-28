@@ -111,6 +111,8 @@ def cell_solve(
             for _ in range(1, nu):
                 apply_level(lv, xx, bb, work, 2, omega)
                 xx, work = work, xx
+        else:
+            xx.fill(0.0)
         apply_level(lv, xx, bb, work, 1, omega)
         child = views[idx + 1]
         child_b = child["rhs"]
@@ -185,11 +187,12 @@ def cell_solve(
                     af = outer_cf[2 * pos]
                     ac = outer_cf[2 * pos + 1]
                     pos += 1
-                    S = (
-                        dtype.type(2.0) * af * ac / (af + ac)
-                        if (af + ac) > 0
-                        else dtype.type(0.0)
-                    )
+                    if arithmetic:
+                        S = dtype.type(0.5) * (af + ac)
+                    elif af + ac > 0:
+                        S = dtype.type(2.0) * af * ac / (af + ac)
+                    else:
+                        S = dtype.type(0.0)
                     fi_, fj_, ii_, ij_ = fi, fj, ii, ij
                     cci_, ccj_ = cci, ccj
                     f_id = off_f + fi_ * n + fj_

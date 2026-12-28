@@ -744,6 +744,8 @@ class CompiledCellSolver:
             for _ in range(1, nu):
                 self._apply_level(level, x, b, work, 2, self.omega)
                 x, work = work, x
+        else:
+            x.fill(0.0)
         self._apply_level(level, x, b, work, 1)
         child = self.levels[idx + 1]
         child_b = child["rhs"]
