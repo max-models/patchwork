@@ -336,19 +336,20 @@ def test_csr_kernels(threads, index, values):
     matrix = matrix.tocsr()
     matrix.sort_indices()
     ptr, idx = matrix.indptr.astype(index), matrix.indices.astype(index)
-    x, out = rng.normal(size=(2, n))
+    x, out = rng.normal(size=(2, n)).astype(values)
     data = matrix.data.astype(values)
-    exact = sparse.csr_matrix((data.astype(float), idx, ptr), shape=(n, n)) @ x
+    exact = matrix @ x
+    rounding = 200 * float(np.finfo(values).eps)
     for keep, scale in ((0.0, 1.0), (1.0, -1.0), (0.5, 2.0)):
         args = [ptr, idx, data, keep, scale, threads, x, out]
-        _compare("csr_apply", args)
-        # the sums are double also with single-precision values
+        _compare("csr_apply", args, rounding)
         found = _run("csr_apply", "cpp", args)[-1]
-        np.testing.assert_allclose(found, keep * out + scale * exact, atol=1e-13)
+        np.testing.assert_allclose(found, keep * out + scale * exact, atol=rounding)
     # keep = 0 does not read the old values
-    args = [ptr, idx, data, 0.0, 1.0, threads, x, np.full(n, np.nan)]
+    args = [ptr, idx, data, 0.0, 1.0, threads, x, np.full_like(out, np.nan)]
     for version in ("cpp", "numpy"):
-        np.testing.assert_allclose(_run("csr_apply", version, args)[-1], exact, atol=1e-13)
+        found = _run("csr_apply", version, args)[-1]
+        np.testing.assert_allclose(found, exact, atol=rounding)
     if values == np.float32:
         return
     # one colour: rows 10 to 19 coupled to themselves only through the diagonal
@@ -409,7 +410,9 @@ def test_csr_smooth(rows, values, index, threads):
         after = _run("csr_smooth", "cpp", args)
         change = 0.7 * inverse * (b - matrix @ x) + (keep * step if keep else 0.0)
         np.testing.assert_allclose(after[-2], change, rtol=0, atol=10 * rounding)
-        np.testing.assert_allclose(after[-1][:rows], x[:rows] + change, atol=10 * rounding)
+        np.testing.assert_allclose(
+            after[-1][:rows], x[:rows] + change, atol=10 * rounding
+        )
         np.testing.assert_array_equal(after[-1][rows:], x[rows:])
     # from zero nothing of the old x, step and matrix is read, and the ghosts stay
     nan = np.full(columns, np.nan, dtype=values)
@@ -431,6 +434,26 @@ def test_cg_update(rows, threads):
     np.testing.assert_allclose(solution, x + 0.3 * direction, atol=1e-14)
     np.testing.assert_allclose(left, residual - 0.3 * image, atol=1e-14)
     np.testing.assert_allclose(square[0], left @ left, rtol=1e-12)
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+@pytest.mark.parametrize("values", [np.float32, np.float64])
+@pytest.mark.parametrize("rows", [0, 1, 8191, 9001])
+def test_cg_dot_and_direction(rows, values, threads):
+    z, direction = np.random.default_rng(17).normal(size=(2, rows))
+    z = z.astype(values)
+    args = [threads, z, direction, np.full(1, np.nan)]
+    _compare("cg_dot", args, 1e-12)
+    # summed in double precision also where z is single
+    total = _run("cg_dot", "cpp", args)[-1][0]
+    np.testing.assert_allclose(total, z.astype(float) @ direction, rtol=0, atol=1e-11)
+    args = [0.3, 2.0, threads, z, direction]
+    _compare("cg_direction", args, 1e-14)
+    # keep = 0 does not read the old direction
+    args = [0.0, 2.0, threads, z, np.full(rows, np.nan)]
+    for version in ("cpp", "numpy"):
+        found = _run("cg_direction", version, args)[-1]
+        np.testing.assert_array_equal(found, 2.0 * z.astype(float))
 
 
 def test_csr_cg_step_breaks_down_to_nan():

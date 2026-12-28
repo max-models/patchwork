@@ -15,7 +15,7 @@ import pytest
 import scipy.sparse as sparse
 from cunumpy import kernel_testing
 
-from patchwork import AMRHierarchy, DistributedMultigridBackend, NodalPoisson
+from patchwork import AMRHierarchy, DistributedMultigridBackend, Neumann, NodalPoisson
 from patchwork.kernels import csr_apply, csr_relax
 from patchwork.solvers import distributed_multigrid
 from patchwork.solvers.distributed_multigrid import Bisection, threads_per_rank
@@ -162,7 +162,6 @@ def test_the_kernels_apply_and_relax_rows(version: str, index, values) -> None:
         matrix.indices.astype(index),
         matrix.data,
     )
-    dense_values = dense.astype(values).astype(float)
     rng = np.random.default_rng(1)
     x, b = rng.standard_normal(60), rng.standard_normal(50)
 
@@ -172,7 +171,7 @@ def test_the_kernels_apply_and_relax_rows(version: str, index, values) -> None:
                 pytest.skip("no C++ compiler")
             types = {"Index": index}
             if module is csr_apply:
-                types["Value"] = values
+                types["Real"] = values
             kernel_testing.emulate_cuda_kernel(
                 module.kernel.cuda_kernel.instantiate(**types), *args, n_threads=count
             )
@@ -188,13 +187,14 @@ def test_the_kernels_apply_and_relax_rows(version: str, index, values) -> None:
         else:
             module.kernel(*args)
 
-    narrow = (*rows[:2], matrix.data.astype(values))
-    out, product = b.copy(), dense_values @ x
-    run(csr_apply, "csr_apply", (*narrow, 0.5, -2.0, 2, x, out), 50)
-    np.testing.assert_allclose(out, 0.5 * b - 2.0 * product, rtol=1e-13, atol=1e-13)
-    out = np.full(50, np.nan)  # not read with keep = 0
-    run(csr_apply, "csr_apply", (*narrow, 0.0, 1.0, 2, x, out), 50)
-    np.testing.assert_allclose(out, product, rtol=1e-13, atol=1e-13)
+    # matrix and vectors in the same precision
+    data, vector, out = (v.astype(values) for v in (matrix.data, x, b))
+    product, rounding = dense @ x, 200 * float(np.finfo(values).eps)
+    run(csr_apply, "csr_apply", (*rows[:2], data, 0.5, -2.0, 2, vector, out), 50)
+    np.testing.assert_allclose(out, 0.5 * b - 2.0 * product, rtol=0, atol=rounding)
+    out = np.full(50, np.nan, dtype=values)  # not read with keep = 0
+    run(csr_apply, "csr_apply", (*rows[:2], data, 0.0, 1.0, 2, vector, out), 50)
+    np.testing.assert_allclose(out, product, rtol=0, atol=rounding)
     relaxed = x.copy()
     run(csr_relax, "csr_relax", (*rows, 0, 20, 2, b, relaxed), 20)
     # the rows of the colour are solved, and nothing else has changed
@@ -249,6 +249,62 @@ def test_a_solve_after_a_source_with_a_nan(smoother: str) -> None:
     with pytest.raises(RuntimeError, match="did not converge"):
         solver.solve(broken)
     np.testing.assert_array_equal(solver.solve(source), expected)
+
+
+def _kind(solver: NodalPoisson) -> type:
+    """The precision of the cycle."""
+    return solver.solver.levels[0].b.dtype.type
+
+
+@pytest.mark.parametrize("size", [1e-100, 1e100])
+def test_a_source_of_any_size(size: float) -> None:
+    solver, source = _refined()
+    assert _kind(solver) is np.float32
+    expected, iterations = solver.solve(source), solver.solver.iterations
+    found = solver.solve(size * source)
+    assert solver.solver.iterations == iterations
+    np.testing.assert_allclose(
+        found / size, expected, rtol=0, atol=1e-9 * abs(expected).max()
+    )
+
+
+@pytest.mark.parametrize("size", [1e-35, 1e35])
+def test_diagonals_beyond_single_precision(size: float) -> None:
+    """The same pattern goes to double precision and back."""
+    solver, source = _refined()
+    expected, iterations = solver.solve(source), solver.solver.iterations
+    solver.set_coefficient(np.full(len(solver.nodes.cell_centers), size))
+    assert _kind(solver) is np.float64
+    found = solver.solve(source)
+    assert abs(solver.solver.iterations - iterations) <= 1
+    np.testing.assert_allclose(
+        found * size, expected, rtol=0, atol=1e-8 * abs(expected).max()
+    )
+    solver.set_coefficient(None)
+    assert _kind(solver) is np.float32
+    np.testing.assert_allclose(
+        solver.solve(source), expected, rtol=0, atol=1e-12 * abs(expected).max()
+    )
+
+
+def test_a_nearly_singular_operator_keeps_double_precision() -> None:
+    """No flux through any face and a tiny reaction: single precision took 20 iterations."""
+    mesh = AMRHierarchy(base_shape=(128, 128))
+    mesh.add_patch(level=1, box=((64, 192), (64, 192)))
+    faces = {f: Neumann(0.0) for f in ("x_lower", "x_upper", "y_lower", "y_upper")}
+    solver = NodalPoisson(mesh, faces=faces, backend=DistributedMultigridBackend())
+    assert solver.solver.singular and _kind(solver) is np.float32
+    x = solver.nodes.coordinates.T
+    source = np.exp(-sum((c - 0.45) ** 2 for c in x) / 0.02)
+    for reaction, kind in ((1.0, np.float32), (1e-7, np.float64)):
+        solver.set_reaction(np.full(solver.nodes.num_nodes, reaction))
+        assert _kind(solver) is kind
+        potential = solver.solve(source)
+        assert solver.solver.iterations <= 8
+        # the integral of the reaction is that of the source
+        total = float(solver.volumes @ source)
+        found = reaction * float(solver.volumes @ potential)
+        np.testing.assert_allclose(found, total, rtol=1e-4)
 
 
 def test_boxes_with_odd_bounds_coarsen_if_they_fill_the_rectangle() -> None:

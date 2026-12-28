@@ -94,6 +94,16 @@ COARSEST_UNKNOWNS = 200
 #: The first level with at most this many unknowns is gathered on every rank.
 GATHERED_UNKNOWNS = 5000
 
+#: The Chebyshev cycle runs in single precision if every diagonal entry of the finest operator
+#: is in this range...
+SINGLE_DIAGONALS = (1e-20, 1e20)
+
+#: ... and the sum of all its entries at least this share of the sum of its diagonal. Below it
+#: the operator is nearly singular (no Dirichlet face, a tiny reaction): the constant part of the
+#: solution hangs on the mean of the residual, which single precision rounds away. Iterations
+#: were lost from 2e-12 on (2D and 3D, five sources); a singular operator loses none.
+SINGLE_SUM = 1e-10
+
 #: The iterations after which GMRES starts again.
 RESTART = 50
 
@@ -689,8 +699,8 @@ class _Level:
 
     The own unknowns are numbered colour by colour, the ghosts after them, colour by colour
     and rank by rank, so the ghosts of a colour from one rank arrive in place. ``x`` and
-    ``residual`` hold the own values and the ghosts, ``b`` the own values: single precision
-    with the Chebyshev smoother, else double. ``vector`` is a double one with its ghosts, for
+    ``residual`` hold the own values and the ghosts, ``b`` the own values, in the precision
+    ``kind`` of the cycle. ``vector`` is a double one with its ghosts, for
     the products with the operator outside the cycle (the finest level only).
     """
 
@@ -722,10 +732,9 @@ class _Level:
         local = matrix.indices == self.low + rows
         diagonal[rows[local]] = matrix.data[local]
         self.inverse_diagonal = 1.0 / diagonal
-        # the cycle takes single-precision values: it is only a preconditioner, and reads
-        # two thirds of the memory of the double operator
-        self.cycled = self.matrix.narrowed()
-        self._inverse = self.inverse_diagonal.astype(np.float32)
+        # single precision reads two thirds of the memory of the double operator
+        self.cycled = self.matrix if self.kind == np.float64 else self.matrix.narrowed()
+        self._inverse = self.inverse_diagonal.astype(self.kind)
         self._estimate(comm)
 
     def __init__(
@@ -737,6 +746,7 @@ class _Level:
         used: Sequence[np.ndarray],
         threads: int,
         smoother: str = "chebyshev",
+        kind: type = np.float64,
         finest: bool = False,
     ) -> None:
         """Number the unknowns and set up the exchanges.
@@ -778,8 +788,7 @@ class _Level:
             self._own = np.arange(self.size, dtype=np.int64)
             self._slots = self.size + np.arange(self.ghosts.size, dtype=np.int64)
             self.bounds = []
-        #: The precision of the cycle.
-        kind = np.float32 if smoother == "chebyshev" else np.float64
+        self.kind = kind
         self.x = np.zeros(self.size + self.ghosts.size, dtype=kind)
         self.residual = np.zeros_like(self.x)
         self.b = np.zeros(self.size, dtype=kind)
@@ -802,7 +811,9 @@ class _Level:
         self.fill_x = _Halo(comm, self.x, *everything)
         self.fill_residual = _Halo(comm, self.residual, *everything)
         self.vector = np.zeros(self.x.size if finest else 0)
-        self.fill_vector = _Halo(comm, self.vector, *(everything if finest else ({}, {})))
+        self.fill_vector = _Halo(
+            comm, self.vector, *(everything if finest else ({}, {}))
+        )
         self.matrix = _Rows(matrix, self.order, self.places(matrix.indices))
         #: The rows that the cycle reads.
         self.cycled = self.matrix
@@ -1219,6 +1230,8 @@ class DistributedMultigrid:
         self.iterations = 0
         self.residuals: list[float] = []
         self._direction: np.ndarray | None = None
+        #: The precision of the V-cycle (`_cycle_kind`).
+        self._kind: type = np.float64
         self._build_levels(system, int(coarsest_unknowns))
         self.level_steps = [self.smoothing_steps] * self.num_distributed
         self._shared = False
@@ -1357,6 +1370,7 @@ class DistributedMultigrid:
                     used,
                     self.num_threads,
                     self.smoother,
+                    self._kind,
                     finest=k == 0,
                 )
             )
@@ -1374,13 +1388,30 @@ class DistributedMultigrid:
                 _Rows(up, level.order, columns),
                 _Rows(down, rows, level.places(down.indices)),
             )
-            if self.smoother == "chebyshev":
+            if self._kind == np.float32:
                 pair = (pair[0].narrowed(), pair[1].narrowed())
             self._transfers.append(pair)
         numbering = self._numbering[gathered]
-        self._part = np.zeros(numbering.high - numbering.low, dtype=self.levels[0].b.dtype)
-        self._whole = np.zeros(numbering.size, dtype=self._part.dtype)
+        self._part = np.zeros(numbering.high - numbering.low, dtype=self._kind)
+        self._whole = np.zeros(numbering.size, dtype=self._kind)
         self._own_volumes = self._volumes[self.levels[0].order]
+
+    def _cycle_kind(self, matrix: sparse.csr_matrix) -> type:
+        """The precision of the cycle for the finest operator's own rows. Collective.
+
+        Double for Gauss--Seidel, which does what the serial cycle does to round-off, and
+        where single precision would cost iterations (`SINGLE_DIAGONALS`, `SINGLE_SUM`).
+        """
+        if self.smoother != "chebyshev":
+            return np.float64
+        rows = np.repeat(np.arange(np.shape(matrix)[0]), np.diff(matrix.indptr))
+        own = matrix.indices == self._numbering[0].low + rows
+        diagonal = np.abs(matrix.data[own])
+        low, high = SINGLE_DIAGONALS
+        outside = np.count_nonzero(~((diagonal >= low) & (diagonal <= high)))  # NaN too
+        outside, total, trace = self._sum([outside, matrix.data.sum(), diagonal.sum()])
+        nearly = not self.singular and not abs(total) >= SINGLE_SUM * trace
+        return np.float64 if outside or nearly else np.float32
 
     def _take(self, operators: list[sparse.csr_matrix]) -> None:
         """Take the own rows of the finest levels' operators, and build the levels below."""
@@ -1394,7 +1425,9 @@ class DistributedMultigrid:
             and len(old) == len(operators)
             and all(_same_pattern(a, b) for a, b in zip(old, operators, strict=True))
         )
-        same = bool(self.comm.allreduce(same, op=MPI.LAND))
+        kind = self._cycle_kind(operators[0])
+        same = bool(self.comm.allreduce(same and kind == self._kind, op=MPI.LAND))
+        self._kind = kind
         self._operators = operators
         if same:
             for level, matrix in zip(self.levels, operators, strict=False):
@@ -1519,12 +1552,12 @@ class DistributedMultigrid:
         self._all(self._part, numbering, self._whole)
         ordered = np.empty(self._whole.size)
         ordered[self._places] = self._whole
-        return self._gathered.cycle(ordered).astype(self._whole.dtype, copy=False)
+        return self._gathered.cycle(ordered).astype(self._kind, copy=False)
 
     # Solving -----------------------------------------------------------------------#
     def _scale(self, norm: float) -> float:
         """The power of two that brings a vector of this norm into single precision's range."""
-        if self.levels[0].b.dtype == np.float64 or not np.isfinite(norm):
+        if self._kind == np.float64 or not np.isfinite(norm):
             return 1.0
         exponent = min(max(int(np.frexp(norm)[1]), -1000), 1000)
         return float(np.ldexp(1.0, -exponent))
