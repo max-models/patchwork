@@ -79,6 +79,7 @@ def _same_rows(h, monkeypatch, centering, width, **options) -> dict:
     return reference
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("halos", "restriction"), [(True, True), (True, False), (False, True)]
 )
@@ -534,6 +535,7 @@ def _assert_near_the_target(found: list[dict], ranks: int) -> None:
         assert fastest <= MARGIN * FIRST_CALL_TARGET[ranks], name
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("ndim", "n", "tile"), [(2, 128, 4), (3, 32, 4)])
 def test_the_fresh_process_first_call_is_near_the_target(ndim, n, tile):
     # one thread: the targets are for the schedules, not for starting the OpenMP threads

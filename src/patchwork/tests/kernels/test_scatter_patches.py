@@ -173,6 +173,7 @@ def _deposited(case: dict, point: np.ndarray, value: float) -> bool:
     return False
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 @pytest.mark.parametrize("periodic", [(), (True,)])
 def test_every_version_agrees_and_keeps_the_charge(ndim, periodic):

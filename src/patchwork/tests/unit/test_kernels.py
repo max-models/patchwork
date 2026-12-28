@@ -235,6 +235,7 @@ def test_patch_nodes_are_kept_and_read_only(name: str) -> None:
     assert np.array_equal(nodes.from_patches("u"), values)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 @pytest.mark.parametrize(
     "name",
@@ -420,6 +421,7 @@ def test_the_diagonal_solve_inverts_its_three_axes(implementation: str) -> None:
     assert np.abs(data - solution).max() < 1e-12 * np.abs(solution).max()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_solve_source_and_embed_solution_agree_with_numpy(
@@ -448,6 +450,7 @@ def test_solve_source_and_embed_solution_agree_with_numpy(
     np.testing.assert_array_equal(out, expected)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 @pytest.mark.parametrize("dtype, rtol", [(np.float64, 1e-13), (np.float32, 1e-5)])
 def test_the_line_kernels_agree_with_numpy(implementation, dtype, rtol) -> None:
@@ -656,6 +659,7 @@ def test_the_cuda_cell_keys_give_what_the_host_one_gives(name: str) -> None:
     assert np.array_equal(keys, expected)
 
 
+@pytest.mark.slow
 def test_cell_keys_openmp_threads_agree(tmp_path) -> None:
     import os
     import subprocess

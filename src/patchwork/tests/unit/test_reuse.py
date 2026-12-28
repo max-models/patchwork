@@ -1381,6 +1381,7 @@ for module in (cells_touching, splice_cells, splice_rows, transpose_rows):
 """
 
 
+@pytest.mark.slow
 def test_a_move_where_there_is_no_compiler(tmp_path: Path) -> None:
     # as in Pyodide: the kernels choose their version themselves, none is set
     environment = {
@@ -1605,7 +1606,10 @@ REUSE_JOB = Path(__file__).with_name("_mpi_reuse_job.py")
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
-@pytest.mark.parametrize("ranks", [2, 3])
+@pytest.mark.parametrize(
+    "ranks",
+    [pytest.param(2, marks=pytest.mark.slow), 3],
+)
 def test_rebuild_on_placed_hierarchies_under_mpi(ranks: int) -> None:
     env = os.environ.copy()
     env.setdefault("OMP_NUM_THREADS", "1")

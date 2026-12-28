@@ -773,7 +773,15 @@ def test_cut_cell_solver_edges_and_refusals(monkeypatch) -> None:
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
-@pytest.mark.parametrize("ranks", [1, 2, 3, 4])
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        pytest.param(1, marks=pytest.mark.slow),
+        pytest.param(2, marks=pytest.mark.slow),
+        3,
+        pytest.param(4, marks=pytest.mark.slow),
+    ],
+)
 def test_cut_cell_distributed_solve_and_markers(ranks: int) -> None:
     job = Path(__file__).with_name("_mpi_cut_cell_job.py")
     env = os.environ.copy()

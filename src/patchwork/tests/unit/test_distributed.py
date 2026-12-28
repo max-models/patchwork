@@ -184,7 +184,14 @@ def test_an_unknown_backend_is_refused() -> None:
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
-@pytest.mark.parametrize("ranks", [2, 3, 4])
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        pytest.param(2, marks=pytest.mark.slow),
+        3,
+        pytest.param(4, marks=pytest.mark.slow),
+    ],
+)
 def test_the_distributed_solve_gives_what_one_rank_gives(ranks: int) -> None:
     """Rows on the ranks of the patches; see the job's docstring."""
     env = os.environ.copy()
@@ -210,7 +217,15 @@ OWNED_JOB = Path(__file__).with_name("_mpi_owned_job.py")
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
-@pytest.mark.parametrize("ranks", [1, 2, 3, 4])
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        pytest.param(1, marks=pytest.mark.slow),
+        pytest.param(2, marks=pytest.mark.slow),
+        3,
+        pytest.param(4, marks=pytest.mark.slow),
+    ],
+)
 def test_the_owned_solve_gives_what_one_rank_gives(ranks: int) -> None:
     """The owned deposit, solve and fetch in 1D, 2D and 3D; see the job's docstring."""
     env = os.environ.copy()

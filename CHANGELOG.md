@@ -74,11 +74,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The tutorials are in one folder per topic (`tutorials/solvers/`, `tutorials/markers/`, ...), which are the categories of the
   docs' Examples, and the home page starts with films of the showcase. The addresses of the pages are the same.
-- CI: a pull request into `devel` runs the tests not marked `slow` on Python 3.13, the MPI tests on two ranks, the PETSc tests
-  if it touches the solvers, and only the notebooks it changes. All tests run every night on `devel` and on pull requests into
-  `main`. A failure outside of pull requests opens an issue.
-- CI: the tests of a pull request into `devel` are split over three jobs that keep the compiled kernels, and the two longest
-  files of the PETSc tests run at night only.
+- CI: a pull request into `devel` runs the tests not marked `slow` on Python 3.13, the MPI tests on two ranks, the tests that
+  start `mpirun` on one number of ranks if it touches the solvers or the mesh, and only the notebooks it changes. All tests
+  run every night on `devel` and on pull requests into `main`. A failure outside of pull requests opens an issue.
+- CI: the tests of a pull request into `devel` are split over three jobs that keep the compiled kernels. The
+  mesh tests under MPI run in one `mpirun` per number of ranks, not one per file.
 - The file of `AMRHierarchy.save` holds one dataset per field (`fields/<name>`, with the start of every
   patch in `offsets/<name>`), not one per patch and field. With five fields on
   4160 patches of 8 x 8 cells a save takes 0.055 s instead of 0.89 s and a load 0.33 s instead of 1.4 s.

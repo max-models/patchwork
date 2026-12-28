@@ -814,6 +814,7 @@ def test_clamped_axes_in_the_cuda_spline_kernels(tmp_path, ndim, degree):
     np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("ndim", "periodic"),
     [
@@ -942,6 +943,7 @@ def _live_columns(array, mask):
     return out
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("ndim", "periodic"), QUADRATIC_CASES)
 def test_the_float32_quadratic_kernels_agree_with_pyccel(tmp_path, ndim, periodic):
     case = _quadratic_case(ndim, 60)

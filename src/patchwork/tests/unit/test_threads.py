@@ -85,6 +85,7 @@ def test_the_kernels_used_between_ranks_start_the_threads_too() -> None:
     assert {"halo_grouped", "restrict_means"} <= set(found)
 
 
+@pytest.mark.slow
 @needs_mpi
 def test_ranks_with_threads_agree_also_when_oversubscribed() -> None:
     """Two ranks with 1 to 4 threads; then more threads in all than cores."""

@@ -537,6 +537,7 @@ def test_two_coarse_nodes_in_a_body_reach_the_same_fine_node(kind, smoother) -> 
     _check_against_the_lu(mesh, smoother, **options)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
 @pytest.mark.parametrize("kind", [EmbeddedDirichlet, EmbeddedNeumann])
 def test_random_patches_and_discs_match_the_lu(kind, smoother) -> None:
@@ -830,6 +831,7 @@ def test_read_only_arrays_are_taken(smoother: str) -> None:
     assert np.array_equal(multigrid.cycle(b), cycle)
 
 
+@pytest.mark.slow
 def test_a_threaded_solve_gives_the_serial_one() -> None:
     """Above the rows from which the conjugate gradients take the threads."""
     solver = NodalPoisson(_nested(96, 2), backend=MultigridBackend(**GAUSS_SEIDEL))
