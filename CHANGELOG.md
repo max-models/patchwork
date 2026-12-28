@@ -19,6 +19,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Rayleigh-Taylor, a smoke ring at a wall, a drop splash, shock diamonds, a tsunami, Turing patterns, a snowflake, a
   Mandelbrot zoom, a shock through a bubble, the Orszag-Tang vortex, the two-stream instability, lightning and a black
   hole), each with its NumPy solver on patches and a check of the result.
+- Four plasma films for the Showcase, which now opens the docs with plasma physics: magnetic reconnection with merging
+  islands, blobs at the edge of a tokamak, the diocotron instability of a ring of electrons and an explosion in a
+  magnetized plasma, with checks of the resistive decay, the start of a blob and the growth rate of the ring.
 - `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
   `mass="centered"` on any, together with a tensor coefficient. The nodes behind the surface get mirrored
   values (`patchwork.spaces.ghosts`). It is second order in `TokamakMap`, also where a patch ends on the
