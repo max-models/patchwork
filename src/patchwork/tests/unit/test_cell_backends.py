@@ -17,6 +17,7 @@ import patchwork.solvers.cell_operator as cell_operator
 from patchwork import (
     AMRHierarchy,
     CellOperator,
+    CompositeCells,
     Dirichlet,
     EmbeddedDirichlet,
     EmbeddedFloating,
@@ -715,6 +716,173 @@ def test_auto_solves_a_strongly_indefinite_operator_with_the_lu(n, reaction) -> 
         with pytest.raises(RuntimeError, match="broke down"):
             given.solve(source)
     assert given._factorization is None and type(given.solver) is CellMultigrid
+
+
+#: No flux on one side: the reaction -4 n^2 cancels the diagonal but is no eigenvalue.
+OPEN = {"y_upper": Neumann(0.0)}
+
+
+def _solves_its_matrix(operator: CellOperator, source: np.ndarray) -> np.ndarray:
+    """The solution, after a check with the assembled matrix and another ordering."""
+    found = operator.solve(source)
+    other = CellOperator(
+        operator.cells.hierarchy,
+        diffusion=operator.diffusion,
+        reaction=operator.reaction,
+        faces=operator._faces,
+        coarse_fine=operator.coarse_fine,
+        backend="lu",
+        factorize=False,
+    )
+    load = source * operator.cells.volumes + np.real(other.constant)
+    residual = other.matrix @ found - load
+    assert np.linalg.norm(residual) < 1e-9 * np.linalg.norm(load)
+    expected = scipy.sparse.linalg.spsolve(other.matrix, load, permc_spec="NATURAL")
+    np.testing.assert_allclose(
+        found, expected, rtol=0, atol=1e-8 * np.abs(expected).max()
+    )
+    return found
+
+
+@pytest.mark.parametrize("n", [100, 148])
+@pytest.mark.parametrize("share", [0.975, 1.0 - 1e-7, 1.0, 1.0 + 1e-7])
+def test_auto_solves_where_the_reaction_cancels_the_diagonal(n, share) -> None:
+    mesh = AMRHierarchy(base_shape=(n, n))
+    source = np.random.default_rng(1).random(n * n)
+    reaction = -4.0 * n**2 * share
+    operator = CellOperator(mesh, reaction=reaction, faces=OPEN)
+    _solves_its_matrix(operator, source)
+    assert operator._chosen_backend.name == "lu" and operator.last_solve == "direct"
+    # few entries: with the ordering for a definite operator there are 30 million at 100
+    assert operator._factorization.nnz < 3e6
+
+
+@pytest.mark.parametrize("coarse_fine", ["symmetric", "conservative"])
+def test_auto_solves_a_cancelled_diagonal_on_a_refined_mesh(coarse_fine) -> None:
+    """Of the patch, where the reaction is 16 n^2, and of the base."""
+    mesh = _mesh(80)
+    source = np.random.default_rng(1).random(CompositeCells(mesh).num_cells)
+    for reaction in (-4.0 * 80**2, -16.0 * 80**2):
+        operator = CellOperator(
+            mesh, reaction=reaction, faces=OPEN, coarse_fine=coarse_fine
+        )
+        assert not operator._fast_mode
+        _solves_its_matrix(operator, source)
+
+
+@pytest.mark.parametrize("change", ["reaction", "diffusion", "conditions", "closed"])
+def test_a_change_that_cancels_the_diagonal_gives_a_fresh_operator(change) -> None:
+    mesh = AMRHierarchy(base_shape=(100, 100))
+    source = np.random.default_rng(1).random(100 * 100)
+    given = {"reaction": -40000.0, "diffusion": 1.0, "faces": OPEN}
+    fresh = CellOperator(mesh, **given).solve(source)
+    if change == "diffusion":
+        operator = CellOperator(mesh, **given | {"diffusion": 1.5})
+        operator.solve(source)
+        operator.set_diffusion(1.0)
+    elif change == "conditions":
+        # the three couplings of a cell at a side without flux
+        given["reaction"] = -30000.0
+        fresh = CellOperator(mesh, **given).solve(source)
+        operator = CellOperator(mesh, **given | {"faces": {}})
+        assert operator._fast_mode
+        operator.set_conditions(OPEN)
+    else:
+        operator = CellOperator(mesh, **given | {"reaction": 1.0})
+        assert operator._fast_mode
+        if change == "closed":
+            operator.close()
+        operator.set_reaction(-40000.0)
+    assert not operator._fast_mode
+    np.testing.assert_allclose(operator.solve(source), fresh, rtol=1e-10, atol=1e-14)
+    operator.set_reaction(1.0)
+    options = given | {"reaction": 1.0}
+    _matches(operator, source, **options)
+
+
+@pytest.mark.parametrize("backend", ["auto", "lu"])
+@pytest.mark.parametrize(
+    ("n", "share"), [(20, 1.0), (100, 1.0), (100, 1.5), (100, 2.0)]
+)
+def test_a_reaction_that_is_minus_an_eigenvalue_is_refused(backend, n, share) -> None:
+    """Between given potentials 4 n^2, 6 n^2 and 8 n^2 are eigenvalues of the diffusion."""
+    mesh = AMRHierarchy(base_shape=(n, n))
+    source = np.random.default_rng(1).random(n * n)
+    reaction = -4.0 * n**2 * share
+    with pytest.raises(ValueError, match="singular: the negative reaction"):
+        CellOperator(mesh, reaction=reaction, backend=backend).solve(source)
+    operator = CellOperator(mesh, reaction=1.0, backend=backend)
+    expected = operator.solve(source)
+    with pytest.raises(ValueError, match="singular: the negative reaction"):
+        operator.set_reaction(reaction)
+        operator.solve(source)
+    if share == 1.0:  # found by the change, which is taken back
+        np.testing.assert_allclose(operator.solve(source), expected, rtol=1e-8)
+
+
+def test_a_zero_pivot_is_refused_with_the_same_reason() -> None:
+    """On 2 x 2 cells the elimination is exact, and SuperLU itself finds the zero."""
+    options = {"reaction": -24.0, "backend": "lu"}
+    mesh = AMRHierarchy(base_shape=(2, 2))
+    matrix = CellOperator(mesh, factorize=False, **options).matrix
+    with pytest.raises(RuntimeError, match="exactly singular"):
+        scipy.sparse.linalg.splu(matrix, permc_spec="COLAMD")
+    with pytest.raises(ValueError, match="singular: the negative reaction"):
+        CellOperator(mesh, **options)
+
+
+def test_a_large_jump_with_a_negative_reaction_is_not_singular() -> None:
+    mesh = AMRHierarchy(base_shape=(24, 24))
+    source = np.random.default_rng(1).random(24 * 24)
+    x = CompositeCells(mesh).centers[:, 0]
+    diffusion = np.where(x < 0.5, 1.0, 1e14)
+    operator = CellOperator(mesh, diffusion=diffusion, reaction=-1.0, backend="lu")
+    residual = operator.matrix @ operator.solve(source) - source / 24**2
+    assert np.abs(residual).max() < 1e-10 * np.abs(source).max()
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_the_multigrid_refuses_a_cancelled_diagonal(compiled) -> None:
+    n = 100 if compiled else 20
+    mesh = AMRHierarchy(base_shape=(n, n))
+    with pytest.raises(ValueError, match="cancels that of"):
+        CellOperator(mesh, reaction=-4.0 * n**2, faces=OPEN, backend="multigrid")
+    operator = CellOperator(mesh, reaction=1.0, faces=OPEN, backend="multigrid")
+    expected = operator.solve(1.0)
+    with pytest.raises(ValueError, match="cancels that of"):
+        operator.set_reaction(-4.0 * n**2)
+    np.testing.assert_allclose(operator.solve(1.0), expected, rtol=1e-8)
+    # next to it the solve fails, and gives no wrong solution
+    operator.set_reaction(-4.0 * n**2 * (1.0 + 1e-7))
+    with np.errstate(all="ignore"), pytest.raises(RuntimeError, match="multigrid"):
+        operator.solve(np.random.default_rng(1).random(n * n))
+
+
+def test_the_multigrid_refuses_a_diagonal_that_is_all_rounding() -> None:
+    """Without sides every diagonal is cancelled, here to 1e-16 of the couplings."""
+    n = 43
+    mesh = AMRHierarchy(base_shape=(n, n), periodic=(True, True))
+    operator = CellOperator(mesh, reaction=-4.0 * n**2, backend="lu")
+    assert np.abs(operator.matrix.diagonal()).min() > 0.0
+    with pytest.raises(ValueError, match=f"cancels that of {n * n} unknowns"):
+        CellOperator(mesh, reaction=-4.0 * n**2, backend="multigrid")
+    _solves_its_matrix(operator, np.random.default_rng(1).random(n * n))
+
+
+@pytest.mark.parametrize("share", [1.0, 1.0 + 1e-7])
+def test_auto_leaves_the_general_multigrid_at_a_cancelled_diagonal(
+    share, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cell_operator, "AUTO_LU_UNKNOWNS", 100)
+    mesh = AMRHierarchy(base_shape=(40, 40))
+    source = np.random.default_rng(1).random(40 * 40)
+    operator = CellOperator(mesh, reaction=-6400.0 * share, faces=OPEN)
+    assert (type(operator.solver) is CellMultigrid) == (share != 1.0)
+    _solves_its_matrix(operator, source)
+    assert operator.last_solve == "direct"
+    broken = source.copy()
+    broken[3] = np.nan
+    assert np.isnan(operator.solve(broken)).any()
 
 
 @pytest.mark.parametrize("reaction", [-5.0, -60.0, -200.0])

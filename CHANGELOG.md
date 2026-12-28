@@ -77,6 +77,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `CellOperator` solves operators whose diagonal a negative reaction cancels (-40000 on 100 x 100 cells with no flux on one
+  side), which `"auto"` called singular ("neither diffusion nor reaction"). `backend="multigrid"` refuses them with the reason.
+- The LU of `CellOperator` (without cut cells) refuses a negative reaction that is minus an eigenvalue of the diffusion (`ValueError`, from an
+  estimate of the condition number at each factorization), where it returned values of 1e9 and more.
+- The LU of `CellOperator` (without cut cells) orders with `COLAMD` where a negative reaction takes more than 1 % of a diagonal:
+  setup and first solve at -40000 on 100 x 100 cells take 0.03 instead of 7 s and the factors 0.8 instead of 30 million entries.
 - `CellOperator` with `"auto"` on one rank takes the LU up to 700000 unknowns in 1D and 2D and 20000 in 3D (4096 before)
   where the compiled multigrid does not fit: bodies, a varying reaction, off-centre or several patches. With a
   varying reaction on 500 x 500 cells a solve takes 32 instead of 470 ms and the setup with the first solve 0.74 instead of 1.08 s.

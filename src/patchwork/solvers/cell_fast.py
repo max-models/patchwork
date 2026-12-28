@@ -204,6 +204,15 @@ class NotConvergedError(RuntimeError):
     """The compiled solver did not reach its tolerance."""
 
 
+class ZeroDiagonalError(NotConvergedError):
+    """The smoother has no diagonal: a negative reaction cancels it, or the row is empty."""
+
+
+#: Up to this share of the reaction the diagonal counts as cancelled by it: what the
+#: float32 levels leave of a difference that is zero.
+CANCELLED_DIAGONAL = 1.0e-5
+
+
 class CompiledCellSolver:
     """Structured cell assembly and compiled multigrid preconditioner.
 
@@ -259,11 +268,12 @@ class CompiledCellSolver:
         for layer in range(self.npatches):
             view = diag[layer * nc : (layer + 1) * nc].reshape((n, n))
             values = view[self._ring] if layer < self.npatches - 1 else view
-            zero += int(np.count_nonzero(values == 0.0))
+            # the couplings of a cell add up to the diagonal without the reaction
+            limit = CANCELLED_DIAGONAL * max(-self.reaction, 0.0)
+            cancelled = np.abs(values) <= limit * self.vol0 * 0.25**layer
+            zero += int(np.count_nonzero(cancelled))
         if zero:
-            raise ValueError(
-                f"the operator is singular: {zero} unknowns have neither diffusion nor reaction"
-            )
+            raise ZeroDiagonalError(f"the diagonal of {zero} unknowns is zero")
 
     def _compact_cf(self, coeff: np.ndarray, p: int) -> np.ndarray:
         """The compact fine/coarse coefficient pairs of every coarse-fine face."""
