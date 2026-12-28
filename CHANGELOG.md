@@ -71,6 +71,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The tutorials are in one folder per topic (`tutorials/solvers/`, `tutorials/markers/`, ...), which are the categories of the
+  docs' Examples, and the home page starts with films of the showcase. The addresses of the pages are the same.
 - The file of `AMRHierarchy.save` holds one dataset per field (`fields/<name>`, with the start of every
   patch in `offsets/<name>`), not one per patch and field. With five fields on
   4160 patches of 8 x 8 cells a save takes 0.055 s instead of 0.89 s and a load 0.33 s instead of 1.4 s.

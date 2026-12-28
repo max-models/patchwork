@@ -32,7 +32,7 @@ change them there, and update the version in `docs/package.json` and
 
 ```bash
 make docs-install     # npm packages and the Python docs extra
-make docs-notebooks   # execute tutorials/*.ipynb and convert them to pages
+make docs-notebooks   # execute tutorials/**/*.ipynb and convert them to pages
 make docs-figures     # redraw the figures of the MPI communication guide
 make docs-dev         # live preview at http://localhost:4321/patchwork/
 make docs-build       # the static site in docs/dist, as in CI
@@ -45,7 +45,10 @@ make docs-clean       # remove generated pages and build output
 
 ## Writing example notebooks
 
-Put a notebook in `tutorials/`. Its first `# Heading` becomes the page title and the first
+Put a notebook in the folder of its topic in `tutorials/`, e.g. `tutorials/solvers/`. The folders are the
+categories of the sidebar, the [Examples](/patchwork/examples/) page and the home page; their names, order
+and descriptions are in `groups` in `docs/package.json`. The address of a page does not depend on its
+folder. The first `# Heading` of a notebook becomes the page title and the first
 paragraph its description. Cell tags control the output:
 
 | Tag                | Effect                                   |
@@ -56,8 +59,8 @@ paragraph its description. Cell tags control the output:
 | `remove-output`    | the outputs are left out                 |
 | `raises-exception` | an error output is shown, not a failure  |
 
-The notebooks of `tutorials/showcase/` are the examples of the [Showcase](/patchwork/showcase/) page. Each has an animation of plasma-plots
-as its first figure, made with `to_xarray(composite=True)` and `corners()` of the mesh, and a still picture of one frame as the second, which
-the page shows on its card. Add a card in `docs/src/content/docs/showcase.mdx` with each new one.
+The notebooks of `tutorials/showcase/` make the [Showcase](/patchwork/showcase/) page and the films on the home page.
+Each has an animation of plasma-plots as its first figure, made with `to_xarray(composite=True)` and `corners()` of the
+mesh; its card plays it as a small film. A new notebook gets its card from its title and first paragraph.
 
 Math in `$...$` and `$$...$$` is rendered with KaTeX.

@@ -1,35 +1,26 @@
 ---
-title: patchwork
+title: Patchwork
 description: 1D, 2D and 3D block-structured adaptive meshes with mpiarray-backed patch fields.
 template: splash
+heroInstall: uv add patchwork-amr
 hero:
-  tagline: Nested rectangular patches, serial arrays or optional MPI-backed arrays, and clear plots of the grid at every level.
+  tagline: Adaptive meshes made of nested patches, with fields, solvers and markers on them. In NumPy, with MPI when you want it.
   actions:
     - text: Get started
       link: /patchwork/getting-started/installation/
-      icon: right-arrow
-    - text: View on GitHub
-      link: https://github.com/max-models/patchwork
-      icon: external
+    - text: Live demo
+      link: /patchwork/getting-started/live-demo/
       variant: minimal
 ---
 
 ## What is included
 
-- **Nested patches.** Build aligned 1D, 2D or 3D refinement levels from half-open cell boxes.
+- **Nested patches.** Build aligned 1D, 2D or 3D refinement levels from half-open cell boxes, or place them by tagging cells.
 - **mpiarray fields.** Allocate cell-centered patch fields with halo storage. The same API works in serial without MPI.
-- **Patch plots.** Plot the active grid at each level or color patches by a field.
 - **Composite solves.** Solve Poisson and diffusion problems across all levels, by LU, multigrid or FFT, or distributed over the ranks with PETSc.
-- **Regridding and markers.** Place the patches by tagging cells, and deposit, gather and migrate particles on them.
-- **Fields on uniform grids.** `Field` with compiled C++, CUDA and Metal gather and scatter kernels, B-spline weightings, splines, edge currents, graded lines and face fields.
+- **Markers.** Deposit, gather and migrate particles on the patches.
+- **Fields on uniform grids.** [`Field`](/patchwork/fields/) with compiled C++, CUDA and Metal gather and scatter kernels, B-spline weightings, splines, edge currents, graded lines and face fields.
+- **Patch plots.** Plot the active grid at each level or color patches by a field.
 
-## Start here
-
-- [Installation](/patchwork/getting-started/installation/): install Patchwork and its optional plotting tools.
-- [Quickstart](/patchwork/getting-started/quickstart/): create and plot a two-level mesh.
-- [Live demo](/patchwork/getting-started/live-demo/): refine a mesh around charges and solve their potential in your browser.
-- [Fields](/patchwork/fields/): fields on uniform grids, their weightings, kernels and [quickstart](/patchwork/fields/quickstart/).
-- [Showcase](/patchwork/showcase/): animations of a wildfire, a splash, a snowflake and more, each in one notebook.
-- [Examples](/patchwork/examples/): executed notebooks with their outputs.
-- [MPI communication](/patchwork/guides/mpi-communication/): how the ranks exchange halos, restrict, deposit and regrid, with figures and an explorer.
-- [API reference](/patchwork/api/patchwork/): generated from the docstrings.
+How the ranks exchange halos, restrict, deposit and regrid is in [MPI communication](/patchwork/guides/mpi-communication/), and every
+function in the [API reference](/patchwork/api/patchwork/).
