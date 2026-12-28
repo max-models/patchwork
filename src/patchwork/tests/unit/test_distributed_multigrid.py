@@ -181,8 +181,9 @@ def test_the_kernels_apply_and_relax_rows(version: str, index, values) -> None:
             getattr(importlib.import_module(path), name)(*args)
         elif version == "pyccel":
             host = module.kernel.host_kernel.kernel
-            if not host.available("pyccel"):
+            if shutil.which("pyccel") is None:
                 pytest.skip("Pyccel is not installed")
+            assert host.available("pyccel"), host.errors
             host.get("pyccel")(*args)
         else:
             module.kernel(*args)

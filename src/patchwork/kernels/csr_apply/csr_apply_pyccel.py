@@ -33,7 +33,7 @@ def csr_apply(
     for row in range(rows):
         total = 0.0
         for k in range(ptr[row], ptr[row + 1]):
-            total += val[k] * x[idx[k]]
+            total += float(val[k]) * float(x[idx[k]])
         if keep == 0.0:
             out[row] = scale * total
         else:
