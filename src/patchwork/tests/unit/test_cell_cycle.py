@@ -27,7 +27,7 @@ numpy_solve = importlib.import_module(
     "patchwork.kernels.cell_solve.cell_solve_numpy"
 ).cell_solve
 assert kernel.selected() == "cpp"
-n, levels = json.loads(sys.argv[1])
+n, levels, fixed = json.loads(sys.argv[1])
 mesh = AMRHierarchy(base_shape=(n, n))
 for level in range(1, levels):
     start = (2**level - 1) * n // 2
@@ -40,8 +40,10 @@ source = rng.random(cells.num_cells) - 0.3
 hole = np.zeros((levels, n, n), dtype=bool)
 hole[:-1, n // 4 : 3 * n // 4, n // 4 : 3 * n // 4] = True
 hole = hole.ravel()
-faces_given = {"x_lower": Dirichlet(0.3), "x_upper": Neumann(0.0),
-               "y_lower": Dirichlet(0.0), "y_upper": Neumann(0.0)}
+faces_given = {
+    side: Dirichlet(0.3) if side in fixed else Neumann(0.0)
+    for side in ("x_lower", "x_upper", "y_lower", "y_upper")
+}
 rows = {}
 for faces, mean, steps in itertools.product(
     ("symmetric", "conservative"), ("harmonic", "arithmetic"), (0, 1, 2)
@@ -92,23 +94,25 @@ print(json.dumps(rows))
 @pytest.mark.slow
 @pytest.mark.skipif(emulation_compiler() is None, reason="no C++ compiler")
 @pytest.mark.parametrize(
-    ("size", "levels", "threads"),
+    ("size", "levels", "threads", "fixed"),
     # 16384 cells is the least for several threads: 96 is below, 160 above
     [
-        (4, 1, 1),
-        (8, 1, 1),
-        (16, 3, 1),
-        (96, 1, 4),
-        (160, 1, 3),
-        (160, 2, 1),
-        (160, 2, 4),
-        (160, 3, 3),
+        (4, 1, 1, ["x_lower", "y_lower"]),
+        (8, 1, 1, ["x_lower", "y_lower"]),
+        (8, 1, 1, ["x_upper"]),
+        (16, 3, 1, ["y_lower"]),
+        (16, 3, 1, []),
+        (96, 1, 4, ["x_lower", "y_lower"]),
+        (160, 1, 3, ["y_upper"]),
+        (160, 2, 1, ["x_lower", "y_lower"]),
+        (160, 2, 4, ["x_lower", "x_upper", "y_lower", "y_upper"]),
+        (160, 3, 3, ["x_lower", "y_lower"]),
     ],
 )
-def test_an_iteration_matches_the_numpy_version(size, levels, threads) -> None:
+def test_an_iteration_matches_the_numpy_version(size, levels, threads, fixed) -> None:
     """Solution, residual and both products after one and two iterations, to 1e-10."""
     result = subprocess.run(
-        [sys.executable, "-c", JOB, json.dumps([size, levels])],
+        [sys.executable, "-c", JOB, json.dumps([size, levels, fixed])],
         capture_output=True,
         text=True,
         timeout=300,

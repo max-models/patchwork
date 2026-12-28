@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -263,7 +264,7 @@ template <typename F, typename B>
 inline F* vcycle(
     LevelView<F>* levels, int idx, int nlevels, const B* b,
     int64_t arithmetic, int64_t symmetric, double omega,
-    int64_t smoothing_steps, int64_t extra_smoothing) {
+    int64_t smoothing_steps, int64_t extra_smoothing, int64_t boundary_mask) {
     LevelView<F>& lv = levels[idx];
     if (idx + 1 == nlevels) {
         const F* cinv = lv.cinv;
@@ -316,12 +317,12 @@ inline F* vcycle(
             restrict_child<F>(finest, parent, n, first, end);
         });
     } else {
-        cell_transfer<F>(work, nullptr, child_b, nullptr, n, 1, 3);
+        cell_transfer<F>(work, nullptr, child_b, nullptr, n, 1, 3, boundary_mask);
     }
     F* child_x = vcycle<F, F>(levels, idx + 1, nlevels, child_b, arithmetic, symmetric,
-                              omega, smoothing_steps, extra_smoothing);
-    if (child.kind == 0) cell_transfer<F>(child_x, nullptr, x, nullptr, n, lv.P, 4);
-    else cell_transfer<F>(child_x, nullptr, x, nullptr, n, 1, 5);
+                              omega, smoothing_steps, extra_smoothing, boundary_mask);
+    if (child.kind == 0) cell_transfer<F>(child_x, nullptr, x, nullptr, n, lv.P, 4, boundary_mask);
+    else cell_transfer<F>(child_x, nullptr, x, nullptr, n, 1, 5, boundary_mask);
     stencil<false>(lv, x, b, work, work, om, arithmetic, symmetric);
     for (int s = 0; s < extra; ++s) {
         stencil<false>(lv, work, b, x, x, om, arithmetic, symmetric);
@@ -544,7 +545,7 @@ void cell_solve(
                       F(0.0));
     auto precondition = [&](const D* source) {
         F* result = vcycle<F, D>(levels, 0, nl, source, arithmetic, symmetric, omega,
-                                 smoothing_steps, extra_smoothing);
+                                 smoothing_steps, extra_smoothing, boundary_mask);
         if (nl == 1 || result == levels[0].buf0) std::swap(levels[0].buf0, spare);
         else std::swap(levels[0].buf1, spare);
         return static_cast<const F*>(result);
@@ -580,6 +581,8 @@ void cell_solve(
     double last_rel = 1.0;
     bool converged = false;
     bool failed = false;
+    bool stalled = false;
+    double restarted_at = std::numeric_limits<double>::infinity();
     while (iterations < max_iterations) {
         ++iterations;
         const double rho_new = rho_current;
@@ -629,6 +632,9 @@ void cell_solve(
             const double rel = true_residual(t) / bnorm;
             last_rel = rel;
             if (rel <= rtol) { converged = true; break; }
+            // a restart that did not halve the residual: rounding leaves the rest
+            if (rel > 0.5 * restarted_at) { stalled = true; break; }
+            restarted_at = rel;
             each([&](int64_t first, int64_t last) {
                 std::copy(t + first, t + last, r + first);
                 std::fill(p + first, p + last, D(0.0));
@@ -638,11 +644,11 @@ void cell_solve(
             rho = alpha = om = 1.0;
         }
     }
-    if (!converged) {
+    if (!converged && !stalled) {
         last_rel = true_residual(t) / bnorm;
     }
     stats[0] = double(iterations);
     stats[1] = last_rel;
     stats[2] = converged ? 1.0 : 0.0;
-    stats[3] = failed ? 1.0 : 0.0;
+    stats[3] = failed ? 1.0 : stalled ? 2.0 : 0.0;
 }

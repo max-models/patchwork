@@ -83,9 +83,9 @@ def test_the_compiled_cell_kernels_match_the_numpy_versions(
         compiled_a, compiled_b = first.copy(), second.copy()
         numpy_a, numpy_b = first.copy(), second.copy()
         with xp.kernels.use_host_kernel_implementation("cpp"):
-            transfer_kernel(compiled_a, compiled_b, n, p, mode)
+            transfer_kernel(compiled_a, compiled_b, n, p, mode, 15)
         with xp.kernels.use_host_kernel_implementation("numpy"):
-            _numpy("cell_transfer").cell_transfer(numpy_a, numpy_b, n, p, mode)
+            _numpy("cell_transfer").cell_transfer(numpy_a, numpy_b, n, p, mode, 15)
         np.testing.assert_allclose(compiled_b, numpy_b, rtol=1e-5, atol=1e-6)
 
     for symmetric in (0, 1):
@@ -657,3 +657,156 @@ def test_a_valid_source_after_a_nan_is_solved_as_before() -> None:
         solver.solve_prepared()
     solver.prepare_leaf_rhs(source)
     np.testing.assert_array_equal(solver.solve_prepared(), expected)
+
+
+SIDES = ("x_lower", "x_upper", "y_lower", "y_upper")
+
+
+def _sides(mask: int, other: float = 0.0) -> dict[str, Dirichlet | Neumann]:
+    """A fixed value on the sides of ``mask``, the flux ``other`` on the rest."""
+    return {
+        side: Dirichlet(0.3) if mask >> bit & 1 else Neumann(other)
+        for bit, side in enumerate(SIDES)
+    }
+
+
+@pytest.mark.parametrize("version", ["cpp", "numpy"])
+@pytest.mark.parametrize("mask", range(16))
+def test_the_transfers_between_uniform_levels_know_the_sides(
+    mask: int, version: str
+) -> None:
+    """Bilinear with the correction mirrored at each side; the restriction transposes it."""
+    n, half = 16, 8
+    run = _numpy("cell_transfer").cell_transfer if version == "numpy" else None
+
+    def transfer(values: np.ndarray, size: int, mode: int, start: float = 0.0):
+        out = np.full(size, start)
+        if run is not None:
+            run(values.copy(), out, n, 1, mode, mask)
+        else:
+            with xp.kernels.use_host_kernel_implementation("cpp"):
+                transfer_kernel(values.copy(), out, n, 1, mode, mask)
+        return out
+
+    coarse = np.random.default_rng(mask).random((half, half))
+    padded = np.pad(coarse, 1, mode="edge")  # the corners are products of both signs
+    signs = [-1.0 if mask >> bit & 1 else 1.0 for bit in range(4)]
+    padded[0] *= signs[0]
+    padded[-1] *= signs[1]
+    padded[:, 0] *= signs[2]
+    padded[:, -1] *= signs[3]
+    near = np.arange(n) // 2 + 1
+    far = near + np.where(np.arange(n) % 2, 1, -1)
+    rows = 0.75 * padded[near] + 0.25 * padded[far]
+    expected = 0.75 * rows[:, near] + 0.25 * rows[:, far]
+    fine = transfer(coarse.ravel(), n * n, 2)
+    np.testing.assert_allclose(fine, expected.ravel(), rtol=1e-14)
+    added = transfer(coarse.ravel(), n * n, 5, start=2.0)
+    np.testing.assert_allclose(added, 2.0 + fine, rtol=1e-14)
+    test = np.random.default_rng(99).random(n * n)
+    down = transfer(test, half * half, 3)
+    np.testing.assert_allclose(down @ coarse.ravel(), test @ fine, rtol=1e-13)
+
+
+def _wavy(n: int) -> tuple[AMRHierarchy, CompositeCells, np.ndarray, np.ndarray]:
+    """A mesh with a coefficient that varies, and a source off its centre."""
+    mesh = _mesh(n)
+    cells = CompositeCells(mesh)
+    x, y = cells.centers.T
+    diffusion = 1.0 + 0.5 * np.sin(2.0 * np.pi * x) * np.sin(3.0 * np.pi * y)
+    source = np.exp(-((x - 0.45) ** 2 + (y - 0.55) ** 2) / 0.02)
+    return mesh, cells, diffusion, source
+
+
+@pytest.mark.parametrize("mask", range(16))
+def test_sides_without_flux_need_no_more_iterations(mask: int) -> None:
+    mesh, cells, diffusion, source = _wavy(160)
+    options = {"diffusion": diffusion, "reaction": 1.0, "cells": cells}
+    options["faces"] = _sides(mask)
+    rough = np.random.default_rng(mask).random(cells.num_cells) - 0.3
+    for coarse_fine in ("symmetric", "conservative"):
+        operator = CellOperator(
+            mesh, coarse_fine=coarse_fine, backend="multigrid", **options
+        )
+        for values in (source, rough, np.ones(cells.num_cells)):
+            found = operator.solve(values)
+            assert operator._fast_mode, "handed over to the general multigrid"
+            assert operator.iterations <= 12
+        if coarse_fine == "symmetric":
+            direct = CellOperator(
+                mesh, coarse_fine=coarse_fine, backend="lu", **options
+            )
+            expected = direct.solve(values)
+            np.testing.assert_allclose(found, expected, rtol=1e-9)
+
+
+def test_the_cycle_follows_a_change_of_the_sides() -> None:
+    mesh, cells, diffusion, source = _wavy(64)
+    options = {"diffusion": diffusion, "reaction": 1.0, "cells": cells}
+    operator = CellOperator(mesh, backend="multigrid", faces=_sides(15), **options)
+    operator.solve(source)
+    for mask, flux in ((2, 0.0), (4, 0.7), (0, -0.4), (15, 0.0), (9, 0.0)):
+        operator.set_conditions(faces=_sides(mask, flux))
+        found = operator.solve(source)
+        fresh = CellOperator(
+            mesh, backend="multigrid", faces=_sides(mask, flux), **options
+        )
+        np.testing.assert_array_equal(found, fresh.solve(source))
+        assert operator._fast_mode
+        assert operator.iterations == fresh.iterations <= 12
+        direct = CellOperator(mesh, backend="lu", faces=_sides(mask, flux), **options)
+        expected = direct.solve(source)
+        np.testing.assert_allclose(
+            found, expected, rtol=1e-9, atol=1e-9 * np.abs(expected).max()
+        )
+
+
+@pytest.mark.parametrize("reaction", [1.0, 1.0e-2, 1.0e-4])
+def test_a_solve_ends_where_rounding_stops_it(reaction: float) -> None:
+    """Without a fixed side the residual cannot reach the tolerance on a large mesh."""
+    mesh, cells, diffusion, _ = _wavy(160)
+    operator = CellOperator(
+        mesh, diffusion=diffusion, reaction=reaction, cells=cells,
+        faces=_sides(0), backend="multigrid",
+    )  # fmt: skip
+    found = operator.solve(np.ones(cells.num_cells)) * reaction
+    assert operator._fast_mode
+    assert operator.iterations <= 20
+    # the solution is 1 / reaction; rounding of the couplings counts 1 / reaction times
+    assert np.abs(found - 1.0).max() < 1.0e-11 / reaction**1.25
+
+
+def test_the_compiled_solver_measures_rounding_as_the_general_one_does() -> None:
+    mesh, cells, diffusion, source = _wavy(64)
+    options = {"diffusion": diffusion, "reaction": 1.0, "cells": cells}
+    operator = CellOperator(mesh, backend="multigrid", faces=_sides(1), **options)
+    found = operator.solve(source)
+    matrix = CellOperator(mesh, backend="lu", faces=_sides(1), **options).matrix
+    solver = operator._ensure_fast_solver()
+    load = solver._dense_to_leaf(solver._b)
+    terms = np.linalg.norm(abs(matrix) @ np.abs(found) + np.abs(load))
+    expected = 4.0 * np.finfo(float).eps * terms / np.linalg.norm(load)
+    assert solver._attainable() == pytest.approx(expected, rel=0.02, abs=0.0)
+
+
+@pytest.mark.parametrize("version", ["cpp", "numpy"])
+def test_a_solve_that_stalls_above_rounding_is_refused(
+    version: str, monkeypatch
+) -> None:
+    mesh, cells, diffusion, _ = _wavy(64)
+    operator = CellOperator(
+        mesh, diffusion=diffusion, reaction=1.0e-2, cells=cells,
+        faces=_sides(0), backend="multigrid",
+    )  # fmt: skip
+    solver = operator._ensure_fast_solver()
+    solver.rtol = 1.0e-14  # below what rounding allows
+    solver.prepare_leaf_rhs(np.ones(cells.num_cells))
+    with xp.kernels.use_host_kernel_implementation(version):
+        accepted = solver.solve_prepared()
+        assert solver._stats[3] == 2.0  # it stopped by itself
+        assert solver.iterations < 30
+        assert solver.rtol < solver.last_residual <= solver._attainable()
+        np.testing.assert_allclose(accepted, 100.0, rtol=1e-8)
+        monkeypatch.setattr(solver, "_attainable", lambda: 0.0)
+        with pytest.raises(NotConvergedError):
+            solver.solve_prepared()

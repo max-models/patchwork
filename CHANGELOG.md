@@ -13,9 +13,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Eighteen tutorials on fields in `tutorials/fields/`, with interactive figures: deposits, weightings, filters, velocity
   moments, test particles, edge currents, fields on faces and the kernels. They replace the numbered scripts of `examples/`
   and the Scripts pages of the docs.
-- The docs have a Showcase page: eleven notebooks with interactive films (wildfire, milk in coffee, Kelvin-Helmholtz,
-  Rayleigh-Taylor, a smoke ring at a wall, a drop splash, shock diamonds, a tsunami, Turing patterns, a snowflake and a
-  Mandelbrot zoom), each with its NumPy solver on patches and a check of the result.
+- The docs have a Showcase page: sixteen notebooks with interactive films (wildfire, milk in coffee, Kelvin-Helmholtz,
+  Rayleigh-Taylor, a smoke ring at a wall, a drop splash, shock diamonds, a tsunami, Turing patterns, a snowflake, a
+  Mandelbrot zoom, a shock through a bubble, the Orszag-Tang vortex, the two-stream instability, lightning and a black
+  hole), each with its NumPy solver on patches and a check of the result.
 - `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
   `mass="centered"` on any, together with a tensor coefficient. The nodes behind the surface get mirrored
   values (`patchwork.spaces.ghosts`). It is second order in `TokamakMap`, also where a patch ends on the
@@ -168,6 +169,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CellOperator(backend="multigrid")` on nested 2D patches needs at most 11 iterations with no flux on some or all sides (160 x 160 cells, 3
+  levels, a reaction of 1), not 19 to 60; without a fixed side a small reaction still takes more, 15 at 1e-4. The cause: the correction of the coarser levels was mirrored at every side as for a fixed value. A solve also
+  ends where rounding stops the residual above the tolerance, as in the general multigrid. It used to go on to 60 iterations
+  and then solve again with the general one; with 3 levels of 512 x 512 cells such a solve takes 0.10 s instead of 0.87 s.
 - `AMRHierarchy.to_xarray`, `Patch.local_cell_centers` and the other coordinates of a patch compute only the nodes of the patch: they built
   all nodes of its level, which for 30 nested levels are more than fit in memory.
 - `CellMultigridBackend(smoothing_steps=0)` on nested 2D patches starts each cycle at zero, not at what the last one
