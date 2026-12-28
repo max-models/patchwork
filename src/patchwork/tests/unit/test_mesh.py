@@ -295,3 +295,11 @@ def test_locate_follows_a_patch_that_is_added_later() -> None:
 
     assert mesh.patches[int(after)].level == 1
     assert mesh.patches[int(mesh.locate(0.1, 0.1))].level == 0
+
+
+def test_the_cell_share_counts_the_cells_of_all_patches():
+    mesh = AMRHierarchy((16, 8))
+    assert mesh.cell_share(0) == 1
+    assert mesh.cell_share(1) == 0.25
+    mesh.add_patch(level=1, box=((8, 16), (4, 12)))  # 64 of the 512 fine cells
+    assert mesh.cell_share(1) == (128 + 64) / 512

@@ -1656,6 +1656,15 @@ class AMRHierarchy:
         scale = self.refinement_ratio**level
         return tuple(n * scale for n in self.base_shape)
 
+    def cell_share(self, level: int) -> float:
+        """The cells of all patches over those of a uniform grid at a refinement level.
+
+        What the refinement costs: below 1 it saves cells. Coarse cells below finer patches
+        count too, as they are stored and computed.
+        """
+        cells = sum(math.prod(patch.shape) for patch in self.patches)
+        return cells / math.prod(self.level_shape(level))
+
     def patches_at_level(self, level: int) -> tuple[Patch, ...]:
         """Patches on one level."""
         return tuple(p for p in self.patches if p.level == level)
