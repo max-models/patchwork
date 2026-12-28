@@ -231,6 +231,11 @@ def test_patch_nodes_are_kept_and_read_only(name: str) -> None:
         assert nodes.patch_nodes(patch) is first
         with pytest.raises(ValueError, match="read-only"):
             first[(0,) * mesh.ndim] = 0
+    together = nodes.nodes_of_patches(mesh.patches)
+    assert len(together) == len(mesh.patches)
+    for patch, numbers in zip(mesh.patches, together, strict=True):
+        assert numbers is nodes.patch_nodes(patch)
+    assert nodes.nodes_of_patches([]) == []
     nodes.to_patches(values, "u")
     assert np.array_equal(nodes.from_patches("u"), values)
 

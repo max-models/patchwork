@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `nodes_of_patches(patches)` of `CompositeNodes` and `DistributedNodes`: the node numbers of any number of patches in one
+  exchange. `patch_nodes` of `DistributedNodes` is collective, so ranks with different numbers of patches waited for each other.
 - `AMRHierarchy.to_xarray(level=..., composite=True)`: the whole domain on the grid of one level, each cell with the value of
   the finest patch around it, for pictures of a solution. `AMRHierarchy.corners` gives the corners of all patches, their
   outlines in plasma-plots.

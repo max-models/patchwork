@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import itertools
 import mmap
+from collections.abc import Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -763,35 +764,42 @@ class DistributedNodes:
         return self._resolve_global_ids(coords, owners)
 
     def patch_nodes(self, patch: Patch) -> np.ndarray:
-        """Global node numbers of the nodes of ``patch``, in its node shape."""
-        coords, shape = self._patch_node_coords(patch)
-        ids = self._global_ids_of_coords(coords).reshape(shape)
+        """Global node numbers of the nodes of ``patch``, in its node shape. Collective.
+
+        Every rank must call it equally often: for the patches of a rank, of which another
+        may have more or fewer, use `nodes_of_patches`.
+        """
+        return self.nodes_of_patches([patch])[0]
+
+    def nodes_of_patches(self, patches: Sequence[Patch]) -> list[np.ndarray]:
+        """`patch_nodes` of each of ``patches``, any number on every rank, in one exchange.
+
+        Collective: a rank without patches calls it with an empty list.
+        """
+        points = [np.zeros((0, self.ndim), dtype=np.int64)]
+        shapes = []
+        with raised_on_all(self.comm, "number the nodes of its patches"):
+            for patch in patches:
+                coords, shape = self._patch_node_coords(patch)
+                points.append(coords)
+                shapes.append(shape)
+        ids = self._global_ids_of_coords(np.concatenate(points))
+        # the parts are views of one array
         ids.flags.writeable = False
-        return ids
+        ends = np.cumsum([len(coords) for coords in points])
+        return [
+            ids[start:stop].reshape(shape)
+            for start, stop, shape in zip(ends[:-1], ends[1:], shapes, strict=True)
+        ]
 
     def to_patches(self, values: np.ndarray, name: str) -> None:
         """Write node values ``(total_nodes,)`` into the node-centered field ``name``."""
         values = xp.to_numpy(values)
         patches = self.hierarchy.local_patches
-        coords_list = []
-        shapes = []
-        for patch in patches:
-            coords, shape = self._patch_node_coords(patch)
-            coords_list.append(coords)
-            shapes.append(shape)
-        if coords_list:
-            all_coords = np.concatenate(coords_list)
-        else:
-            all_coords = np.zeros((0, self.ndim), dtype=np.int64)
-        ids = self._global_ids_of_coords(all_coords)
-        offset = 0
-        for patch, shape in zip(patches, shapes, strict=True):
-            size = int(np.prod(shape))
-            local_ids = ids[offset : offset + size].reshape(shape)
-            offset += size
+        for patch, numbers in zip(patches, self.nodes_of_patches(patches), strict=True):
             array = patch.field(name)
             block = tuple(slice(b0, b1) for b0, b1 in array.layout.index_bounds)
-            part = values[local_ids][block]
+            part = values[numbers][block]
             array.local[...] = xp.to_cupy(part) if xp.is_gpu(array.local) else part
 
     def _plan_reads(self, layouts: dict) -> tuple[Any, ...]:
