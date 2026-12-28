@@ -375,7 +375,8 @@ Kernel folders (46 in the catalog, plus 2 host-only): `gather_/scatter_` x `line
 `quadratic_`, `spline_` x `1d/2d/3d`; `gather_edges_{1,2,3}d`, `deposit_paths_{1,2,3}d`
 (Whitney); `gather_edges_spline_*`, `deposit_paths_spline_*` (degree 1-3 edges);
 `gather_forms_spline_*`, `scatter_forms_spline_*` (faces and cells); `scatter_patches_1d/2d/3d`
-(linear deposit into the flat node arrays of many patches from a finest-lattice patch map;
+(linear deposit into the flat node arrays of many patches from a finest-lattice patch map, also for
+markers on the GPU; `patch_cell.cuh` has the shared CUDA code;
 C++, Pyccel, NumPy, CUDA) and `gather_patches_1d/2d/3d` (its transpose, reading the same
 arrays); `*_line_1d` (node and
 edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometry`); and the host-only
