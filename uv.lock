@@ -2744,7 +2744,7 @@ wheels = [
 [[package]]
 name = "maxplotlibx"
 version = "0.3.0"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/max-models/maxplotlib?branch=devel#16d67d6d60eb2e501ce33904fe385a5243301a1f" }
 dependencies = [
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "matplotlib", version = "3.11.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -2754,10 +2754,6 @@ dependencies = [
     { name = "plotext" },
     { name = "plotly" },
     { name = "tikzfigure", extra = ["vis"] },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/4e/cb68b6dd0d83432d42855f47f2e2a961a8a7819ca0542044c2d36f3bdae4/maxplotlibx-0.3.0.tar.gz", hash = "sha256:6cfd2318ed8cc40fd8159e09908bb51a3e755d81ac84d0c6d2cde2d54ec5e73f", size = 150522, upload-time = "2026-11-08T08:07:47.395Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/a2/e5/1a4c7238543f5abdb0781d3933ed5c702c0bd16918e0e2ce66b1372b0d47/maxplotlibx-0.3.0-py3-none-any.whl", hash = "sha256:d1fa5993a7abb9453718f8d118e721e5f3747012fb2c42b5d201efc30948df98", size = 157780, upload-time = "2026-11-08T08:07:45.891Z" },
 ]
 
 [[package]]
@@ -3802,8 +3798,8 @@ requires-dist = [
     { name = "patchwork-amr", extras = ["plot", "hdf5"], marker = "extra == 'docs'" },
     { name = "patchwork-amr", extras = ["test", "docs", "plot"], marker = "extra == 'dev'" },
     { name = "petsc4py", marker = "extra == 'petsc'" },
-    { name = "plasma-plots", marker = "extra == 'plot'", specifier = ">=0.2.5" },
-    { name = "plasma-plots", extras = ["web"], marker = "extra == 'docs'", specifier = ">=0.2.5" },
+    { name = "plasma-plots", marker = "extra == 'plot'", git = "https://github.com/max-models/plasma-plots?branch=devel" },
+    { name = "plasma-plots", extras = ["web"], marker = "extra == 'docs'", git = "https://github.com/max-models/plasma-plots?branch=devel" },
     { name = "pre-commit", marker = "extra == 'dev'" },
     { name = "pyamg", marker = "extra == 'amg'" },
     { name = "pyccel", marker = "sys_platform != 'emscripten'", specifier = ">2.0" },
@@ -4011,20 +4007,17 @@ wheels = [
 [[package]]
 name = "plasma-plots"
 version = "0.4.1"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/max-models/plasma-plots?branch=devel#4fe054f6396bf769f48dacca8059179b867d8e9a" }
 dependencies = [
     { name = "ipywidgets" },
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "matplotlib", version = "3.11.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "methodcard" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "xarray", version = "2025.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "xarray", version = "2026.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/1f/a8/ab51ccf013980730c8015082e18b2e202eca8ff288639ed7ba6349c50b72/plasma_plots-0.4.1.tar.gz", hash = "sha256:c43814a07147c00b2da274c2d2fa7a2ef833d6b9b987819694dd62d2cb8ff05a", size = 736992, upload-time = "2026-12-19T16:53:47.252Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f5/cf/bde04cc3ab6057fe8f3ed5d5fb265926a07d5f768cad90ab9c04c7058937/plasma_plots-0.4.1-py3-none-any.whl", hash = "sha256:a781683a427769cf033c72f855e362712fee4428e97e1c39c146ef0856481abf", size = 567818, upload-time = "2026-12-19T16:53:45.246Z" },
 ]
 
 [package.optional-dependencies]
