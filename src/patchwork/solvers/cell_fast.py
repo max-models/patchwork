@@ -279,7 +279,13 @@ class CompiledCellSolver:
                     matrix[fid, nid] -= s
                     matrix[nid, fid] -= s
         if m:
-            last["coarse_inv"][:] = np.linalg.inv(matrix).astype(np.float32).ravel()
+            try:
+                inverse = np.linalg.inv(matrix)
+            except np.linalg.LinAlgError:
+                # no fixed side and a reaction that the float32 diagonal rounds away: without
+                # the constant the solve may not converge, and the general solver takes over
+                inverse = np.linalg.pinv(matrix)
+            last["coarse_inv"][:] = inverse.astype(np.float32).ravel()
         else:  # pragma: no cover - the hierarchy always has cells
             last["coarse_inv"][:] = 0.0
 

@@ -615,3 +615,17 @@ def test_the_compiled_solver_keeps_to_its_threads() -> None:
     np.testing.assert_allclose(found, plain.solve(1.0), rtol=1e-12)
     assert plain.solver.num_threads is None
     assert _on_two_ranks(_TwoRanks()).solver.num_threads == 2
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_a_reaction_lost_in_single_precision_is_solved(change) -> None:
+    """No flux and a tiny reaction: the float32 matrix of the coarsest level is singular."""
+    mesh = AMRHierarchy(base_shape=(96, 96))
+    faces = {face: Neumann(0.0) for face in FACES}
+    source = np.random.default_rng(1).random(96 * 96)
+    operator = CellOperator(mesh, faces=faces, reaction=1.0 if change else 1e-6)
+    assert type(operator.solver) is not CellMultigrid
+    if change:
+        operator.set_reaction(1e-6)
+    exact = CellOperator(mesh, faces=faces, reaction=1e-6, backend="lu").solve(source)
+    np.testing.assert_allclose(operator.solve(source), exact, rtol=1e-5)

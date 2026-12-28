@@ -108,8 +108,8 @@ def limit() -> None:
         finally:
             cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS = kept
         check(on_first_rank(operator) == compiled, f"auto with the limit {least}")
-    # 96 cells per axis are halved down to 3, 92 to 23
-    for n, compiled in ((92, False), (96, True)):
+    # 128 cells per axis are halved down to 4, 132 to 33
+    for n, compiled in ((132, False), (128, True)):
         operator = CellOperator(centred(n))
         check(on_first_rank(operator) == compiled, f"auto on {n} cells per axis")
 
@@ -204,6 +204,41 @@ def failures() -> None:
         cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS = kept
 
 
+def handovers() -> None:
+    """``auto`` leaves a slow multigrid for the LU, ``multigrid`` keeps it."""
+
+    def jump(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.where((x - 0.31) ** 2 + (y - 0.37) ** 2 < 0.15**2, 100.0, 1.0)
+
+    sides = ("x_lower", "x_upper", "y_lower", "y_upper")
+    closed = {side: Neumann(0.0) for side in sides}
+    most = cell_operator.AUTO_ITERATIONS_ON_RANKS
+    kept = cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS
+    cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS = 5000
+    try:
+        for options in (
+            {"diffusion": jump, "reaction": 1.0},
+            {"faces": closed, "reaction": 1.0e-6},
+        ):
+            mesh, what = centred(), f"auto with {list(options)}"
+            lu = CellOperator(mesh, backend="lu", **options)
+            automatic = CellOperator(mesh, **options)
+            check(on_first_rank(automatic), f"{what}: not the compiled solver")
+            same(automatic.solve(source), lu.solve(source), what)
+            check(automatic.last_solve == "direct", f"{what}: not the LU")
+            same(automatic.solve(1.0), lu.solve(1.0), f"{what}, the next solve")
+        mesh = centred()
+        slow = CellOperator(mesh, diffusion=jump, backend="multigrid")
+        lu = CellOperator(mesh, diffusion=jump, backend="lu")
+        same(slow.solve(source), lu.solve(source), "multigrid with a jump")
+        check(slow.iterations > most, f"the jump takes {slow.iterations} iterations")
+        fast = CellOperator(centred(), reaction=1.0)
+        fast.solve(source)
+        check(on_first_rank(fast) and fast.iterations <= most, "auto left too early")
+    finally:
+        cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS = kept
+
+
 def main() -> None:
     check(SIZE >= 2, "the job needs at least two ranks")
     refusals()
@@ -212,6 +247,7 @@ def main() -> None:
     solutions(placement="balanced")
     changes()
     failures()
+    handovers()
     WORLD.Barrier()
     if RANK == 0:
         print("MPI_JOB_OK", flush=True)

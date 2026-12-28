@@ -228,8 +228,14 @@ def _solve(
 AUTO_LU_UNKNOWNS = 4096
 
 #: The same on several ranks, where only rank 0 runs the multigrid and every rank has
-#: the LU: at 16000 cells the LU solves 13 % faster, at 23000 the multigrid 6 % (one thread).
-AUTO_LU_UNKNOWNS_ON_RANKS = 20000
+#: the LU: on one thread the multigrid's 10 iterations take 1.25 times the LU's solve at
+#: 23000 cells and as long as it at 41000.
+AUTO_LU_UNKNOWNS_ON_RANKS = 40000
+
+#: The iterations after which ``"auto"`` on several ranks goes on with the LU, whose time does
+#: not depend on the operator: with a jump of 100 in the coefficient the multigrid takes 28 to
+#: 39 iterations, on one thread 3 times the LU's solve.
+AUTO_ITERATIONS_ON_RANKS = 11
 
 #: On several ranks ``"auto"`` also keeps the LU where the dense inverse of the compiled
 #: multigrid's coarsest level has more entries than this times the cells: 92 cells per axis
@@ -278,9 +284,9 @@ def _ranks(comm: Any) -> int:
 #: Why a cell multigrid refuses several ranks.
 ONE_RANK = (
     "the cell multigrid of assembled levels runs on one rank; on several ranks only the "
-    "compiled one does, on one centred n x n patch per level with more than "
-    f"{FAST_MULTIGRID_MIN_CELLS} cells, a constant reaction, constant conditions and no "
-    "bodies: use backend='auto' or 'lu'"
+    "compiled one does, with its default options, on one centred n x n patch per level with "
+    f"more than {FAST_MULTIGRID_MIN_CELLS} cells, a constant reaction, constant conditions "
+    "and no bodies: use backend='auto' or 'lu'"
 )
 
 
@@ -1179,8 +1185,10 @@ class CellOperator:
     Only where the compiled multigrid fits (one centred ``n x n`` patch per level, a
     constant reaction, constant conditions, no bodies) rank 0 solves with it and sends the
     solution to the others: with ``"multigrid"``, and with ``"auto"`` above
-    `AUTO_LU_UNKNOWNS_ON_RANKS` cells if ``n`` can be halved down to a small number. `solve` is then collective, and the source of rank 0
-    counts. More ranks do not make it faster, more threads of rank 0 do. Everywhere else
+    `AUTO_LU_UNKNOWNS_ON_RANKS` cells if ``n`` can be halved down to a small number, until a
+    solve takes more than `AUTO_ITERATIONS_ON_RANKS` iterations: from there on with the LU.
+    Building the operator (`rebuild` too) and `solve` are then collective, and the source of
+    rank 0 counts. More ranks do not make it faster, more threads of rank 0 do. Everywhere else
     the iterative backends refuse several ranks. ``rtol`` is the
     reuse tolerance of the LU; a backend built from its name solves
     iteratively to ``max(rtol, 1e-10)``, and an explicit backend object uses
@@ -2241,6 +2249,8 @@ class CellOperator:
             # the other ranks assemble too, and wait on their cores while rank 0 solves
             "num_threads": threads_per_rank(comm) if _ranks(comm) > 1 else None,
         }
+        if _ranks(comm) > 1 and isinstance(self.backend, CellAutoBackend):
+            self._fast_options["max_iterations"] = AUTO_ITERATIONS_ON_RANKS
         solver = CompiledCellSolver(
             self.cells.hierarchy,
             self.cells,

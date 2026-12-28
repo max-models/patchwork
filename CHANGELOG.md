@@ -76,9 +76,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `CellOperator` on several ranks solves with the compiled multigrid on rank 0 and sends the solution to the others, where
   every rank had solved with its own LU: on one centred `n x n` patch per level with constant conditions and reaction and
-  without bodies, with `backend="multigrid"` (refused before) and with `"auto"` above `AUTO_LU_UNKNOWNS_ON_RANKS` cells. With
+  without bodies, with `backend="multigrid"` (refused before) and with `"auto"` above `AUTO_LU_UNKNOWNS_ON_RANKS` cells, which goes on with the LU once a solve takes
+  more than `AUTO_ITERATIONS_ON_RANKS` iterations. With
   0.66 million cells on three levels a solve on 2 ranks with 4 threads each takes 75 instead of 165 ms and the setup with
-  the first solve 0.3 instead of 4.8 s. `solve` is collective there: every rank calls it, and the source of rank 0 counts.
+  the first solve 0.3 instead of 4.8 s. Building the operator and `solve` are collective there: every rank calls them, and the source of rank 0 counts.
   The solution meets the multigrid's tolerance (1e-10) instead of the LU's rounding. More ranks do not make it faster.
 - The tutorials are in one folder per topic (`tutorials/solvers/`, `tutorials/markers/`, ...), which are the categories of the
   docs' Examples, and the home page starts with films of the showcase. The addresses of the pages are the same.
@@ -193,6 +194,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `CellOperator` with no flux on all sides and a tiny reaction (1e-6 on 96 x 96 cells) stopped with `Singular matrix` when it
+  took the compiled multigrid. It goes on with the general one.
 - `CompositeNodes.deposit` on 3D meshes takes the first points of an array with more columns than charges, as documented and as in
   1D and 2D. Its C++ version read the y and z of other points there, so the charge went to wrong nodes (since #191, unreleased).
 - `CellOperator(backend="multigrid")` on nested 2D patches needs at most 11 iterations with no flux on some or all sides (160 x 160 cells, 3
