@@ -2132,6 +2132,10 @@ class NodalPoisson:
             reaction=reaction,
         )
         self._device = DeviceOperators()  # the maps on the GPU, for CuPy sources
+        # the hanging nodes' numbers, kept so that they are copied to the GPU once
+        self._hanging: tuple[CompositeNodes | DistributedNodes, np.ndarray] | None = (
+            None
+        )
         self._moved: tuple[NodalPoisson, NodeChange] | None = None
         #: The rows of the operator assembled last: fewer than all after a `rebuild`
         #: that kept the others.
@@ -2565,7 +2569,9 @@ class NodalPoisson:
             potential[device.array("unknowns", self._unknowns)] = solution
         if self._has_hanging:
             assert self._reduction_rows is not None
-            hanging = device.array("hanging", np.nonzero(self.nodes.hanging)[0])
+            if self._hanging is None or self._hanging[0] is not self.nodes:
+                self._hanging = (self.nodes, np.nonzero(self.nodes.hanging)[0])
+            hanging = device.array("hanging", self._hanging[1])
             potential[hanging] = device.product(
                 "reduction", self._reduction_rows, potential
             )

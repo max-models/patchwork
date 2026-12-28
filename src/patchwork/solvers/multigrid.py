@@ -69,6 +69,7 @@ from patchwork.solvers.backends import (
     LinearSystem,
     one_blas_thread,
 )
+from patchwork.solvers.device_cycle import DeviceCycle, fits
 from patchwork.solvers.reuse import LevelChange
 from patchwork.spaces.boundaries import Dirichlet
 from patchwork.spaces.mass import index_type
@@ -747,6 +748,19 @@ def _moved_galerkin(
     return result, rows
 
 
+def _dense_inverse(coarsest: sparse.csr_matrix, singular: bool) -> np.ndarray:
+    """The inverse of the coarsest operator, as `VCycle._coarsest_solve` applies it."""
+    matrix = coarsest.toarray()
+    if not singular:
+        return np.linalg.inv(matrix)
+    # x[1:] = A[1:, 1:]^-1 (b[1:] - mean(b)), x[0] = 0
+    dense = np.zeros_like(matrix)
+    inverse = np.linalg.inv(matrix[1:, 1:])
+    dense[1:, 1:] = inverse
+    dense[1:, :] -= inverse.sum(axis=1)[:, None] / matrix.shape[0]
+    return dense
+
+
 class VCycle:
     """The V-cycle of given levels: their Galerkin operators, smoothers and compiled kernel.
 
@@ -788,6 +802,8 @@ class VCycle:
         self._transfer: tuple | None = None
         self._compiled: dict[str, Any] | None = None
         self._device_host: tuple[dict[str, Any], tuple] | None = None
+        # the Chebyshev cycle on the device, made at the first CuPy vector
+        self._device_cycle: DeviceCycle | None = None
         # device copies of the kernel's arguments and of the operator, for CuPy vectors
         self._device = DeviceOperators()
 
@@ -807,16 +823,8 @@ class VCycle:
         sources = self._renumbering
         sizes = [int(np.shape(m)[0]) for m in operators]
         offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
-        coarsest = operators[-1].toarray()
-        n = coarsest.shape[0]
-        dense = np.zeros((n, n))
-        if self.singular:  # the coarsest level keeps its numbering
-            # x[1:] = A[1:, 1:]^-1 (b[1:] - mean(b)), x[0] = 0, as `_coarsest_solve`
-            inverse = np.linalg.inv(coarsest[1:, 1:])
-            dense[1:, 1:] = inverse
-            dense[1:, :] -= inverse.sum(axis=1)[:, None] / n
-        else:
-            dense = np.linalg.inv(coarsest)
+        # the coarsest level keeps its numbering
+        dense = _dense_inverse(operators[-1], self.singular)
         if previous is not None:
             # the pattern of the last arguments: only the values are new
             pointers, starts, columns, _ = previous["a"]
@@ -938,6 +946,7 @@ class VCycle:
         previous = self._compiled if same else None
         self._compiled = None
         self._device_host = None
+        self._device_cycle = None
         # one level is the coarsest solve alone: nothing to cycle over
         if (
             gauss_seidel
@@ -983,14 +992,33 @@ class VCycle:
         copies = self._device.array("vcycle", self._device_host[1])
         return {**arguments, **dict(zip(keys, copies, strict=True))}
 
+    def _on_device(self) -> DeviceCycle | None:
+        """The Chebyshev cycle on the device, or ``None`` where the host runs it."""
+        if self.smoother != "chebyshev" or self.num_levels == 1:
+            return None
+        if self._device_cycle is None:
+            matrices = [level.matrix for level in self.levels]
+            if not fits([*matrices, *self.interpolations]):
+                return None
+            coarsest = self._coarsest_operator
+            self._device_cycle = DeviceCycle(
+                self.levels,
+                self.interpolations,
+                _dense_inverse(coarsest, self.singular)
+                if np.shape(coarsest)[0] <= DENSE_COARSEST
+                else self._coarsest_solve,
+            )
+        return self._device_cycle
+
     def cycle(self, right_hand_side: np.ndarray) -> np.ndarray:
         """One V-cycle from zero: the preconditioner applied to ``right_hand_side``.
 
         With ``smoother="gauss-seidel"`` and a small coarsest level, the compiled
         ``multigrid_vcycle`` kernel. A CuPy ``right_hand_side`` gets a CuPy result:
         the kernel's CUDA version (one thread block of ``CUDA_BLOCK`` threads, the
-        operators copied to the device once), or with another smoother a cycle on
-        the host and two copies.
+        operators copied to the device once), or with Chebyshev smoothing a
+        `DeviceCycle`. Only one level, or a coarsest level too large for the compiled
+        Gauss--Seidel cycle, is a cycle on the host and two copies.
         """
         module = xp.get_array_module(right_hand_side)
         on_gpu = xp.is_gpu(right_hand_side)
@@ -999,6 +1027,9 @@ class VCycle:
         if arguments is None:
             if not on_gpu:
                 return self._cycle(0, b)
+            on_device = self._on_device()
+            if on_device is not None:
+                return on_device(b)
             return xp.to_cupy(self._cycle(0, xp.to_numpy(b)))
         from patchwork.kernels.multigrid_vcycle import kernel
 
@@ -1477,7 +1508,10 @@ class CompositeMultigrid(VCycle):
         self._take(operator, self._diagonal_change(operator))
 
     def _device_product(self, x: Any) -> Any:
-        """``self.matrix @ x`` for a CuPy ``x``: a segment sum over the stored entries."""
+        """``self.matrix @ x`` for a CuPy ``x``: by the cycle's kernel, else a segment sum."""
+        on_device = self._on_device()
+        if on_device is not None:
+            return on_device.product(x, xp.get_array_module(x).empty_like(x))
         return self._device.product("matrix", self.matrix, x)
 
     @property

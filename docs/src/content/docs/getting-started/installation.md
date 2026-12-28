@@ -87,10 +87,12 @@ With CuPy installed (and cunumpy's CuPy backend, `CUNUMPY_BACKEND=cupy`), the fi
 of the patches are CuPy arrays, and markers given as CuPy arrays stay on the GPU:
 `locate`, `CompositeNodes.deposit`, `AMRHierarchy.deposit` and `interpolate`,
 `accumulate_halos`, `exchange_halos` and `restrict` run there, every kernel through
-its CUDA version (compiled on its first launch). `CompositeMultigrid.solve` with
-`smoother="gauss-seidel"` takes a CuPy right-hand side: conjugate gradients on the
-device, the V-cycle as one CUDA kernel in a single thread block (the cycle's phases
-depend on each other; other smoothers cycle on the host). The mesh's tables are copied to the device once. Regridding is
+its CUDA version (compiled on its first launch). `NodalPoisson` with
+`backend="multigrid"` takes a CuPy source and solves it on the device: conjugate gradients with a V-cycle
+whose Chebyshev steps, residuals and transfers are one kernel launch each. Only the residual norm is read
+back, once per iteration. The operators are assembled on the host and copied once. With
+`smoother="gauss-seidel"` the cycle is one CUDA kernel in a single thread block, which is much slower, and
+a problem with embedded bodies (GMRES) is solved on the host. The mesh's tables are copied to the device once. Regridding is
 decided on the host: the tags are copied there.
 
 `OMP_NUM_THREADS` and `PATCHWORK_OPENMP` do not change the CUDA versions, only the work that

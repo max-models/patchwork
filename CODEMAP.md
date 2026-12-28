@@ -61,6 +61,7 @@ src/patchwork/
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
     reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
+    device_cycle.py      DeviceCycle: the Chebyshev V-cycle on the GPU, a list of bound launches
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG
     poisson.py           solve_poisson: the older cell-centred 2D solve
   fields/                fields on uniform grids: field.py, weighting.py, edges.py,
@@ -263,7 +264,8 @@ Multigrid (`solvers/multigrid.py`): `coarser_hierarchies` drops levels and then 
 the base level; prolongations come from `CompositeNodes.evaluation`, coarse operators
 are Galerkin products; Chebyshev or Gauss-Seidel smoothing, LU on the coarsest level;
 the V-cycle preconditions CG (GMRES with embedded bodies). The cycle itself can run as
-the `multigrid_vcycle` kernel. `solvers/distributed_multigrid.py` splits the levels above
+the `multigrid_vcycle` kernel (Gauss-Seidel), or on the GPU as `DeviceCycle` (Chebyshev; kernels
+`csr_chebyshev` and `csr_combine`). `solvers/distributed_multigrid.py` splits the levels above
 `GATHERED_UNKNOWNS` over the ranks (`Bisection` of the unknowns, each rank's box of every level
 from `LeafLattice` without any `CompositeNodes`, `_Level` per level, ghosts by
 persistent messages in `_Halo`, `scipy.sparse` single-precision Chebyshev by default or kernels

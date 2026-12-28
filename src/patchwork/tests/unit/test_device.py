@@ -24,6 +24,8 @@ from patchwork.kernels import (
     block_restrict,
     block_stencil,
     csr_apply,
+    csr_chebyshev,
+    csr_combine,
     csr_relax,
     deposit_nodes,
     deposit_nodes_1d,
@@ -58,6 +60,8 @@ def test_every_kernel_has_a_cuda_version() -> None:
         block_prolong,
         block_restrict,
         csr_apply,
+        csr_chebyshev,
+        csr_combine,
         csr_relax,
     ):
         assert module.kernel.has_cuda, module.__name__
@@ -401,6 +405,21 @@ for singular in (False, True):
 
 def test_the_multigrid_solve_stays_on_the_device() -> None:
     kernel_testing.run_in_fake_cupy_subprocess(SOLVE_CHECK, timeout=900)
+
+
+def test_the_default_multigrid_solve_on_the_device_gives_what_the_host_one_gives() -> (
+    None
+):
+    done = kernel_testing.run_in_fake_cupy_subprocess(
+        "import cunumpy as xp\n"
+        "from cunumpy import kernel_testing\n"
+        "from patchwork.tests.unit._device_solve_job import main\n"
+        "with kernel_testing.fake_cupy_session(), \\\n"
+        "        xp.kernels.use_device_kernel_implementation('cuda'):\n"
+        "    main()\n",
+        timeout=900,
+    )
+    assert "DEVICE_SOLVE_OK 54 cases" in done.stdout
 
 
 FIELDS_CHECK = """
