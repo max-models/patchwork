@@ -23,7 +23,8 @@ Tests marked `@pytest.mark.mpi(min_size=2)` run only with `--with-mpi` (pytest-m
 
 The checks of a pull request into `devel` have to end within a few minutes. Its serial tests are split over
 three jobs, which keep the compiled kernels from one run to the next, on runners with any processor. A pull request
-starts from the kernels of `devel`; the nightly run compiles all of them again.
+starts from the kernels of `devel`. They are built for any processor with AVX2 (`-march=x86-64-v3`); the
+nightly run compiles all of them again, with the default `-march=native`.
 Mark a test that takes more than about two seconds with `@pytest.mark.slow`, if faster ones cover the
 same code roughly. A test on several numbers of ranks keeps one for the pull requests:
 `pytest.param(4, marks=pytest.mark.slow)`. `uv run pytest -n auto -m "not slow"` runs what a pull request into `devel` does. The
