@@ -5,8 +5,8 @@ file is the NumPy version, with the same arguments. Used by
 `patchwork.solvers.distributed_multigrid.DistributedMultigrid` for a rank's rows of the
 operators, interpolations and restrictions, ``x`` holding the rank's own values and then
 its ghosts. With ``keep = 0`` the old ``out`` is not read. ``ptr`` has one entry more than
-``out``. ``ptr``, ``idx`` and ``val`` may be 32-bit;
-the sums are double.
+``out``. ``ptr`` and ``idx`` may be 32-bit, and the
+values and vectors single precision (the sums are double here).
 """
 
 from typing import TypeVar
@@ -22,8 +22,8 @@ def csr_apply(
     keep: float,
     scale: float,
     num_threads: int,
-    x: "float[:]",
-    out: "float[:]",
+    x: "V[:]",
+    out: "V[:]",
 ) -> None:
     """Set ``out`` to ``keep * out + scale * A x``."""
     rows = out.shape[0]

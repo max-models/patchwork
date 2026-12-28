@@ -8,10 +8,10 @@ its part of the levels with many unknowns:
   blocks of nearly equal numbers of unknowns, whatever ranks the patches are on: the nodes
   inside electrodes, which are no unknowns, do not unbalance the ranks. The same planes cut
   every coarse level, so a coarse unknown is on the rank of the fine ones around it.
-- The default smoother is Chebyshev iteration with Jacobi preconditioning, on a
-  single-precision copy of each level's own rows (kernel ``csr_smooth``, on the threads of
-  the rank): it is only a preconditioner, while the outer Krylov residual and its operator
-  stay in double precision. One ghost exchange per Chebyshev step replaces the exchanges
+- The default smoother is Chebyshev iteration with Jacobi preconditioning (kernel
+  ``csr_smooth``, on the threads of the rank). Its V-cycle runs in single precision, matrices
+  and vectors, on a right-hand side scaled by a power of two: it is only a preconditioner,
+  while the outer Krylov residual and its operator stay in double precision. One ghost exchange per Chebyshev step replaces the exchanges
   after every colour.
   ``smoother="gauss-seidel"`` selects the multicolour Gauss--Seidel of the whole
   system instead: the ranks exchange their ghosts after every colour, and the
@@ -51,6 +51,8 @@ from maybempi import MPI
 from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
+from patchwork.kernels.cg_direction import kernel as cg_direction
+from patchwork.kernels.cg_dot import kernel as cg_dot
 from patchwork.kernels.cg_update import kernel as cg_update
 from patchwork.kernels.csr_apply import kernel as csr_apply
 from patchwork.kernels.csr_relax import kernel as csr_relax
@@ -687,7 +689,9 @@ class _Level:
 
     The own unknowns are numbered colour by colour, the ghosts after them, colour by colour
     and rank by rank, so the ghosts of a colour from one rank arrive in place. ``x`` and
-    ``residual`` hold the own values and the ghosts, ``b`` the own values.
+    ``residual`` hold the own values and the ghosts, ``b`` the own values: single precision
+    with the Chebyshev smoother, else double. ``vector`` is a double one with its ghosts, for
+    the products with the operator outside the cycle (the finest level only).
     """
 
     def _estimate(self, comm: Any) -> None:
@@ -706,7 +710,7 @@ class _Level:
             self.x[: self.size] = vector
             self.fill_x()
             out = self.b  # free outside a cycle
-            self.matrix.apply(self.x, out, 0.0, 1.0, self.threads)
+            self.cycled.apply(self.x, out, 0.0, 1.0, self.threads)
             vector = self.inverse_diagonal * out
             largest = float(np.sqrt(comm.allreduce(float(vector @ vector))))
         self.lower, self.upper = 0.1 * largest, 1.1 * largest
@@ -718,11 +722,11 @@ class _Level:
         local = matrix.indices == self.low + rows
         diagonal[rows[local]] = matrix.data[local]
         self.inverse_diagonal = 1.0 / diagonal
-        self._estimate(comm)
         # the cycle takes single-precision values: it is only a preconditioner, and reads
         # two thirds of the memory of the double operator
         self.cycled = self.matrix.narrowed()
-        self._inv32 = self.inverse_diagonal.astype(np.float32)
+        self._inverse = self.inverse_diagonal.astype(np.float32)
+        self._estimate(comm)
 
     def __init__(
         self,
@@ -733,6 +737,7 @@ class _Level:
         used: Sequence[np.ndarray],
         threads: int,
         smoother: str = "chebyshev",
+        finest: bool = False,
     ) -> None:
         """Number the unknowns and set up the exchanges.
 
@@ -773,9 +778,11 @@ class _Level:
             self._own = np.arange(self.size, dtype=np.int64)
             self._slots = self.size + np.arange(self.ghosts.size, dtype=np.int64)
             self.bounds = []
-        self.x = np.zeros(self.size + self.ghosts.size)
+        #: The precision of the cycle.
+        kind = np.float32 if smoother == "chebyshev" else np.float64
+        self.x = np.zeros(self.size + self.ghosts.size, dtype=kind)
         self.residual = np.zeros_like(self.x)
-        self.b = np.zeros(self.size)
+        self.b = np.zeros(self.size, dtype=kind)
         everything = (
             {q: self._slots[p] for q, p in receives.items()},
             {q: self._own[p] for q, p in sends.items()},
@@ -794,15 +801,14 @@ class _Level:
             ]
         self.fill_x = _Halo(comm, self.x, *everything)
         self.fill_residual = _Halo(comm, self.residual, *everything)
+        self.vector = np.zeros(self.x.size if finest else 0)
+        self.fill_vector = _Halo(comm, self.vector, *(everything if finest else ({}, {})))
         self.matrix = _Rows(matrix, self.order, self.places(matrix.indices))
         #: The rows that the cycle reads.
         self.cycled = self.matrix
         if smoother == "chebyshev":
+            self._step = np.zeros(self.size, dtype=kind)
             self._take_smoother(comm, matrix)
-            self._x32 = np.zeros(self.size + self.ghosts.size, dtype=np.float32)
-            self._b32 = np.zeros(self.size, dtype=np.float32)
-            self._s32 = np.zeros(self.size, dtype=np.float32)
-            self._halo32 = _Halo(comm, self._x32, *everything)
 
     def update(self, comm: Any, matrix: sparse.csr_matrix) -> None:
         """Take a new ``matrix`` of the same pattern. Collective."""
@@ -830,26 +836,22 @@ class _Level:
         delta = 0.5 * (self.upper - self.lower)
         sigma = theta / delta
         rho = 1.0 / sigma
-        if not from_zero:
-            np.copyto(self._x32, self.x, casting="same_kind")
-        elif steps == 0:
-            self._x32[:] = 0.0
-        np.copyto(self._b32, self.b, casting="same_kind")
+        if from_zero and steps == 0:
+            self.x[:] = 0.0
         keep, scale = 0.0, 1.0 / theta
         a = self.cycled
         for k in range(steps):
             if k > 0:
-                self._halo32()
+                self.fill_x()
                 rho_next = 1.0 / (2.0 * sigma - rho)
                 keep, scale = rho_next * rho, 2.0 * rho_next / delta
                 rho = rho_next
             if a.values.size:  # the kernel takes no empty arrays
                 csr_smooth(
                     a.pointers, a.columns, a.values,
-                    self._inv32, keep, scale, int(from_zero and k == 0), self.threads,
-                    self._b32, self._s32, self._x32,
+                    self._inverse, keep, scale, int(from_zero and k == 0), self.threads,
+                    self.b, self._step, self.x,
                 )  # fmt: skip
-        self.x[: self.size] = self._x32[: self.size]
 
     def smooth(self, steps: int, forward: bool) -> None:
         """Smooth ``A x = b``: Chebyshev steps or Gauss--Seidel colour sweeps.
@@ -880,10 +882,8 @@ class _Level:
 
     def free(self) -> None:
         """Free the messages."""
-        for halo in (*self.halos, self.fill_x, self.fill_residual):
+        for halo in (*self.halos, self.fill_x, self.fill_residual, self.fill_vector):
             halo.free()
-        if self.smoother == "chebyshev":
-            self._halo32.free()
 
 
 def _own_rows(system: LinearSystem) -> tuple[np.ndarray, np.ndarray]:
@@ -1218,6 +1218,7 @@ class DistributedMultigrid:
         ) = None
         self.iterations = 0
         self.residuals: list[float] = []
+        self._direction: np.ndarray | None = None
         self._build_levels(system, int(coarsest_unknowns))
         self.level_steps = [self.smoothing_steps] * self.num_distributed
         self._shared = False
@@ -1356,6 +1357,7 @@ class DistributedMultigrid:
                     used,
                     self.num_threads,
                     self.smoother,
+                    finest=k == 0,
                 )
             )
         self._transfers = []
@@ -1376,8 +1378,8 @@ class DistributedMultigrid:
                 pair = (pair[0].narrowed(), pair[1].narrowed())
             self._transfers.append(pair)
         numbering = self._numbering[gathered]
-        self._part = np.zeros(numbering.high - numbering.low)
-        self._whole = np.zeros(numbering.size)
+        self._part = np.zeros(numbering.high - numbering.low, dtype=self.levels[0].b.dtype)
+        self._whole = np.zeros(numbering.size, dtype=self._part.dtype)
         self._own_volumes = self._volumes[self.levels[0].order]
 
     def _take(self, operators: list[sparse.csr_matrix]) -> None:
@@ -1515,13 +1517,20 @@ class DistributedMultigrid:
         """The V-cycle of the gathered levels on ``_part``: the whole solution, in node order."""
         numbering = self._numbering[self.num_distributed]
         self._all(self._part, numbering, self._whole)
-        ordered = np.empty_like(self._whole)
+        ordered = np.empty(self._whole.size)
         ordered[self._places] = self._whole
-        return self._gathered.cycle(ordered)
+        return self._gathered.cycle(ordered).astype(self._whole.dtype, copy=False)
 
     # Solving -----------------------------------------------------------------------#
-    def _fmg_guess(self, b: np.ndarray) -> np.ndarray:
-        """A nested-iteration (FMG) initial guess for the own right-hand side ``b``.
+    def _scale(self, norm: float) -> float:
+        """The power of two that brings a vector of this norm into single precision's range."""
+        if self.levels[0].b.dtype == np.float64 or not np.isfinite(norm):
+            return 1.0
+        exponent = min(max(int(np.frexp(norm)[1]), -1000), 1000)
+        return float(np.ldexp(1.0, -exponent))
+
+    def _fmg_guess(self, b: np.ndarray, norm: float) -> np.ndarray:
+        """A nested-iteration (FMG) initial guess for the own values ``b`` (``norm``: of all).
 
         Restrict ``b`` through the split levels, solve the gathered levels, and
         prolongate back with one smooth on every level. Falls back to zero when
@@ -1532,7 +1541,8 @@ class DistributedMultigrid:
         if depth == 0:
             return x
         finest = self.levels[0]
-        finest.b[:] = b
+        scale = self._scale(norm)
+        np.multiply(b, scale, out=finest.b, casting="same_kind")
         for k in range(depth):
             level = self.levels[k]
             below = self.levels[k + 1].b if k + 1 < depth else self._part
@@ -1549,7 +1559,9 @@ class DistributedMultigrid:
             if k > 0:
                 level.fill_x()
             correction = level.x
-        x[:] = finest.x[: finest.size]
+        if x.size:  # the kernel takes no empty arrays
+            own = finest.x[: finest.size]
+            cg_direction(0.0, 1.0 / scale, self.num_threads, own, x)
         return x
 
     def _sum(self, values: Any) -> np.ndarray:
@@ -1559,19 +1571,27 @@ class DistributedMultigrid:
             self.comm.Allreduce(MPI.IN_PLACE, total, op=MPI.SUM)
         return total
 
-    def _cycle(self, b: np.ndarray) -> np.ndarray:
-        """One V-cycle from zero for the own values ``b`` of the finest level.
+    def _dot(self, a: np.ndarray, b: np.ndarray) -> np.float64:
+        """The scalar product over the ranks; ``a`` may be single precision."""
+        total = np.zeros(1)
+        if a.size:  # the kernels take no empty arrays
+            cg_dot(self.num_threads, a, b, total)
+        return self._sum(total)[0]  # NumPy's: a division by it gives NaN, no error
 
-        The result is a view of the finest level's ``x``: the next cycle overwrites it.
+    def _cycle(self, b: np.ndarray, scale: float = 1.0) -> np.ndarray:
+        """One V-cycle from zero for the own values ``scale * b`` of the finest level.
+
+        In the precision of the smoother. The result is a view of the finest level's ``x``:
+        the next cycle overwrites it.
         """
         finest = self.levels[0]
         depth, threads = self.num_distributed, self.num_threads
         if depth == 0:
-            self._part[finest.order] = b
+            self._part[finest.order] = scale * b
             numbering = self._numbering[0]
             own = self._places[numbering.low : numbering.high]
             return self._coarse_solution()[own[finest.order]]
-        finest.b[:] = b
+        np.multiply(b, scale, out=finest.b, casting="same_kind")
         for k in range(depth):
             level = self.levels[k]
             level.smooth(self.level_steps[k], forward=True)
@@ -1596,10 +1616,12 @@ class DistributedMultigrid:
     def _product(self, x: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
         """The operator's own rows times ``x`` (its own values), in ``out`` if given."""
         level = self.levels[0]
-        level.residual[: level.size] = x
-        level.fill_residual()
+        own = level.vector[: level.size]
+        if x is not self._direction:  # which is the part of the vector itself
+            own[:] = x
+        level.fill_vector()
         out = np.empty(level.size) if out is None else out
-        level.matrix.apply(level.residual, out, 0.0, 1.0, self.num_threads)
+        level.matrix.apply(level.vector, out, 0.0, 1.0, self.num_threads)
         return out
 
     def _converged(self, norm: float, reference: float, rtol: float) -> bool:
@@ -1618,9 +1640,9 @@ class DistributedMultigrid:
     ) -> tuple[np.ndarray, np.ndarray | None]:
         """The starting guess of a Krylov solve (FMG or zero) and its residual."""
         if self.initial_guess == "fmg" and self.num_distributed:
-            x = self._fmg_guess(b)
+            x = self._fmg_guess(b, reference)
             residual = b - self._product(x)
-            norm = float(np.sqrt(self._sum([residual @ residual])[0]))
+            norm = float(np.sqrt(self._dot(residual, residual)))
             if norm <= rtol * reference:
                 self.residuals.append(norm / reference)
                 self.iterations = 1
@@ -1637,26 +1659,27 @@ class DistributedMultigrid:
         residual: np.ndarray,
     ) -> np.ndarray:
         """Preconditioned CG from the initial guess ``x`` and residual ``b - A x``."""
-        z = self._cycle(residual)
-        direction = z.copy()
-        image, square = np.empty_like(z), np.zeros(1)
-        (rz,) = self._sum([residual @ z])
+        threads = self.num_threads
+        image, square = np.empty_like(b), np.zeros(1)
+        # the own part of the vector that the products read
+        self._direction = direction = self.levels[0].vector[: b.size]
+        size = float(np.sqrt(self._dot(residual, residual)))
+        before = 0.0
         for _ in range(self.max_iterations):
+            scale = self._scale(size)
+            z = self._cycle(residual, scale)
+            rz = self._dot(z, residual) / scale
+            if b.size:  # the kernels take no empty arrays
+                keep = rz / before if before else 0.0
+                cg_direction(keep, 1.0 / scale, threads, z, direction)
             self._product(direction, image)
-            (curvature,) = self._sum([direction @ image])
-            if x.size:  # the kernel takes no empty arrays
-                cg_update(
-                    rz / curvature, self.num_threads, direction, image, x, residual,
-                    square,
-                )  # fmt: skip
-            (rr,) = self._sum(square)
-            if self._converged(float(np.sqrt(rr)), reference, rtol):
+            alpha = rz / self._dot(direction, image)
+            if b.size:
+                cg_update(alpha, threads, direction, image, x, residual, square)
+            size = float(np.sqrt(self._sum(square)[0]))
+            if self._converged(size, reference, rtol):
                 return x
-            z = self._cycle(residual)
-            (rz_next,) = self._sum([residual @ z])
-            direction *= rz_next / rz
-            direction += z
-            rz = rz_next
+            before = rz
         raise self._failed()
 
     def _gmres(
@@ -1682,7 +1705,7 @@ class DistributedMultigrid:
             count = 0
             for j in range(size):
                 count = j + 1
-                images[j] = self._cycle(basis[j])
+                images[j] = self._cycle(basis[j])  # basis vectors are of norm one
                 w = self._product(images[j])
                 # classical Gram--Schmidt twice: two sums over the ranks in all
                 column = np.zeros(j + 1)
@@ -1754,7 +1777,10 @@ class DistributedMultigrid:
     def cycle(self, right_hand_side: np.ndarray) -> np.ndarray:
         """One V-cycle from zero for this rank's rows of the right-hand side; all unknowns."""
         with one_blas_thread():
-            return self._everywhere(self._cycle(self._own(right_hand_side)))
+            b = self._own(right_hand_side)
+            scale = self._scale(float(np.sqrt(self._dot(b, b))))
+            z = self._cycle(b, scale).astype(float)
+            return self._everywhere(z / scale)
 
     def _solve(self, right_hand_side: np.ndarray, rtol: float | None) -> np.ndarray:
         """The own values of the solution."""
