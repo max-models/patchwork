@@ -65,6 +65,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `NodalPoisson` with `MultigridBackend(smoother="gauss-seidel")` solves faster on the host, and `CellOperator` with
+  `CellMultigridBackend(smoother="gauss-seidel")` uses the same cycle: the matrices of the
+  V-cycle have 4-byte columns and single-precision values, and the conjugate gradients run in a compiled kernel on the
+  same threads. The iterations and the solution stay the same. Double values are kept for a diagonal outside 1e-30 to 1e30
+  and with bodies that leave coarse nodes without a fine one. On several threads the sums of the conjugate gradients
+  round differently for each number of threads. The default smoother uses the same kernel for the conjugate gradients, on
+  one thread, and takes the same time as before.
 - `NodalPoisson` refuses a coefficient that is not positive (a tensor that is not positive definite), not finite or
   complex, and checks the symmetry of a tensor relative to its size, also for entries as small as a permittivity.
 - `accumulate_halos` on the GPU with several ranks adds the copies of a node on the device and sends
@@ -134,6 +141,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A solve with `MultigridBackend(smoother="gauss-seidel")` on several threads in a process forked from Python waited forever if the parent had solved before.
+  It now runs on one thread there.
 - The halo fill of nodes, faces and edges on the GPU left it open which copy a shared halo node kept where several
   patches write it. Now the last one counts, as on the host. Only patches that disagreed at a node gave a different value.
   On several ranks the copies within a rank still have no fixed order on the GPU.

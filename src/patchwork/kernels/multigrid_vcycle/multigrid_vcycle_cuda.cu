@@ -8,30 +8,33 @@
 // phase and meeting at __syncthreads() between phases. The rows of a colour do not
 // couple, so the result is the one of the host versions up to rounding. num_threads
 // (the OpenMP threads of the host version) is not used: the block size sets the
-// threads. Launch with grid=1.
+// threads. Launch with grid=1. A template over the types of the columns and of the
+// matrices' values, deduced from the arrays.
 
 #include "cunumpy/array_view.cuh"
 
-extern "C" __global__ void multigrid_vcycle(
+template <typename Index, typename Value>
+__global__ void multigrid_vcycle(
     long long levels,
     Array1D<long long> offsets,
     Array1D<long long> a_ptr,
     Array1D<long long> a_start,
-    Array1D<long long> a_idx,
-    Array1D<double> a_val,
+    Array1D<Index> a_idx,
+    Array1D<Value> a_val,
     Array1D<long long> p_ptr,
     Array1D<long long> p_start,
-    Array1D<long long> p_idx,
-    Array1D<double> p_val,
+    Array1D<Index> p_idx,
+    Array1D<Value> p_val,
     Array1D<long long> r_ptr,
     Array1D<long long> r_start,
-    Array1D<long long> r_idx,
-    Array1D<double> r_val,
+    Array1D<Index> r_idx,
+    Array1D<Value> r_val,
     Array2D<double> coarse,
     Array1D<long long> color_start,
     Array1D<long long> color_level,
     long long sweeps,
     long long num_threads,
+    Array1D<Index> order,
     Array1D<double> b,
     Array1D<double> x,
     Array1D<double> bs,
@@ -42,7 +45,7 @@ extern "C" __global__ void multigrid_vcycle(
     const long long first_thread = threadIdx.x;
     const long long step = blockDim.x;
     const long long fine = offsets(1) - offsets(0);
-    for (long long i = first_thread; i < fine; i += step) bs(i) = b(i);
+    for (long long i = first_thread; i < fine; i += step) bs(i) = b(order(i));
     __syncthreads();
     for (long long level = 0; level < levels - 1; ++level) {
         const long long offset = offsets(level);
@@ -140,5 +143,5 @@ extern "C" __global__ void multigrid_vcycle(
             }
         }
     }
-    for (long long i = first_thread; i < fine; i += step) x(i) = xs(i);
+    for (long long i = first_thread; i < fine; i += step) x(order(i)) = xs(i);
 }

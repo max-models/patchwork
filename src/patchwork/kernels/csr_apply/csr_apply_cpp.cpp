@@ -12,7 +12,7 @@ extern "C" void csr_apply(
     double* x, const int64_t* /*x_shape*/,
     double* out, const int64_t* out_shape) {
     using namespace patchwork_csr;
-    const Matrix a{ptr, idx, val};
+    const Matrix<> a{ptr, idx, val};
     each_row(0, out_shape[0], num_threads, [&](i64 row) {
         out[row] = keep * out[row] + scale * a.row_times(row, x);
     });
