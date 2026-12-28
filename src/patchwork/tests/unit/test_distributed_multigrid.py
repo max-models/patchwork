@@ -329,6 +329,36 @@ def test_a_nearly_singular_operator_keeps_double_precision() -> None:
         np.testing.assert_allclose(found, total, rtol=1e-4)
 
 
+FORK = """
+import os, signal, sys, numpy as np
+from patchwork import AMRHierarchy, DistributedMultigridBackend, NodalPoisson
+backend = DistributedMultigridBackend(num_threads=2, smoother=sys.argv[1])
+solver = NodalPoisson(AMRHierarchy(base_shape=(192, 192)), backend=backend)
+source = np.ones(solver.nodes.num_nodes)
+solver.solve(source)
+child = os.fork()
+if child == 0:
+    signal.alarm(20)  # a child that waits for the parent's threads
+    solver.solve(source)
+    os._exit(0)
+print("FORKED", os.waitpid(child, 0)[1])
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks")
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_a_forked_child_solves_after_a_threaded_solve(smoother: str) -> None:
+    done = subprocess.run(
+        [sys.executable, "-c", FORK, smoother],
+        env={**os.environ, "OMP_NUM_THREADS": "2"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert "FORKED 0" in done.stdout, done.stderr
+
+
 def test_boxes_with_odd_bounds_coarsen_if_they_fill_the_rectangle() -> None:
     boxes = [((0, 13), (0, 24)), ((13, 32), (0, 24))]
     split = AMRHierarchy(base_shape=(32, 24), base_boxes=boxes)

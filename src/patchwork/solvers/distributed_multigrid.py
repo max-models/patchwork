@@ -72,6 +72,7 @@ from patchwork.solvers.multigrid import (
     VCycle,
     _galerkin_of_diagonal,
     _linear_1d,
+    _usable,
     coarser_hierarchies,
 )
 from patchwork.solvers.reuse import copy_cycle
@@ -624,7 +625,14 @@ class _Rows:
             out[:] = 0.0 if keep == 0.0 else keep * out
             return
         csr_apply(
-            self.pointers, self.columns, self.values, keep, scale, threads, x, out
+            self.pointers,
+            self.columns,
+            self.values,
+            keep,
+            scale,
+            _usable(threads),
+            x,
+            out,
         )
 
 
@@ -853,7 +861,7 @@ class _Level:
         if from_zero and steps == 0:
             self.x[:] = 0.0
         keep, scale = 0.0, 1.0 / theta
-        a = self.cycled
+        a, threads = self.cycled, _usable(self.threads)
         for k in range(steps):
             if k > 0:
                 self.fill_x()
@@ -862,7 +870,7 @@ class _Level:
                 rho = rho_next
             csr_smooth(
                 a.pointers, a.columns, a.values,
-                self._inverse, keep, scale, int(from_zero and k == 0), self.threads,
+                self._inverse, keep, scale, int(from_zero and k == 0), threads,
                 self.b, self._step, self.x,
             )  # fmt: skip
 
@@ -887,7 +895,7 @@ class _Level:
                 low, high = self.bounds[c], self.bounds[c + 1]
                 if high > low:
                     csr_relax(
-                        a.pointers, a.columns, a.values, low, high, self.threads,
+                        a.pointers, a.columns, a.values, low, high, _usable(self.threads),
                         self.b, self.x,
                     )  # fmt: skip
                 if forward or step < steps - 1 or c != order[-1]:
@@ -1602,7 +1610,7 @@ class DistributedMultigrid:
                 level.fill_x()
             correction = level.x
         own = finest.x[: finest.size]
-        cg_direction(0.0, 1.0 / scale, self.num_threads, own, x)
+        cg_direction(0.0, 1.0 / scale, _usable(self.num_threads), own, x)
         return x
 
     def _dot(self, a: np.ndarray, b: np.ndarray) -> np.float64:
@@ -1611,7 +1619,7 @@ class DistributedMultigrid:
             total = np.array([a @ b], dtype=float)
         else:
             total = np.empty(1)
-            cg_dot(self.num_threads, a, b, total)
+            cg_dot(_usable(self.num_threads), a, b, total)
         return self._sum(total)[0]  # NumPy's: a division by it gives NaN, no error
 
     def _cycle(self, b: np.ndarray, scale: float = 1.0) -> np.ndarray:
@@ -1696,7 +1704,7 @@ class DistributedMultigrid:
         size: float,
     ) -> np.ndarray:
         """Preconditioned CG from ``x``, its residual ``b - A x`` and the residual's norm ``size``."""
-        threads = self.num_threads
+        threads = _usable(self.num_threads)
         image, square = np.empty_like(b), np.zeros(1)
         # the own part of the vector that the products read
         self._direction = direction = self.levels[0].vector[: b.size]
