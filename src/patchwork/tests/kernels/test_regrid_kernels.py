@@ -11,10 +11,10 @@ from patchwork.kernels import new_boxes_2d, transfer_cells_2d
 
 
 def _compiled(module):
-    kernel = module.kernel.host_kernel.kernel.get("cpp")
-    if kernel is None:
+    host = module.kernel.host_kernel.kernel
+    if not host.available("cpp"):
         pytest.skip("no C++ compiler")
-    return kernel
+    return host.get("cpp")
 
 
 def _split(rng, shape, largest):
@@ -232,18 +232,19 @@ def _moved(old, new, old_values, shapes):
 
 
 @pytest.mark.parametrize("without", [None, 1, 2])
+@pytest.mark.parametrize("new_levels", [1, 2, 3])
 @pytest.mark.parametrize(
     ("largest", "keep"), [(5, 0.6), (60, 0.9), (60, 0.1), (400, 1)]
 )
-def test_move_finds_every_patch(largest, keep, without) -> None:
+def test_move_finds_every_patch(largest, keep, without, new_levels) -> None:
     """Up to thousands of patches from 1 to 60 cells long, levels without old patches,
-    coarse points that no patch holds."""
+    old levels that disappear, coarse points that no patch holds."""
     kernel = _compiled(transfer_cells_2d)
     rng = np.random.default_rng(int(largest + 10 * keep))
     base = (30, 47)
     shapes = [(base[0] * 2**level, base[1] * 2**level) for level in range(3)]
     old = _mesh(rng, shapes, largest, keep, without)
-    new = _mesh(rng, shapes, largest, keep)
+    new = _mesh(rng, shapes[:new_levels], largest, keep)
     values = [rng.random(shape) for shape in shapes]
     halos = ((1, 2), (2, 0))
 
