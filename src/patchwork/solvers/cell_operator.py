@@ -3339,12 +3339,13 @@ class CellOperator:
         operator = None
         if (
             charge is None
-            and (source is None or integrated is None)
+            and (source is None or integrated is None)  # else the host's error
             and given.dtype.kind != "c"
         ):
             operator = self._device_operator()
         if operator is None:
-            if getattr(self.backend, "name", None) == "auto":
+            # the backend of a cut-cell operator is a name
+            if getattr(self.backend, "name", self.backend) == "auto":
                 warnings.warn(
                     "backend='auto' of CellOperator solves this source on the host: "
                     "the device arrays are copied to and from the host",
@@ -3353,10 +3354,10 @@ class CellOperator:
                 )
             host = [
                 xp.to_numpy(value) if xp.is_gpu(value) else value
-                for value in (source, integrated)
+                for value in (source, integrated, charge)
             ]
             return xp.to_cupy(
-                self.solve(host[0], potential, integrated=host[1], charge=charge)
+                self.solve(host[0], potential, integrated=host[1], charge=host[2])
             )
         module = xp.get_array_module(given)
         count = self.cells.num_cells
@@ -3407,12 +3408,12 @@ class CellOperator:
         also written to the cell-centered field of that name (allocated, complex
         if needed, on first use).
 
-        A CuPy ``source`` or ``integrated`` gives a CuPy solution. The multigrid
+        A CuPy ``source``, ``integrated`` or ``charge`` gives a CuPy solution. The multigrid
         solves it on the device; where the operator uses the compiled solver, a
         general one is assembled beside it at the first such solve. The other
         backends, complex values and cut cells are solved on the host, with copies.
         """
-        if xp.is_gpu(source) or xp.is_gpu(integrated):
+        if any(xp.is_gpu(value) for value in (source, integrated, charge)):
             return self._solve_on_device(source, potential, integrated, charge)
         if hasattr(self, "_cut_cell"):
             result = self._cut_cell.solve(

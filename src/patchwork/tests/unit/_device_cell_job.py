@@ -10,15 +10,18 @@ from __future__ import annotations
 import itertools
 import warnings
 from collections.abc import Callable
+from importlib.util import find_spec
 from typing import Any
 
 import cunumpy as xp
 import numpy as np
 from cunumpy.profiling import count_transfers
+from simgeometry import Circle
 
 from patchwork import (
     AMRHierarchy,
     CellOperator,
+    CutCellGeometry,
     Dirichlet,
     EmbeddedDirichlet,
     EmbeddedFloating,
@@ -366,6 +369,49 @@ def on_the_host() -> None:
     operator = operator_of(mesh, faces={"x_lower": Dirichlet(1.0 + 1.0j)})
     f = np.real(f)
     close_to(operator.solve(xp.to_cupy(f)), operator.solve(f), "complex values")
+    if find_spec("pyamg") is not None:
+        operator = CellOperator(mesh, diffusion=varying, backend="amg")
+        close_to(operator.solve(xp.to_cupy(f)), operator.solve(f), "amg")
+    cut_mesh = mesh_of(2, 1)
+    geometry = CutCellGeometry(cut_mesh, Circle((0.5, 0.5), 0.25))
+    operator = CellOperator(cut_mesh, cut_cells=geometry, cut_boundary=Dirichlet(1.0))
+    f = source_of(operator)
+    for name in ("source", "integrated", "charge"):
+        host = operator.solve(**{name: f})
+        assert np.isfinite(host).all()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            device = operator.solve(**{name: xp.to_cupy(f)})
+        assert len([w for w in caught if "on the host" in str(w.message)]) == 1, name
+        close_to(device, host, ("cut cells", name))
+    # a charge without cut cells: the host's error
+    try:
+        operator_of(mesh).solve(charge=xp.to_cupy(f))
+    except ValueError as raised:
+        assert "charge needs cut_cells" in str(raised)
+    else:
+        raise AssertionError("a charge without cut cells was taken")
+
+
+def other_cycles() -> None:
+    """One level, which the host solves in every cycle, and Gauss--Seidel smoothing."""
+    for n in (16, 32):
+        operator = CellOperator(
+            mesh_of(2, 1, n), diffusion=varying, backend="multigrid"
+        )
+        assert operator.solver.vcycle.num_levels == 1
+        f = source_of(operator)
+        close_to(operator.solve(xp.to_cupy(f)), operator.solve(f), ("one level", n))
+    for faces in ("conservative", "symmetric"):
+        backend = CellMultigridBackend(smoother="gauss-seidel", coarsest_unknowns=5)
+        operator = CellOperator(
+            mesh_of(2, 2), diffusion=varying, backend=backend, coarse_fine=faces
+        )
+        f = source_of(operator)
+        host = operator.solve(f)
+        iterations = operator.iterations
+        close_to(operator.solve(xp.to_cupy(f)), host, ("gauss-seidel", faces))
+        assert abs(operator.iterations - iterations) <= 1
 
 
 def main() -> None:
@@ -380,6 +426,7 @@ def main() -> None:
     changes(compiled=True)
     coarsest()
     on_the_host()
+    other_cycles()
     print(f"DEVICE_CELLS_OK {cases} cases")
 
 
