@@ -62,6 +62,7 @@ src/patchwork/
     reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
     device_cycle.py      DeviceCycle: the Chebyshev V-cycle on the GPU, a list of bound launches
+    device_krylov.py     gmres_cycle: GMRES on the device with one read per iteration (CellMultigrid)
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG
     poisson.py           solve_poisson: the older cell-centred 2D solve
   fields/                fields on uniform grids: field.py, weighting.py, edges.py,
@@ -182,7 +183,8 @@ Solvers (`src/patchwork/solvers/`):
   default, on a mapped hierarchy). Options `cut_cells=`/`cut_boundary=` (and the
   cut-cell backend options) delegate to `CutCellOperator`; `backend` is `auto`
   (default; LU up to `AUTO_LU_UNKNOWNS`, else multigrid), `lu`, `multigrid`
-  (`CellMultigrid`), `amg` or `petsc`. Methods `solve`, `apply`, `set_diffusion`,
+  (`CellMultigrid`), `amg` or `petsc`. A CuPy source is solved on the device by the
+  multigrid; next to the compiled solver a general operator is made for it. Methods `solve`, `apply`, `set_diffusion`,
   `set_reaction`, `set_conditions`, `floating_values`, `face_gradients`,
   `gradient`, `curl`, `close`, `rebuild`; reuse counters `solver_setups`,
   `solver_updates`, `condition_updates`. The layout signature and invalidation

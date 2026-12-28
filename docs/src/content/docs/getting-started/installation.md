@@ -92,7 +92,16 @@ its CUDA version (compiled on its first launch). `NodalPoisson` with
 whose Chebyshev steps, residuals and transfers are one kernel launch each. Only the residual norm is read
 back, once per iteration. The operators are assembled on the host and copied once. With
 `smoother="gauss-seidel"` the cycle is one CUDA kernel in a single thread block, which is much slower, and
-a problem with embedded bodies (GMRES) is solved on the host. The mesh's tables are copied to the device once. Regridding is
+a problem with embedded bodies (GMRES) is solved on the host.
+
+`CellOperator` with `backend="multigrid"` (or `"auto"` on more than 4096 cells) takes a CuPy source too, also
+with embedded bodies, and solves it with the same cycle. The first such solve assembles the operator and its
+levels on the host, about 2 s for 0.66 million cells, also where a NumPy source uses the compiled solver, which
+needs no assembly. Up to about 200,000 cells the compiled solver on the host is faster than the GPU. The other
+backends, complex values, cut cells and fields given by name are solved on the host. A mesh without a coarser
+level is a direct solve on the host as well.
+
+The mesh's tables are copied to the device once. Regridding is
 decided on the host: the tags are copied there.
 
 `OMP_NUM_THREADS` and `PATCHWORK_OPENMP` do not change the CUDA versions, only the work that
