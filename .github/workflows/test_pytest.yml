@@ -38,8 +38,8 @@ jobs:
     with:
       # what the mpirun jobs test
       paths: >-
-        src/patchwork/solvers src/patchwork/mesh src/patchwork/spaces src/patchwork/tests/unit
-        pyproject.toml uv.lock .github/workflows/test_pytest.yml
+        src/patchwork/solvers src/patchwork/mesh src/patchwork/spaces src/patchwork/kernels
+        src/patchwork/tests/unit pyproject.toml uv.lock .github/workflows/test_pytest.yml
 
   pytest:
     needs: plan
@@ -55,7 +55,8 @@ jobs:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   # The tests that start mpirun themselves: "petsc" has the distributed solves
-  # (NodalPoisson(backend="petsc")), "mesh" the patches, files and multigrid on several ranks.
+  # (NodalPoisson(backend="petsc")), "mesh" the patches and files and "solvers" the other solvers
+  # on several ranks. A push to devel runs them too: a new pull request starts from its kernels.
   # PETSc, petsc4py and Open MPI come from conda-forge, which has binaries (the petsc extra from
   # PyPI builds PETSc from source). A light run has one number of ranks per test, the others are
   # marked slow. The serial tests of the files with "::" run in the job above.
@@ -79,8 +80,9 @@ jobs:
               test_distributed_nodal_3d.py
               test_owned.py
           - group: mesh
+            tests: test_mpi.py
+          - group: solvers
             tests: >-
-              test_mpi.py
               test_distributed_multigrid.py::test_the_ranks_give_what_the_serial_multigrid_gives
               test_distributed_multigrid.py::test_the_ranks_agree_with_single_precision_values_in_the_serial_cycle
               test_distributed_multigrid.py::test_no_rank_sets_up_the_whole_mesh
@@ -113,24 +115,29 @@ jobs:
       - name: Install project
         run: uv pip install --python "$(which python)" -e ".[test,mpi,plot]"
 
-      # -march=native: the kernels of one processor do not run on every other
-      - name: Read the processor
-        id: cpu
-        run: |
-          model=$(lscpu | sed -n 's/^Model name: *//p' | tr -cs '[:alnum:]\n' '-')
-          echo "model=$model" | tee -a "$GITHUB_OUTPUT"
+      # part of the names of Pyccel's builds: a new runner image compiles them again
+      - name: Read the system
+        id: system
+        run: echo "release=$(uname -r)" | tee -a "$GITHUB_OUTPUT"
 
       - name: Keep the compiled kernels
         if: needs.plan.outputs.level != 'full'
         uses: actions/cache@v4
         with:
-          path: ~/.cache/patchwork/kernels
-          key: kernels-${{ matrix.group }}-${{ steps.cpu.outputs.model }}-${{ hashFiles('src/**/kernels/**', 'uv.lock') }}
-          restore-keys: kernels-${{ matrix.group }}-${{ steps.cpu.outputs.model }}-
+          path: |
+            ~/.cache/patchwork/kernels
+            ~/.cache/cunumpy
+          key: kernels-avx2-${{ matrix.group }}-${{ steps.system.outputs.release }}-${{ hashFiles('src/**', 'uv.lock') }}
+          restore-keys: |
+            kernels-avx2-${{ matrix.group }}-${{ steps.system.outputs.release }}-
+            kernels-avx2-${{ matrix.group }}-
 
       - name: Run the tests
         env:
           OMP_NUM_THREADS: "1"
+          # -march=native, the default, compiles the C++ kernels again on every processor model:
+          # light runs use builds for all runners (AVX2), full runs test the default
+          PATCHWORK_C_FLAGS: -O3 -march=${{ needs.plan.outputs.level == 'full' && 'native' || 'x86-64-v3' }}
           # Open MPI's UCX cannot open the network card of some runners (Azure MANA:
           # "uct_iface_open ... Address not valid") and the ranks then fail or hang;
           # on one machine the shared-memory transport of ob1 is all the tests need
@@ -226,7 +233,7 @@ jobs:
       - name: Check that every job passed
         env:
           RESULTS: ${{ toJSON(needs) }}
-          # a pull request that does not touch the solvers skips mpirun, a scheduled run without new
+          # a run that does not touch the solvers skips mpirun, a scheduled run without new
           # commits all tests
           MAY_SKIP: >-
             no-direct-references

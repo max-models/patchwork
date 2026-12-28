@@ -80,6 +80,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `backend="auto"` of `NodalPoisson` takes the FFT with its body correction for every uniform box with bodies of more than
+  `AUTO_LU_UNKNOWNS` (2000) unknowns. It took the multigrid below 65,536 unknowns, which is 6 to 30 times slower: 256 x 256
+  cells with two electrodes 14.0 against 2.6 ms per solve. `CAPACITANCE_MIN_UNKNOWNS` is gone;
+  `CAPACITANCE_MAX_ROWS_PER_ROOT` limits the corrected rows on small boxes.
 - `CellOperator` solves operators whose diagonal a negative reaction cancels (-40000 on 100 x 100 cells with no flux on one
   side), which `"auto"` called singular ("neither diffusion nor reaction"). `backend="multigrid"` refuses them with the reason.
 - The LU of `CellOperator` (without cut cells) refuses a negative reaction that is minus an eigenvalue of the diffusion (`ValueError`, from an
@@ -109,8 +113,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - CI: a pull request into `devel` runs the tests not marked `slow` on Python 3.13, the MPI tests on two ranks, the tests that
   start `mpirun` on one number of ranks if it touches the solvers or the mesh, and only the notebooks it changes. All tests
   run every night on `devel` and on pull requests into `main`. A failure of the nightly run opens an issue.
-- CI: the tests of a pull request into `devel` are split over three jobs that keep the compiled kernels. The
-  mesh tests under MPI run in one `mpirun` per number of ranks, not one per file.
+- CI: the tests of a pull request into `devel` are split over three jobs that keep the compiled kernels,
+  built for any processor with AVX2. The mesh tests under MPI run in one `mpirun` per number of ranks, not one per file.
 - CI: a push to `devel` runs only the notebooks that changed and shows the last outputs of the others; all of them run every
   night.
 - The file of `AMRHierarchy.save` holds one dataset per field (`fields/<name>`, with the start of every
