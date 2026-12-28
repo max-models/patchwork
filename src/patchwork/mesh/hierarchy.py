@@ -3314,6 +3314,9 @@ class AMRHierarchy:
             len(self.patches),
         )
         lower, upper, periodic, spacing, cells = self._locator()[:5]
+        spacing = np.concatenate(
+            [spacing, 1.0 / spacing]
+        )  # the CUDA version multiplies
         ratio = self.refinement_ratio
         edges = [int(cells[axis]) for axis in range(self.ndim)]
         spans = [ratio ** (finest - patch.level) for patch in self.patches]
@@ -3516,7 +3519,8 @@ class AMRHierarchy:
         """The fast owner-map inputs for field ``name``, or None for the general path.
 
         Returns ``(lower, upper, periodic, finest_spacing, finest_cells,
-        block_shift, owner_map)``: the finest lattice's geometry and the owner
+        block_shift, owner_map)``: the finest lattice's geometry (its spacings and
+        then their inverses) and the owner
         rank of every block of ``2**block_shift`` finest cells (-1 where no
         patch or no block holds the cell). The blocks are as large as all patch
         and rank-block boundaries allow; patches of finer levels overwrite the
@@ -3539,6 +3543,9 @@ class AMRHierarchy:
             self._marker_cache[key] = ()
             return None
         lower, upper, periodic, spacing, cells = self._locator()[:5]
+        spacing = np.concatenate(
+            [spacing, 1.0 / spacing]
+        )  # the CUDA version multiplies
         finest = self.max_level
         ratio = self.refinement_ratio
         spans = [ratio ** (finest - patch.level) for patch in self.patches]

@@ -978,6 +978,57 @@ def test_the_cuda_kernels_wrap_a_subnormal_position_as_the_host_ones_do(
     assert expected[0][0] == 0  # inside the domain, on the only patch
 
 
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_the_cuda_cells_next_to_lattice_planes_are_the_host_ones(
+    ndim: int, periodic: bool
+) -> None:
+    """The CUDA versions multiply by the inverse spacing and divide only near a plane."""
+    from cunumpy import kernel_testing
+
+    from patchwork.kernels.cell_keys import kernel as cell_keys
+    from patchwork.kernels.owner_masks import kernel as owner_masks
+    from patchwork.kernels.owner_points import kernel as owner_points
+
+    if kernel_testing.emulation_compiler() is None:
+        pytest.skip("no C++ compiler")
+    low, high = -1.1, 0.3
+    # no spacing is a power of two
+    mesh = AMRHierarchy(
+        (22,) * ndim, bounds=((low, high),) * ndim, periodic=(periodic,) * ndim
+    )
+    mesh.add_patch(level=1, box=((10, 30),) * ndim)
+    mesh.allocate_field("u", centering="node")
+    planes = low + mesh.spacing(1)[0] * np.arange(-3, 48)
+    near = [planes]
+    for direction in (-np.inf, np.inf):
+        moved = planes
+        for _ in range(4):
+            moved = np.nextafter(moved, direction)
+            near.append(moved)
+    edges = [low, high, 5e-324, 1e18, 1e250, 1e300, 1.7e308, np.inf, np.nan]
+    line = np.concatenate([*near, edges, np.negative(edges)])
+    rng = np.random.default_rng(8)
+    points = np.stack([rng.permutation(np.tile(line, 4)) for _ in range(ndim)])
+    points[:, : line.size] = line  # on a plane of every axis at once
+    rows = [points[axis] if axis < ndim else points[0] for axis in range(3)]
+    count = points.shape[1]
+    keys, owners = np.empty(count, dtype=np.int64), np.empty(count, dtype=np.int32)
+    owned = np.empty(count, dtype=bool)
+    for kernel, arguments in (
+        (cell_keys, (*mesh._key_tables(), keys)),
+        (owner_points, (*mesh._owner_tables("u"), owners)),
+        (owner_masks, (*mesh._owner_tables("u"), 0, owned)),
+    ):
+        kernel_testing.emulate_cuda_kernel(
+            kernel.cuda_kernel, *rows, ndim, *arguments, n_threads=count
+        )
+    assert np.array_equal(keys, mesh.cell_key(*points))
+    assert np.array_equal(owners, mesh.owner(*points, name="u"))
+    assert np.array_equal(owned, mesh.owner_mask(*points, name="u"))
+    assert (keys >= 0).any() and (keys < 0).any()
+
+
 def _seam_positions(low: float, high: float) -> np.ndarray:
     """The multiples of the period, up to 20 periods out, with the 3 floats on each
     side; subnormals, the bounds and non-finite values."""
