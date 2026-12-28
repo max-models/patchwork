@@ -51,28 +51,39 @@ for faces, mean, steps in itertools.product(
         mean=mean, backend="multigrid", faces=faces_given,
     )
     solver = operator._ensure_fast_solver()
+    assert (len(solver.levels) == 1) == (n == 4)  # the dense inverse alone
     b = solver.prepare_leaf_rhs(source).copy()
     for iterations in (1, 2):
         found = []
-        for solve in (kernel, numpy_solve):
+        # the last run has NaN under the finer patches: these cells are never read
+        for solve, unset in ((kernel, 0.0), (numpy_solve, 0.0), (kernel, np.nan)):
             data = solver._packed.astype(np.float64)
             work = [np.zeros(solver.m) for _ in range(6)]
+            load = b.copy()
+            for vector in (load, *work):
+                vector[hole] = unset
             stats = np.zeros(4)
             solve(
                 data, solver._meta, solver.outer_sx, solver.outer_sy, solver.outer_cf,
-                solver._side_values.ravel(), b, *work, stats, solver.m, solver.n,
+                solver._side_values.ravel(), load, *work, stats, solver.m, solver.n,
                 solver.npatches, len(solver.levels), solver.arithmetic,
                 int(solver.symmetric), iterations, 1e-30, solver.omega, steps, 0,
                 solver.reaction, solver.vol0, solver.boundary_mask,
             )
             found.append([work[0], work[1], work[3], work[5], stats])
-        for name, ours, theirs in zip(("x", "r", "v", "t"), *found):
-            scale = np.abs(theirs[~hole]).max()
+        for name, ours, theirs in zip(("x", "r", "v", "t"), *found[:2]):
+            # these can be all rounding: they are measured by the right-hand side
+            scale = np.abs((theirs if name == "x" else b)[~hole]).max()
             assert scale > 0
             gap = np.abs(ours - theirs)[~hole].max() / scale
             rows[f"{faces} {mean} {steps} steps, iteration {iterations}: {name}"] = gap
             assert not ours[hole].any(), "a cell under a finer patch was written"
-        gap = abs(found[0][4][1] / found[1][4][1] - 1.0)
+        for ours, theirs in zip(found[2], found[0]):
+            if ours.size == hole.size:
+                ours, theirs = ours[~hole], theirs[~hole]
+            np.testing.assert_array_equal(ours, theirs)
+        assert not found[2][0][hole].any()
+        gap = abs(found[0][4][1] - found[1][4][1])
         rows[f"{faces} {mean} {steps} steps, iteration {iterations}: residual"] = gap
 print(json.dumps(rows))
 """
@@ -83,6 +94,7 @@ print(json.dumps(rows))
     ("size", "levels", "threads"),
     # 16384 cells is the least for several threads: 96 is below, 160 above
     [
+        (4, 1, 1),
         (8, 1, 1),
         (16, 3, 1),
         (96, 1, 4),
