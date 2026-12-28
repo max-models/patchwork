@@ -82,8 +82,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   round differently for each number of threads. The default smoother uses the same kernel for the conjugate gradients, on
   one thread, and takes the same time as before. The cycle of the conjugate gradients also has single-precision
   vectors: with 0.75 million nodes in 3D the solve takes 237 instead of 270 ms on 4 threads, with the same iterations.
-  Double vectors are kept where the coefficient jumps by more than about 10 to 50, for a nearly singular operator, with
-  bodies (GMRES), on the GPU and in `CellOperator`.
+  Double vectors are kept where the coefficient jumps by more than about 10 to 50, on r-z meshes that reach the axis, for
+  a nearly singular operator, with bodies (GMRES), on the GPU and in `CellOperator`.
 - `NodalPoisson` refuses a coefficient that is not positive (a tensor that is not positive definite), not finite or
   complex, and checks the symmetry of a tensor relative to its size, also for entries as small as a permittivity.
 - `accumulate_halos` on the GPU with several ranks adds the copies of a node on the device and sends

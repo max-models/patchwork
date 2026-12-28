@@ -126,7 +126,8 @@ SINGLE_RANGE = (1.0e-30, 1.0e30)
 
 #: Single-precision vectors in the cycle of the conjugate gradients: the diagonals of all
 #: levels within this range, and the largest of a level at most this many times its smallest.
-#: Each refinement in 3D gives a factor of 2, a jump of the coefficient its size: at a jump of
+#: Each refinement in 3D gives a factor of 2, an r-z mesh that reaches the axis about five times
+#: its cells along r, a jump of the coefficient its size: at a jump of
 #: 10 they cost no iteration, at 50 at most one, at 100 up to two and at 1000 up to eight.
 VECTOR_RANGE = (1.0e-20, 1.0e20)
 VECTOR_SPREAD = 50.0
@@ -858,43 +859,46 @@ class VCycle:
         # device copies of the kernel's arguments and of the operator, for CuPy vectors
         self._device = DeviceOperators()
 
-    def _value_type(self, operators: list[sparse.csr_matrix]) -> type:
+    def _value_type(
+        self, operators: list[sparse.csr_matrix]
+    ) -> tuple[type, np.ndarray | None]:
         """The type of the matrices' values in the compiled cycle: `CYCLE_VALUES` or double.
 
         Double where a diagonal is outside `SINGLE_RANGE` or not finite, and with
         `_orphans`, whose `ORPHAN_DIAGONAL` is not far above the round-off of single
-        precision.
+        precision. The second result is `_diagonal_ranges` for `_allows_single_vectors`,
+        ``None`` with double values.
         """
         if CYCLE_VALUES is np.float64:
-            return np.float64
+            return np.float64, None
         if self._has_orphans is None:
             self._has_orphans = self.nodal and any(
                 bool(_orphans(p).any()) for p in self.interpolations
             )
         if self._has_orphans:
-            return np.float64
-        low, high = _diagonal_ranges(operators)
+            return np.float64, None
+        ranges = _diagonal_ranges(operators)
+        low, high = ranges
         if not (
             low.min() >= SINGLE_RANGE[0] and high.max() <= SINGLE_RANGE[1]
         ):  # NaN too
-            return np.float64
-        return CYCLE_VALUES
+            return np.float64, None
+        return CYCLE_VALUES, ranges
 
-    def _allows_single_vectors(
-        self, operators: list[sparse.csr_matrix], dense: np.ndarray
-    ) -> bool:
+    def _allows_single_vectors(self, ranges: np.ndarray, dense: np.ndarray) -> bool:
         """Whether `_scaled_cycle` may have single-precision vectors.
 
-        ``dense`` is the inverse of the coarsest operator, which gives the smooth
-        part of the solution for a right-hand side of ones (`VECTOR_GAIN`).
+        ``ranges`` are the `_diagonal_ranges`; ``dense`` is the inverse of the coarsest
+        operator, which gives the smooth part of the solution for a right-hand side of
+        ones (`VECTOR_GAIN`).
         """
-        low, high = _diagonal_ranges(operators)
+        low, high = ranges
         if not (low.min() >= VECTOR_RANGE[0] and high.max() <= VECTOR_RANGE[1]):
             return False
         if (high > VECTOR_SPREAD * low).any():
             return False
         if self._restricted_ones is None:
-            ones = np.ones(np.shape(operators[0])[0])
+            ones = np.ones(np.shape(self.interpolations[0])[0])
             for interpolation in self.interpolations:
                 ones = interpolation.T @ ones
             self._restricted_ones = ones
@@ -917,11 +921,12 @@ class VCycle:
         sources = self._renumbering
         sizes = [int(np.shape(m)[0]) for m in operators]
         offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
-        index, kind = index_type(max(sizes)), self._value_type(operators)
+        index = index_type(max(sizes))
+        kind, ranges = self._value_type(operators)
         # the coarsest level keeps its numbering
         dense = _dense_inverse(operators[-1], self.singular)
-        self._single_vectors = kind is not np.float64 and self._allows_single_vectors(
-            operators, dense
+        self._single_vectors = ranges is not None and self._allows_single_vectors(
+            ranges, dense
         )
         if previous is not None:
             # the pattern of the last arguments: only the values are new

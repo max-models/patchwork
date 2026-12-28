@@ -692,7 +692,7 @@ def test_values_beyond_single_precision_and_orphans_keep_double() -> None:
         assert multigrid.iterations == iterations
     broken = multigrid._reference.copy()
     broken.setdiag(np.nan)
-    assert multigrid._value_type([broken]) is np.float64
+    assert multigrid._value_type([broken]) == (np.float64, None)
     backend = MultigridBackend(**GAUSS_SEIDEL)
     assert _types(_box_3d((24, 12, 12), backend=backend).solver)[1] == np.float64
 
