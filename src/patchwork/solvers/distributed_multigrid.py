@@ -1398,6 +1398,13 @@ class DistributedMultigrid:
         self._whole = np.zeros(numbering.size, dtype=self._kind)
         self._own_volumes = self._volumes[self.levels[0].order]
 
+    def _sum(self, values: Any) -> np.ndarray:
+        """The sums of ``values`` over the ranks."""
+        total = np.array(values, dtype=float)
+        if self._size > 1:
+            self.comm.Allreduce(MPI.IN_PLACE, total, op=MPI.SUM)
+        return total
+
     def _cycle_kind(self, matrix: sparse.csr_matrix) -> type:
         """The precision of the cycle for the finest operator's own rows. Collective.
 
@@ -1597,13 +1604,6 @@ class DistributedMultigrid:
         own = finest.x[: finest.size]
         cg_direction(0.0, 1.0 / scale, self.num_threads, own, x)
         return x
-
-    def _sum(self, values: Any) -> np.ndarray:
-        """The sums of ``values`` over the ranks."""
-        total = np.array(values, dtype=float)
-        if self._size > 1:
-            self.comm.Allreduce(MPI.IN_PLACE, total, op=MPI.SUM)
-        return total
 
     def _dot(self, a: np.ndarray, b: np.ndarray) -> np.float64:
         """The scalar product over the ranks; ``a`` may be single precision."""
