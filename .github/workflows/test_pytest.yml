@@ -1,7 +1,8 @@
 name: Test Pytest
 
 # A pull request into devel runs the fast tests on the newest Python, the MPI tests on two ranks
-# and, if it touches the solvers, the PETSc tests. A pull request into main and the nightly run of
+# and, if it touches the solvers, the shorter files of the PETSc tests. Every job has to end within
+# a few minutes there: longer tests are marked "slow" or run at night. A pull request into main and the nightly run of
 # devel run all of them on every Python and on two and four ranks. See shared_plan.yml and
 # shared_pytest.yml in the Python template of max-models.
 
@@ -46,6 +47,10 @@ jobs:
     uses: max-models/template-python/.github/workflows/shared_pytest.yml@devel
     with:
       level: ${{ needs.plan.outputs.level }}
+      shards: "[1, 2, 3]"
+      kernel-cache: |
+        ~/.cache/patchwork/kernels
+        ~/.cache/cunumpy
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
@@ -79,6 +84,21 @@ jobs:
       - name: Install project
         run: uv pip install --python "$(which python)" -e ".[test,mpi,plot]"
 
+      # -march=native: the kernels of one processor do not run on every other
+      - name: Read the processor
+        id: cpu
+        run: |
+          model=$(lscpu | sed -n 's/^Model name: *//p' | tr -cs '[:alnum:]\n' '-')
+          echo "model=$model" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Keep the compiled kernels
+        if: needs.plan.outputs.level != 'full'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/patchwork/kernels
+          key: kernels-petsc-${{ steps.cpu.outputs.model }}-${{ hashFiles('src/**/kernels/**', 'uv.lock') }}
+          restore-keys: kernels-petsc-${{ steps.cpu.outputs.model }}-
+
       - name: Run the PETSc and MPI tests
         env:
           OMP_NUM_THREADS: "1"
@@ -88,14 +108,16 @@ jobs:
           OMPI_MCA_pml: ob1
           OMPI_MCA_osc: ^ucx
           SELECT: ${{ needs.plan.outputs.level == 'full' && 'slow or not slow' || 'not slow' }}
+          # five minutes each, one mpirun after the other: only in a full run
+          LONG: >-
+            ${{ needs.plan.outputs.level == 'full'
+            && 'src/patchwork/tests/unit/test_mpi.py src/patchwork/tests/unit/test_block_poisson.py' || '' }}
         run: |
           python -c "from petsc4py import PETSc; print(PETSc.Sys.getVersion())"
-          python -m pytest -ra -m "$SELECT" \
+          python -m pytest -ra -m "$SELECT" --durations=20 $LONG \
             src/patchwork/tests/unit/test_distributed.py \
             src/patchwork/tests/unit/test_distributed_multigrid.py \
             src/patchwork/tests/unit/test_centered_scheme.py \
-            src/patchwork/tests/unit/test_block_poisson.py \
-            src/patchwork/tests/unit/test_mpi.py \
             src/patchwork/tests/unit/test_mapped_bodies.py \
             src/patchwork/tests/unit/test_curl_curl.py \
             src/patchwork/tests/unit/test_reuse.py \
@@ -137,10 +159,12 @@ jobs:
           python-version: "3.12"
           enable-cache: true
 
-      - name: Install project with mpi4py built against Open MPI
+      # the wheel of mpi4py finds the Open MPI of the system; a build from source takes two minutes
+      - name: Install project with mpi4py
         run: |
-          uv sync --extra test
-          uv pip install --no-binary mpi4py mpi4py
+          uv sync --extra test --extra mpi
+          mpiexec -n 2 --oversubscribe .venv/bin/python -c \
+            "from mpi4py import MPI; assert MPI.COMM_WORLD.size == 2; print(MPI.Get_library_version())"
 
       - name: Run the fields and kernel tests under mpiexec -n ${{ matrix.ranks }}
         env:
