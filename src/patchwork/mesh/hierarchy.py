@@ -338,6 +338,22 @@ def _transfer_scratch(role: str, size: int, *, zero: bool) -> np.ndarray:
     return cached if size else cached[:0]
 
 
+def host_copies(source: Any, target: Any) -> tuple[Any, Any]:
+    """``source`` and an array to fill for ``target``, both on the host.
+
+    Arrays on the host are returned themselves. For a ``target`` on the device the second
+    is a new array of zeros: `to_target` copies it there once it is filled.
+    """
+    filled = np.zeros(target.shape, target.dtype) if xp.is_gpu(target) else target
+    return xp.to_numpy(source), filled
+
+
+def to_target(filled: np.ndarray, target: Any) -> None:
+    """Copy what `host_copies` gave for ``target`` into it, if that is on the device."""
+    if filled is not target:
+        target[...] = xp.to_cupy(filled)
+
+
 _FLAT_FIELD: Any = None
 
 
@@ -363,10 +379,7 @@ def _transfer_distributed_2d(
         if old_flat is None:
             old_flat = _FLAT_FIELD(old, name)
         new_flat = new_flats[name]
-        old_data = old_flat.data
-        new_data = new_flat.data
-        if not isinstance(old_data, np.ndarray) or not isinstance(new_data, np.ndarray):
-            return False
+        old_data, new_data = host_copies(old_flat.data, new_flat.data)
         old_meta = None if old_cache is None else old_cache.get(name)
         if old_meta is None:
             old_meta = _fast_dist_meta_2d(old, name)
@@ -418,6 +431,7 @@ def _transfer_distributed_2d(
             new_data[:] = new_full[begin:end]
         else:
             new_data.fill(0.0)
+        to_target(new_data, new_flat.data)
     return True
 
 
@@ -2221,7 +2235,6 @@ class AMRHierarchy:
                 raw = host.get("cpp")
                 _FAST_TRANSFER_KERNEL = raw
             if serial:
-                moved = False
                 old_boxes, old_levels = _grid_meta(self)
                 boxes_meta, levels_meta, _ = new._fast_transfer_meta
                 ratio = int(new.refinement_ratio)
@@ -2230,11 +2243,7 @@ class AMRHierarchy:
                 for name in names:
                     old_flat = flat_field(self, name)
                     new_flat = new._flats[name]
-                    old_data, new_data = old_flat.data, new_flat.data
-                    if not isinstance(old_data, np.ndarray) or not isinstance(
-                        new_data, np.ndarray
-                    ):
-                        break
+                    old_data, new_data = host_copies(old_flat.data, new_flat.data)
                     if old_halos is not None and name in old_halos:
                         halo = old_halos[name]
                     else:
@@ -2256,12 +2265,7 @@ class AMRHierarchy:
                         base_y,
                         ratio,
                     )
-                else:
-                    moved = True
-                if not moved:
-                    from patchwork.mesh.transfer import transfer
-
-                    transfer(self, new, names)
+                    to_target(new_data, new_flat.data)
             else:
                 moved = _transfer_distributed_2d(self, new, names, raw)
                 if not moved:
@@ -2931,6 +2935,10 @@ class AMRHierarchy:
         times=...)``). ``"balanced"`` with a cost is the greedy knapsack
         (`knapsack_ranks`): the most even, without locality. Collective over ``comm``; this hierarchy is left as
         it is, except for the restriction of conservative fields.
+
+        The boxes are made on the host, also for fields on the GPU. For 2D cell-centered
+        float64 fields on a Cartesian mesh that is not periodic the values are moved there
+        too: each field is copied to the host once, and the new one back.
         """
         global \
             _COMBINE_TAGS, \

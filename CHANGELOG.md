@@ -81,6 +81,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `NodalPoisson(backend="multigrid")` runs its default V-cycle (Chebyshev smoothing) on the GPU for a CuPy source,
   with the new kernels `csr_chebyshev` and `csr_combine`; before, every iteration cycled on the host. A solve
   with 0.65 million unknowns in 2D takes 15 instead of 670 ms on an RTX PRO 4000, with 0.69 million in 3D 21 instead of 970.
+- `gradient_tags` and `regrid` of 2D cell-centered float64 fields on the GPU take the compiled path of host fields: each
+  field is copied to the host as a whole and the new one back, instead of patch by patch. A regrid of 11 patches on 5
+  levels takes 0.19 instead of 6.5 ms on an RTX PRO 4000. `regrid` also takes its `tags`, `cost` and `forbid` as CuPy
+  arrays, which raised.
 - The halo fill and the restriction (per level) of float64 fields on the GPU are one kernel launch each on one
   rank, instead of six: 20 to 26 µs per call on an RTX PRO 4000 instead of 39 to 63.
 - `AMRHierarchy.deposit` and `interpolate` at the linear degree take markers on the GPU in one CUDA
