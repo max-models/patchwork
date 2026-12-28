@@ -237,6 +237,7 @@ class BlockPoisson:
             bodies=len(self._embedded),
             shape=self._shape,
             size=layout.comm.Get_size(),
+            grid=[layout.process_grid[a] for a in self._axes],
         )
         if reason is not None:
             raise ValueError(reason)

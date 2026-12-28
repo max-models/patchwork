@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import mpiarray as mpa
 import numpy as np
 import pytest
@@ -176,6 +178,19 @@ def test_what_it_refuses() -> None:
     assert "pencil" in BlockFFTBackend.refuses(kinds, shape=(9, 3), size=4)
     assert "2 x 4" in BlockFFTBackend.refuses(kinds, shape=(7, 4), size=4)
     assert BlockFFTBackend.refuses(kinds, shape=(8, 4), size=4) is None
+    # with the blocks' grid only the ranks along the lines need nodes there
+    slab = ["dirichlet", "periodic", "periodic"]
+    nodes = (65, 64, 64)
+    assert BlockFFTBackend.refuses(slab, shape=nodes, size=32) is None
+    assert "2 x 80" in BlockFFTBackend.refuses(slab, shape=nodes, size=80)
+    refused = partial(BlockFFTBackend.refuses, slab, size=80)
+    assert refused(shape=nodes, grid=(5, 4, 4)) is None
+    assert "2 x 80" in refused(shape=nodes, grid=(40, 2, 1))  # one node per rank
+    # 16 ranks beside the lines, but 11 modes of the half spectrum on 20 nodes
+    assert "2 x 80" in refused(shape=(65, 20, 20), grid=(5, 4, 4))
+    # in 2D the pencil has only the lines' axis to cut
+    kinds = ["dirichlet", "periodic"]
+    assert "2 x 4" in BlockFFTBackend.refuses(kinds, shape=(7, 8), size=4, grid=(2, 2))
     assert "workers=2" in repr(BlockFFTBackend(workers=2))
     assert "'single'" in repr(BlockFFTBackend(precision="single"))
     with pytest.raises(ValueError, match="precision 'half'"):

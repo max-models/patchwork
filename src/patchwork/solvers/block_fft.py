@@ -123,6 +123,33 @@ def _cuts(length: int, parts: int) -> tuple[int, ...] | None:
     )
 
 
+def _keeps_cut(
+    kinds: Sequence[str | None], shape: Sequence[int], grid: Sequence[int], line: int
+) -> bool:
+    """Whether every pencil can keep the blocks' cut of the ``line`` axis (`BlockFFT._pencil`).
+
+    The other axes of a pencil then share the ranks beside the line's, which
+    needs a node (or a mode of the real FFT's half spectrum) for each, and
+    every rank along the line a node between its Dirichlet faces.
+    """
+    if shape[line] < 2 * grid[line]:
+        return False
+    ranks = int(np.prod(grid)) // grid[line]
+    nodes = [
+        n // 2 + 1 if kind == "periodic" else n
+        for n, kind in zip(shape, kinds, strict=True)
+    ]
+    for axis in range(len(shape)):
+        rest = [a for a in range(len(shape)) if a not in (axis, line)]
+        if axis == line or grid[axis] == 1 or not rest:
+            continue
+        counts = mpa.process_grid(ranks, len(rest), range(len(rest)))
+        if any(nodes[a] < count for a, count in zip(rest, counts, strict=True)):
+            return False
+    # two axes: the pencil of the other axis has no axis left to split over the ranks beside
+    return len(shape) != 2 or ranks == 1
+
+
 @method(
     equations={
         "scaled": r"V^{-1} A\,\phi = V^{-1} b, \qquad V^{-1} A = -\sum_a \delta^2_a",
@@ -293,9 +320,13 @@ class BlockFFT:
         dirichlet = [a for a in range(ndim) if self.kinds[a] == "dirichlet"]
         if not dirichlet:
             raise ValueError("the block FFT needs an axis between Dirichlet faces")
-        # the axis the blocks split most, of those whose pencil-wide cut fits
+        # the axis the blocks split most, of those that every pencil can cut
         size = comm.Get_size()
-        wide = [a for a in dirichlet if shape[a] >= 2 * size] or dirichlet
+        wide = [
+            a
+            for a in dirichlet
+            if shape[a] >= 2 * size or _keeps_cut(self.kinds, shape, grid, a)
+        ] or dirichlet
         line = max(wide, key=lambda a: (grid[a], -a))
         self.line = line
         self._block_shape = tuple(int(b - a) for a, b in layout.index_bounds)
@@ -496,13 +527,18 @@ class BlockFFTBackend(Backend):
         bodies: int = 0,
         shape: Sequence[int] = (),
         size: int = 1,
+        grid: Sequence[int] = (),
     ) -> str | None:
         """Why the block FFT does not apply to a grid, or None.
 
         ``kinds`` per axis (``None`` for different kinds of faces), the number
-        of embedded ``bodies``, the nodes per axis ``shape`` and the ranks
-        ``size``. An axis between Dirichlet faces is solved by lines: every rank
-        along it needs a node between the faces, which ``2 size`` nodes give.
+        of embedded ``bodies``, the nodes per axis ``shape``, the ranks
+        ``size`` and how many of them the blocks have along each axis,
+        ``grid``. An axis between Dirichlet faces is solved by lines: every rank
+        along it needs a node between the faces. The pencils keep the blocks'
+        cut of that axis where the other axes have nodes for the ranks beside
+        it; else, or without ``grid``, a pencil may cut it over all ranks, which
+        takes ``2 size`` nodes.
         A pencil may split the other axes over all ranks, so the product of
         every set of all but one axis must reach ``size``.
         """
@@ -521,8 +557,11 @@ class BlockFFTBackend(Backend):
             others = [int(n) for a, n in enumerate(shape) if a != axis]
             if others and int(np.prod(others)) < size:
                 return f"a pencil of axis {axis} has fewer nodes than the {size} ranks"
-        lines = [int(n) for n, k in zip(shape, kinds, strict=False) if k == "dirichlet"]
-        if lines and max(lines) < 2 * size:
+        lines = [a for a in range(len(shape)) if kinds[a] == "dirichlet"]
+        if lines and not any(
+            shape[a] >= 2 * size or (grid and _keeps_cut(kinds, shape, grid, a))
+            for a in lines
+        ):
             return f"every axis between Dirichlet faces has fewer than 2 x {size} nodes"
         return None
 

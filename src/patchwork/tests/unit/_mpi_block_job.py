@@ -110,6 +110,14 @@ FFT_CASES = {
         faces={"x_upper": Dirichlet(lambda x, y, z: 1.0 + y * z)},
         embedded=[],
     ),
+    # fewer than 2 x ranks nodes along the lines: only where the blocks' cut of x is kept
+    "fft few nodes": dict(
+        shape=(5, 12, 10),
+        periodic=(False, True, True),
+        bounds=((0.0, 1.0), (0.0, 0.8), (0.0, 0.7)),
+        faces={"x_upper": Dirichlet(lambda x, y, z: 1.0 + y * z)},
+        embedded=[],
+    ),
     "fft neumann": dict(
         shape=(13, 15),
         periodic=(False, False),
@@ -182,6 +190,13 @@ def main() -> None:
                 periodic=tuple(periodic[a] for a in back),
                 process_grid=grid,
             )
+            if name == "fft few nodes" and shape[0] < 2 * grid[0]:
+                kinds = ["dirichlet", "periodic", "periodic"]
+                reason = BlockFFTBackend.refuses(
+                    kinds, shape=shape, size=SIZE, grid=grid
+                )
+                check(reason is not None, f"{name} on {grid}: not refused")
+                continue
             block = BlockPoisson(
                 layout,
                 case["bounds"],
