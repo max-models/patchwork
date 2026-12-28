@@ -83,6 +83,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   instead of 612 and 361 instead of 1141; the restriction in 2D takes 12 instead of 48 µs (256² cells) and 10 instead of 89
   (nodes) on 4 threads. The restriction finds the patches that lie over each other once per mesh, which makes the first
   call 40 to 60 µs longer. After 20 fills of a mesh its schedule is brought into a shorter form, which takes 0.5 to 3 ms once.
+- `regrid` of 2D cell-centered float64 fields is faster on large meshes, with the same patches and the same bits: with
+  4320 patches on 11 levels it takes 51 instead of 220 ms with the field on an RTX PRO 4000. The
+  clustering keeps masks of the part of a level around its tags instead of the whole level (tags in opposite corners still
+  need all of it), and the move of the fields finds the patches over a new one without comparing all pairs.
 - The compiled solver behind `CellOperator(backend="multigrid")` on nested 2D patches makes fewer passes over the
   memory: a solve with 655 360 cells takes 74 instead of 104 ms on 4 threads and 138 instead of 181 on one. On a mesh of
   5760 cells it is 8 to 10 % (0.07 ms) slower. The arithmetic is the same up to rounding, which can move the end of the

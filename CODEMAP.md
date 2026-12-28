@@ -369,6 +369,7 @@ src/patchwork/fields/
     grid_paths.hpp       C++: the path deposits (Whitney and spline edges)
     deposit_nodes.hpp, block_rows.hpp, csr_rows.hpp, threads.hpp
                          C++: the deposit on composite nodes, stencils on blocks, sparse rows
+    patch_bins.hpp       C++: the 2D patches of a level over a rectangle (`transfer_cells_2d`)
     _metal_grid.py       Metal (MLX) helpers: float32 cell header, scatter with float atomics
   tests/unit/            Field, weightings, edges, splines, clamped, density, evaluate, method cards
   tests/kernels/         catalog/Pyccel builds, C++ against NumPy, CUDA emulated on the CPU, Metal, threaded and C scatters

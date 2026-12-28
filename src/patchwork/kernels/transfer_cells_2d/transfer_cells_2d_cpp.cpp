@@ -9,26 +9,17 @@
 #include <cstring>
 #include <vector>
 
+#include "../patch_bins.hpp"
+
 namespace {
 
 using i64 = int64_t;
 using u8 = uint8_t;
 
-struct Rect {
-    i64 x0, x1, y0, y1;
-};
-
-inline bool overlap(const Rect& a, const Rect& b, Rect& out) {
-    out.x0 = std::max(a.x0, b.x0);
-    out.x1 = std::min(a.x1, b.x1);
-    out.y0 = std::max(a.y0, b.y0);
-    out.y1 = std::min(a.y1, b.y1);
-    return out.x0 < out.x1 && out.y0 < out.y1;
-}
-
-inline Rect patch_rect(const i64* boxes, i64 p) {
-    return {boxes[4 * p], boxes[4 * p + 1], boxes[4 * p + 2], boxes[4 * p + 3]};
-}
+using patchwork_bins::PatchBins;
+using patchwork_bins::Rect;
+using patchwork_bins::overlap;
+using patchwork_bins::patch_rect;
 
 }  // namespace
 
@@ -71,8 +62,11 @@ extern "C" void transfer_cells_2d(
     // the interpolation coordinates and weights of a patch's rows and columns
     std::vector<i64> ix, iy;
     std::vector<double> wx0, wx1, wy0, wy1;
+    std::vector<i64> found;
     for (i64 level = 0; level <= top; ++level) {
-        const std::vector<i64>& olds = old_by_level[(size_t)level];
+        const PatchBins olds(old_boxes, old_by_level[(size_t)level]);
+        const std::vector<i64> none;
+        const PatchBins below(new_boxes, level ? new_by_level[(size_t)(level - 1)] : none);
         for (i64 p : new_by_level[(size_t)level]) {
             const Rect nb = patch_rect(new_boxes, p);
             const i64 nx = nb.x1 - nb.x0, ny = nb.y1 - nb.y0;
@@ -81,7 +75,7 @@ extern "C" void transfer_cells_2d(
             // copy every point held by an old patch of the same level
             covered.clear();
             i64 covered_area = 0;
-            for (i64 q : olds) {
+            for (i64 q : olds.candidates(nb, found)) {
                 const Rect ob = patch_rect(old_boxes, q);
                 Rect part;
                 if (!overlap(nb, ob, part)) continue;
@@ -121,7 +115,7 @@ extern "C" void transfer_cells_2d(
             const i64 tw = tx1 - tx0, th = ty1 - ty0;
             temp.assign((size_t)(tw * th), 0.0);
             valid.assign((size_t)(tw * th), 0);
-            for (i64 q : new_by_level[(size_t)(level - 1)]) {
+            for (i64 q : below.candidates({tx0, tx1, ty0, ty1}, found)) {
                 const Rect qb = patch_rect(new_boxes, q);
                 Rect part = {std::max(qb.x0, tx0), std::min(qb.x1, tx1),
                              std::max(qb.y0, ty0), std::min(qb.y1, ty1)};
