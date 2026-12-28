@@ -36,8 +36,10 @@ order before the coarse correction and in reverse after it. With a coarsest leve
 (``num_threads``, by default ``OMP_NUM_THREADS`` or the usable cores) with a result
 that does not depend on their number. Its matrices have 4-byte columns and single-precision
 values, since reading them from memory is what limits it on several threads, and it only
-preconditions; the vectors and the conjugate gradients (kernel ``csr_cg_step``, on the same
-threads) are double. An operator that differs from the last one only on its
+preconditions; the conjugate gradients (kernel ``csr_cg_step``, on the same threads) are
+double. Their cycle has single-precision vectors too, scaled by a power of two, unless the
+diagonals differ by more than `VECTOR_SPREAD` or the operator is nearly singular
+(`VECTOR_GAIN`). GMRES and `VCycle.cycle` keep double vectors: they need a linear cycle. An operator that differs from the last one only on its
 diagonal (the reaction of a Newton step: `NodalPoisson.set_reaction`,
 `CompositeMultigrid.update_diagonal`) gets its first coarse operator from a
 precomputed linear map of the diagonal change, not from a new Galerkin product.
@@ -120,6 +122,16 @@ CYCLE_VALUES: type = np.float32
 
 #: Diagonals outside this range keep double values in the compiled V-cycle.
 SINGLE_RANGE = (1.0e-30, 1.0e30)
+
+#: Single-precision vectors in the cycle of the conjugate gradients: the diagonals of all
+#: levels within this range, and the largest at most this many times the smallest. Up to 1e4
+#: they cost at most one iteration, at 1e6 up to four and at 1e9 up to twelve.
+VECTOR_RANGE = (1.0e-20, 1.0e20)
+VECTOR_SPREAD = 1.0e4
+
+#: And the largest value that a right-hand side of ones, times the largest diagonal, gives: an
+#: operator that is nearly singular (no flux and a small reaction) keeps double vectors.
+VECTOR_GAIN = 1.0e8
 
 #: The threads of the one block the CUDA V-cycle runs in.
 CUDA_BLOCK = 256
@@ -772,6 +784,15 @@ def _moved_galerkin(
     return result, rows
 
 
+def _diagonal_range(operators: list[sparse.csr_matrix]) -> tuple[float, float]:
+    """The smallest and the largest size of a diagonal over all levels (NaN if one is)."""
+    sizes = [np.abs(matrix.diagonal()) for matrix in operators]
+    return (
+        float(np.min([size.min() for size in sizes])),
+        float(np.max([size.max() for size in sizes])),
+    )
+
+
 def _dense_inverse(coarsest: sparse.csr_matrix, singular: bool) -> np.ndarray:
     """The inverse of the coarsest operator, as `VCycle._coarsest_solve` applies it."""
     matrix = coarsest.toarray()
@@ -826,6 +847,10 @@ class VCycle:
         #: The type of its values, the interpolations and the restrictions.
         self._transfer: tuple | None = None
         self._has_orphans: bool | None = None
+        # the binary exponent of the largest diagonal, where the vectors may be single
+        self._magnitude: int | None = None
+        self._restricted_ones: np.ndarray | None = None
+        self._single_work: tuple[np.ndarray, ...] | None = None
         self._compiled: dict[str, Any] | None = None
         self._device_host: tuple[dict[str, Any], tuple] | None = None
         # the Chebyshev cycle on the device, made at the first CuPy vector
@@ -848,12 +873,33 @@ class VCycle:
             )
         if self._has_orphans:
             return np.float64
-        low, high = SINGLE_RANGE
-        for matrix in operators:
-            size = np.abs(matrix.diagonal())
-            if not (size.min() >= low and size.max() <= high):  # NaN too
-                return np.float64
+        low, high = _diagonal_range(operators)
+        if not (low >= SINGLE_RANGE[0] and high <= SINGLE_RANGE[1]):  # NaN too
+            return np.float64
         return CYCLE_VALUES
+
+    def _vector_exponent(
+        self, operators: list[sparse.csr_matrix], dense: np.ndarray
+    ) -> int | None:
+        """The binary exponent of the largest diagonal, or ``None``: double vectors only.
+
+        For `_scaled_cycle`. ``dense`` is the inverse of the coarsest operator, which
+        shows the gain of a nearly constant solution (`VECTOR_GAIN`).
+        """
+        low, high = _diagonal_range(operators)
+        if not (
+            low >= VECTOR_RANGE[0]
+            and high <= VECTOR_RANGE[1]
+            and high <= VECTOR_SPREAD * low
+        ):
+            return None
+        if self._restricted_ones is None:
+            ones = np.ones(np.shape(operators[0])[0])
+            for interpolation in self.interpolations:
+                ones = interpolation.T @ ones
+            self._restricted_ones = ones
+        gain = high * float(np.abs(dense @ self._restricted_ones).max())
+        return int(np.frexp(high)[1]) if gain <= VECTOR_GAIN else None
 
     def _compiled_arguments(
         self,
@@ -874,6 +920,8 @@ class VCycle:
         index, kind = index_type(max(sizes)), self._value_type(operators)
         # the coarsest level keeps its numbering
         dense = _dense_inverse(operators[-1], self.singular)
+        single = kind is not np.float64
+        self._magnitude = self._vector_exponent(operators, dense) if single else None
         if previous is not None:
             # the pattern of the last arguments: only the values are new
             pointers, starts, columns, _ = previous["a"]
@@ -1093,21 +1141,47 @@ class VCycle:
             if on_device is not None:
                 return on_device(b)
             return xp.to_cupy(self._cycle(0, xp.to_numpy(b)))
-        from patchwork.kernels.multigrid_vcycle import kernel
-
         launch = {}
         if on_gpu:
             arguments = self._device_arguments()
             launch = {"grid": 1, "block": CUDA_BLOCK}
-        x = module.empty(b.shape)
+        return self._run_kernel(
+            arguments, module.ascontiguousarray(b), arguments["work"], 1.0, **launch
+        )
+
+    def _run_kernel(
+        self, arguments: dict[str, Any], b: Any, work: Any, scale: float, **launch: int
+    ) -> Any:
+        """The ``multigrid_vcycle`` kernel with these vectors, on ``b * scale``."""
+        from patchwork.kernels.multigrid_vcycle import kernel
+
+        x = xp.get_array_module(b).empty(b.shape)
         kernel(
             arguments["levels"], arguments["offsets"], *arguments["a"],
             *arguments["p"], *arguments["r"], arguments["coarse"],
             *arguments["colours"], self.smoothing_steps, _usable(self.num_threads),
-            arguments["order"], module.ascontiguousarray(b), x, *arguments["work"],
+            scale, arguments["order"], b, x, *work,
             **launch,
         )  # fmt: skip
         return x
+
+    def _scaled_cycle(self, b: np.ndarray, norm: float) -> np.ndarray:
+        """`cycle` with single-precision vectors where the operators allow them.
+
+        Linear only to single precision: for conjugate gradients, which update the
+        solution and the residual from the same direction, not for GMRES. ``norm`` is
+        the norm of ``b``. The kernel's vectors are of order one by a power of two, so a
+        source of any size stays within their range.
+        """
+        arguments = self._compiled
+        if arguments is None or self._magnitude is None:
+            return self.cycle(b)
+        size = int(arguments["offsets"][-1])
+        if self._single_work is None or self._single_work[0].size != size:
+            self._single_work = tuple(np.zeros(size, dtype=np.float32) for _ in "bxr")
+        exponent = self._magnitude - int(np.frexp(norm)[1])
+        scale = float(np.ldexp(1.0, min(max(exponent, -1000), 1000)))
+        return self._run_kernel(arguments, b, self._single_work, scale)
 
 
 @method(
@@ -1609,13 +1683,15 @@ class CompositeMultigrid(VCycle):
         residual = np.array(b)
         direction, image = np.zeros(b.size), np.zeros(b.size)
         sums = np.zeros(3)
+        size = norm  # of the residual
         for iteration in range(1, self.max_iterations + 1):
-            z = self.cycle(residual)
+            z = self._scaled_cycle(residual, size)
             kernel(
                 matrix.indptr, matrix.indices, matrix.data, threads,
                 np.ascontiguousarray(z), direction, image, x, residual, sums,
             )  # fmt: skip
-            relative = float(np.sqrt(sums[2])) / norm
+            size = float(np.sqrt(sums[2]))
+            relative = size / norm
             self.residuals.append(relative)
             if relative <= self.rtol:
                 self.iterations = iteration

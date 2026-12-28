@@ -22,14 +22,18 @@ symmetric cycle). ``x`` gets the cycle applied to ``b``.
 
 ``b`` and ``x`` keep the numbering of the operator that was given: ``order`` holds the
 unknown of each of the finest level's rows. The columns and ``order`` may be 32-bit and the
-matrices' values single precision, which halves what a cycle reads from memory; the
-vectors, the sums and ``coarse`` are double.
+matrices' values single precision, which halves what a cycle reads from memory, and so may
+the work arrays; ``coarse`` is double. The sums over a row are double here, in the other
+versions they have the type of the work arrays. The cycle runs on ``b * scale`` and its
+result is divided by ``scale``: a power of two that brings the vectors to order one, for
+single-precision work arrays (1 otherwise).
 """
 
 from typing import TypeVar
 
 I = TypeVar("I", "int32", "int64")  # noqa: E741, F821 -- Pyccel types
 V = TypeVar("V", "float32", "float64")  # noqa: F821 -- Pyccel types
+W = TypeVar("W", "float32", "float64")  # noqa: F821 -- Pyccel types
 
 
 def multigrid_vcycle(
@@ -52,12 +56,13 @@ def multigrid_vcycle(
     color_level: "int[:]",
     sweeps: int,
     num_threads: int,
+    scale: float,
     order: "I[:]",
     b: "float[:]",
     x: "float[:]",
-    bs: "float[:]",
-    xs: "float[:]",
-    rs: "float[:]",
+    bs: "W[:]",
+    xs: "W[:]",
+    rs: "W[:]",
 ) -> None:
     """Apply one V-cycle to ``b`` into ``x`` (see the module)."""
     fine = offsets[1] - offsets[0]
@@ -65,7 +70,7 @@ def multigrid_vcycle(
     #$ omp parallel for num_threads(num_threads)
     # fmt: on
     for i in range(fine):
-        bs[i] = b[order[i]]
+        bs[i] = b[order[i]] * scale
     for level in range(levels - 1):
         offset = offsets[level]
         size = offsets[level + 1] - offset
@@ -85,22 +90,22 @@ def multigrid_vcycle(
                 #$ omp parallel for num_threads(num_threads) private(total, diagonal, k, column)
                 # fmt: on
                 for row in range(low, high):
-                    total = bs[offset + row]
+                    total = float(bs[offset + row])
                     diagonal = 0.0
                     for k in range(a_ptr[start + row], a_ptr[start + row + 1]):
                         column = a_idx[k]
                         if column == row:
                             diagonal += float(a_val[k])
                         else:
-                            total -= float(a_val[k]) * xs[offset + column]
+                            total -= float(a_val[k]) * float(xs[offset + column])
                     xs[offset + row] = total / diagonal
         # fmt: off
         #$ omp parallel for num_threads(num_threads) private(total, k)
         # fmt: on
         for i in range(size):
-            total = bs[offset + i]
+            total = float(bs[offset + i])
             for k in range(a_ptr[start + i], a_ptr[start + i + 1]):
-                total -= float(a_val[k]) * xs[offset + a_idx[k]]
+                total -= float(a_val[k]) * float(xs[offset + a_idx[k]])
             rs[offset + i] = total
         below = offsets[level + 1]
         coarse_rows = offsets[level + 2] - below
@@ -111,7 +116,7 @@ def multigrid_vcycle(
         for i in range(coarse_rows):
             total = 0.0
             for k in range(r_ptr[rstart + i], r_ptr[rstart + i + 1]):
-                total += float(r_val[k]) * rs[offset + r_idx[k]]
+                total += float(r_val[k]) * float(rs[offset + r_idx[k]])
             bs[below + i] = total
     last = offsets[levels - 1]
     size = offsets[levels] - last
@@ -121,7 +126,7 @@ def multigrid_vcycle(
     for i in range(size):
         total = 0.0
         for j in range(size):
-            total += coarse[i, j] * bs[last + j]
+            total += coarse[i, j] * float(bs[last + j])
         xs[last + i] = total
     for level in range(levels - 2, -1, -1):
         offset = offsets[level]
@@ -134,8 +139,8 @@ def multigrid_vcycle(
         for i in range(size):
             total = 0.0
             for k in range(p_ptr[pstart + i], p_ptr[pstart + i + 1]):
-                total += float(p_val[k]) * xs[below + p_idx[k]]
-            xs[offset + i] += total
+                total += float(p_val[k]) * float(xs[below + p_idx[k]])
+            xs[offset + i] = float(xs[offset + i]) + total
         start = a_start[level]
         first = color_level[level]
         colors = color_level[level + 1] - first - 1
@@ -148,17 +153,18 @@ def multigrid_vcycle(
                 #$ omp parallel for num_threads(num_threads) private(total, diagonal, k, column)
                 # fmt: on
                 for row in range(low, high):
-                    total = bs[offset + row]
+                    total = float(bs[offset + row])
                     diagonal = 0.0
                     for k in range(a_ptr[start + row], a_ptr[start + row + 1]):
                         column = a_idx[k]
                         if column == row:
                             diagonal += float(a_val[k])
                         else:
-                            total -= float(a_val[k]) * xs[offset + column]
+                            total -= float(a_val[k]) * float(xs[offset + column])
                     xs[offset + row] = total / diagonal
+    unscale = 1.0 / scale
     # fmt: off
     #$ omp parallel for num_threads(num_threads)
     # fmt: on
     for i in range(fine):
-        x[order[i]] = xs[i]
+        x[order[i]] = float(xs[i]) * unscale

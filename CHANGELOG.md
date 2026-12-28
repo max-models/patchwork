@@ -80,7 +80,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   same threads. The iterations and the solution stay the same. Double values are kept for a diagonal outside 1e-30 to 1e30
   and with bodies that leave coarse nodes without a fine one. On several threads the sums of the conjugate gradients
   round differently for each number of threads. The default smoother uses the same kernel for the conjugate gradients, on
-  one thread, and takes the same time as before.
+  one thread, and takes the same time as before. The cycle of the conjugate gradients also has single-precision
+  vectors: with 0.75 million nodes in 3D the solve takes 236 instead of 269 ms on 4 threads, with the same iterations.
+  Double vectors are kept where the diagonals of the levels differ by more than 1e4, where the operator is nearly
+  singular, with bodies (GMRES), on the GPU and in `CellOperator`.
 - `NodalPoisson` refuses a coefficient that is not positive (a tensor that is not positive definite), not finite or
   complex, and checks the symmetry of a tensor relative to its size, also for entries as small as a permittivity.
 - `accumulate_halos` on the GPU with several ranks adds the copies of a node on the device and sends
