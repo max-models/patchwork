@@ -858,6 +858,17 @@ def test_the_multigrid_refuses_a_cancelled_diagonal(compiled) -> None:
         operator.solve(np.random.default_rng(1).random(n * n))
 
 
+def test_the_multigrid_refuses_a_diagonal_that_is_all_rounding() -> None:
+    """Without sides every diagonal is cancelled, here to 1e-16 of the couplings."""
+    n = 43
+    mesh = AMRHierarchy(base_shape=(n, n), periodic=(True, True))
+    operator = CellOperator(mesh, reaction=-4.0 * n**2, backend="lu")
+    assert np.abs(operator.matrix.diagonal()).min() > 0.0
+    with pytest.raises(ValueError, match=f"cancels that of {n * n} unknowns"):
+        CellOperator(mesh, reaction=-4.0 * n**2, backend="multigrid")
+    _solves_its_matrix(operator, np.random.default_rng(1).random(n * n))
+
+
 @pytest.mark.parametrize("share", [1.0, 1.0 + 1e-7])
 def test_auto_leaves_the_general_multigrid_at_a_cancelled_diagonal(
     share, monkeypatch: pytest.MonkeyPatch

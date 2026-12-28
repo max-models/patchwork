@@ -225,14 +225,16 @@ def _solve(
 
 #: From this share of a cell's diagonal on that a negative reaction takes away, the LU orders
 #: with ``COLAMD``. The LU then pivots off the diagonal, which ``MMD_AT_PLUS_A`` does not
-#: foresee: at a share of 1 on 100 x 100 cells it takes 7.6 s and 30 million entries, ``COLAMD``
-#: 0.02 s and 0.8 million. Below it ``COLAMD`` has twice the entries. They take the
-#: same time at 0.01 to 0.03 on 300 x 300 and 500 x 500 cells and at about 0.1 on 100 x 100.
-COLAMD_REACTION = 0.02
+#: foresee: at a share of 1 on 100 x 100 cells it takes 7 s and 30 million entries, ``COLAMD``
+#: 0.02 s and 0.8 million. Below it ``COLAMD`` has up to twice the entries. The larger the
+#: mesh, the earlier it pays: from about 0.05 on 100 x 100 and 0.01 on 500 x 500 cells; on
+#: 830 x 830 ``MMD_AT_PLUS_A`` takes 7 s at 0.01 (``COLAMD`` 5 s) and over 45 s at 0.02.
+COLAMD_REACTION = 0.01
 
 #: The condition number from which an operator with a negative reaction is refused as singular:
-#: less than two digits of the solution would be right. Singular ones reach 2e14 and more.
-SINGULAR_CONDITION = 5.0e13
+#: about two digits of the solution would be right. Singular ones have at least 8e13 on up to
+#: 830 x 830 cells, a reaction 1e-13 away from an eigenvalue has 1e13.
+SINGULAR_CONDITION = 2.0e13
 
 
 def _condition(factorization: Any, matrix: sparse.csc_matrix) -> float:
@@ -259,7 +261,7 @@ def _condition(factorization: Any, matrix: sparse.csc_matrix) -> float:
 def _cancelled(matrix: sparse.spmatrix) -> int:
     """The rows whose diagonal is zero, up to rounding, beside their other entries."""
     diagonal = np.abs(matrix.diagonal())
-    if not np.any(diagonal <= 1.0e-12 * diagonal.max(initial=0.0)):
+    if not np.any(diagonal <= 1.0e-12 * np.abs(matrix.data).max(initial=0.0)):
         return 0
     rows = np.asarray(abs(matrix).sum(axis=1)).ravel()
     return int(np.count_nonzero((diagonal <= 1.0e-12 * rows) & (rows > 0.0)))
