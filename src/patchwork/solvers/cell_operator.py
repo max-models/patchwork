@@ -228,9 +228,10 @@ def _solve(
 #: as long as the multigrid's, at a million 1.4 times as long with 3 times the memory.
 AUTO_LU_UNKNOWNS = 700_000
 
-#: The same in 3D, where the fill of the LU grows much faster: at 45000 its setup takes 2.3
-#: times as long as the multigrid's, at 64000 4.5 times with 4 times the memory.
-AUTO_LU_UNKNOWNS_3D = 33_000
+#: The same in 3D, where the fill of the LU grows much faster: with a body its setup
+#: takes 1.2 times as long as the multigrid's at 19000 and 1.6 times at 31000, where it
+#: pays off after 11 solves; at 64000 it takes 4.5 times as long, with 4 times the memory.
+AUTO_LU_UNKNOWNS_3D = 20_000
 
 #: The limit once a source was a CuPy array: the multigrid solves it on the device, the LU
 #: on the host. Above it the LU is factorized at the first host solve, not before.
