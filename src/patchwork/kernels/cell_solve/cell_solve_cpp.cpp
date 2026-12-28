@@ -263,7 +263,7 @@ template <typename F, typename B>
 inline F* vcycle(
     LevelView<F>* levels, int idx, int nlevels, const B* b,
     int64_t arithmetic, int64_t symmetric, double omega,
-    int64_t smoothing_steps, int64_t extra_smoothing) {
+    int64_t smoothing_steps, int64_t extra_smoothing, int64_t boundary_mask) {
     LevelView<F>& lv = levels[idx];
     if (idx + 1 == nlevels) {
         const F* cinv = lv.cinv;
@@ -316,12 +316,12 @@ inline F* vcycle(
             restrict_child<F>(finest, parent, n, first, end);
         });
     } else {
-        cell_transfer<F>(work, nullptr, child_b, nullptr, n, 1, 3);
+        cell_transfer<F>(work, nullptr, child_b, nullptr, n, 1, 3, boundary_mask);
     }
     F* child_x = vcycle<F, F>(levels, idx + 1, nlevels, child_b, arithmetic, symmetric,
-                              omega, smoothing_steps, extra_smoothing);
-    if (child.kind == 0) cell_transfer<F>(child_x, nullptr, x, nullptr, n, lv.P, 4);
-    else cell_transfer<F>(child_x, nullptr, x, nullptr, n, 1, 5);
+                              omega, smoothing_steps, extra_smoothing, boundary_mask);
+    if (child.kind == 0) cell_transfer<F>(child_x, nullptr, x, nullptr, n, lv.P, 4, boundary_mask);
+    else cell_transfer<F>(child_x, nullptr, x, nullptr, n, 1, 5, boundary_mask);
     stencil<false>(lv, x, b, work, work, om, arithmetic, symmetric);
     for (int s = 0; s < extra; ++s) {
         stencil<false>(lv, work, b, x, x, om, arithmetic, symmetric);
@@ -544,7 +544,7 @@ void cell_solve(
                       F(0.0));
     auto precondition = [&](const D* source) {
         F* result = vcycle<F, D>(levels, 0, nl, source, arithmetic, symmetric, omega,
-                                 smoothing_steps, extra_smoothing);
+                                 smoothing_steps, extra_smoothing, boundary_mask);
         if (nl == 1 || result == levels[0].buf0) std::swap(levels[0].buf0, spare);
         else std::swap(levels[0].buf1, spare);
         return static_cast<const F*>(result);

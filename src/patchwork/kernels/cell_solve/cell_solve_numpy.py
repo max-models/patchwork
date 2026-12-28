@@ -117,14 +117,14 @@ def cell_solve(
         child = views[idx + 1]
         child_b = child["rhs"]
         if child["kind"] == 0:
-            _transfer(work, child_b, lv["n"], lv["P"], 1)
+            _transfer(work, child_b, lv["n"], lv["P"], 1, boundary_mask)
         else:
-            _transfer(work, child_b, lv["n"], 1, 3)
+            _transfer(work, child_b, lv["n"], 1, 3, boundary_mask)
         child_x = vcycle(idx + 1, child_b)
         if child["kind"] == 0:
-            _transfer(child_x, xx, lv["n"], lv["P"], 4)
+            _transfer(child_x, xx, lv["n"], lv["P"], 4, boundary_mask)
         else:
-            _transfer(child_x, xx, lv["n"], 1, 5)
+            _transfer(child_x, xx, lv["n"], 1, 5, boundary_mask)
         apply_level(lv, xx, bb, work, 2, omega)
         for _ in range(extra):
             apply_level(lv, work, bb, xx, 2, omega)

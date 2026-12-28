@@ -750,14 +750,16 @@ class CompiledCellSolver:
         child = self.levels[idx + 1]
         child_b = child["rhs"]
         if child["kind"] == "composite":
-            transfer_kernel(work, child_b, level["n"], level["P"], 1)
+            transfer_kernel(
+                work, child_b, level["n"], level["P"], 1, self.boundary_mask
+            )
         else:
-            transfer_kernel(work, child_b, level["n"], 1, 3)
+            transfer_kernel(work, child_b, level["n"], 1, 3, self.boundary_mask)
         child_x = self._vcycle(idx + 1, child_b)
         if child["kind"] == "composite":
-            transfer_kernel(child_x, x, level["n"], level["P"], 4)
+            transfer_kernel(child_x, x, level["n"], level["P"], 4, self.boundary_mask)
         else:
-            transfer_kernel(child_x, x, level["n"], 1, 5)
+            transfer_kernel(child_x, x, level["n"], 1, 5, self.boundary_mask)
         self._apply_level(level, x, b, work, 2, self.omega)
         for _ in range(extra):
             self._apply_level(level, work, b, x, 2, self.omega)

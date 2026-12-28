@@ -3,7 +3,7 @@
 import numpy as np
 
 
-def _axis_tables(n, offset=0, half=False, uniform=False):
+def _axis_tables(n, offset=0, uniform=False, signs=(-1.0, -1.0)):
     idx = np.arange(n)
     if uniform:
         nc = n // 2
@@ -13,8 +13,8 @@ def _axis_tables(n, offset=0, half=False, uniform=False):
         x1 = x0 + 1
         w0 = np.where(even, 0.25, 0.75)
         w1 = 1.0 - w0
-        s0 = np.where((x0 < 0) | (x0 >= nc), -1.0, 1.0)
-        s1 = np.where((x1 < 0) | (x1 >= nc), -1.0, 1.0)
+        s0 = np.where(x0 < 0, signs[0], 1.0)
+        s1 = np.where(x1 >= nc, signs[1], 1.0)
         x0 = np.clip(x0, 0, nc - 1)
         x1 = np.clip(x1, 0, nc - 1)
         return x0, x1, w0 * s0, w1 * s1
@@ -51,11 +51,13 @@ def _scatter(parent, child, ix0, ix1, iy0, iy1, wx0, wx1, wy0, wy1):
         np.add.at(parent, (ii, jj), weights * child)
 
 
-def cell_transfer(first, second, n_fine, n_patches_fine, mode) -> None:
+def cell_transfer(first, second, n_fine, n_patches_fine, mode, boundary_mask) -> None:
     """Transfer between levels (see cell_transfer_pyccel.py)."""
     n = int(n_fine)
     pf = int(n_patches_fine)
     dtype = second.dtype
+    # beyond a side: minus the correction for a fixed value, the same for a fixed flux
+    signs = [-1.0 if boundary_mask & bit else 1.0 for bit in (1, 2, 4, 8)]
     lo, hi = n // 4, 3 * n // 4
     ring = np.ones((n, n), dtype=bool)
     ring[lo:hi, lo:hi] = False
@@ -106,8 +108,8 @@ def cell_transfer(first, second, n_fine, n_patches_fine, mode) -> None:
         nci = n // 2
         coarse = first.reshape((nci, nci))
         fine = second.reshape((n, n))
-        ix0, ix1, wx0, wx1 = _axis_tables(n, uniform=True)
-        iy0, iy1, wy0, wy1 = _axis_tables(n, uniform=True)
+        ix0, ix1, wx0, wx1 = _axis_tables(n, uniform=True, signs=signs[:2])
+        iy0, iy1, wy0, wy1 = _axis_tables(n, uniform=True, signs=signs[2:])
         value = _interp(coarse, ix0, ix1, iy0, iy1, wx0, wx1, wy0, wy1).astype(
             dtype, copy=False
         )
@@ -120,6 +122,6 @@ def cell_transfer(first, second, n_fine, n_patches_fine, mode) -> None:
         fine = first.reshape((n, n))
         coarse = second.reshape((nci, nci))
         coarse.fill(0)
-        ix0, ix1, wx0, wx1 = _axis_tables(n, uniform=True)
-        iy0, iy1, wy0, wy1 = _axis_tables(n, uniform=True)
+        ix0, ix1, wx0, wx1 = _axis_tables(n, uniform=True, signs=signs[:2])
+        iy0, iy1, wy0, wy1 = _axis_tables(n, uniform=True, signs=signs[2:])
         _scatter(coarse, fine, ix0, ix1, iy0, iy1, wx0, wx1, wy0, wy1)
