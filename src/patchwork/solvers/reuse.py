@@ -148,6 +148,10 @@ def copy_cycle(cycle: Any) -> None:
         cycle._compiled = dict(compiled)
     if hasattr(cycle, "_device"):
         cycle._device = DeviceOperators()
+    if hasattr(cycle, "_device_cycle"):
+        cycle._device_cycle = (
+            None  # its work vectors and coarsest solve are the owner's
+        )
 
 
 def copy_solver(solver: Any) -> Any:
