@@ -269,6 +269,27 @@ def test_a_source_of_any_size(size: float) -> None:
     )
 
 
+@pytest.mark.parametrize("smoother", ["chebyshev", "gauss-seidel"])
+def test_a_cycle_of_any_size_is_close_to_the_solution(smoother: str) -> None:
+    solver, source = _refined(smoother=smoother)
+    right = source[solver.rows]
+    solution = solver.solver.solve(right)
+    cycle = solver.solver.cycle(right)
+    assert abs(cycle - solution).max() < 0.1 * abs(solution).max()
+    scaled = solver.solver.cycle(1e-60 * right) / 1e-60
+    np.testing.assert_allclose(scaled, cycle, rtol=0, atol=1e-5 * abs(cycle).max())
+
+
+def test_the_directions_are_conjugate() -> None:
+    """At a jump of the coefficient the cycle alone, without them, converges slowly."""
+    solver, source = _refined()
+    centers = solver.nodes.cell_centers.T
+    inside = sum((c - 0.5) ** 2 for c in centers) < 0.06
+    solver.set_coefficient(np.where(inside, 1e4, 1.0))
+    solver.solve(source)
+    assert solver.solver.iterations <= 17
+
+
 @pytest.mark.parametrize("size", [1e-35, 1e35])
 def test_diagonals_beyond_single_precision(size: float) -> None:
     """The same pattern goes to double precision and back."""

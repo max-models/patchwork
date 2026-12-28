@@ -860,12 +860,11 @@ class _Level:
                 rho_next = 1.0 / (2.0 * sigma - rho)
                 keep, scale = rho_next * rho, 2.0 * rho_next / delta
                 rho = rho_next
-            if a.values.size:  # the kernel takes no empty arrays
-                csr_smooth(
-                    a.pointers, a.columns, a.values,
-                    self._inverse, keep, scale, int(from_zero and k == 0), self.threads,
-                    self.b, self._step, self.x,
-                )  # fmt: skip
+            csr_smooth(
+                a.pointers, a.columns, a.values,
+                self._inverse, keep, scale, int(from_zero and k == 0), self.threads,
+                self.b, self._step, self.x,
+            )  # fmt: skip
 
     def smooth(self, steps: int, forward: bool) -> None:
         """Smooth ``A x = b``: Chebyshev steps or Gauss--Seidel colour sweeps.
@@ -1595,9 +1594,8 @@ class DistributedMultigrid:
             if k > 0:
                 level.fill_x()
             correction = level.x
-        if x.size:  # the kernel takes no empty arrays
-            own = finest.x[: finest.size]
-            cg_direction(0.0, 1.0 / scale, self.num_threads, own, x)
+        own = finest.x[: finest.size]
+        cg_direction(0.0, 1.0 / scale, self.num_threads, own, x)
         return x
 
     def _sum(self, values: Any) -> np.ndarray:
@@ -1707,13 +1705,11 @@ class DistributedMultigrid:
             scale = self._scale(size)
             z = self._cycle(residual, scale)
             rz = self._dot(z, residual) / scale
-            if b.size:  # the kernels take no empty arrays
-                keep = rz / before if before else 0.0
-                cg_direction(keep, 1.0 / scale, threads, z, direction)
+            keep = rz / before if before else 0.0
+            cg_direction(keep, 1.0 / scale, threads, z, direction)
             self._product(direction, image)
             alpha = rz / self._dot(direction, image)
-            if b.size:
-                cg_update(alpha, threads, direction, image, x, residual, square)
+            cg_update(alpha, threads, direction, image, x, residual, square)
             size = float(np.sqrt(self._sum(square)[0]))
             if self._converged(size, reference, rtol):
                 return x

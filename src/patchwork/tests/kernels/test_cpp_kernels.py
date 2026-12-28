@@ -391,7 +391,7 @@ def test_csr_cg_step(rows, index, threads):
 @pytest.mark.parametrize("threads", [1, 3])
 @pytest.mark.parametrize("index", [np.int32, np.int64])
 @pytest.mark.parametrize("values", [np.float32, np.float64])
-@pytest.mark.parametrize("rows", [1, 60, 9001])
+@pytest.mark.parametrize("rows", [0, 1, 60, 9001])
 def test_csr_smooth(rows, values, index, threads):
     """A Chebyshev step on rows with ghosts, below and above the least work for threads."""
     rng = np.random.default_rng(15)
