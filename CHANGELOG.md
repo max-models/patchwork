@@ -77,6 +77,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `CellOperator` with `"auto"` on one rank takes the LU up to 700000 unknowns in 1D and 2D and 33000 in 3D (4096 before)
+  where the compiled multigrid does not fit: bodies, a varying reaction, off-centre or several patches. With a
+  varying reaction on 500 x 500 cells a solve takes 32 instead of 470 ms and the setup with the first solve 0.74 instead of 1.08 s.
+  Above 4096 unknowns the factorization is made by the first solve. A CuPy source is solved by the multigrid on the device above 4096 unknowns, as before.
+- The LU of `CellOperator` solves a real source once, not a second time for an imaginary part of zeros: half the time.
 - The compiled multigrid of `CellOperator` solves its coarsest level with a banded factorization where that level has more
   than 16 cells per axis (a base size like 100, 180 or 228, which can be halved only twice), instead of a dense inverse. On
   228 x 228 cells a solve takes 4.6 instead of 65 ms and the setup with the first solve 0.01 instead of 2.1 s; the LU takes 7.8 ms.

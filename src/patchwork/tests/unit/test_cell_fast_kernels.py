@@ -263,8 +263,11 @@ def test_what_the_compiled_solver_cannot_solve_goes_to_the_general_one(
     assert operator._fast_mode  # the compiled one starts
     found = operator.solve(source)
     assert not operator._fast_mode
-    assert operator.last_solve == "iterative"
-    assert 0 < operator.iterations < (100 if case == "large jump" else 40)
+    if backend == "auto":  # the LU, on this small mesh
+        assert operator.last_solve == "direct"
+    else:
+        assert operator.last_solve == "iterative"
+        assert 0 < operator.iterations < (100 if case == "large jump" else 40)
     expected = CellOperator(mesh, backend="lu", **options).solve(source)
     atol = 1.0e-12 * np.abs(expected / scale).max()
     np.testing.assert_allclose(found / scale, expected / scale, rtol=1.0e-9, atol=atol)

@@ -311,6 +311,72 @@ def changes(compiled: bool) -> None:
         assert alone._beside[0] is made  # not assembled again
 
 
+def automatic() -> None:
+    """``"auto"`` leaves its LU for the multigrid at a CuPy source, and keeps to it."""
+
+    def disc(x: np.ndarray) -> np.ndarray:
+        return ((x - 0.3) ** 2).sum(axis=0) < 0.1**2
+
+    def mesh_with(corner: int) -> AMRHierarchy:
+        mesh = AMRHierarchy(base_shape=(80, 80))
+        mesh.add_patch(level=1, box=((16, 48), (16, 48)))
+        mesh.add_patch(level=1, box=((corner, corner + 16),) * 2)
+        return mesh
+
+    options: dict[str, Any] = {
+        "diffusion": varying,
+        "reaction": lambda x, y: 1.0 + x,
+        "embedded": (EmbeddedDirichlet(disc, 3.0),),
+    }
+    operator = CellOperator(mesh_with(80), **options)
+    f = source_of(operator)
+
+    def check(tested: CellOperator, what: str) -> None:
+        reference = CellOperator(tested.cells.hierarchy, backend="lu", **options)
+        source = source_of(tested)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            device = tested.solve(xp.to_cupy(source))
+        close_to(device, reference.solve(source), what)
+        assert type(tested.solver) is CellMultigrid, what
+        assert tested.last_solve == "iterative" and tested._factorization is None, what
+
+    assert operator._is_lu(operator._chosen_backend)
+    assert operator._factorization is None
+    check(operator, "after a new operator")
+    solver = operator.solver
+    options["diffusion"] = 2.0
+    operator.set_diffusion(2.0)
+    check(operator, "after a new diffusion")
+    assert operator.solver is solver
+    close_to(xp.to_cupy(operator.solve(f)), operator.solve(f), "a host source")
+    moved = operator.rebuild(mesh_with(112))
+    assert type(moved.solver) is CellMultigrid
+    assert 0 < moved.assembled_rows < moved.cells.num_cells
+    check(moved, "after a moved patch")
+    # an operator that a host source has factorized drops the factors
+    host = CellOperator(mesh_with(80), **options)
+    host.solve(f)
+    assert host._factorization is not None
+    check(host, "after a host source")
+    # and the LU is final once the multigrid failed
+    host.solver.max_iterations = 1
+    expected = CellOperator(host.cells.hierarchy, backend="lu", **options).solve(f)
+    for _ in range(2):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            close_to(host.solve(xp.to_cupy(f)), expected, "after a failure")
+        assert any("on the host" in str(w.message) for w in caught)
+        assert host._factorization is not None and host.last_solve == "direct"
+    # complex prescribed values stay with the host and its LU
+    values = {**options, "faces": {"x_lower": Dirichlet(1.0 + 1.0j)}}
+    kept = CellOperator(mesh_with(80), **values)
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        close_to(kept.solve(xp.to_cupy(f)), kept.solve(f), "complex values")
+    assert kept._is_lu(kept._chosen_backend) and kept._factorization is not None
+
+
 def indefinite() -> None:
     """``"auto"`` leaves a multigrid that breaks down on the device, ``"multigrid"`` raises."""
     # the compiled solver takes -60, the general multigrid beside it does not
@@ -450,6 +516,7 @@ def main() -> None:
     bodies()
     changes(compiled=False)
     changes(compiled=True)
+    automatic()
     indefinite()
     coarsest()
     on_the_host()
