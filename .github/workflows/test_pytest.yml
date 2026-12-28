@@ -115,8 +115,7 @@ jobs:
       - name: Install project
         run: uv pip install --python "$(which python)" -e ".[test,mpi,plot]"
 
-      # part of the names of Pyccel's builds: a new runner image compiles them again. The names of
-      # the C kernels have the processor (-march=native), so all runners share one cache
+      # part of the names of Pyccel's builds: a new runner image compiles them again
       - name: Read the system
         id: system
         run: echo "release=$(uname -r)" | tee -a "$GITHUB_OUTPUT"
@@ -136,6 +135,9 @@ jobs:
       - name: Run the tests
         env:
           OMP_NUM_THREADS: "1"
+          # -march=native, the default, compiles the C++ kernels again on every processor model:
+          # light runs use builds for all runners (AVX2), full runs test the default
+          PATCHWORK_C_FLAGS: -O3 -march=${{ needs.plan.outputs.level == 'full' && 'native' || 'x86-64-v3' }}
           # Open MPI's UCX cannot open the network card of some runners (Azure MANA:
           # "uct_iface_open ... Address not valid") and the ranks then fail or hang;
           # on one machine the shared-memory transport of ob1 is all the tests need

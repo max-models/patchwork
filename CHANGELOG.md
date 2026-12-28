@@ -107,7 +107,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   start `mpirun` on one number of ranks if it touches the solvers or the mesh, and only the notebooks it changes. All tests
   run every night on `devel` and on pull requests into `main`. A failure of the nightly run opens an issue.
 - CI: the tests of a pull request into `devel` are split over three jobs that keep the compiled kernels,
-  one cache for runners with any processor. The mesh tests under MPI run in one `mpirun` per number of ranks, not one per file.
+  built for any processor with AVX2. The mesh tests under MPI run in one `mpirun` per number of ranks, not one per file.
 - CI: a push to `devel` runs only the notebooks that changed and shows the last outputs of the others; all of them run every
   night.
 - The file of `AMRHierarchy.save` holds one dataset per field (`fields/<name>`, with the start of every
