@@ -10,7 +10,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `warm_start=k` of `MultigridBackend`, `DistributedMultigridBackend` and `CellMultigridBackend`: each solve starts from the
   combination of the last `k` solutions with the smallest residual (`patchwork.solvers.warm_start`). A smooth source that
   moves 0.2 cells per step takes 2 iterations instead of 5 with `k=6`; the noise of particles gains 0 to 1. Off by default.
-- Showcase notebooks with particle beams: ion extraction from a plasma, an einzel lens and a virtual cathode.
+- Showcase notebooks with particle beams: ion extraction from a plasma, an einzel lens, a virtual cathode, a Pierce gun and the field at an emitter tip.
 - `AMRHierarchy.cell_share(level)`: the cells of all patches over those of a uniform grid at that level. The showcase
   notebooks collect their films with `plasma_plots.Movie` instead of a class of their own.
 - `nodes_of_patches(patches)` of `CompositeNodes` and `DistributedNodes`: the node numbers of any number of patches in one
