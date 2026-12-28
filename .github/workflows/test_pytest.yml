@@ -127,10 +127,10 @@ jobs:
           path: |
             ~/.cache/patchwork/kernels
             ~/.cache/cunumpy
-          key: kernels-${{ matrix.group }}-${{ steps.system.outputs.release }}-${{ hashFiles('src/**', 'uv.lock') }}
+          key: kernels-avx2-${{ matrix.group }}-${{ steps.system.outputs.release }}-${{ hashFiles('src/**', 'uv.lock') }}
           restore-keys: |
-            kernels-${{ matrix.group }}-${{ steps.system.outputs.release }}-
-            kernels-${{ matrix.group }}-
+            kernels-avx2-${{ matrix.group }}-${{ steps.system.outputs.release }}-
+            kernels-avx2-${{ matrix.group }}-
 
       - name: Run the tests
         env:
