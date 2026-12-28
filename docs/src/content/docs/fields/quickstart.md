@@ -69,7 +69,7 @@ density = Field(
 ```
 
 See the [MPI and halos](/patchwork/examples/mpi-and-halos/) example, and the
-[example scripts](/patchwork/example-scripts/) for a gallery of complete scripts. The
+[examples](/patchwork/examples/#fields-on-uniform-grids) for a tutorial on each topic. The
 [API reference](/patchwork/api/patchwork/) documents every class and function.
 
 ## Profiling

@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Eighteen tutorials on fields in `tutorials/fields/`, with interactive figures: deposits, weightings, filters, velocity
+  moments, test particles, edge currents, fields on faces and the kernels. They replace the numbered scripts of `examples/`
+  and the Scripts pages of the docs.
 - The docs have a Showcase page: eleven notebooks with animations (wildfire, milk in coffee, Kelvin-Helmholtz,
   Rayleigh-Taylor, a smoke ring at a wall, a drop splash, shock diamonds, a tsunami, Turing patterns, a snowflake and a
   Mandelbrot zoom), each with its NumPy solver on patches and a check of the result.
