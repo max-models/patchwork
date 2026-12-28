@@ -80,7 +80,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The compiled multigrid of `CellOperator` solves its coarsest level with a banded factorization where that level has more
   than 16 cells per axis (a base size like 100, 180 or 228, which can be halved only twice), instead of a dense inverse. On
   228 x 228 cells a solve takes 4.6 instead of 65 ms and the setup with the first solve 0.01 instead of 2.1 s; the LU takes 7.8 ms.
-  Sizes that end at 16 or less, such as 128, 240 or 512, keep their results bit for bit. On several ranks `"auto"` takes the
+  Sizes that end at 16 or less, such as 128, 240 or 512, keep their results bit for bit, and so do negative reactions up to 64. On several ranks `"auto"` takes the
   multigrid at these sizes too, and the limit `AUTO_DENSE_ENTRIES` is gone.
 - `CellOperator` on several ranks solves with the compiled multigrid on rank 0 and sends the solution to the others, where
   every rank had solved with its own LU: on one centred `n x n` patch per level with constant conditions and reaction and

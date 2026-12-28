@@ -176,6 +176,11 @@ MAX_COMPILED_ITERATIONS = 60
 #: 5 times less at 41, 30 times less at 57.
 DENSE_COARSEST_CELLS = 16
 
+#: The same with a negative reaction. The factor of an indefinite matrix has no pivoting and
+#: loses up to two digits: at 180 x 180 cells and a reaction of -1000 the solve broke down
+#: with it. The inverse of 64 x 64 cells takes 64 MB, so larger levels have the factor.
+DENSE_INDEFINITE_CELLS = 64
+
 #: The residual, in units of the rounding error of its terms, at which a multigrid
 #: solve ends although it is above ``rtol``. An LU leaves about 0.3 to 0.5.
 ROUNDING = 4.0
@@ -206,7 +211,8 @@ class CompiledCellSolver:
     levels ``0..p-1``); dropping the finest patch gives the next composite
     level, and the base patch is coarsened uniformly by two while its extent
     is even and larger than four cells. The coarsest level is solved directly:
-    with its dense inverse up to `DENSE_COARSEST_CELLS` cells per axis, with a banded factor above.
+    with its dense inverse up to `DENSE_COARSEST_CELLS` cells per axis (with a negative
+    reaction `DENSE_INDEFINITE_CELLS`), with a banded factor above.
     """
 
     # Assembly ------------------------------------------------------------------#
@@ -449,7 +455,8 @@ class CompiledCellSolver:
             }
             specs.append(entry)
         last_dense = specs[-1]["dense"]
-        band = specs[-1]["n"] if specs[-1]["n"] > DENSE_COARSEST_CELLS else 0
+        most = DENSE_INDEFINITE_CELLS if self.reaction < 0 else DENSE_COARSEST_CELLS
+        band = specs[-1]["n"] if specs[-1]["n"] > most else 0
         cinv_size = last_dense * (band + 1 if band else last_dense)
         last_cinv = allocate(cinv_size)
         packed = np.empty(cursor, dtype=np.float32)

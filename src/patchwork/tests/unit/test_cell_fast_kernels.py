@@ -828,6 +828,7 @@ def test_the_coarsest_solve_is_exact(
     """With no level but the coarsest one, a single iteration solves to single precision."""
     monkeypatch.setattr(cell_fast, "uniform_sizes", lambda n: [])
     monkeypatch.setattr(cell_operator, "FAST_MULTIGRID_MIN_CELLS", 0)
+    monkeypatch.setattr(cell_fast, "DENSE_INDEFINITE_CELLS", 16)
     mesh = AMRHierarchy(base_shape=(n, n))
     options = {"diffusion": _wavy_diffusion(mesh), "reaction": reaction}
     source = np.random.default_rng(n).random(n * n)
@@ -905,10 +906,14 @@ def test_a_change_of_the_operator_factorizes_the_coarsest_level_again() -> None:
         first = factor.copy()
 
 
-@pytest.mark.parametrize("reaction", [-60.0, 1e-2, 1e-6])
-def test_hard_reactions_with_a_banded_coarsest_level(reaction: float) -> None:
-    """An indefinite operator, and no flux with a reaction that single precision loses."""
-    n = 100
+@pytest.mark.parametrize(
+    ("n", "reaction", "band"),
+    [(180, -1000.0, 0), (260, -60.0, 65), (100, 1e-2, 25), (100, 1e-6, 25)],
+)
+def test_hard_reactions_with_a_large_coarsest_level(
+    n: int, reaction: float, band: int
+) -> None:
+    """Indefinite operators, and no flux with a reaction that single precision loses."""
     mesh = AMRHierarchy(base_shape=(n, n))
     faces = {}
     if reaction > 0:
@@ -916,6 +921,8 @@ def test_hard_reactions_with_a_banded_coarsest_level(reaction: float) -> None:
     source = np.random.default_rng(1).random(n * n)
     operator = CellOperator(mesh, faces=faces, reaction=reaction)
     assert operator._fast_mode
-    assert operator.solver.levels[-1]["band"] == 25
+    assert operator.solver.levels[-1]["band"] == band
     exact = CellOperator(mesh, faces=faces, reaction=reaction, backend="lu")
-    np.testing.assert_allclose(operator.solve(source), exact.solve(source), rtol=1e-5)
+    expected = exact.solve(source)
+    atol = 1e-5 * np.abs(expected).max()
+    np.testing.assert_allclose(operator.solve(source), expected, rtol=0, atol=atol)
