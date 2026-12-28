@@ -96,6 +96,7 @@ from patchwork.solvers.backends import (
     one_blas_thread,
 )
 from patchwork.solvers.cell_fast import (
+    ROUNDING,
     CompiledCellSolver,
     NotConvergedError,
     central_nested_eligible,
@@ -217,10 +218,6 @@ def _solve(
         return real + 1j * imag
     return factorization.solve(right_hand_side)
 
-
-#: The residual, in units of the rounding error of its terms, at which the multigrid
-#: solve ends although it is above ``rtol``. An LU leaves about 0.3 to 0.5.
-ROUNDING = 4.0
 
 #: Below this many unknowns `CellOperator(backend="auto")` takes the LU, above it
 #: the geometric multigrid. The LU's setup grows with the fill; the multigrid's

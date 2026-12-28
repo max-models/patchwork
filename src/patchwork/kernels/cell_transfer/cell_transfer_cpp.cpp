@@ -154,7 +154,7 @@ void cell_transfer(
     T* first, const int64_t* first_shape,
     T* second, const int64_t* second_shape,
     int64_t n_fine, int64_t n_patches_fine,
-    int64_t mode) {
+    int64_t mode, int64_t boundary_mask) {
     (void)first_shape; (void)second_shape;
     const int64_t nf = n_fine;
     if (mode == 0 || mode == 4) {
@@ -179,6 +179,10 @@ void cell_transfer(
         return;
     }
     const int64_t nci = nf / 2;
+    // The correction beyond a side is mirrored: with a minus sign where the value is fixed,
+    // unchanged where the flux is. In the cell next to the side the weights add up to this.
+    auto beside = [&](int64_t bit) { return (boundary_mask & bit) ? T(0.5) : T(1.0); };
+    const T x_lower = beside(1), x_upper = beside(2), y_lower = beside(4), y_upper = beside(8);
     if (mode == 2 || mode == 5) {
         const bool add = (mode == 5);
         for_each_patch_rows(nf, 1, [&](int64_t, int64_t first_row, int64_t last_row) {
@@ -189,10 +193,8 @@ void cell_transfer(
             int64_t x1 = x0 + 1;
             T wx0 = even ? T(0.25) : T(0.75);
             T wx1 = T(1.0) - wx0;
-            if (x0 < 0) { x0 = 0; wx0 = -wx0; }
-            if (x0 >= nci) { x0 = nci - 1; wx0 = -wx0; }
-            if (x1 < 0) { x1 = 0; wx1 = -wx1; }
-            if (x1 >= nci) { x1 = nci - 1; wx1 = -wx1; }
+            if (x0 < 0) { x0 = 0; wx0 = x_lower - wx1; }
+            if (x1 >= nci) { x1 = nci - 1; wx1 = x_upper - wx0; }
             const T* __restrict__ c0 = first + x0 * nci;
             const T* __restrict__ c1 = first + x1 * nci;
             T* __restrict__ dst = second + i * nf;
@@ -200,8 +202,8 @@ void cell_transfer(
                 return wx0 * c0[y] + wx1 * c1[y];
             };
             T rcur = interp(0);
-            if (add) dst[0] += T(0.5) * rcur;
-            else dst[0] = T(0.5) * rcur;
+            if (add) dst[0] += y_lower * rcur;
+            else dst[0] = y_lower * rcur;
             int64_t j = 1;
             for (int64_t mm = 0; mm + 1 < nci; ++mm) {
                 const T rnext = interp(mm + 1);
@@ -217,17 +219,17 @@ void cell_transfer(
                 rcur = rnext;
                 j += 2;
             }
-            if (add) dst[nf - 1] += T(0.5) * rcur;
-            else dst[nf - 1] = T(0.5) * rcur;
+            if (add) dst[nf - 1] += y_upper * rcur;
+            else dst[nf - 1] = y_upper * rcur;
         }
         });
     } else {
-        auto index4 = [&](int64_t p, int64_t idx[4], T w[4]) {
+        auto index4 = [&](int64_t p, T lower, T upper, int64_t idx[4], T w[4]) {
             int64_t cand[4] = {2 * p, 2 * p + 2, 2 * p + 1, 2 * p - 1};
             T ww[4] = {
-                p == 0 ? T(0.5) : T(0.75),
+                p == 0 ? lower : T(0.75),
                 (2 * p + 2 < nf) ? T(0.25) : T(0.0),
-                p == nci - 1 ? T(0.5) : T(0.75),
+                p == nci - 1 ? upper : T(0.75),
                 (p > 0) ? T(0.25) : T(0.0),
             };
             for (int a = 0; a < 4; ++a) {
@@ -238,7 +240,7 @@ void cell_transfer(
         for_each_patch_rows(nci, 1, [&](int64_t, int64_t first_row, int64_t last_row) {
         for (int64_t px = first_row; px < last_row; ++px) {
             int64_t cx[4]; T wx[4];
-            index4(px, cx, wx);
+            index4(px, x_lower, x_upper, cx, wx);
             const T* __restrict__ r0 = first + cx[0] * nf;
             const T* __restrict__ r1 = first + cx[1] * nf;
             const T* __restrict__ r2 = first + cx[2] * nf;
@@ -246,7 +248,7 @@ void cell_transfer(
             T* __restrict__ dst = second + px * nci;
             for (int64_t py = 0; py < nci; ++py) {
                 int64_t cy[4]; T wy[4];
-                index4(py, cy, wy);
+                index4(py, y_lower, y_upper, cy, wy);
                 const T row0 = wy[0] * r0[cy[0]] + wy[1] * r0[cy[1]]
                              + wy[2] * r0[cy[2]] + wy[3] * r0[cy[3]];
                 const T row1 = wy[0] * r1[cy[0]] + wy[1] * r1[cy[1]]
