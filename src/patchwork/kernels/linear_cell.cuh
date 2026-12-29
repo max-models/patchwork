@@ -56,4 +56,16 @@ __device__ __forceinline__ void patchwork_linear_cell(
     *fraction = f;
 }
 
+// The cell of a bounded axis without a clamp of the fraction, for kernels of other packages
+// (beamtracer's tracers): a position beyond an end is in the end cell with a fraction below 0
+// or above 1, so a linear interpolation continues the field of that cell. Real is double or float.
+template <typename Real>
+__device__ __forceinline__ void patchwork_open_cell(Real rel, int num, int* left, Real* fraction) {
+    int l = rel >= Real(0) ? (int)rel : 0;
+    if (l < 0) l = 0;  // a position too far for an int is INT_MIN on a CPU (emulation)
+    if (l > num - 2) l = num - 2;
+    *left = l;
+    *fraction = rel - l;
+}
+
 #endif  // PATCHWORK_KERNELS_LINEAR_CELL_CUH

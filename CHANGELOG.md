@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `kernels/linear_cell.hpp` (the cell of a position on a uniform axis, without a branch, for vectorised loops in float or double)
+  and `kernels/whitney_cell.hpp` (the edge weights of `whitney_cell.cuh` in C++), for C++ kernels of other packages.
+- `patchwork_open_cell` in `kernels/linear_cell.cuh`: the cell without a clamp of the fraction, which continues the field beyond the ends.
 - `project` on a mapped hierarchy: the L2 projection of nodes, edges and faces with the mapped
   mass, consistent or lumped, and of cells by their mapped integrals, in 2D and 3D and on refined
   patches. It reproduces a field of the space to the mapped mass' three-point quadrature.
@@ -18,7 +21,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `AMRHierarchy` takes its bounds and periodic axes from the map when they are not given; a map
   that gives only `physical` gets its Jacobian by 6th-order differences (respecting bounds, kinks
   and periods) and its inverse by Newton's method; `CoreDiscMap` and `TokamakMap` take scalar
-  points.
+  points. `Extruded`, `Torus` and `Shaped` compose maps by the chain rule: the 3D annulus,
+  Colella, core disc and tokamak are the extrusion or torus of their 2D map, and the tokamak is
+  the shaped core disc; every map takes its geometry from the map it wraps.
 - `TableMap`: one bicubic polynomial of any 2D map's `physical` per cell, rebuilt deterministically,
   with `F`, `DF`, `DF^-1` (also applied to vectors) and Newton inverse from a lookup grid in
   NumPy, C++ and CUDA (`patchwork/maps/table.hpp` is the shared device header that other packages
@@ -26,6 +31,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   analytic maps to 1e-7 in `DF^-1 v` and to the printed digits of the Poisson errors; `DF^-1 v` is
   10.3 to 10.6 ns per sorted marker on one CPU core (0.33 ns double on the RTX PRO 4000 GPU) and
   the inverse 102 to 134 ns (2.3 to 2.6 ns on the GPU).
+- `register_map`: a file written by `AMRHierarchy.save` keeps every registered map, with arrays and maps among its parameters,
+  and `load` builds it again without `map=`. `FluxSurfaceMap` and `TableMap` are registered; a table comes back from its
+  coefficients, also when it was made from a plain function. A map says what is kept in `parameters()`.
 - `FluxSurfacePoisson.solve` keeps CuPy charges on the device, by a block LU with a dense block per flux surface, and takes
   the charges of several planes at once, `(planes, nodes)`. The factors of the host and of the device are made at the first solve.
 - `kernels/field_line_markers.hpp` and `.cuh`: the gradient and the deposit at one point on a field line, for kernels with

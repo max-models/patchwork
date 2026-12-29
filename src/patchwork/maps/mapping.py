@@ -18,7 +18,9 @@ Jacobian with two leading axes.
 
 from __future__ import annotations
 
-from typing import Any
+import inspect
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -289,6 +291,15 @@ def _derived_inverse(mapping: Any, physical: tuple[Any, ...]) -> tuple[Any, ...]
     return tuple(result[axis].reshape(shape) for axis in range(ndim))
 
 
+def _constructor_parameters(cls: type) -> dict[str, inspect.Parameter]:
+    """The named arguments of a map's constructor."""
+    if cls.__init__ is object.__init__:
+        return {}
+    given = inspect.signature(cls).parameters
+    variadic = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    return {name: p for name, p in given.items() if p.kind not in variadic}
+
+
 class CoordinateMap:
     """A smooth, right-handed map from logical to physical coordinates.
 
@@ -334,6 +345,28 @@ class CoordinateMap:
         iterations; a finite point that has not converged raises `RuntimeError`.
         """
         return _derived_inverse(self, physical)
+
+    # What a file keeps of a map ------------------------------------------------#
+    def parameters(self) -> dict[str, Any]:
+        """The arguments of `from_parameters` that build this map again.
+
+        They are numbers, strings, tuples of them, arrays, or maps. By default they are
+        the arguments of the constructor, read from the attributes of the same names; a
+        map that does not keep one of them overrides this.
+        """
+        names = _constructor_parameters(type(self))
+        missing = [name for name in names if not hasattr(self, name)]
+        if missing:
+            raise TypeError(
+                f"{type(self).__qualname__} does not keep its arguments {missing}: store "
+                "them as attributes of the same names, or override parameters()"
+            )
+        return {name: getattr(self, name) for name in names}
+
+    @classmethod
+    def from_parameters(cls, parameters: dict[str, Any]) -> CoordinateMap:
+        """The map with these `parameters`: by default the constructor called with them."""
+        return cls(**parameters)
 
     # Derivatives that follow from the Jacobian ---------------------------------#
     def inverse_jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
@@ -422,50 +455,262 @@ class IdentityMap(CoordinateMap):
         return self.metric(logical)
 
 
+def _check_inner(inner: Any, outer: str) -> CoordinateMap:
+    """Check that ``inner`` is a 2D `CoordinateMap` for a composition."""
+    if not isinstance(inner, CoordinateMap):
+        raise TypeError(
+            f"a {outer} map takes a CoordinateMap, got {type(inner).__name__}"
+        )
+    if inner.ndim != 2:
+        raise ValueError(f"a {outer} map takes a 2D map, got a {inner.ndim}D one")
+    return inner
+
+
+class Extruded(CoordinateMap):
+    r"""A 2D map extended along a third logical axis, left unchanged.
+
+    The logical axes are those of ``inner`` followed by an axis of length $[0, 1]$,
+    and the map is $(\xi, \eta, z) \mapsto (F(\xi, \eta), z)$. The bounds, periodic
+    axes, kink lines and singular corners of the first two axes are those of
+    ``inner``; the third axis is bounded and not periodic, and may be given another
+    range in the hierarchy.
+    """
+
+    def __init__(self, inner: CoordinateMap) -> None:
+        """The map of ``inner`` on three axes, the third the identity."""
+        self.inner = _check_inner(inner, "extruded")
+        self.ndim = 3
+        self.bounds = tuple(self.inner.bounds) + ((0.0, 1.0),)
+        self.periodic = tuple(self.inner.periodic) + (False,)
+        self.kinks = tuple(self.inner.kinks) + ((),)
+        self.singular_corners = bool(self.inner.singular_corners)
+
+    def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        r"""The point $(F(\xi, \eta), z)$."""
+        if len(logical) != 3:
+            raise ValueError(
+                f"a 3D extruded map takes 3 coordinates, got {len(logical)}"
+            )
+        values = np.broadcast_arrays(
+            *(np.asarray(value, dtype=float) for value in logical)
+        )
+        first, second = self.inner.physical((values[0], values[1]))
+        return first, second, values[2]
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The logical point $(F^{-1}(x, y), z)$."""
+        if len(physical) != 3:
+            raise ValueError(
+                f"a 3D extruded map takes 3 coordinates, got {len(physical)}"
+            )
+        values = np.broadcast_arrays(
+            *(np.asarray(value, dtype=float) for value in physical)
+        )
+        first, second = self.inner.inverse((values[0], values[1]))
+        return first, second, values[2]
+
+    def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
+        r"""$DF$ of ``inner`` in the upper 2x2 block, one below."""
+        shape = np.broadcast_shapes(*(np.shape(value) for value in logical))
+        jacobian = np.zeros((3, 3) + shape)
+        jacobian[:2, :2] = self.inner.jacobian(tuple(logical[:2]))
+        jacobian[2, 2] = 1.0
+        return jacobian
+
+    def det(self, logical: tuple[Any, ...]) -> np.ndarray:
+        r"""$\det DF$ of ``inner``, broadcast over the third coordinate."""
+        shape = np.broadcast_shapes(*(np.shape(value) for value in logical))
+        return np.broadcast_to(self.inner.det(tuple(logical[:2])), shape)
+
+
+def torus_jacobian(poloidal: np.ndarray, radius: Any, angle: Any) -> np.ndarray:
+    r"""$DF$ of the torus $(R\cos\varphi, -R\sin\varphi, Z)$ over a map of the poloidal plane.
+
+    ``poloidal`` is the 2D Jacobian of $(R, Z)$, ``(2, 2) + shape``, ``radius`` is $R$ and
+    ``angle`` the toroidal angle $\varphi$, the third logical axis.
+    """
+    cosine, sine = np.cos(angle), np.sin(angle)
+    shape = np.broadcast_shapes(poloidal.shape[2:], np.shape(radius), np.shape(angle))
+    jacobian = np.zeros((3, 3) + shape)
+    for axis in range(2):
+        jacobian[0, axis] = poloidal[0, axis] * cosine
+        jacobian[1, axis] = -poloidal[0, axis] * sine
+        jacobian[2, axis] = poloidal[1, axis]
+    jacobian[0, 2] = -radius * sine
+    jacobian[1, 2] = -radius * cosine
+    return jacobian
+
+
+class Torus(CoordinateMap):
+    r"""A 2D map of the poloidal plane bent into a torus along a periodic third axis.
+
+    With ``inner`` giving $(R, \xi_2) \mapsto (R, Z)$ and the third logical axis the
+    toroidal angle $\varphi \in [0, 2\pi)$,
+
+    $$
+    F(\xi, \xi_2, \varphi) = (R\cos\varphi, -R\sin\varphi, Z),
+    $$
+
+    right-handed because $\varphi$ runs clockwise seen from above, with
+    $\det DF = R\,\det D F_\text{inner}$. The first two axes take their bounds,
+    periodicity, kinks and singular corners from ``inner``; the third is periodic.
+    """
+
+    def __init__(self, inner: CoordinateMap) -> None:
+        """The torus of the poloidal map ``inner``."""
+        self.inner = _check_inner(inner, "torus")
+        self.ndim = 3
+        self.bounds = tuple(self.inner.bounds) + ((0.0, 2.0 * np.pi),)
+        self.periodic = tuple(self.inner.periodic) + (True,)
+        self.kinks = tuple(self.inner.kinks) + ((),)
+        self.singular_corners = bool(self.inner.singular_corners)
+
+    def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        r"""The torus point $(R\cos\varphi, -R\sin\varphi, Z)$."""
+        radius, height = self.inner.physical(tuple(logical[:2]))
+        angle = logical[2]
+        return radius * np.cos(angle), -radius * np.sin(angle), height
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        r"""The poloidal point of $R = \sqrt{x^2+y^2}$, then the toroidal angle."""
+        x, y, height = physical
+        radius = np.hypot(x, y)
+        angle = np.mod(np.arctan2(-y, x), 2.0 * np.pi)
+        first, second = self.inner.inverse((radius, height))
+        return first, second, angle
+
+    def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
+        r"""$DF$ of ``inner`` turned by the toroidal angle, with $\partial_\varphi F$."""
+        poloidal = self.inner.jacobian(tuple(logical[:2]))
+        radius = self.inner.physical(tuple(logical[:2]))[0]
+        return torus_jacobian(poloidal, radius, logical[2])
+
+    def det(self, logical: tuple[Any, ...]) -> np.ndarray:
+        r"""$R \det D F_\text{inner}$."""
+        shape = np.broadcast_shapes(*(np.shape(value) for value in logical))
+        radius = self.inner.physical(tuple(logical[:2]))[0]
+        return np.broadcast_to(self.inner.det(tuple(logical[:2])) * radius, shape)
+
+
+class Shaped(CoordinateMap):
+    r"""A 2D map of a disc shaped to an elongated, triangular cross-section.
+
+    A point $(p, q)$ of ``inner`` goes to the poloidal plane by
+
+    $$
+    R = R_0 + a\,(p - \delta q^2), \qquad Z = \kappa a\, q,
+    $$
+
+    with the major radius $R_0$, minor radius $a$, elongation $\kappa$ and
+    triangularity $\delta$. The map has the constant determinant $\kappa a^2$
+    and the bounds, periodicity, kinks and singular corners of ``inner``.
+    """
+
+    def __init__(
+        self,
+        inner: CoordinateMap,
+        major_radius: float = 0.0,
+        minor_radius: float = 1.0,
+        elongation: float = 1.0,
+        triangularity: float = 0.0,
+    ) -> None:
+        """The map of ``inner`` shaped by the major and minor radius, elongation and triangularity."""
+        self.inner = _check_inner(inner, "shaped")
+        shape = (major_radius, minor_radius, elongation, triangularity)
+        if not np.isfinite(shape).all():
+            raise ValueError(f"the shaping parameters must be finite, got {shape}")
+        if not minor_radius > 0.0 or not elongation > 0.0:
+            raise ValueError("the minor radius and the elongation must be positive")
+        if not -1.0 < triangularity < 1.0:
+            raise ValueError("the triangularity must be in (-1, 1)")
+        self.major_radius = float(major_radius)
+        self.minor_radius = float(minor_radius)
+        self.elongation = float(elongation)
+        self.triangularity = float(triangularity)
+        self.ndim = 2
+        self.bounds = tuple(self.inner.bounds)
+        self.periodic = tuple(self.inner.periodic)
+        self.kinks = tuple(self.inner.kinks)
+        self.singular_corners = bool(self.inner.singular_corners)
+
+    def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The shaped point $(R, Z)$."""
+        p, q = self.inner.physical(logical)
+        a = self.minor_radius
+        return (
+            self.major_radius + a * (p - self.triangularity * q * q),
+            self.elongation * a * q,
+        )
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The shaping inverted analytically, then the inner map's inverse."""
+        radius, height = physical[0], physical[1]
+        q = np.asarray(height, dtype=float) / (self.elongation * self.minor_radius)
+        p = (np.asarray(radius, dtype=float) - self.major_radius) / self.minor_radius
+        p = p + self.triangularity * q * q
+        return self.inner.inverse((p, q))
+
+    def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
+        """``DF`` of ``inner`` times the shaping's, by the chain rule."""
+        _, q = self.inner.physical(logical)
+        disc = self.inner.jacobian(logical)
+        a = self.minor_radius
+        return np.stack(
+            [
+                a * (disc[0] - 2.0 * self.triangularity * q * disc[1]),
+                self.elongation * a * disc[1],
+            ]
+        )
+
+    def det(self, logical: tuple[Any, ...]) -> np.ndarray:
+        r"""$\kappa a^2$ times the determinant of ``inner``."""
+        return self.elongation * self.minor_radius**2 * self.inner.det(logical)
+
+
 class AnnulusMap(CoordinateMap):
     r"""Polar coordinates: the annulus (or a sector of it) without the axis.
 
-    The logical axes are $(r, \theta)$ in 2D and $(r, \theta, z)$ in 3D, and
+    The logical axes are $(r, \theta)$ and
 
     $$
-    F(r, \theta) = (r \cos\theta, r \sin\theta), \qquad
-    F(r, \theta, z) = (r \cos\theta, r \sin\theta, z).
+    F(r, \theta) = (r \cos\theta, r \sin\theta).
     $$
 
     $\det DF = r$, so the map is right-handed for $r > 0$ and the axis itself
     is not part of the domain (the hierarchy refuses a lower radius of zero).
-    The angle is periodic; the map closes at $\theta = 2\pi$.
+    The angle is periodic; the map closes at $\theta = 2\pi$. On three axes
+    the map is `Extruded` along $z$.
     """
 
-    def __init__(self, ndim: int = 3) -> None:
-        """The polar map on two or three axes."""
+    def __new__(cls, ndim: int = 2) -> Any:
+        """The 2D polar map, or its extrusion on three axes."""
         if int(ndim) not in (2, 3):
             raise ValueError("the annulus map is the 2D or the 3D polar one")
-        self.ndim = int(ndim)
-        self.bounds = ((1.0, 2.0), (0.0, 2.0 * np.pi), (0.0, 1.0))[: self.ndim]
-        self.periodic = (False, True) + ((False,) if self.ndim == 3 else ())
-        self.kinks = ((),) * self.ndim
+        if int(ndim) == 3:
+            return Extruded(cls(2))
+        return super().__new__(cls)
+
+    def __init__(self, ndim: int = 2) -> None:
+        """The polar map on two axes."""
+        self.ndim = 2
+        self.bounds = ((1.0, 2.0), (0.0, 2.0 * np.pi))
+        self.periodic = (False, True)
+        self.kinks = ((), ())
 
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
-        r"""The Cartesian point $(r\cos\theta, r\sin\theta[, z])$."""
+        r"""The Cartesian point $(r\cos\theta, r\sin\theta)$."""
         radius, angle = logical[0], logical[1]
-        x = radius * np.cos(angle)
-        y = radius * np.sin(angle)
-        if self.ndim == 2:
-            return x, y
-        return x, y, logical[2]
+        return radius * np.cos(angle), radius * np.sin(angle)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""The polar Jacobian: $\cos\theta, -r\sin\theta, \sin\theta, r\cos\theta$."""
         radius, angle = logical[0], logical[1]
         shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
-        jacobian = np.zeros((self.ndim, self.ndim) + shape)
+        jacobian = np.zeros((2, 2) + shape)
         jacobian[0, 0] = np.cos(angle)
         jacobian[0, 1] = -radius * np.sin(angle)
         jacobian[1, 0] = np.sin(angle)
         jacobian[1, 1] = radius * np.cos(angle)
-        if self.ndim == 3:
-            jacobian[2, 2] = 1.0
         return jacobian
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
@@ -474,13 +719,11 @@ class AnnulusMap(CoordinateMap):
         return np.broadcast_to(np.asarray(logical[0], dtype=float), shape)
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        r"""The polar point $(\sqrt{x^2+y^2}, \operatorname{atan2}(y, x)[, z])$."""
+        r"""The polar point $(\sqrt{x^2+y^2}, \operatorname{atan2}(y, x))$."""
         x, y = physical[0], physical[1]
         radius = np.hypot(x, y)
         angle = np.mod(np.arctan2(y, x), 2.0 * np.pi)
-        if self.ndim == 2:
-            return radius, angle
-        return radius, angle, physical[2]
+        return radius, angle
 
 
 class ColellaMap(CoordinateMap):
@@ -501,25 +744,36 @@ class ColellaMap(CoordinateMap):
     The inverse is found by Newton's method.
     """
 
+    def __new__(
+        cls,
+        ndim: int = 2,
+        amplitude: float = 0.05,
+        lengths: tuple[float, float] = (1.0, 1.0),
+    ) -> Any:
+        """The 2D Colella map, or its extrusion on three axes."""
+        if int(ndim) not in (2, 3):
+            raise ValueError("the Colella map is the 2D or the 3D one")
+        if int(ndim) == 3:
+            return Extruded(cls(2, amplitude, lengths))
+        return super().__new__(cls)
+
     def __init__(
         self,
         ndim: int = 2,
         amplitude: float = 0.05,
         lengths: tuple[float, float] = (1.0, 1.0),
     ) -> None:
-        """The Colella map on two or three axes with ``amplitude`` (alpha)."""
-        if int(ndim) not in (2, 3):
-            raise ValueError("the Colella map is the 2D or the 3D one")
+        """The Colella map on two axes with ``amplitude`` (alpha)."""
         if not abs(amplitude) < 1.0 / (2.0 * np.pi):
             raise ValueError("the amplitude must satisfy |alpha| < 1 / (2 pi)")
         if not all(length > 0.0 for length in lengths):
             raise ValueError("the lengths must be positive")
-        self.ndim = int(ndim)
+        self.ndim = 2
         self.amplitude = float(amplitude)
         self.lengths = (float(lengths[0]), float(lengths[1]))
-        self.bounds = ((0.0, 1.0),) * self.ndim
-        self.periodic = (False,) * self.ndim
-        self.kinks = ((),) * self.ndim
+        self.bounds = ((0.0, 1.0), (0.0, 1.0))
+        self.periodic = (False, False)
+        self.kinks = ((), ())
 
     def _bump(self, xi: Any, eta: Any) -> Any:
         return self.amplitude * np.sin(2.0 * np.pi * xi) * np.sin(2.0 * np.pi * eta)
@@ -530,9 +784,7 @@ class ColellaMap(CoordinateMap):
         bump = self._bump(xi, eta)
         x = self.lengths[0] * (xi + bump)
         y = self.lengths[1] * (eta + bump)
-        if self.ndim == 2:
-            return x, y
-        return x, y, logical[2]
+        return x, y
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         """The Jacobian: the derivatives of the two coordinates along the logical axes."""
@@ -543,13 +795,11 @@ class ColellaMap(CoordinateMap):
         s1, c1 = np.sin(tau * xi), np.cos(tau * xi)
         s2, c2 = np.sin(tau * eta), np.cos(tau * eta)
         lx, ly = self.lengths
-        jacobian = np.zeros((self.ndim, self.ndim) + shape)
+        jacobian = np.zeros((2, 2) + shape)
         jacobian[0, 0] = lx * (1.0 + a * c1 * s2)
         jacobian[0, 1] = lx * a * s1 * c2
         jacobian[1, 0] = ly * a * c1 * s2
         jacobian[1, 1] = ly * (1.0 + a * s1 * c2)
-        if self.ndim == 3:
-            jacobian[2, 2] = 1.0
         return jacobian
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
@@ -583,9 +833,7 @@ class ColellaMap(CoordinateMap):
             active &= np.abs(dxi) + np.abs(deta) >= 1e-15
             if not active.any():
                 break
-        if self.ndim == 2:
-            return xi, eta
-        return xi, eta, physical[2]
+        return xi, eta
 
 
 class CoreDiscMap(CoordinateMap):
@@ -614,6 +862,20 @@ class CoreDiscMap(CoordinateMap):
     #: how far inside the square a corner is evaluated for the Jacobian (a fraction of the half width)
     corner_margin = 1e-3
 
+    def __new__(
+        cls,
+        ndim: int = 2,
+        core: float = 1.0 / 3.0,
+        half_side: float = 0.45,
+        radius: float = 1.0,
+    ) -> Any:
+        """The 2D core disc, or its extrusion on three axes."""
+        if int(ndim) not in (2, 3):
+            raise ValueError("the core-disc map is the 2D or the 3D one")
+        if int(ndim) == 3:
+            return Extruded(cls(2, core, half_side, radius))
+        return super().__new__(cls)
+
     def __init__(
         self,
         ndim: int = 2,
@@ -622,23 +884,21 @@ class CoreDiscMap(CoordinateMap):
         radius: float = 1.0,
     ) -> None:
         """The disc of ``radius`` whose core, ``core`` of the logical half width, is ``[-half_side, half_side]^2``."""
-        if int(ndim) not in (2, 3):
-            raise ValueError("the core-disc map is the 2D or the 3D one")
         if not 0.0 < core < 1.0:
             raise ValueError("the core's logical half width must be in (0, 1)")
         if not 0.0 < half_side < radius / np.sqrt(2.0):
             raise ValueError(
                 "the square must lie inside the circle: 0 < half_side < radius / sqrt(2)"
             )
-        self.ndim = int(ndim)
+        self.ndim = 2
         self.core = float(core)
         self.half_side = float(half_side)
         self.radius = float(radius)
-        self.bounds = ((0.0, 1.0),) * self.ndim
-        self.periodic = (False,) * self.ndim
+        self.bounds = ((0.0, 1.0), (0.0, 1.0))
+        self.periodic = (False, False)
         # the logical positions of the kinks: the lines u, v = +-c of [0, 1]
         lines = ((1.0 - self.core) / 2.0, (1.0 + self.core) / 2.0)
-        self.kinks = (lines, lines) + (() if self.ndim == 2 else ((),))
+        self.kinks = (lines, lines)
 
     def _right(self, u: Any, v: Any) -> tuple[Any, ...]:
         """The right block: the point and the derivatives along ``u`` and ``v``."""
@@ -747,7 +1007,7 @@ class CoreDiscMap(CoordinateMap):
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The point of the disc."""
         x, y, _ = self._in_plane(logical)
-        return (x, y) if self.ndim == 2 else (x, y, logical[2])
+        return x, y
 
     def _off_corners(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The points, the ones in a corner of the square moved ``corner_margin`` inside.
@@ -762,17 +1022,12 @@ class CoreDiscMap(CoordinateMap):
         corner = (np.abs(x - 0.5) > edge) & (np.abs(y - 0.5) > edge)
         x = np.where(corner, 0.5 + np.clip(x - 0.5, -edge, edge), x)
         y = np.where(corner, 0.5 + np.clip(y - 0.5, -edge, edge), y)
-        return (x, y, *logical[2:])
+        return (x, y)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         """``DF`` by the closed form of the Coons patch, rotated for each block."""
         _, _, in_plane = self._in_plane(self._off_corners(logical))
-        if self.ndim == 2:
-            return in_plane
-        jacobian = np.zeros((3, 3) + in_plane.shape[2:])
-        jacobian[:2, :2] = in_plane
-        jacobian[2, 2] = 1.0
-        return jacobian
+        return in_plane
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
         """The in-plane determinant (at the corner nodes: just inside, see ``jacobian``)."""
@@ -855,59 +1110,60 @@ class CoreDiscMap(CoordinateMap):
         u_full = np.where(inside, np.clip(u_full, -1.0, 1.0), u_full)
         v_full = np.where(inside, np.clip(v_full, -1.0, 1.0), v_full)
         xi, eta = 0.5 * (u_full + 1.0), 0.5 * (v_full + 1.0)
-        return (xi, eta) if self.ndim == 2 else (xi, eta, physical[2])
+        return xi, eta
 
 
-def torus_jacobian(poloidal: np.ndarray, radius: Any, angle: Any) -> np.ndarray:
-    r"""$DF$ of the torus $(R\cos\varphi, -R\sin\varphi, Z)$ over a map of the poloidal plane.
-
-    ``poloidal`` is the 2D Jacobian of $(R, Z)$, ``(2, 2) + shape``, ``radius`` is $R$ and
-    ``angle`` the toroidal angle $\varphi$, the third logical axis.
-    """
-    cosine, sine = np.cos(angle), np.sin(angle)
-    shape = np.broadcast_shapes(poloidal.shape[2:], np.shape(radius), np.shape(angle))
-    jacobian = np.zeros((3, 3) + shape)
-    for axis in range(2):
-        jacobian[0, axis] = poloidal[0, axis] * cosine
-        jacobian[1, axis] = -poloidal[0, axis] * sine
-        jacobian[2, axis] = poloidal[1, axis]
-    jacobian[0, 2] = -radius * sine
-    jacobian[1, 2] = -radius * cosine
-    return jacobian
-
-
-class TokamakMap(CoordinateMap):
+class TokamakMap(Shaped):
     r"""A D-shaped tokamak cross-section on one logical square, without an axis singularity.
 
-    A point $(p, q)$ of the unit disc of a `CoreDiscMap` goes to the poloidal plane by
+    The map is a `Shaped` `CoreDiscMap`; in 3D it is the `Torus` of that map, with the
+    toroidal angle $\varphi$ on $[0, 2\pi)$:
 
     $$
-    R = R_0 + a\,(p - \delta q^2), \qquad Z = \kappa a\, q,
+    R = R_0 + a\,(p - \delta q^2), \qquad Z = \kappa a\, q, \qquad
+    F(\xi, \eta, \varphi) = (R\cos\varphi, -R\sin\varphi, Z).
     $$
 
-    with the major radius $R_0$, the minor radius $a$, the elongation $\kappa$ and the
-    triangularity $\delta$. The circle $(\cos\theta, \sin\theta)$ becomes the usual D: its
+    The circle $(\cos\theta, \sin\theta)$ of the `CoreDiscMap` becomes the usual D: its
     top and bottom lie at $R = R_0 - \delta a$, $Z = \pm\kappa a$. It is Miller's boundary
-    $R = R_0 + a\cos(\theta + \delta\sin\theta)$ to first order in $\delta$. The shaping has the
-    constant determinant $\kappa a^2$ and an analytic inverse, for either sign of $\delta$.
+    $R = R_0 + a\cos(\theta + \delta\sin\theta)$ to first order in $\delta$.
 
     In 2D the physical axes are $(R, Z)$ and the measure is $dR\,dZ$: the weight $R$ of
-    the torus is the caller's, as a coefficient of the solver. In 3D the third logical
-    axis is the toroidal angle $\varphi$, periodic on $[0, 2\pi]$, and the map is the full torus
-
-    $$
-    F(\xi, \eta, \varphi) = (R\cos\varphi, -R\sin\varphi, Z),
-    $$
-
-    right-handed because $\varphi$ runs clockwise seen from above.
-
-    The boundary of the domain is the D, but the logical lines inside do not follow
-    flux surfaces, and the magnetic axis is an ordinary point of the core. The kinks and the four
-    degenerate cells at the boundary are those of the `CoreDiscMap`: the lines of its core
-    must be cell faces of the base lattice.
+    the torus is the caller's, as a coefficient of the solver. The boundary of the domain
+    is the D, but the logical lines inside do not follow flux surfaces, and the magnetic
+    axis is an ordinary point of the core. The kinks and the four degenerate cells at the
+    boundary are those of the `CoreDiscMap`: the lines of its core must be cell faces of
+    the base lattice.
     """
 
     singular_corners = True
+
+    def __new__(
+        cls,
+        ndim: int = 2,
+        major_radius: float = 3.0,
+        minor_radius: float = 1.0,
+        elongation: float = 1.7,
+        triangularity: float = 0.33,
+        core: float = 1.0 / 3.0,
+        half_side: float = 0.45,
+    ) -> Any:
+        """The 2D D-shaped section, or its torus on three axes."""
+        if int(ndim) not in (2, 3):
+            raise ValueError("the tokamak map is the 2D or the 3D one")
+        if int(ndim) == 3:
+            return Torus(
+                cls(
+                    2,
+                    major_radius,
+                    minor_radius,
+                    elongation,
+                    triangularity,
+                    core,
+                    half_side,
+                )
+            )
+        return super().__new__(cls)
 
     def __init__(
         self,
@@ -920,8 +1176,6 @@ class TokamakMap(CoordinateMap):
         half_side: float = 0.45,
     ) -> None:
         """The D of the given shape; ``core`` and ``half_side`` are those of the unit disc."""
-        if int(ndim) not in (2, 3):
-            raise ValueError("the tokamak map is the 2D or the 3D one")
         if not minor_radius > 0.0 or not elongation > 0.0:
             raise ValueError("the minor radius and the elongation must be positive")
         if not -1.0 < triangularity < 1.0:
@@ -933,80 +1187,16 @@ class TokamakMap(CoordinateMap):
             reach = triangularity + 0.25 / triangularity
         if not major_radius > reach * minor_radius:
             raise ValueError("the cross-section must not reach the axis R = 0")
-        self.ndim = int(ndim)
-        self.major_radius = float(major_radius)
-        self.minor_radius = float(minor_radius)
-        self.elongation = float(elongation)
-        self.triangularity = float(triangularity)
-        self._disc = CoreDiscMap(2, core=core, half_side=half_side)
-        self.core = self._disc.core
-        self.half_side = self._disc.half_side
-        self.bounds = (
-            ((0.0, 1.0), (0.0, 1.0), (0.0, 2.0 * np.pi))
-            if self.ndim == 3
-            else ((0.0, 1.0), (0.0, 1.0))
+        self.ndim = 2
+        self.core = float(core)
+        self.half_side = float(half_side)
+        super().__init__(
+            CoreDiscMap(2, core=core, half_side=half_side),
+            major_radius,
+            minor_radius,
+            elongation,
+            triangularity,
         )
-        self.periodic = (False, False) + ((True,) if self.ndim == 3 else ())
-        self.kinks = self._disc.kinks + (((),) if self.ndim == 3 else ())
-
-    def _shape(self, p: Any, q: Any) -> tuple[Any, Any]:
-        """The point $(R, Z)$ of a point of the unit disc."""
-        a = self.minor_radius
-        return (
-            self.major_radius + a * (p - self.triangularity * q * q),
-            self.elongation * a * q,
-        )
-
-    def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
-        r"""$(R, Z)$ in 2D, $(R\cos\varphi, -R\sin\varphi, Z)$ in 3D."""
-        radius, height = self._shape(*self._disc.physical(tuple(logical[:2])))
-        if self.ndim == 2:
-            return radius, height
-        angle = logical[2]
-        x = radius * np.cos(angle)
-        return x, -radius * np.sin(angle), np.broadcast_to(height, np.shape(x))
-
-    def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
-        """The disc's Jacobian times that of the shaping (and of the rotation in 3D)."""
-        in_plane = tuple(logical[:2])
-        p, q = self._disc.physical(in_plane)
-        disc = self._disc.jacobian(in_plane)
-        a = self.minor_radius
-        poloidal = np.stack(
-            [
-                a * (disc[0] - 2.0 * self.triangularity * q * disc[1]),
-                self.elongation * a * disc[1],
-            ]
-        )
-        if self.ndim == 2:
-            return poloidal
-        radius, _ = self._shape(p, q)
-        return torus_jacobian(poloidal, radius, logical[2])
-
-    def det(self, logical: tuple[Any, ...]) -> np.ndarray:
-        r"""$\kappa a^2$ times the disc's determinant, and times $R$ in 3D."""
-        in_plane = tuple(logical[:2])
-        determinant = self.elongation * self.minor_radius**2 * self._disc.det(in_plane)
-        if self.ndim == 2:
-            return determinant
-        radius, _ = self._shape(*self._disc.physical(in_plane))
-        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
-        return np.broadcast_to(determinant * radius, shape)
-
-    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The logical point: the shaping inverted analytically, then the disc's inverse."""
-        if self.ndim == 2:
-            radius, height = physical[0], physical[1]
-        else:
-            radius, height = np.hypot(physical[0], physical[1]), physical[2]
-        q = np.asarray(height, dtype=float) / (self.elongation * self.minor_radius)
-        p = (radius - self.major_radius) / self.minor_radius
-        p = p + self.triangularity * q * q
-        logical = self._disc.inverse((p, q))
-        if self.ndim == 2:
-            return logical
-        angle = np.mod(np.arctan2(-np.asarray(physical[1]), physical[0]), 2.0 * np.pi)
-        return (*logical, angle)
 
 
 class SquareRingMap(CoordinateMap):
@@ -1132,14 +1322,17 @@ class SquareRingMap(CoordinateMap):
         )
 
 
-#: The maps a hierarchy accepts by name.
-MAPS = {
+#: The registered maps (`register_map`): a hierarchy takes them by name, a file keeps them.
+MAPS: dict[str, type[CoordinateMap]] = {
     "identity": IdentityMap,
     "annulus": AnnulusMap,
     "colella": ColellaMap,
     "core_disc": CoreDiscMap,
     "tokamak": TokamakMap,
     "square_ring": SquareRingMap,
+    "extruded": Extruded,
+    "torus": Torus,
+    "shaped": Shaped,
 }
 
 
@@ -1226,14 +1419,66 @@ def face_measures(
     return area
 
 
+_Map = TypeVar("_Map", bound=type[CoordinateMap])
+
+
+def register_map(name: str) -> Callable[[_Map], _Map]:
+    """A class decorator that registers a map under ``name``.
+
+    `AMRHierarchy` then takes the map by its name, and `AMRHierarchy.load` builds it again
+    from the `CoordinateMap.parameters` in the file:
+
+        @register_map("miller_ring")
+        class MillerRing(CoordinateMap): ...
+
+    The program that loads the file has to register the map too, for example by importing
+    the module that defines it. A class defined again (a notebook cell that runs twice)
+    replaces the one before; a name of another class is refused.
+    """
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"a map is registered under a name, got {name!r}")
+
+    def register(cls: _Map) -> _Map:
+        if not isinstance(cls, type) or not issubclass(cls, CoordinateMap):
+            raise TypeError(f"only a CoordinateMap can be registered, got {cls!r}")
+        there = MAPS.get(name)
+        if there is not None and (there.__module__, there.__qualname__) != (
+            cls.__module__,
+            cls.__qualname__,
+        ):
+            raise ValueError(
+                f"the name {name!r} is taken by the map {there.__qualname__}"
+            )
+        MAPS[name] = cls
+        return cls
+
+    return register
+
+
+def _map_by_name(name: str, ndim: int) -> CoordinateMap:
+    """The registered map ``name`` with its default parameters."""
+    if name not in MAPS:
+        raise ValueError(f"map must be one of {sorted(MAPS)}, got {name!r}")
+    accepted = _constructor_parameters(MAPS[name])
+    needed = [
+        key
+        for key, parameter in accepted.items()
+        if parameter.default is inspect.Parameter.empty and key != "ndim"
+    ]
+    if needed:
+        raise ValueError(
+            f"the map {name!r} has no default for {needed}: pass a "
+            f"{MAPS[name].__qualname__} instead of its name"
+        )
+    return MAPS[name](**({"ndim": ndim} if "ndim" in accepted else {}))
+
+
 def map_of(value: Any, ndim: int) -> CoordinateMap | None:
     """The map given by ``value``: ``None``, a `CoordinateMap`, or its name."""
     if value is None:
         return None
     if isinstance(value, str):
-        if value not in MAPS:
-            raise ValueError(f"map must be one of {sorted(MAPS)}, got {value!r}")
-        value = MAPS[value](ndim)
+        value = _map_by_name(value, ndim)
     if not isinstance(value, CoordinateMap):
         raise ValueError(f"map must be a CoordinateMap, got {type(value).__name__}")
     for name in ("physical", "jacobian", "inverse"):

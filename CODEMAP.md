@@ -32,8 +32,9 @@ src/patchwork/
     line.py              Line: a 1D mesh of sorted nodes; graded_toward, from_tags
     plotting.py          plot_patches (matplotlib)
   maps/                  coordinate maps and their compiled tables (imports nothing from mesh or solvers)
-    mapping.py           CoordinateMap (bounds, periodic, kinks, singular_corners; derived DF and inverse), IdentityMap,
-                         AnnulusMap, ColellaMap, CoreDiscMap, TokamakMap and SquareRingMap: F, DF, det, metric
+    mapping.py           CoordinateMap (bounds, periodic, kinks, singular_corners; derived DF and inverse; parameters), register_map,
+                         Extruded, Torus, Shaped (compose 2D maps by the chain rule), IdentityMap, AnnulusMap, ColellaMap,
+                         CoreDiscMap, TokamakMap and SquareRingMap: F, DF, det, metric
     polar_map.py         PolarSplineMap: the disc, D, column or torus of the polar splines
     flux_surface_map.py  FluxSurfaceMap: nested flux surfaces from a table of points or a polarfeec equilibrium
     table.py             TableMap: one bicubic polynomial of F per cell from physical alone, with NumPy, C++ and CUDA
@@ -412,6 +413,8 @@ src/patchwork/fields/
     spline_edges*.{py,cuh}, whitney_cell*.{py,cuh}, line_cell*.{py,cuh}, spline_forms.py
                          shared per-axis cell/weight arithmetic: *_pyccel.py inlined into the
                          Pyccel kernels, *.cuh included by the CUDA ones, *.py used by the NumPy ones
+    linear_cell.hpp      C++: the linear cell of an axis without a branch, for vectorised loops (picnic's pushes)
+    whitney_cell.hpp     C++: the functions of whitney_cell.cuh, also for grid_paths.hpp and other packages
     grid_cells.hpp       C++: cells and weights of an axis (Linear, Spline<DEGREE>, LineAxis)
     grid_markers.hpp     C++: threaded gather and scatter of nodes, forms and edges in 1D to 3D
     grid_paths.hpp       C++: the path deposits (Whitney and spline edges)

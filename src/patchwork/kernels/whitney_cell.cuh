@@ -3,7 +3,8 @@
 //
 // The CUDA version of whitney_cell_pyccel.py (Pyccel) and whitney_cell.py (NumPy), with
 // the same arithmetic. Shared by the CUDA versions of the edge gather and path deposit
-// kernels, and by other packages' kernels (picnic's implicit movers).
+// kernels, by other packages' kernels (picnic's implicit movers) and, through
+// whitney_cell.hpp, by the C++ ones.
 //
 // Templated on Real (double or float): the float instances of the kernels compute the
 // weights and path steps in float.
