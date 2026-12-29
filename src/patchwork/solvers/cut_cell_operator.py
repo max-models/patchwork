@@ -1379,9 +1379,6 @@ class CutCellOperator:
                     others[:, comp, other] += np.bincount(
                         g, weights=weighted * d[:, other], minlength=ng
                     )
-            dir_groups.append(g)
-            dir_a.append(d)
-            dir_w.append(w)
             obs_groups.append(g)
             obs_a.append(d)
             obs_w.append(w)
@@ -1409,9 +1406,6 @@ class CutCellOperator:
                     others[:, comp, other] += np.bincount(
                         groups, weights=weighted * normals[:, other], minlength=ng
                     )
-            neu_groups.append(groups)
-            neu_a.append(normals)
-            neu_w.append(w)
             obs_groups.append(groups)
             obs_a.append(normals)
             obs_w.append(w)
@@ -1420,12 +1414,6 @@ class CutCellOperator:
             obs_codes.append(np.full(groups.size, code, dtype=np.int64))
             obs_dirichlet.append(np.zeros(groups.size, dtype=bool))
 
-        dir_groups: list[np.ndarray] = []
-        dir_a: list[np.ndarray] = []
-        dir_w: list[np.ndarray] = []
-        neu_groups: list[np.ndarray] = []
-        neu_a: list[np.ndarray] = []
-        neu_w: list[np.ndarray] = []
         obs_groups: list[np.ndarray] = []
         obs_a: list[np.ndarray] = []
         obs_w: list[np.ndarray] = []
