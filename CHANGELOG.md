@@ -95,6 +95,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - NumPy ufuncs broadcast a scalar field over a vector field, as the operators do.
 - `Field.deposit_density` and `node_volumes` also exchange the halo nodes of an undivided periodic grid that has them; the charge in
   them was lost.
+- `CellOperator(backend="auto")` counts the iterations of the compiled multigrid for each coefficient and goes on with the LU
+  once its setup would have been paid for, on one rank and on several; at a new coefficient it goes back if the last one had too few solves for that.
+  Before, it stayed with the multigrid on one rank and, on several, with the LU from the first solve of more than 11 iterations on.
 - `backend="auto"` of `NodalPoisson` takes the FFT with its body correction for every uniform box with bodies of more than
   `AUTO_LU_UNKNOWNS` (2000) unknowns. It took the multigrid below 65,536 unknowns, which is 6 to 30 times slower: 256 x 256
   cells with two electrodes 14.0 against 2.6 ms per solve. `CAPACITANCE_MIN_UNKNOWNS` is gone;
@@ -118,8 +121,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   multigrid at these sizes too, and the limit `AUTO_DENSE_ENTRIES` is gone.
 - `CellOperator` on several ranks solves with the compiled multigrid on rank 0 and sends the solution to the others, where
   every rank had solved with its own LU: on one centred `n x n` patch per level with constant conditions and reaction and
-  without bodies, with `backend="multigrid"` (refused before) and with `"auto"` above `AUTO_LU_UNKNOWNS_ON_RANKS` cells, which goes on with the LU once a solve takes
-  more than `AUTO_ITERATIONS_ON_RANKS` iterations. With
+  without bodies, with `backend="multigrid"` (refused before) and with `"auto"` above `AUTO_LU_UNKNOWNS_ON_RANKS` cells. With
   0.66 million cells on three levels a solve on 2 ranks with 4 threads each takes 75 instead of 165 ms and the setup with
   the first solve 0.3 instead of 4.8 s. Building the operator and `solve` are collective there: every rank calls them, and the source of rank 0 counts.
   The solution meets the multigrid's tolerance (1e-10) instead of the LU's rounding. More ranks do not make it faster.
