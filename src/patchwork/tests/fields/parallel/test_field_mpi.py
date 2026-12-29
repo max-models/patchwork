@@ -417,10 +417,8 @@ def test_deposit_then_exchange_halos_equals_the_serial_deposit() -> None:
     # the markers of this rank: those in its block of nodes (the last cell
     # of a block reaches into the halo)
     grid = field.mesh.block_grid(cpu=True)
-    lower = (
-        grid.mesh.bounds.lower_bound[0] + grid.mesh.grid_spacing[0]
-    )  # first own node
-    upper = lower + (field.local.shape[0]) * grid.mesh.grid_spacing[0]
+    lower = grid.bounds.lower_bound[0] + grid.grid_spacing[0]  # first own node
+    upper = lower + (field.local.shape[0]) * grid.grid_spacing[0]
     is_last = field.mesh.proc_index_bounds[0][1] == field.mesh.num_gridpoints[0]
     mine = (positions[0] >= lower) & (
         (positions[0] <= upper) if is_last else (positions[0] < upper)
