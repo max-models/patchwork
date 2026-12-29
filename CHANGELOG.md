@@ -224,6 +224,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The halo fill gives the same bits at every number of threads also with GCC 15 for Haswell and Sapphire Rapids processors,
+  where the last bit of an interpolated value depended on which thread computed it.
 - `NodalPoisson(coefficient=...)` with `backend="fft"`, and with `"auto"` on a uniform 2D or 3D box, solved without the coefficient: the
   potential was wrong by its size. The FFT now takes a coefficient that is one number everywhere and refuses any other, for which `"auto"` takes the LU or the multigrid.
 - `NodalPoisson` with a body and only two unknowns raised `unexpected array size` with the LU.

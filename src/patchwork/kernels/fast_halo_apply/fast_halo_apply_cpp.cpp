@@ -7,11 +7,13 @@
 // that one thread writes all copies of a point, in their order.
 #include <cstdint>
 
+#include "patchwork/kernels/multiply_add.hpp"
 #include "patchwork/kernels/threads.hpp"
 
 namespace {
 
 using i64 = int64_t;
+using patchwork_kernels::multiply_add;
 
 /* Fewest copies and interpolation rows worth waking the threads. */
 constexpr i64 MIN_PARALLEL = 16384;
@@ -68,10 +70,10 @@ void row_rows_fixed(i64 rows, const double* source, const i64* target,
         const double* w3 = w2 + C;
         double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
         for (i64 k = 0; k < C; ++k) {
-            t0 += source[i0[k]] * w0[k];
-            t1 += source[i1[k]] * w1[k];
-            t2 += source[i2[k]] * w2[k];
-            t3 += source[i3[k]] * w3[k];
+            t0 = multiply_add(source[i0[k]], w0[k], t0);
+            t1 = multiply_add(source[i1[k]], w1[k], t1);
+            t2 = multiply_add(source[i2[k]], w2[k], t2);
+            t3 = multiply_add(source[i3[k]], w3[k], t3);
         }
         result[target[row]] = t0;
         result[target[row + 1]] = t1;
@@ -82,7 +84,7 @@ void row_rows_fixed(i64 rows, const double* source, const i64* target,
         const i64* index = slots + row * C;
         const double* weight = weights + row * C;
         double total = 0.0;
-        for (i64 k = 0; k < C; ++k) total += source[index[k]] * weight[k];
+        for (i64 k = 0; k < C; ++k) total = multiply_add(source[index[k]], weight[k], total);
         result[target[row]] = total;
     }
 }
@@ -109,10 +111,10 @@ void row_rows(i64 rows, i64 columns, const double* source, const i64* target,
         const double* w3 = w2 + columns;
         double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
         for (i64 k = 0; k < columns; ++k) {
-            t0 += source[i0[k]] * w0[k];
-            t1 += source[i1[k]] * w1[k];
-            t2 += source[i2[k]] * w2[k];
-            t3 += source[i3[k]] * w3[k];
+            t0 = multiply_add(source[i0[k]], w0[k], t0);
+            t1 = multiply_add(source[i1[k]], w1[k], t1);
+            t2 = multiply_add(source[i2[k]], w2[k], t2);
+            t3 = multiply_add(source[i3[k]], w3[k], t3);
         }
         result[target[row]] = t0;
         result[target[row + 1]] = t1;
@@ -124,7 +126,7 @@ void row_rows(i64 rows, i64 columns, const double* source, const i64* target,
         const double* weight = weights + row * columns;
         double total = 0.0;
         for (i64 k = 0; k < columns; ++k)
-            total += source[index[k]] * weight[k];
+            total = multiply_add(source[index[k]], weight[k], total);
         result[target[row]] = total;
     }
 }

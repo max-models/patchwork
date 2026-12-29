@@ -357,3 +357,47 @@ def test_fields_of_both_precisions_are_restricted_beside_each_other(
         np.testing.assert_allclose(one, other, rtol=0, atol=1e-6)
         changed += np.unique(one[1:-1, 1:-1]).size > 1
     assert changed  # finer values reached a part of a coarser patch
+
+
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("mode", ["weights", "compact", "fractions"])
+def test_a_row_has_the_same_bits_in_any_share_of_a_thread(ndim: int, mode: str) -> None:
+    """The kernel takes four rows at a time and the last ones alone: both round alike."""
+    kernel = halos._fast_halo_apply_kernel
+    if kernel.selected() != "cpp":
+        pytest.skip("no C++ compiler")
+    rng = np.random.default_rng(3)
+    rows, corners = 403, 1 << ndim
+    source = rng.uniform(-1, 1, 5000)
+    base = rng.integers(0, 4000, rows)
+    slots = rng.integers(0, 5000, (rows, corners))
+    fractions = rng.random((rows, ndim))
+    weights = fractions if mode == "fractions" else rng.random((rows, corners))
+    strides = np.array([100, 10, 1][-ndim:])
+    nothing = np.zeros(1, dtype=np.int64)
+
+    def apply(first: int, last: int, result: np.ndarray) -> None:
+        kernel(
+            ndim,
+            source,
+            np.arange(first, last),
+            base[first:last],
+            fractions[first:last].ravel(),
+            strides,
+            slots[first:last].ravel(),
+            weights[first:last].ravel(),
+            corners,
+            nothing,
+            nothing,
+            0,
+            {"weights": 0, "compact": 1, "fractions": 2}[mode],
+            np.zeros(1),
+            result,
+        )
+
+    together, alone = np.zeros(rows), np.zeros(rows)
+    apply(0, rows, together)
+    for row in range(rows):
+        apply(row, row + 1, alone)
+    assert np.count_nonzero(together) == rows
+    np.testing.assert_array_equal(together, alone)
