@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from mpiarray import DistributedArray
 
     from patchwork.fields.field import Field
+    from patchwork.maps.fast_inverse import FastInverse
     from patchwork.mesh.line import Line
     from patchwork.mesh.schedules import FieldLike, HierarchyStorage
 
@@ -1016,6 +1017,7 @@ class AMRHierarchy:
                 "base_shape must contain one to three positive integer cell counts"
             )
         self.map: CoordinateMap | None = map_of(map, ndim)
+        self._inverse: FastInverse | None = None  # see _point_inverse
         if bounds is None and self.map is not None:
             declared_bounds = getattr(self.map, "bounds", ())
             if declared_bounds:
@@ -1614,11 +1616,22 @@ class AMRHierarchy:
             values.reshape(-1)[chosen[on]] = moved[axis].reshape(-1)[chosen[on]]
             logical[axis] = values
 
+    def _point_inverse(self) -> FastInverse:
+        """The inverse of the map, with its table once there is one."""
+        if self._inverse is None or self._inverse.whole is not self.map:
+            from patchwork.maps.fast_inverse import FastInverse
+
+            assert self.map is not None
+            self._inverse = FastInverse(self.map, self.bounds, self.periodic)
+        return self._inverse
+
     def logical_points(self, coordinates: Sequence[Any]) -> tuple[Any, ...]:
         """The logical coordinates of points given by one physical array per axis.
 
         On a mapped hierarchy the map is inverted (the annulus analytically, and
-        on a periodic axis the point is moved whole periods into the domain).
+        on a periodic axis the point is moved whole periods into the domain). After
+        ``map.table_after`` points a map of the plane, also inside a torus, is inverted by a compiled table, corrected to
+        the rounding of ``map.inverse`` (`patchwork.maps.fast_inverse`).
         """
         if self.mapped:
             if any(map(xp.is_gpu, coordinates)):
@@ -1627,7 +1640,9 @@ class AMRHierarchy:
                     "coordinates (logical=True)"
                 )
             given = tuple(np.asarray(values, dtype=float) for values in coordinates)
-            logical = list(self.map.inverse(given))  # type: ignore[union-attr]
+            logical = list(
+                self._point_inverse()(given, lambda: self.level_shape(self.max_level))
+            )
             for axis, flag in enumerate(self.periodic):
                 if flag:
                     lower, upper = self.bounds[axis]
@@ -2804,6 +2819,7 @@ class AMRHierarchy:
         new.periodic = self.periodic
         new.geometry = self.geometry
         new.map = self.map
+        new._inverse = self._inverse
         new.comm = self.comm
         new.placement = resolved
         new.max_cells_per_rank = self.max_cells_per_rank
@@ -3070,6 +3086,7 @@ class AMRHierarchy:
             axis_nodes=self.axis_nodes,
             map=self.map,
         )
+        new._inverse = self._inverse
         new.attrs = dict(self.attrs)
         new._add_patches(boxes, cost)
         moved = set(self._field_specs if fields is None else fields)

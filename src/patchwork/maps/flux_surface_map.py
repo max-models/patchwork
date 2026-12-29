@@ -82,6 +82,8 @@ class FluxSurfaceMap(CoordinateMap):
     this centre.
     """
 
+    table_after = 20_000
+
     #: Newton steps after which `inverse` gives up on a point.
     max_newton_steps = 50
 

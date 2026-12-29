@@ -562,23 +562,9 @@ class TableMap(CoordinateMap):
             )
         return result
 
-    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The logical coordinates from the table, by Newton from the lookup grid.
-
-        A finite point that does not converge in ``max_newton_steps`` raises
-        `RuntimeError` naming the number of failed points and the first one. A
-        non-finite point gives NaN, as the flux-surface map does.
-        """
-        if len(physical) != 2:
-            raise ValueError(
-                f"a 2D table map takes two coordinates, got {len(physical)}"
-            )
-        module = xp.get_array_module(*physical)
-        values = [module.asarray(value, dtype=float) for value in physical]
-        broadcast = module.broadcast_arrays(*values)
-        shape = tuple(int(length) for length in broadcast[0].shape)
-        positions = module.stack([value.ravel() for value in broadcast])
-        positions = xp.kernels.as_kernel_array(positions, like=positions, dtype=float)
+    def _invert(self, positions: Any) -> tuple[Any, Any]:
+        """The logical points ``(2, N)`` of physical ones, and which have failed (int32)."""
+        module = xp.get_array_module(positions)
         count = positions.shape[1]
         logical = module.empty((2, count), dtype=float)
         failed = module.zeros(count, dtype=np.int32)
@@ -608,16 +594,28 @@ class TableMap(CoordinateMap):
                 periodic_y,
                 int(self.max_newton_steps),
             )
-            failed_host = np.asarray(xp.to_numpy(failed))
-            bad = int(failed_host.sum())
-            if bad:
-                first = int(np.flatnonzero(failed_host)[0])
-                point = tuple(
-                    float(np.asarray(xp.to_numpy(value)).ravel()[first])
-                    for value in broadcast
-                )
-                raise RuntimeError(
-                    f"the inverse of the table map did not converge for {bad} "
-                    f"points, the first at {point}"
-                )
+        return logical, failed
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The logical coordinates from the table, by Newton from the lookup grid.
+
+        A finite point that does not converge in ``max_newton_steps`` raises
+        `RuntimeError` naming the number of failed points and the first one. A
+        non-finite point gives NaN, as the flux-surface map does.
+        """
+        if len(physical) != 2:
+            raise ValueError(
+                f"a 2D table map takes two coordinates, got {len(physical)}"
+            )
+        _, positions, shape, _ = self._arrays(physical)
+        logical, failed = self._invert(positions)
+        failed_host = np.asarray(xp.to_numpy(failed))
+        bad = int(failed_host.sum())
+        if bad:
+            first = int(np.flatnonzero(failed_host)[0])
+            point = tuple(float(value) for value in xp.to_numpy(positions[:, first]))
+            raise RuntimeError(
+                f"the inverse of the table map did not converge for {bad} "
+                f"points, the first at {point}"
+            )
         return tuple(logical[axis].reshape(shape) for axis in range(2))
