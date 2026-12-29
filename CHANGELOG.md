@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FluxSurfacePoisson.solve` keeps CuPy charges on the device, by a block LU with a dense block per flux surface, and takes
+  the charges of several planes at once, `(planes, nodes)`. The factors of the host and of the device are made at the first solve.
+- `kernels/field_line_markers.hpp` and `.cuh`: the gradient and the deposit at one point on a field line, for kernels with
+  several points per marker.
 - `FluxSurfacePoisson(averaged=False)`: the reaction acts on the whole potential, for the waves around the torus, whose
   average over a flux surface is zero also where they have `m = 0` on a plane.
 - `LineModes`: operators on a uniform box, Dirichlet along one axis and periodic along the others, whose coefficients vary

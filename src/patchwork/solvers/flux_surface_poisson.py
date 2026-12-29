@@ -14,6 +14,7 @@ the Larmor circles.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import cunumpy as xp
@@ -22,7 +23,12 @@ from methodcard import method
 from scipy import sparse
 
 from patchwork.mesh.polar_map import real_values
-from patchwork.solvers.backends import Backend, LinearSystem, _superlu
+from patchwork.solvers.backends import (
+    Backend,
+    DeviceOperators,
+    LinearSystem,
+    _superlu,
+)
 from patchwork.solvers.nodal_poisson import NodalPoisson
 from patchwork.spaces.boundaries import Dirichlet, Neumann
 from patchwork.spaces.nodes import CompositeNodes
@@ -36,8 +42,95 @@ __all__ = ["FluxSurfacePoisson"]
 Coefficient: TypeAlias = float | np.ndarray | Callable[..., Any]
 
 
+class _SurfaceBlocks:
+    r"""Direct solves on the device: a block LU with one dense block per flux surface.
+
+    The stencil joins a surface only to its neighbours, and the averages are eliminated within
+    their surface, so the operator is block tridiagonal. The inverses of the pivots are kept,
+    already multiplied into the blocks beside them: a solve is two sweeps of matrix products
+    over the surfaces, for any number of right-hand sides at once. Three blocks per surface are
+    kept, ``24 surfaces angles^2`` bytes: 100 MB for 64 x 256 cells, 0.8 GB for 128 x 512.
+    """
+
+    def __init__(
+        self,
+        matrix: sparse.csr_matrix,
+        surface: np.ndarray,
+        coupling: tuple[sparse.csr_matrix, sparse.csr_matrix],
+        total: np.ndarray,
+    ) -> None:
+        """Factorize on the host the part ``matrix`` of the unknowns.
+
+        ``coupling`` are the columns and the rows of the averages, with the diagonal ``total``.
+        """
+        count = total.size
+        around = surface.size // count
+        # the unknowns, surface by surface
+        order = np.argsort(surface, kind="stable")
+        ordered = sparse.csr_matrix(matrix[order][:, order])
+        columns = coupling[0][order].toarray().reshape(count, around, count)
+        rows = coupling[1][:, order].toarray().reshape(count, count, around)
+
+        def block(i: int, j: int) -> np.ndarray:
+            part = ordered[i * around : (i + 1) * around, j * around : (j + 1) * around]
+            return part.toarray() - np.outer(columns[i, :, j] / total[j], rows[j, j])
+
+        inverse, below, above = np.zeros((3, count, around, around))
+        for i in range(count):
+            pivot = block(i, i)
+            before = block(i, i - 1) if i else None
+            if before is not None:
+                pivot -= before @ above[i - 1]
+            inverse[i] = np.linalg.inv(pivot)
+            if before is not None:
+                below[i] = inverse[i] @ before
+            if i + 1 < count:
+                above[i] = inverse[i] @ block(i, i + 1)
+        self._factors = order, inverse, below, above
+        self._device = DeviceOperators()
+
+    def solve(self, right_hand_side: Any) -> Any:
+        """The potential at the unknowns, ``(n,)`` or ``(n, count)``."""
+        module = xp.get_array_module(right_hand_side)
+        factors = self._factors
+        if xp.is_gpu(right_hand_side):
+            factors = self._device.array("factors", factors)
+        order, inverse, below, above = factors
+        count, around = inverse.shape[:2]
+        parts = module.matmul(
+            inverse, right_hand_side[order].reshape(count, around, -1)
+        )
+        for i in range(1, count):
+            parts[i] -= below[i] @ parts[i - 1]
+        for i in range(count - 2, -1, -1):
+            parts[i] -= above[i] @ parts[i + 1]
+        found = module.empty_like(right_hand_side)
+        found[order] = parts.reshape(right_hand_side.shape)
+        return found
+
+
 class _AveragedLU:
-    """The LU of the operator with the average of every surface as one more unknown."""
+    """The LU of the operator with the average of every surface as one more unknown.
+
+    SuperLU on the host; CuPy arrays are solved on the device by `_SurfaceBlocks`, which the
+    first of them factorizes.
+    """
+
+    #: `NodalPoisson` leaves CuPy arrays on the device
+    device = True
+
+    def _join(
+        self,
+        matrix: sparse.csr_matrix,
+        surface: np.ndarray,
+        columns: sparse.csr_matrix,
+        rows: sparse.csr_matrix,
+        total: np.ndarray,
+    ) -> None:
+        """Keep the parts of the joint matrix; the averages have the diagonal ``total``."""
+        self._size = surface.size
+        self._zeros = np.zeros(total.size)
+        self._parts = sparse.csr_matrix(matrix), surface, (columns, rows), total
 
     def __init__(
         self,
@@ -46,28 +139,41 @@ class _AveragedLU:
         weight: np.ndarray,
         averaged: bool,
     ) -> None:
-        """Factorize: ``surface`` and ``weight`` are the surface and reaction of every unknown.
+        """Set up: ``surface`` and ``weight`` are the surface and reaction of every unknown.
 
         Unless ``averaged`` the averages are not coupled to the potential.
         """
-        self._size = surface.size
         _, surface = np.unique(surface, return_inverse=True)
         total = np.bincount(surface, weight)
         coupling = sparse.csr_matrix(
             (-weight * averaged, (np.arange(surface.size), surface)),
             (surface.size, total.size),
         )
-        joint = sparse.bmat([[matrix, coupling], [coupling.T, sparse.diags(total)]])
-        self._factor = _superlu(sparse.csc_matrix(joint))
-        self._zeros = np.zeros(total.size)
+        self._join(matrix, surface, coupling, coupling.T.tocsr(), total)
 
-    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
-        """The potential at the unknowns."""
-        both = np.concatenate([right_hand_side, self._zeros])
-        return self._factor.solve(both)[: self._size]
+    @cached_property
+    def _factor(self) -> Any:
+        """The LU on the host."""
+        matrix, _, (columns, rows), total = self._parts
+        joint = sparse.bmat([[matrix, columns], [rows, sparse.diags(total)]])
+        return _superlu(sparse.csc_matrix(joint))
+
+    @cached_property
+    def _blocks(self) -> _SurfaceBlocks:
+        """The factors for the device."""
+        return _SurfaceBlocks(*self._parts)
+
+    def solve(self, right_hand_side: Any) -> Any:
+        """The potential at the unknowns, for ``(n,)`` or ``(n, count)`` values."""
+        if xp.is_gpu(right_hand_side):
+            return self._blocks.solve(right_hand_side)
+        zeros = np.zeros((self._zeros.size, *right_hand_side.shape[1:]))
+        return self._factor.solve(np.concatenate([right_hand_side, zeros]))[
+            : self._size
+        ]
 
 
-class _SaturatedLU:
+class _SaturatedLU(_AveragedLU):
     """The LU of the operator whose polarization is ``K (1 + C K)^-1``, times ``1 + K C``.
 
     ``C`` is the inverse of the diagonal ``limit``, what the polarization tends to at short
@@ -82,32 +188,48 @@ class _SaturatedLU:
         averaged: bool,
         limit: np.ndarray,
     ) -> None:
-        """Factorize: ``limit`` is the integrated saturation of every unknown."""
-        self._size = surface.size
+        """Set up: ``limit`` is the integrated saturation of every unknown."""
         _, surface = np.unique(surface, return_inverse=True)
         total = np.bincount(surface, weight)
         reaction = sparse.diags(weight)
         stiffness = sparse.csr_matrix(matrix - reaction)
         self._spread = sparse.csr_matrix(
-            sparse.identity(self._size) + stiffness @ sparse.diags(1.0 / limit)
+            sparse.identity(surface.size) + stiffness @ sparse.diags(1.0 / limit)
         )
         shares = sparse.csr_matrix(
             (weight * averaged, (np.arange(surface.size), surface)),
             (surface.size, total.size),
         )
-        joint = sparse.bmat(
-            [
-                [stiffness + self._spread @ reaction, -self._spread @ shares],
-                [-shares.T, sparse.diags(total)],
-            ]
+        self._join(
+            sparse.csr_matrix(stiffness + self._spread @ reaction),
+            surface,
+            sparse.csr_matrix(-self._spread @ shares),
+            sparse.csr_matrix(-shares.T),
+            total,
         )
-        self._factor = _superlu(sparse.csc_matrix(joint))
-        self._zeros = np.zeros(total.size)
+        self._device = DeviceOperators()
 
-    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
-        """The potential at the unknowns."""
-        both = np.concatenate([self._spread @ right_hand_side, self._zeros])
-        return self._factor.solve(both)[: self._size]
+    @cached_property
+    def _padded(self) -> tuple[np.ndarray, np.ndarray]:
+        """The entries of ``1 + K C`` and their columns, as many in every row."""
+        spread = self._spread
+        filled = np.diff(spread.indptr)
+        place = np.arange(filled.max()) < filled[:, None]
+        values, columns = np.zeros(place.shape), np.zeros(place.shape, dtype=np.int64)
+        values[place], columns[place] = spread.data, spread.indices
+        return values, columns
+
+    def solve(self, right_hand_side: Any) -> Any:
+        """The potential at the unknowns, for ``(n,)`` or ``(n, count)`` values."""
+        if xp.is_gpu(right_hand_side):
+            values, columns = self._device.array("spread", self._padded)
+            taken = right_hand_side[columns]
+            given = (
+                values.reshape(*values.shape, *[1] * (taken.ndim - 2)) * taken
+            ).sum(axis=1)
+        else:
+            given = self._spread @ right_hand_side
+        return super().solve(given)
 
 
 class _AveragedBackend(Backend):
@@ -155,7 +277,7 @@ class _AveragedBackend(Backend):
         r"with `saturation` the matrix is multiplied by $1 + K\Lambda^{-1}$, which keeps its stencil but not its symmetry, and the end surfaces are grounded or without flux; the Padé form is within 7 % of $1 - \Gamma_0$ at any wavelength",
         "one level: the average over a surface does not cross refined patches",
         "at least one of the two end surfaces has a prescribed potential",
-        "every rank solves the whole plane on the host",
+        "every rank solves the whole plane, on the host by a sparse LU, on a device by a block LU over the surfaces",
     ),
     references=(
         "[Dorland and Hammett, Phys. Fluids B 5, 812 (1993)](https://doi.org/10.1063/1.860934): the electrons do not answer the average over a flux surface",
@@ -190,7 +312,9 @@ class FluxSurfacePoisson:
     mean over the planes with the average, and what every plane differs from it without. A
     plane solved by itself with the average takes a wave $m = 0, n \neq 0$ for a zonal flow.
 
-    The operator is factorized once; every `solve` costs two triangular solves.
+    The first `solve` factorizes the operator, every other one costs two triangular solves. CuPy
+    charges have factors of their own on the device, with a dense block per surface
+    (``24 surfaces angles^2`` bytes); give all planes in one call there.
 
     Attributes:
         nodes: The `CompositeNodes` of the hierarchy.
@@ -294,6 +418,7 @@ class FluxSurfacePoisson:
         _, across = self._values("coefficient", coefficient)
         self.reaction, _ = self._values("reaction", reaction)
         self._weight = self.volumes * self.reaction
+        self._device = DeviceOperators()
         limit = None
         if saturation is not None:
             limit = self.volumes * self._values("saturation", saturation)[0]
@@ -328,6 +453,28 @@ class FluxSurfacePoisson:
         average = self.surface_average(potential)
         return self.reaction * (np.asarray(potential) - average[self.surface])
 
+    def _solve_planes(self, charge: Any) -> Any:
+        """`solve` for charges ``(planes, nodes)``."""
+        module = xp.get_array_module(charge)
+        charge = module.asarray(charge, dtype=float)
+        if charge.shape[1] != self.nodes.num_nodes:
+            raise ValueError(
+                f"expected charges on the {self.nodes.num_nodes} nodes, got {charge.shape}"
+            )
+        fixed, lift, free = (
+            self._device.array(name, host) if xp.is_gpu(charge) else host
+            for name, host in (
+                ("fixed", self.poisson._values),
+                ("lift", self.poisson._constant),
+                ("free", self.poisson.free),
+            )
+        )
+        found = module.tile(fixed, (charge.shape[0], 1))
+        solver = self.poisson.solver
+        if charge.shape[0] and solver is not None:
+            found[:, free] = solver.solve((charge[:, free] + lift).T).T
+        return found
+
     def solve(
         self,
         source: Any = None,
@@ -339,9 +486,10 @@ class FluxSurfacePoisson:
 
         ``source`` is $\rho$ on the nodes, an array or the name of a node-centered field, and
         ``charge`` its integral over `volumes`, as `CompositeNodes.deposit` gives it for
-        markers whose charges are those of the whole torus: the sum over all ranks. With
+        markers whose charges are those of the whole torus: the sum over all ranks. An array
+        ``(planes, nodes)`` is solved for every plane at once. With
         ``potential`` the result is also written to the node field of that name. CuPy arrays
-        give a CuPy potential; the solve runs on the host.
+        are solved on the device and give a CuPy potential (`_SurfaceBlocks`).
         """
         if (source is None) == (charge is None):
             raise ValueError("give either a source or a charge")
@@ -350,11 +498,15 @@ class FluxSurfacePoisson:
                 source = self.nodes.from_patches(source)
             module = xp.get_array_module(source)
             source = module.asarray(source, dtype=float)
-            if source.shape != (self.nodes.num_nodes,):
+            if source.shape[-1:] != (self.nodes.num_nodes,):
                 raise ValueError(
                     f"expected a source on the {self.nodes.num_nodes} nodes, got {source.shape}"
                 )
             charge = source * module.asarray(self.volumes)
+        if np.ndim(charge) == 2:
+            if potential is not None:
+                raise ValueError("a node field takes the potential of one plane")
+            return self._solve_planes(charge)
         return self.poisson.solve(charge=charge, potential=potential)
 
     def __repr__(self) -> str:
