@@ -7,6 +7,7 @@
 #define PATCHWORK_KERNELS_GRID_PATHS_HPP
 
 #include "patchwork/kernels/grid_markers.hpp"
+#include "patchwork/kernels/whitney_cell.hpp"
 
 namespace patchwork_grid {
 
@@ -35,8 +36,7 @@ void deposit_paths(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* 
             if (!finite) continue;
             for (int d = 0; d < NDIM; ++d) {
                 delta[d] = to[d] - from[d];
-                step[d] = delta[d] < 0.0 ? -1.0 : 1.0;
-                plane[d] = (delta[d] < 0.0 ? std::ceil(from[d]) : std::floor(from[d])) + step[d];
+                patchwork_first_plane(from[d], delta[d], &plane[d], &step[d]);
                 begin[d] = on_axis(from[d], d);
             }
             double time = 0.0;
@@ -44,7 +44,7 @@ void deposit_paths(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* 
                 double crossing[NDIM];  // the times at which the next planes are reached
                 double next = 1.0;
                 for (int d = 0; d < NDIM; ++d) {
-                    crossing[d] = delta[d] != 0.0 ? (plane[d] - from[d]) / delta[d] : 2.0;
+                    crossing[d] = patchwork_plane_time(plane[d], from[d], delta[d]);
                     if (crossing[d] < next) next = crossing[d];
                 }
                 i64 at[NDIM][2];
@@ -71,11 +71,15 @@ void deposit_paths(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* 
                     } else {
                         // quadratic along the piece: the midpoint value and a cross term
                         const int u = c == 0 ? 1 : 0, v = c == 2 ? 1 : 2;
-                        const double cross = length[u] * length[v] / 12.0;
-                        row[at[u][0] + at[v][0]] += along * (weight[u][0] * weight[v][0] + cross);
-                        row[at[u][1] + at[v][0]] += along * (weight[u][1] * weight[v][0] - cross);
-                        row[at[u][0] + at[v][1]] += along * (weight[u][0] * weight[v][1] - cross);
-                        row[at[u][1] + at[v][1]] += along * (weight[u][1] * weight[v][1] + cross);
+                        const auto average = [&](int upper_u, int upper_v) {
+                            return along * patchwork_edge_path_weight(weight[u][1], weight[v][1],
+                                                                      length[u], length[v],
+                                                                      upper_u, upper_v);
+                        };
+                        row[at[u][0] + at[v][0]] += average(0, 0);
+                        row[at[u][1] + at[v][0]] += average(1, 0);
+                        row[at[u][0] + at[v][1]] += average(0, 1);
+                        row[at[u][1] + at[v][1]] += average(1, 1);
                     }
                 }
                 time = next;
