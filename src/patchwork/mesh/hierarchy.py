@@ -2499,8 +2499,7 @@ class AMRHierarchy:
             if raw is None:
                 from patchwork.kernels.transfer_cells_2d import kernel
 
-                host: Any = kernel.host_kernel.kernel
-                raw = host.get("cpp")
+                raw = kernel
                 _FAST_TRANSFER_KERNEL = raw
             if serial:
                 old_boxes, old_levels = _grid_meta(self)
