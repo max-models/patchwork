@@ -1,4 +1,7 @@
-"""Solve a manufactured Poisson problem across coarse-fine interfaces."""
+"""Manufactured Poisson across patches.
+
+Solve a manufactured Poisson problem across coarse-fine interfaces.
+"""
 
 from pathlib import Path
 

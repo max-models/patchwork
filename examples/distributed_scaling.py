@@ -1,4 +1,6 @@
-"""Timings of the node-centered solve: the LU (SuperLU) on every rank against PETSc over the ranks.
+"""Node-centered solve on ranks.
+
+Timings of the solve: the LU (SuperLU) on every rank against PETSc over the ranks.
 
 Run under ``mpirun -n N python examples/distributed_scaling.py [--base 256] [--weak]``.
 The hierarchy is a ``base x base`` mesh with a level-1 patch over its middle
