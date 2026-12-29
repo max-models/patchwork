@@ -16,6 +16,7 @@ from patchwork import (
     CurlCurl,
     interpolate,
 )
+from patchwork.spaces.distributed_nodes import DistributedNodes
 from patchwork.spaces.leaf_lattice import LeafLattice
 from patchwork.tests.unit.test_curl_curl import error, manufactured
 from patchwork.tests.unit.test_projections import (
@@ -221,7 +222,48 @@ def test_the_curl_curl_solve_converges(shape, ratio, mass) -> None:
     assert errors[0] / errors[1] > 2.5
 
 
-@pytest.mark.parametrize("ratio", [(2, 1), [2, 4]], ids=str)
-def test_the_leaf_lattice_refuses_other_ratios(ratio) -> None:
-    with pytest.raises(NotImplementedError, match="LeafLattice needs one refinement"):
-        LeafLattice(refined((16, 12), ratio))
+@every_case
+def test_the_leaf_lattice_agrees_with_composite_nodes(shape, ratio) -> None:
+    mesh = refined(shape, ratio)
+    nodes, leaf = CompositeNodes(mesh), LeafLattice(mesh)
+    points, hangs = leaf.nodes()
+    np.testing.assert_array_equal(points, nodes.lattice)
+    np.testing.assert_array_equal(hangs, nodes.hanging)
+    # the leaf cells of every finest-lattice cell
+    grid = np.stack(
+        np.meshgrid(*(np.arange(n) for n in leaf.cells), indexing="ij"), axis=-1
+    ).reshape(-1, mesh.ndim)
+    cell = nodes._leaf_cells().reshape(-1)
+    expected = np.where(cell >= 0, nodes.cell_patch[cell], -1)
+    np.testing.assert_array_equal(leaf.patches_at(grid), expected)
+    # the reduction of the hanging nodes
+    keys = leaf.keys(nodes.lattice)
+    found, rows = leaf.reduction(keys)
+    columns = np.searchsorted(keys, found)
+    np.testing.assert_allclose(
+        rows.toarray(), nodes.reduction.toarray()[:, columns], atol=1e-13
+    )
+
+
+@every_case
+def test_the_distributed_nodes_agree_with_composite_nodes(shape, ratio) -> None:
+    mesh = refined(shape, ratio)
+    nodes, dist = CompositeNodes(mesh), DistributedNodes(mesh)
+    np.testing.assert_array_equal(dist.lattice, nodes.lattice)
+    np.testing.assert_array_equal(dist.hanging, nodes.hanging)
+    np.testing.assert_allclose(dist.coordinates, nodes.coordinates, atol=1e-14)
+    np.testing.assert_allclose(dist.volumes, nodes.volumes, atol=1e-14)
+    np.testing.assert_allclose(
+        (dist.reduction - nodes.reduction).toarray(), 0.0, atol=1e-13
+    )
+    rng = np.random.default_rng(11)
+    points = rng.uniform(0.1, 0.9, (mesh.ndim, 80))
+    charges = rng.random(80)
+    np.testing.assert_allclose(
+        dist.deposit(points, charges), nodes.deposit(points, charges), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        dist.evaluation(points).toarray(),
+        nodes.evaluation(points).toarray(),
+        atol=1e-13,
+    )

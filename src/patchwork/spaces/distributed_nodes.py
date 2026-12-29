@@ -44,6 +44,7 @@ from patchwork.spaces.leaf_lattice import (
     sorted_unique,
     unique_places,
 )
+from patchwork.spaces.leaves import span_along, span_rows
 from patchwork.spaces.owned import (
     Fetch,
     RankSum,
@@ -98,7 +99,7 @@ class DistributedNodes:
     def _ranks_of_cells(self, patches: np.ndarray, rows: np.ndarray) -> np.ndarray:
         """The rank of the leaf cells of ``patches`` at the finest-lattice ``rows``."""
         leaf = self._leaf
-        row = (rows - leaf.lower[patches, 0]) // leaf.spans[patches]
+        row = (rows - leaf.lower[patches, 0]) // leaf.spans[patches, 0]
         return self._row_ranks[self._row_starts[patches] + row]
 
     def _own_grids(self) -> list[tuple[np.ndarray, ...]]:
@@ -112,7 +113,7 @@ class DistributedNodes:
         """
         leaf, grids = self._leaf, []
         numbers, row, rows = self._own_parts
-        spans = leaf.spans[numbers, None]
+        spans = leaf.spans[numbers]
         first, last = leaf.lower[numbers] // spans, leaf.upper[numbers] // spans
         first[:, 0] += row
         last[:, 0] = first[:, 0] + rows
@@ -150,7 +151,7 @@ class DistributedNodes:
                 some = some[below] | some[above]
                 every = every[below] & every[above]
                 plane = first[same, axis, None] + np.arange(shapes[same[0], axis] + 1)
-                plane *= spans[same]
+                plane *= spans[same, axis, None]
                 if self._periodic[axis]:
                     plane %= self._cells[axis]
                 planes.append(plane)
@@ -172,9 +173,9 @@ class DistributedNodes:
         point, corner = np.nonzero(patches >= 0)
         patch = patches[point, corner].astype(np.int64)
         span = leaf.spans[patch]
-        at_corner = np.all(points[point] % span[:, None] == 0, axis=1)
+        at_corner = np.all(points[point] % span == 0, axis=1)
         point, corner, patch = point[at_corner], corner[at_corner], patch[at_corner]
-        span = span[at_corner, None]
+        span = span[at_corner]
         lower = leaf.wrap(points[point] - 1 + leaf.corners[corner]) // span * span
         return point, lower, patch, self._ranks_of_cells(patch, lower[:, 0])
 
@@ -194,7 +195,7 @@ class DistributedNodes:
         # one of a coarser cell: in all less than twice the largest cell at the node
         points = leaf.points(keys)
         around = leaf.around(points)
-        reach = 2 * leaf.spans_of(around).max(axis=1)[:, None]
+        reach = 2 * leaf.spans_of(around).max(axis=1)
         number = around.max(axis=1)
         order = np.argsort(number, kind="stable")
         starts = np.flatnonzero(np.diff(number[order], prepend=-1))
@@ -212,7 +213,7 @@ class DistributedNodes:
     def _corner_points(self, lower: np.ndarray, span: np.ndarray) -> np.ndarray:
         """The corners of cells, wrapped into the domain, ``(m, 2**ndim, ndim)``."""
         return self._leaf.wrap(
-            lower[:, None, :] + self._corners[None] * span[:, None, None]
+            lower[:, None, :] + self._corners[None] * span[:, None, :]
         )
 
     def _resolve_global_ids(self, coords: np.ndarray, owners: np.ndarray) -> np.ndarray:
@@ -256,11 +257,10 @@ class DistributedNodes:
             face: ([], [], []) for face in (*faces, INNER)
         }
         if self.cell_lower.size:
-            centre = self.cell_lower + 0.5 * self.cell_span[:, None]
+            centre = self.cell_lower + 0.5 * span_rows(self.cell_span)
             for face, (axis, side) in faces.items():
-                beyond = self.cell_lower[:, axis] + (
-                    self.cell_span if side else -self.cell_span
-                )
+                span = span_along(self.cell_span, axis)
+                beyond = self.cell_lower[:, axis] + (span if side else -span)
                 if self._periodic[axis]:
                     beyond = beyond % cells[axis]
                     at_rectangle = np.zeros(beyond.shape, dtype=bool)
@@ -272,7 +272,9 @@ class DistributedNodes:
                 if not self._leaf.filled:
                     outside = at_rectangle | (self._leaf.patches_at(where) < 0)
                 midpoint = centre.copy()
-                midpoint[:, axis] += (0.5 if side else -0.5) * self.cell_span
+                midpoint[:, axis] += (0.5 if side else -0.5) * span_along(
+                    self.cell_span, axis
+                )
                 on_side = np.flatnonzero(self._corners[:, axis] == side)
                 if ndim == 1:
                     on_side = np.repeat(on_side, 2)
@@ -356,16 +358,15 @@ class DistributedNodes:
         for parts, numbers, first, leaves, _, _ in grids:
             part, *cell = np.nonzero(leaves)
             place: Any = slice(starts[parts[0]], starts[parts[0]] + part.size)
-            span = leaf.spans[numbers[0]]
             if parts.size > 1:
                 count = counts[parts]
                 before = starts[parts] - np.cumsum(count) + count
                 place = before[part] + np.arange(part.size)
-                span = leaf.spans[numbers][part]
+            spans = leaf.spans[numbers[part]]
             places.append(place)
             patch[place] = numbers[part]
             for axis, along in enumerate(cell):
-                lower[place, axis] = (along + first[part, axis]) * span
+                lower[place, axis] = (along + first[part, axis]) * spans[:, axis]
         rank = np.concatenate((np.full(owned_cells, self.rank), ranks[others]))
         span = leaf.spans[patch]
 
@@ -410,7 +411,7 @@ class DistributedNodes:
 
         # local cells and their corners, those of a patch from the numbers on its nodes
         self.cell_lower = lower
-        self.cell_span = span
+        self.cell_span = span[:, 0] if self._isotropic else span
         self.cell_patch = patch
         self.cell_ranks = rank
         self._local_cells = lower.shape[0]
@@ -458,7 +459,7 @@ class DistributedNodes:
         )
 
         spacing = self._spacing
-        self._cell_size = span[:, None] * spacing[None, :]
+        self._cell_size = span * spacing[None, :]
         self.logical_lower = self.cell_lower
         self.logical_span = self.cell_span
         self.local_coordinates = np.column_stack(
@@ -495,6 +496,7 @@ class DistributedNodes:
         self._spacing = np.array(hierarchy.spacing(finest), dtype=float)
         self._origin = np.asarray(hierarchy.lower_bound, dtype=float)
         self.mapped = False
+        self._isotropic = hierarchy.isotropic
         self.logical_lower: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
         self.logical_span: np.ndarray = np.zeros((0, ndim), dtype=np.int64)
         self._patches = list(hierarchy.patches)
@@ -509,7 +511,7 @@ class DistributedNodes:
         )
         number = np.repeat(np.arange(parts.size), parts)
         place = np.arange(ranks.size) - np.repeat(np.cumsum(parts) - parts, parts)
-        rows = (leaf.upper[:, 0] - leaf.lower[:, 0]) // leaf.spans
+        rows = (leaf.upper[:, 0] - leaf.lower[:, 0]) // leaf.spans[:, 0]
         least, more = np.divmod(rows[number], parts[number])
         count = least + (place < more)
         # the rank of every row of cells of every patch, one patch after the other
@@ -735,8 +737,11 @@ class DistributedNodes:
 
     def _patch_node_coords(self, patch: Patch) -> tuple[np.ndarray, tuple[int, ...]]:
         """Finest-lattice coordinates and shape of the node grid of ``patch``."""
-        span = int(self._spans[self._numbers[patch.level, patch.box]])
-        axes = [np.arange(lo, hi + 1, dtype=np.int64) * span for lo, hi in patch.box]
+        span = self._spans[self._numbers[patch.level, patch.box]]
+        axes = [
+            np.arange(lo, hi + 1, dtype=np.int64) * span[axis]
+            for axis, (lo, hi) in enumerate(patch.box)
+        ]
         shape = tuple(axis.size for axis in axes)
         grid = np.meshgrid(*axes, indexing="ij")
         coords = np.column_stack([part.reshape(-1) for part in grid])
@@ -826,7 +831,7 @@ class DistributedNodes:
         held = np.flatnonzero(number >= 0)
         bounds = np.array(blocks, dtype=np.int64).reshape(-1, self.ndim, 2)
         shape = bounds[..., 1] - bounds[..., 0]
-        span = leaf.spans[number, None]
+        span = leaf.spans[number]
         first = leaf.lower[number] + bounds[..., 0] * span
         mine = [np.ones(sides, dtype=bool) for sides in shape.tolist()]
         # the nodes of the later patches, and of their periodic images
@@ -904,21 +909,27 @@ class DistributedNodes:
             from patchwork.spaces.nodes import paint_cells
 
             levels = []
-            spans, counts = np.unique(self.cell_span, return_counts=True)
+            spans = span_rows(self.cell_span)
+            units, counts = np.unique(spans, axis=0, return_counts=True)
             # the level with the most cells first; one without cells if there are none
-            units = spans[np.argsort(-counts, kind="stable")]
-            shared = np.prod(self._cells, dtype=float) <= _SHARED_MAP
-            if shared or not units.size:
-                units = np.ones(1, dtype=np.int64)
+            units = units[np.argsort(-counts, kind="stable")]
+            # one map for all levels only when their spans are scalars alike
+            shared = (
+                np.prod(self._cells, dtype=float) <= _SHARED_MAP and self._isotropic
+            )
+            if shared or not len(units):
+                units = np.ones((1, self.ndim), dtype=np.int64)
             for unit in units:
-                here = np.flatnonzero(shared | (self.cell_span == unit))
-                lower, span = (
-                    self.cell_lower[here] // unit,
-                    self.cell_span[here] // unit,
-                )
+                if shared:
+                    here = np.arange(self.cell_span.size)
+                    relative = spans[:, 0] // unit[0]
+                else:
+                    here = np.flatnonzero(np.all(spans == unit, axis=1))
+                    relative = np.ones(here.size, dtype=np.int64)
+                lower = self.cell_lower[here] // unit
                 cells = self._cells // unit
                 leaf = sparse_zeros(tuple(cells.tolist()))
-                paint_cells(leaf, lower, span, np.arange(1, here.size + 1))
+                paint_cells(leaf, lower, relative, np.arange(1, here.size + 1))
                 outside = np.full((1, 2**self.ndim), self.local_count)
                 levels.append(
                     (
@@ -929,7 +940,7 @@ class DistributedNodes:
                         leaf,
                         np.vstack((outside, self.cell_corners[here])),
                         np.vstack((np.zeros_like(outside[:, : self.ndim]), lower)),
-                        np.concatenate(([1], span)),
+                        np.concatenate(([1], relative)),
                         np.concatenate(([_ELSEWHERE], self.cell_patch[here])),
                     )
                 )
@@ -988,7 +999,7 @@ class DistributedNodes:
         valid &= number >= 0
         at = np.column_stack(np.unravel_index(number[valid], leaf_map.shape))
         span = self._spans[self._leaf.patches_at(at)]
-        lower = at // span[:, None] * span[:, None]
+        lower = at // span * span
         keys = np.zeros((valid.size, 1 << ndim), dtype=np.int64)
         keys[valid] = self._leaf.keys(
             self._corner_points(lower, span).reshape(-1, ndim)
@@ -996,7 +1007,7 @@ class DistributedNodes:
         weights = np.zeros(keys.shape)
         part = np.ones((lower.shape[0], 1))
         for axis in range(ndim):
-            fraction = ((local[axis][valid] - lower[:, axis]) / span)[:, None]
+            fraction = ((local[axis][valid] - lower[:, axis]) / span[:, axis])[:, None]
             part = np.hstack((part * (1.0 - fraction), part * fraction))
         weights[valid] = part
         return patch, keys, weights
@@ -1211,5 +1222,5 @@ class DistributedNodes:
     @property
     def cell_centers(self) -> np.ndarray:
         """Physical centres of the local leaf cells, ``(m, ndim)``."""
-        centre = self.cell_lower + 0.5 * self.cell_span[:, None]
+        centre = self.cell_lower + 0.5 * span_rows(self.cell_span)
         return self._origin + centre * self._spacing

@@ -168,14 +168,12 @@ def test_the_nodal_backends_agree(shape, ratio) -> None:
     rng = np.random.default_rng(5)
     points, charge = rng.random((mesh.ndim, 500)), rng.random(500)
     found = {}
-    for backend in ("lu", "amg", "multigrid", "auto"):
+    for backend in ("lu", "amg", "multigrid", "distributed-multigrid", "auto"):
         solver = NodalPoisson(mesh, backend=backend)
         found[backend] = solver.solve(charge=solver.nodes.deposit(points, charge))
         np.testing.assert_allclose(
             found[backend], found["lu"], atol=1e-8 * np.abs(found["lu"]).max()
         )
-    with pytest.raises(ValueError, match="one refinement ratio"):
-        NodalPoisson(mesh, backend="distributed-multigrid")
     # the matrix-free multigrid is for levels refined by two along every axis
     solver = NodalPoisson(mesh, backend=MultigridBackend(matrix_free=True))
     assert why_assembled(solver) == "the levels are not refined by two"
