@@ -9,11 +9,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Refinement ratios per axis and per level: `AMRHierarchy(refinement_ratio=(2, 1))` refines only across the first axis,
   `[2, (4, 1)]` gives the ratio of each level. Halos, restriction, regrid, markers, output, time steps, refluxing, the
-  nodal and cell spaces and their solvers take them; `level_ratio` and `level_scale` give them per axis. A wall layer
-  refined twice across it only has the error of isotropic refinement with 0.3 to 0.4 times the unknowns. The edge and face
-  spaces, `distributed-multigrid` and `solve_poisson` still need one ratio for all axes and levels and refuse others when
-  they are built. `cell_span` and `CompositeCells.span` have one column per axis where a level is refined unlike along the
-  axes (`AMRHierarchy.isotropic` is false).
+  composite spaces (nodes, cells, edges, faces) and their solvers take them; `level_ratio` and `level_scale` give them
+  per axis. A wall layer refined twice across it only has the error of isotropic refinement with 0.3 to 0.4 times the
+  unknowns. The backend `distributed-multigrid` and `solve_poisson` still need one ratio for all axes and levels and
+  refuse others when they are built. `cell_span`, `CompositeCells.span` and `CompositeFaces.span` have one column per
+  axis where a level is refined unlike along the axes (`AMRHierarchy.isotropic` is false).
 - `warm_start=k` of `MultigridBackend`, `DistributedMultigridBackend` and `CellMultigridBackend`: each solve starts from the
   combination of the last `k` solutions with the smallest residual (`patchwork.solvers.warm_start`). A smooth source that
   moves 0.2 cells per step takes 2 iterations instead of 5 with `k=6`; the noise of particles gains 0 to 1. Off by default.
