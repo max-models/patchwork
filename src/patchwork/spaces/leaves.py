@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -27,6 +27,23 @@ def span_along(span: np.ndarray, axis: int) -> np.ndarray:
 def span_rows(span: np.ndarray) -> np.ndarray:
     """The spans of cells as rows, to broadcast against ``(m, ndim)``."""
     return span[:, None] if span.ndim == 1 else span
+
+
+def cells_by_level(nodes: Any) -> list[tuple[int, tuple[int, ...], np.ndarray]]:
+    """The level, the span per axis and the numbers of the leaf cells of each level.
+
+    From the finest level to the base; the levels without leaf cells are left out.
+    """
+    hierarchy = nodes.hierarchy
+    levels = np.array([patch.level for patch in hierarchy.patches])[nodes.cell_patch]
+    return [
+        (
+            int(level),
+            hierarchy.level_scale(hierarchy.max_level, int(level)),
+            np.flatnonzero(levels == level),
+        )
+        for level in np.unique(levels)[::-1]
+    ]
 
 
 def leaf_cells(

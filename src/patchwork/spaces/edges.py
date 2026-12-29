@@ -48,6 +48,7 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.fields.line import LineGrid
 from patchwork.kernels.deposit_paths_line_1d import kernel as deposit_paths_line_1d
 from patchwork.kernels.gather_edges_line_1d import kernel as gather_edges_line_1d
+from patchwork.spaces.leaves import cells_by_level, span_along, span_rows
 from patchwork.spaces.mass import (
     corner_bits,
     edge_corners,
@@ -344,24 +345,18 @@ class CompositeEdges:
         """
         nodes = self.nodes
         ndim = nodes.ndim
-        ratio = nodes.hierarchy.uniform_ratio("the edge space")
         bits = corner_bits(ndim)
-        slaves, masters, weights, spans = [], [], [], []
-        for coarse in np.unique(nodes.cell_span):
-            coarse = int(coarse)
-            cells = np.nonzero(nodes.cell_span == coarse)[0]
+        slaves, masters, weights, levels = [], [], [], []
+        for level, coarse, cells in cells_by_level(nodes):
             lower_corner = nodes.cell_lower[cells]
-            fine = coarse // ratio
-            while fine >= 1:
-                count = coarse // fine
+            for finer in range(level + 1, nodes._finest + 1):
+                fine = nodes.hierarchy.level_scale(nodes._finest, finer)
                 for axis in range(ndim):
                     others = [b for b in range(ndim) if b != axis]
                     columns = _axis_columns(ndim, axis)
                     starts = [start for start, _ in edge_corners(ndim, axis)]
                     grids = [
-                        np.arange(count) * fine
-                        if b == axis
-                        else np.arange(count + 1) * fine
+                        np.arange(coarse[b] // fine[b] + (b != axis)) * fine[b]
                         for b in range(ndim)
                     ]
                     offsets = np.stack(
@@ -369,11 +364,20 @@ class CompositeEdges:
                     ).reshape(-1, ndim)
                     on_boundary = np.zeros(len(offsets), dtype=bool)
                     for b in others:
-                        on_boundary |= (offsets[:, b] == 0) | (offsets[:, b] == coarse)
+                        on_boundary |= (offsets[:, b] == 0) | (
+                            offsets[:, b] == coarse[b]
+                        )
+                    if fine[axis] == coarse[axis]:
+                        # not refined along the axis: at the corners the cell's own edges
+                        on_boundary &= np.any(
+                            offsets[:, others] % np.array(coarse)[others], axis=1
+                        )
                     offsets = offsets[on_boundary]
                     # the weight of each parallel edge of the cell at each offset
-                    fraction = offsets / coarse
-                    weight = np.ones((len(offsets), len(starts))) * (fine / coarse)
+                    fraction = offsets / np.array(coarse)
+                    weight = np.ones((len(offsets), len(starts))) * (
+                        fine[axis] / coarse[axis]
+                    )
                     for j, start in enumerate(starts):
                         for b in others:
                             weight[:, j] *= np.where(
@@ -383,7 +387,9 @@ class CompositeEdges:
                             )
                     for offset, row in zip(offsets, weight, strict=True):
                         edge = self._find(
-                            np.full(cells.size, axis), lower_corner + offset, fine
+                            np.full(cells.size, axis),
+                            lower_corner + offset,
+                            fine[axis],
                         )
                         found = edge >= 0
                         slaves.append(edge[found])
@@ -391,8 +397,7 @@ class CompositeEdges:
                         weights.append(
                             np.broadcast_to(row, (int(found.sum()), row.size))
                         )
-                        spans.append(np.full(int(found.sum()), coarse))
-                fine //= ratio
+                        levels.append(np.full(int(found.sum()), level))
         self.hanging = np.zeros(self.num_edges, dtype=bool)
         identity = sparse.csr_matrix(sparse.identity(self.num_edges))
         if not slaves or not sum(part.size for part in slaves):
@@ -401,9 +406,8 @@ class CompositeEdges:
         slave = np.concatenate(slaves)
         master = np.concatenate(masters)  # (k, 2**(ndim-1))
         weight = np.concatenate(weights)
-        span = np.concatenate(spans)
         # one constraint per edge, from the coarsest cell on whose boundary it lies
-        order = np.lexsort((-span, slave))
+        order = np.lexsort((np.concatenate(levels), slave))
         slave, master, weight = slave[order], master[order], weight[order]
         first = np.concatenate(([True], slave[1:] != slave[:-1]))
         slave, master, weight = slave[first], master[first], weight[first]
@@ -444,16 +448,17 @@ class CompositeEdges:
             raise NotImplementedError(
                 "the edge space is one-, two- or three-dimensional"
             )
-        nodes.hierarchy.uniform_ratio("CompositeEdges")
         self.nodes = nodes
         ndim = nodes.ndim
         offsets = corner_bits(ndim)
         self._max_span = int(nodes.cell_span.max()) + 1
         directions, lowers, spans, ends = [], [], [], []
         for direction, start, end in _sides(ndim):
-            directions.append(np.full(nodes.cell_span.size, direction))
-            lowers.append(nodes.cell_lower + nodes.cell_span[:, None] * offsets[start])
-            spans.append(nodes.cell_span)
+            directions.append(np.full(nodes.cell_patch.size, direction))
+            lowers.append(
+                nodes.cell_lower + span_rows(nodes.cell_span) * offsets[start]
+            )
+            spans.append(span_along(nodes.cell_span, direction))
             ends.append(nodes.cell_corners[:, [start, end]])
         direction = np.stack(directions, axis=1)  # (m, edges per cell)
         lower = np.stack(lowers, axis=1)  # (m, edges per cell, ndim)
@@ -857,19 +862,21 @@ class CompositeEdges:
         nodes = self.nodes
         ndim = nodes.ndim
         hierarchy = nodes.hierarchy
-        ratio = hierarchy.uniform_ratio("the edge space")
         finest = hierarchy.max_level
+        levels = np.array([patch.level for patch in hierarchy.patches])
+        cell_level = levels[nodes.cell_patch]
         bits = corner_bits(ndim)
         blocks = []
-        cell_block = np.full(nodes.cell_span.size, -1, dtype=np.int64)
+        cell_block = np.full(nodes.cell_patch.size, -1, dtype=np.int64)
         for patch in hierarchy.patches:
-            span = ratio ** (finest - patch.level)
+            span = np.array(hierarchy.level_scale(finest, patch.level))
+            below = np.array(hierarchy.level_ratio(patch.level + 1))
             lower = np.array([lo for lo, _ in patch.box], dtype=np.int64) * span
             upper = np.array([hi for _, hi in patch.box], dtype=np.int64) * span
             children = [
                 (
-                    np.array([lo for lo, _ in child.box]) * (span // ratio),
-                    np.array([hi for _, hi in child.box]) * (span // ratio),
+                    np.array([lo for lo, _ in child.box]) * (span // below),
+                    np.array([hi for _, hi in child.box]) * (span // below),
                 )
                 for child in hierarchy.patches_at_level(patch.level + 1)
             ]
@@ -884,7 +891,7 @@ class CompositeEdges:
             node_shape = tuple(int(n) + 1 for n in (upper - lower) // span)
             edge_map = np.full((*node_shape, ndim), -1, dtype=np.int64)
             cells = np.flatnonzero(
-                (nodes.cell_span == span)
+                (cell_level == patch.level)
                 & np.all(nodes.cell_lower >= lower, axis=1)
                 & np.all(nodes.cell_lower < upper, axis=1)
             )
@@ -897,7 +904,9 @@ class CompositeEdges:
                     index = local + bits[start]
                     edge_map[(*index.T, axis)] = self.cell_edges[cells, column]
             grid = BlockGrid.from_geometry(
-                lower.astype(float), (float(span),) * ndim, node_shape
+                tuple(lower.astype(float).tolist()),
+                tuple(span.astype(float).tolist()),
+                node_shape,
             )
             blocks.append(
                 _PatchBlock(
@@ -1048,7 +1057,9 @@ class CompositeEdges:
             if wraps:
                 period = float(nodes._cells[axis])
                 middle = 0.5 * (a[axis] + b[axis])
-                centre = nodes.cell_lower[leaf, axis] + 0.5 * nodes.cell_span[leaf]
+                centre = nodes.cell_lower[leaf, axis] + (
+                    0.5 * span_along(nodes.cell_span, axis)[leaf]
+                )
                 offset = np.round((middle - centre) / period) * period
                 a[axis] -= offset
                 b[axis] -= offset
@@ -1083,8 +1094,8 @@ class CompositeEdges:
         leaf, fraction, inside = nodes.point_cells(points)
         lattice = self._lattice(points)
         sizes = np.empty_like(lattice)
-        span = nodes.cell_span[leaf]
         for axis in range(nodes.ndim):
+            span = span_along(nodes.cell_span, axis)[leaf]
             if nodes._periodic[axis]:
                 lattice[axis] %= nodes._cells[axis]
             # on the wall of a gap the position can be beyond the cell by rounding, or

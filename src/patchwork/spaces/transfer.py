@@ -44,7 +44,6 @@ Finder = Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]
     assumptions=(
         "patch fields hold means (Yee components), composite vectors integrals",
         "a patch edge or face is a composite one or tiled by finer composite ones",
-        "one refinement ratio for every axis and level",
     ),
 )
 class StaggeredTransfer:
@@ -71,7 +70,6 @@ class StaggeredTransfer:
         self._find = find
         self.measure = measure
         self.reduction = reduction
-        self._ratio = hierarchy.uniform_ratio("the transfer between spaces")
         self._finest = max(patch.level for patch in hierarchy.patches)
         self._maps: dict[tuple, sparse.csr_matrix] = {}
         self._reads: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
@@ -83,10 +81,17 @@ class StaggeredTransfer:
             return tuple(a != axis for a in range(ndim))
         return tuple(a == axis for a in range(ndim))
 
-    def _points(self, patch: Patch, axis: int) -> tuple[np.ndarray, int, tuple]:
-        """Finest-lattice lower corners ``(k, ndim)``, the span and the field shape."""
+    def _span(self, level: int, axis: int) -> Any:
+        """The span of a level's entities as the space's lookup takes it."""
+        scale = self.hierarchy.level_scale(self._finest, level)
+        if self.kind == "edge" or self.hierarchy.isotropic:
+            return scale[axis]
+        return np.where(np.arange(len(scale)) == axis, 0, scale)
+
+    def _points(self, patch: Patch, axis: int) -> tuple[np.ndarray, tuple]:
+        """Finest-lattice lower corners ``(k, ndim)`` and the field shape."""
         ndim = self.hierarchy.ndim
-        span = self._ratio ** (self._finest - patch.level)
+        scale = np.array(self.hierarchy.level_scale(self._finest, patch.level))
         nodal = self._staggered(axis, ndim)
         ranges = [
             np.arange(lo, hi + 1 if node else hi)
@@ -94,18 +99,21 @@ class StaggeredTransfer:
         ]
         shape = tuple(r.size for r in ranges)
         grid = np.meshgrid(*ranges, indexing="ij")
-        lower = np.stack([g.reshape(-1) for g in grid], axis=1) * span
-        return lower, span, shape
+        lower = np.stack([g.reshape(-1) for g in grid], axis=1) * scale
+        return lower, shape
 
-    def _pieces(self, axis: int, ndim: int) -> np.ndarray:
-        """Offsets (in units of the finer span) of the pieces of a refined entity."""
+    def _pieces(self, axis: int, level: int) -> np.ndarray:
+        """Offsets on the finest lattice of a level's pieces of an entity one level coarser."""
+        ndim, ratio = self.hierarchy.ndim, self.hierarchy.level_ratio(level)
         along = [axis] if self.kind == "edge" else [a for a in range(ndim) if a != axis]
         offsets = []
-        for steps in itertools.product(range(self._ratio), repeat=len(along)):
+        for steps in itertools.product(*(range(ratio[a]) for a in along)):
             offset = np.zeros(ndim, dtype=np.int64)
             offset[along] = steps
             offsets.append(offset)
-        return np.array(offsets)
+        return np.array(offsets) * np.array(
+            self.hierarchy.level_scale(self._finest, level)
+        )
 
     def _tiling(self, patch: Patch, axis: int) -> sparse.csr_matrix:
         """The 0/1 matrix ``(k, count)`` of the composite pieces of every patch entity."""
@@ -114,31 +122,32 @@ class StaggeredTransfer:
         if tiling is not None:
             return tiling
         ndim = self.hierarchy.ndim
-        lower, span, _ = self._points(patch, axis)
-        pieces = self._pieces(axis, ndim)
+        lower, _ = self._points(patch, axis)
+        level = patch.level
         directions = np.full(lower.shape[0], axis)
         owners = np.arange(lower.shape[0])
         rows, columns = [], []
         while owners.size:
-            found = self._find(directions, lower, np.full(owners.size, span))
+            found = self._find(directions, lower, self._span(level, axis))
             hit = found >= 0
             rows.append(owners[hit])
             columns.append(found[hit])
             if hit.all():
                 break
-            if span % self._ratio:
+            if level == self._finest:
                 raise RuntimeError(
                     f"a patch {self.kind} is neither a composite {self.kind} "
                     f"nor tiled by finer ones"
                 )
-            span //= self._ratio
+            level += 1
+            pieces = self._pieces(axis, level)
             miss = ~hit
-            lower = (lower[miss][:, None, :] + pieces[None] * span).reshape(-1, ndim)
+            lower = (lower[miss][:, None, :] + pieces[None]).reshape(-1, ndim)
             owners = np.repeat(owners[miss], len(pieces))
             directions = np.full(owners.size, axis)
         row = np.concatenate(rows)
         column = np.concatenate(columns)
-        count = int(np.prod(self._points(patch, axis)[2]))
+        count = int(np.prod(self._points(patch, axis)[1]))
         tiling = sparse.csr_matrix(
             (np.ones(row.size), (row, column)), shape=(count, self.count)
         )
@@ -175,7 +184,7 @@ class StaggeredTransfer:
         for patch in self.hierarchy.local_patches:
             for axis, name in enumerate(names):
                 tiling = self._tiling(patch, axis)
-                shape = self._points(patch, axis)[2]
+                shape = self._points(patch, axis)[1]
                 mean = (tiling @ filled) / (tiling @ self.measure)
                 array = patch.field(name)
                 block = tuple(slice(b0, b1) for b0, b1 in array.layout.index_bounds)
@@ -192,12 +201,15 @@ class StaggeredTransfer:
             holder = np.full(self.count, -1, dtype=np.int64)
             place = np.zeros(self.count, dtype=np.int64)
             for number, patch in enumerate(patches):
-                lower, span, _ = self._points(patch, axis)
+                lower, _ = self._points(patch, axis)
                 count = lower.shape[0]
-                found = self._find(np.full(count, axis), lower, np.full(count, span))
+                found = self._find(
+                    np.full(count, axis), lower, self._span(patch.level, axis)
+                )
                 hit = found >= 0
-                # an exact match has the patch's span: only patches of one level
-                # hold an entity, and the last of them in their order is read
+                # an exact match has the patch's span: the patches of one level hold
+                # an entity, or of two where the finer is not refined along it (then
+                # the finer is read); the last of them in their order is read
                 holder[found[hit]] = number
                 place[found[hit]] = np.nonzero(hit)[0]
             reads = [

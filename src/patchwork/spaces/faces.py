@@ -26,6 +26,7 @@ cell (`CompositeFaces.curl` needs 3D; see `cell_curl`).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +37,7 @@ from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.spaces.edges import _weighted
+from patchwork.spaces.leaves import cells_by_level, span_along
 from patchwork.spaces.mass import (
     corner_bits,
     edge_corners,
@@ -50,9 +52,10 @@ if TYPE_CHECKING:
     from patchwork.spaces.owned import Fetch, RankSum
 
 
-def _block_span(block: Any) -> int:
-    """The cell size of a patch block of the edges, in finest-lattice units."""
-    return int(round((block.upper[0] - block.lower[0]) / (block.edge_map.shape[0] - 1)))
+def _block_span(block: Any) -> np.ndarray:
+    """The cell sizes of a patch block of the edges per axis, in finest-lattice units."""
+    cells = np.array(block.edge_map.shape[:-1]) - 1
+    return np.rint((block.upper - block.lower) / cells).astype(np.int64)
 
 
 def _cyclic(axis: int) -> tuple[int, int]:
@@ -93,7 +96,9 @@ class CompositeFaces:
         normal: The axis normal to every face, ``(n2,)``.
         lattice: Finest-lattice coordinates of the lower corner of every face,
             ``(n2, ndim)``.
-        span: Side length of every face on the finest lattice.
+        span: Side length of every face on the finest lattice, ``(n2,)``; per axis,
+            ``(n2, ndim)`` and 0 along the normal, where a level is refined more
+            along one axis than along another (`AMRHierarchy.isotropic`).
         area: Physical measure of every face (a length in 2D).
         cell_faces: The faces of every leaf cell, ``(m, 2 ndim)``: for each axis
             the lower face, then the upper one.
@@ -109,6 +114,11 @@ class CompositeFaces:
         """One integer per face: normal, lower corner (as a node key) and span."""
         ndim = self.nodes.ndim
         node_key = self.nodes._key(*(lower[..., axis] for axis in range(ndim)))
+        if self._sizes is not None:
+            # the sides of the faces of a normal shrink together from level to level:
+            # their product tells the sizes apart
+            sides = np.where(np.arange(ndim) == np.asarray(normal)[..., None], 1, span)
+            span = np.searchsorted(self._sizes, np.prod(sides, axis=-1))
         return (node_key * ndim + normal) * self._max_span + span
 
     def _find(self, normal, lower, span) -> np.ndarray:
@@ -121,22 +131,25 @@ class CompositeFaces:
         """Find the faces inside coarser cells' faces and their constraints."""
         nodes = self.nodes
         ndim = nodes.ndim
-        ratio = nodes.hierarchy.uniform_ratio("the face space")
-        slaves, masters, weights, spans = [], [], [], []
-        for coarse in np.unique(nodes.cell_span):
-            coarse = int(coarse)
-            cells = np.nonzero(nodes.cell_span == coarse)[0]
-            fine = coarse // ratio
-            while fine >= 1:
-                count = coarse // fine
-                share = (fine / coarse) ** (ndim - 1)
+        slaves, masters, weights, levels = [], [], [], []
+        for level, coarse, cells in cells_by_level(nodes):
+            for finer in range(level + 1, nodes._finest + 1):
+                fine = nodes.hierarchy.level_scale(nodes._finest, finer)
                 for axis in range(ndim):
+                    shares = [fine[b] / coarse[b] for b in range(ndim) if b != axis]
+                    if min(shares) == 1.0:
+                        continue  # not refined within the face: it is the same face
+                    share = (
+                        shares[0] ** (ndim - 1)
+                        if len(set(shares)) == 1
+                        else math.prod(shares)
+                    )
                     for side in (0, 1):
                         master = self.cell_faces[cells, 2 * axis + side]
                         grids = [
-                            np.array([side * coarse])
+                            np.array([side * coarse[b]])
                             if b == axis
-                            else np.arange(count) * fine
+                            else np.arange(coarse[b] // fine[b]) * fine[b]
                             for b in range(ndim)
                         ]
                         offsets = np.stack(
@@ -146,14 +159,13 @@ class CompositeFaces:
                             face = self._find(
                                 np.full(cells.size, axis),
                                 nodes.cell_lower[cells] + offset,
-                                fine,
+                                fine if self._sizes is not None else fine[0],
                             )
                             found = face >= 0
                             slaves.append(face[found])
                             masters.append(master[found])
                             weights.append(np.full(int(found.sum()), share))
-                            spans.append(np.full(int(found.sum()), coarse))
-                fine //= ratio
+                            levels.append(np.full(int(found.sum()), level))
         self.hanging = np.zeros(self.num_faces, dtype=bool)
         identity = sparse.csr_matrix(sparse.identity(self.num_faces))
         if not slaves or not sum(part.size for part in slaves):
@@ -162,9 +174,8 @@ class CompositeFaces:
         slave = np.concatenate(slaves)
         master = np.concatenate(masters)
         weight = np.concatenate(weights)
-        span = np.concatenate(spans)
         # one constraint per face, from the coarsest face it lies in
-        order = np.lexsort((-span, slave))
+        order = np.lexsort((np.concatenate(levels), slave))
         slave, master, weight = slave[order], master[order], weight[order]
         first = np.concatenate(([True], slave[1:] != slave[:-1]))
         slave, master, weight = slave[first], master[first], weight[first]
@@ -198,15 +209,28 @@ class CompositeFaces:
         self._as_edges: np.ndarray | None = None
         self._maps: list[np.ndarray] | None = None
         ndim = nodes.ndim
+        self._sizes: np.ndarray | None = None
         self._max_span = int(nodes.cell_span.max()) + 1
+        if nodes.cell_span.ndim > 1:
+            scales = [
+                nodes.hierarchy.level_scale(nodes._finest, level)
+                for level in range(nodes._finest + 1)
+            ]
+            self._sizes = np.unique(
+                [math.prod(s) // side for s in scales for side in s]
+            )
+            self._max_span = self._sizes.size
         normals, lowers, spans = [], [], []
         for axis in range(ndim):
             for side in (0, 1):
-                normals.append(np.full(nodes.cell_span.size, axis))
+                normals.append(np.full(nodes.cell_patch.size, axis))
                 lower = nodes.cell_lower.copy()
-                lower[:, axis] += side * nodes.cell_span
+                lower[:, axis] += side * span_along(nodes.cell_span, axis)
                 lowers.append(lower)
-                spans.append(nodes.cell_span)
+                span = nodes.cell_span
+                if span.ndim > 1:
+                    span = np.where(np.arange(ndim) == axis, 0, span)
+                spans.append(span)
         normal = np.stack(normals, axis=1)  # (m, 2 ndim)
         lower = np.stack(lowers, axis=1)  # (m, 2 ndim, ndim)
         span = np.stack(spans, axis=1)
@@ -221,7 +245,7 @@ class CompositeFaces:
         for axis in range(ndim):
             if nodes._periodic[axis]:  # the seam's faces at the lower end
                 self.lattice[:, axis] %= nodes._cells[axis]
-        self.span = span.reshape(-1)[first]
+        self.span = span.reshape(-1, *nodes.cell_span.shape[1:])[first]
         # physical areas: the mapped face integral, or the product of its sides
         if nodes.mapped:
             from patchwork.spaces.mapped import face_areas
@@ -233,7 +257,7 @@ class CompositeFaces:
                     nodes.lattice_lengths(
                         self.lattice[:, axis],
                         axis,
-                        np.where(self.normal == axis, 0, self.span),
+                        np.where(self.normal == axis, 0, span_along(self.span, axis)),
                     )
                     for axis in range(ndim)
                 ]
@@ -242,7 +266,7 @@ class CompositeFaces:
                 np.where(np.arange(ndim)[None, :] == self.normal[:, None], 1.0, sides),
                 axis=1,
             )
-        cells = nodes.cell_span.size
+        cells = nodes.cell_patch.size
         rows = np.repeat(np.arange(cells), 2 * ndim)
         signs = np.tile([-1.0, 1.0] * ndim, cells)
         self.divergence = sparse.csr_matrix(
@@ -270,7 +294,7 @@ class CompositeFaces:
                 "the curl of a 2D edge field is a value per leaf cell: use cell_curl"
             )
         bits = corner_bits(3)
-        cells = nodes.cell_span.size
+        cells = nodes.cell_patch.size
         rows, columns, entries = [], [], []
         for axis in range(3):
             b, c = _cyclic(axis)
@@ -315,7 +339,7 @@ class CompositeFaces:
         nodes = self.nodes
         if nodes.ndim != 2:
             raise ValueError("cell_curl is the curl of a 2D edge field; in 3D use curl")
-        cells = nodes.cell_span.size
+        cells = nodes.cell_patch.size
         cell_edges = self.edges.cell_edges  # lower x, upper x, left y, right y
         rows = np.repeat(np.arange(cells), 4)
         columns = cell_edges[:, [0, 3, 1, 2]].reshape(-1)
@@ -459,7 +483,11 @@ class CompositeFaces:
     def _rotated_edges(self) -> np.ndarray:
         """In 2D, the edge with the geometry of every face (a face normal to x is a y-edge)."""
         if self._as_edges is None:
-            edge = self.edges._find(1 - self.normal, self.lattice, self.span)
+            along = 1 - self.normal
+            span = self.span
+            if span.ndim > 1:
+                span = span[np.arange(span.shape[0]), along]
+            edge = self.edges._find(along, self.lattice, span)
             if (edge < 0).any():
                 raise RuntimeError("a 2D face is not an edge of the composite mesh")
             self._as_edges = edge
@@ -550,7 +578,7 @@ class CompositeFaces:
             span = _block_span(block)
             for axis in range(3):
                 b, c = _cyclic(axis)
-                area = span**2 * sizes[b, mine] * sizes[c, mine]
+                area = span[b] * span[c] * sizes[b, mine] * sizes[c, mine]
                 field[axis, mine] = result[axis] / area
         return field
 

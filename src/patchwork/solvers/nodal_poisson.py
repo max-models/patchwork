@@ -383,8 +383,6 @@ def _node_box(
         "patchwork.spaces.mass.edge_mass_blocks",
         "patchwork.spaces.mass.centered_stiffness_blocks",
         "patchwork.spaces.nodes.CompositeNodes.mass",
-        "patchwork.spaces.ghosts.ghost_extension",
-        "patchwork.spaces.ghosts.CutEdges",
     ),
     symbolic=_nodal_rules,
     problem=_nodal_problem,

@@ -13,11 +13,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the angle in which the lines are straight, `field_line_pitch` their pitch. New tutorial `Planes along field lines`.
 - Refinement ratios per axis and per level: `AMRHierarchy(refinement_ratio=(2, 1))` refines only across the first axis,
   `[2, (4, 1)]` gives the ratio of each level. Halos, restriction, regrid, markers, output, time steps, refluxing, the
-  nodal and cell spaces and their solvers take them; `level_ratio` and `level_scale` give them per axis. A wall layer
-  refined twice across it only has the error of isotropic refinement with 0.3 to 0.4 times the unknowns. The edge and face
-  spaces, `distributed-multigrid` and `solve_poisson` still need one ratio for all axes and levels and refuse others when
-  they are built. `cell_span` and `CompositeCells.span` have one column per axis where a level is refined unlike along the
-  axes (`AMRHierarchy.isotropic` is false).
+  composite spaces (nodes, cells, edges, faces) and their solvers take them; `level_ratio` and `level_scale` give them
+  per axis. A wall layer refined twice across it only has the error of isotropic refinement with 0.3 to 0.4 times the
+  unknowns. The backend `distributed-multigrid` and `solve_poisson` still need one ratio for all axes and levels and
+  refuse others when they are built. `cell_span`, `CompositeCells.span` and `CompositeFaces.span` have one column per
+  axis where a level is refined unlike along the axes (`AMRHierarchy.isotropic` is false).
 - `FluxSurfacePoisson`: `-div(eps grad phi) + kappa (phi - <phi>) = rho` on a mesh along flux surfaces (`FluxSurfaceMap`), with
   `<phi>` the average over a surface and the volume of the torus. This is the gyrokinetic field equation of long waves with
   adiabatic electrons on a poloidal plane. The averages are unknowns of one sparse LU. New tutorial `Flux surface averages`.
