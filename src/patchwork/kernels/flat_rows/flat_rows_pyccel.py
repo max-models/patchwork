@@ -9,6 +9,7 @@ def flat_rows(
     target: "int32[:]",
     samples: "int32[:,:]",
     weights: "float[:,:]",
+    components: int,
 ) -> None:
     """Copy points of ``result``, then write weighted sums of ``source`` into it."""
     raise NotImplementedError("flat_rows has C++, NumPy and CUDA versions only")

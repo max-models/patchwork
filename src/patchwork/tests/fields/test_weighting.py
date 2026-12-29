@@ -7,18 +7,20 @@ import numpy as np
 import pytest
 from maybempi import MPI
 
-from patchwork import CUBIC, LINEAR, QUADRATIC, BlockGrid, Field, Weighting
+from patchwork import CUBIC, LINEAR, QUADRATIC, BlockGrid, Field, UniformMesh, Weighting
 
 
 def _field(ndim, periodic=None, components=1, **kwargs):
     return Field(
-        ndim=ndim,
-        lower_bound=(0.0,) * ndim,
-        upper_bound=(1.0,) * ndim,
-        num_gridpoints=(11, 9, 7)[:ndim],
+        UniformMesh(
+            ndim=ndim,
+            lower_bound=(0.0,) * ndim,
+            upper_bound=(1.0,) * ndim,
+            num_gridpoints=(11, 9, 7)[:ndim],
+            periodic=periodic,
+            **kwargs,
+        ),
         num_components=components,
-        periodic=periodic,
-        **kwargs,
     )
 
 
@@ -93,7 +95,7 @@ def test_constant_and_linear_fields_are_gathered_exactly_inside(ndim, weighting)
     """Both weightings sum to one and reproduce a linear function away from the edges."""
     field = _field(ndim)
     nodes = np.meshgrid(
-        *(np.linspace(0.0, 1.0, n) for n in field.num_gridpoints), indexing="ij"
+        *(np.linspace(0.0, 1.0, n) for n in field.mesh.num_gridpoints), indexing="ij"
     )
     field.set_field_data(2.0 + sum((d + 1) * x for d, x in enumerate(nodes)))
     rng = np.random.default_rng(3)
@@ -120,7 +122,7 @@ def test_quadratic_deposit_keeps_all_the_charge(ndim, periodic):
 
 def test_quadratic_weights_of_a_marker_on_a_node_and_between_two():
     field = _field(1)
-    dx = float(field.grid_spacing[0])
+    dx = float(field.mesh.grid_spacing[0])
     field.scatter(np.array([[5 * dx]]), 1.0, QUADRATIC)  # on node 5
     field.scatter(np.array([[2.5 * dx]]), 8.0, QUADRATIC)  # midway: nodes 2 and 3
     np.testing.assert_allclose(
@@ -154,11 +156,13 @@ def test_1d_linear_deposit_past_a_bounded_end_stays_on_the_edge_node():
 def test_1d_linear_gather_wraps_on_a_periodic_axis():
     """It used to clamp: the last cell read the last node only."""
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        num_gridpoints=4,
-        periodic=True,
+        UniformMesh(
+            ndim=1,
+            lower_bound=(0.0,),
+            upper_bound=(1.0,),
+            num_gridpoints=4,
+            periodic=True,
+        )
     )
     field.set_field_data(np.array([0.0, 1.0, 2.0, 3.0]))
     gathered = np.asarray(xp.to_numpy(field.gather(np.array([[0.875, 1.125]]))))
@@ -175,15 +179,15 @@ def test_values_must_match_the_components():
 
 def test_the_block_grid_inside_the_domain_leaves_out_halos_beyond_bounded_edges():
     field = _field(2, periodic=(True, False), comm=MPI.COMM_SELF, num_ghost_points=2)
-    whole = field.block_grid(cpu=True)
-    inside = field.block_grid(cpu=True, inside_domain=True)
+    whole = field.mesh.block_grid(cpu=True)
+    inside = field.mesh.block_grid(cpu=True, inside_domain=True)
     assert tuple(whole.num_gridpoints) == (15, 13)
     assert whole.index == (slice(0, 15), slice(0, 13))
     # the periodic axis keeps its halo nodes (the wrapped nodes), the bounded one not
     assert tuple(inside.num_gridpoints) == (15, 9)
     assert inside.index == (slice(0, 15), slice(2, 11))
     assert inside.geometry[1] == pytest.approx(0.0)  # lower y: the domain edge
-    assert inside.geometry[0] == pytest.approx(-2 * float(field.grid_spacing[0]))
+    assert inside.geometry[0] == pytest.approx(-2 * float(field.mesh.grid_spacing[0]))
     assert field.local_with_halos[inside.index].shape == (15, 9, 1)
 
 

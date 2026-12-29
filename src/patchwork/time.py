@@ -415,6 +415,7 @@ class TimeStepper:
                 "split": spec["split"],
                 "centering": spec["centering"],
                 "conservative": bool(spec["conservative"]),
+                "num_components": spec["num_components"],
             }
             for hidden in (self._old_names[name], self._between_names[name]):
                 hierarchy.allocate_field(hidden, **options)

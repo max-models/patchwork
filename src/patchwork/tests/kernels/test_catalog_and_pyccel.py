@@ -19,7 +19,7 @@ import cunumpy as xp
 import numpy as np
 import pytest
 
-from patchwork import CUBIC, LINEAR, QUADRATIC, Field
+from patchwork import CUBIC, LINEAR, QUADRATIC, Field, UniformMesh
 from patchwork.kernels.catalog import (
     KERNEL_NAMES,
     KERNELS,
@@ -85,18 +85,20 @@ def _compiled(name):
 def _field(ndim, periodic=None, components=1):
     shape = (13, 9, 7)[:ndim]
     return Field(
-        ndim=ndim,
+        UniformMesh(
+            ndim=ndim,
+            lower_bound=(-0.2, 0.1, 0.0)[:ndim],
+            upper_bound=(1.3, 0.7, 0.9)[:ndim],
+            num_gridpoints=shape,
+            periodic=periodic,
+        ),
         num_components=components,
-        lower_bound=(-0.2, 0.1, 0.0)[:ndim],
-        upper_bound=(1.3, 0.7, 0.9)[:ndim],
-        num_gridpoints=shape,
-        periodic=periodic,
     )
 
 
 def _points(rng, field, n=2000):
-    lower = np.asarray(field.lower_bound)
-    upper = np.asarray(field.upper_bound)
+    lower = np.asarray(field.mesh.lower_bound)
+    upper = np.asarray(field.mesh.upper_bound)
     # include points slightly outside: clamped on bounded axes, wrapped on periodic;
     # component-major (ndim, N)
     return (lower - 0.05)[:, None] + (upper - lower + 0.1)[:, None] * rng.random(
@@ -174,8 +176,8 @@ def test_deposit_and_gather_are_transposes(ndim, periodic, weighting):
     field = _field(ndim, (periodic,) * ndim)
     density = _field(ndim, (periodic,) * ndim)
     field.local_with_halos[...] = rng.normal(size=field.local_with_halos.shape)
-    lower = np.asarray(field.lower_bound)
-    upper = np.asarray(field.upper_bound)
+    lower = np.asarray(field.mesh.lower_bound)
+    upper = np.asarray(field.mesh.upper_bound)
     points = lower[:, None] + (upper - lower)[:, None] * rng.random((ndim, 500))
     charges = rng.normal(size=500)
 

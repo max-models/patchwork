@@ -584,6 +584,7 @@ def gradient_tags(
         raise NotImplementedError(
             f"gradient_tags takes cell- or node-centered fields, not {spec['centering']}s"
         )
+    hierarchy._needs_scalar(name, "gradient_tags")
     fast = _gradient_tags_2d(hierarchy, name, spec, threshold)
     if fast is not None:
         return fast

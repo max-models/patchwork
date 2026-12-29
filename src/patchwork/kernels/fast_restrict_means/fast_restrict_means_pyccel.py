@@ -10,6 +10,7 @@ def fast_restrict_means(
     offsets: "int[:]",
     data: "float[:]",
     means: "float[:]",
+    components: int,
 ) -> None:
     """Average local fine patches into local coarse cells or into ``means``."""
     raise NotImplementedError("the compiled fast_restrict_means kernel is unavailable")
