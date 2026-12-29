@@ -1,0 +1,54 @@
+# Every kind of run of the scaling campaign, small: the cases of profiling/poisson_3d.toml,
+# halos.toml and markers.toml, through the same launcher, environment and packaging.
+#
+#   scope-profiler jobs run benchmarks/scaling/smoke.toml [--cluster-config <preset>]
+#
+# Run it on the machine of the campaign first: it finds a wrong MPI, module or account in a few
+# minutes, and leaves the compiled kernels in their cache, so that the ranks of the first large run do not
+# all build them. Its times say nothing about scaling.
+
+[case]
+label = "scaling_smoke"
+name = "Scaling campaign, smoke test"
+command = ["python", "{case_dir}/run_code.py", "--profile-out", "{profile}", "{args}"]
+postprocess = ["python", "{case_dir}/run_code.py", "--merge", "{run_dir}", "{profile}", "{args}"]
+inputs = [
+  "../amrex/bench_solve.py",
+  "../amrex/bench_mesh.py",
+  "../amrex/bench_particles.py",
+  "../amrex/profiled.py",
+  "../amrex/run_code.py",
+]
+env = { OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" }
+
+[variants.poisson]
+args = ["--driver", "bench_solve", "--ndim", "3", "--n", "32", "--box", "16", "--backend", "distributed-multigrid", "--placement", "hilbert", "--repeats", "2"]
+[variants.poisson_weak]
+args = ["--driver", "bench_solve", "--ndim", "3", "--n", "32", "--box", "16", "--backend", "distributed-multigrid", "--placement", "hilbert", "--repeats", "2", "--weak"]
+[variants.halos_2d]
+args = ["--driver", "bench_mesh", "--ndim", "2", "--n", "256", "--tile", "16", "--box", "32", "--placement", "hilbert"]
+[variants.halos_3d_weak]
+args = ["--driver", "bench_mesh", "--ndim", "3", "--n", "32", "--tile", "16", "--box", "16", "--placement", "hilbert", "--weak"]
+[variants.markers]
+args = ["--driver", "bench_particles", "--n", "64", "--box", "16", "--count", "500000", "--placement", "hilbert"]
+[variants.markers_weak]
+args = ["--driver", "bench_particles", "--n", "64", "--box", "16", "--count", "250000", "--placement", "hilbert", "--weak"]
+
+[[launch]]
+ntasks = [1, 2, 4]
+args = ["--code", "patchwork"]
+sbatch = { time = "00:05:00" }
+metadata = { code = "patchwork" }
+
+[[launch]]
+ntasks = 2
+args = ["--code", "patchwork"]
+sbatch = { time = "00:05:00", cpus_per_task = 2 }
+env = { OMP_NUM_THREADS = "2", SRUN_CPUS_PER_TASK = "2", OMPI_MCA_hwloc_base_binding_policy = "none", PRTE_MCA_hwloc_default_binding_policy = "none" }
+metadata = { code = "patchwork", threads = "2 threads" }
+
+[[launch]]
+ntasks = [1, 2, 4]
+args = ["--code", "amrex"]
+sbatch = { time = "00:05:00" }
+metadata = { code = "amrex" }

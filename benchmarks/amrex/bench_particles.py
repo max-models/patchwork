@@ -1,7 +1,7 @@
 """patchwork + mpiparticles side of the marker benchmark against AMReX (B6).
 
 The case of ``cpp/bench_particles.cpp``: the hierarchy of ``bench_solve.py`` with every
-level cut into patches of at most 64 cells per axis (``placement="balanced"`` under MPI),
+level cut into patches of at most ``--box`` cells per axis (64), spread by ``--placement``,
 markers from a Gaussian of width 0.15 around the centre, unit charges, held in an
 mpiparticles `ParticleStore`. Times (median):
 
@@ -20,7 +20,6 @@ of the profile's ``b6.*`` regions.
 from __future__ import annotations
 
 import argparse
-import itertools
 import time
 from contextlib import nullcontext
 
@@ -32,27 +31,18 @@ from mpi4py import MPI
 from patchwork import AMRHierarchy
 
 
-def boxes(lo: int, hi: int, size: int, ndim: int) -> list[tuple]:
-    """The box ``[lo, hi)^ndim`` cut into boxes of at most ``size`` per axis."""
-    edges = list(range(lo, hi, size)) + [hi]
-    pieces = list(zip(edges[:-1], edges[1:], strict=True))
-    return [tuple(p) for p in itertools.product(pieces, repeat=ndim)]
-
-
-def hierarchy(ndim: int, n: int, nlevels: int, comm) -> AMRHierarchy:
-    """The levels of ``bench_solve.py``, in patches of at most 64 cells."""
+def hierarchy(args: argparse.Namespace, comm) -> AMRHierarchy:
+    """The levels of ``bench_solve.py``, in patches of at most ``--box`` cells."""
+    levels = profiled.nested(args.n, args.nlevels, args.box, args.ndim)
     mesh = AMRHierarchy(
-        base_shape=(n,) * ndim,
-        base_boxes=boxes(0, n, 64, ndim),
-        placement="balanced",
+        base_shape=(args.n,) * args.ndim,
+        base_boxes=levels[0],
+        placement=profiled.placement(args.placement, levels, comm.size),
         comm=comm,
     )
-    lo, hi = 0, n
-    for level in range(1, nlevels):
-        quarter = (hi - lo) // 4
-        lo, hi = 2 * (lo + quarter), 2 * (hi - quarter)
-        for box in boxes(lo, hi, 64, ndim):
-            mesh.add_patch(level=level, box=box)
+    for level in range(1, args.nlevels):
+        for patch in levels[level]:
+            mesh.add_patch(level=level, box=patch)
     return mesh
 
 
@@ -98,7 +88,7 @@ def part(name: str, repeat: int, store) -> object:
 def run(args: argparse.Namespace, comm) -> dict:
     """Migrate, deposit, gather and sort ``repeats + 1`` times; the JSON line."""
     rank, size = comm.rank, comm.size
-    mesh = hierarchy(args.ndim, args.n, args.nlevels, comm)
+    mesh = hierarchy(args, comm)
     mesh.allocate_field("rho", centering="node", halo=1)
     rng = np.random.default_rng(1 + rank)
     local = args.count // size + (rank < args.count % size)
@@ -143,13 +133,17 @@ def run(args: argparse.Namespace, comm) -> dict:
                 timings, (t1 - t0, t2 - deposit_start, t3 - t2, t4 - t3), strict=True
             ):
                 timings[name].append(value)
+    held = comm.allgather(store.num_alive)
     return {
         "ndim": args.ndim,
         "n_cell": args.n,
         "nlevels": args.nlevels,
         "ranks": size,
-        "markers": comm.allreduce(store.num_alive),
+        "markers": sum(held),
+        # the markers of the fullest rank over the mean
+        "marker_imbalance": max(held) * size / sum(held),
         **{f"{k}_s": float(np.median(v)) for k, v in timings.items()},
+        "peak_mb": max(comm.allgather(profiled.peak_mb())),
     }
 
 
@@ -161,10 +155,11 @@ def main() -> None:
     parser.add_argument("--nlevels", type=int, default=3)
     parser.add_argument("--count", type=int, default=100_000)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--placement", default="balanced")
     profiled.add_arguments(parser)
     args = parser.parse_args()
     comm = MPI.COMM_WORLD
-    # patches of at most 64 cells per axis: n stays a multiple of 16
+    # each level covers the middle half of the one below: n stays a multiple of 16
     if args.weak:
         args.n = profiled.weak(args.n, args.ndim, 16, comm.size)
         args.count *= comm.size
