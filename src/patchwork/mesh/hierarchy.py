@@ -2419,14 +2419,17 @@ class AMRHierarchy:
                         base_y,
                         ratio,
                     )
-                    each_component(
-                        old_data,
-                        new_data,
-                        new_flat.components,
-                        lambda source, target, tables=tables: raw(
-                            source, target, *tables
-                        ),
-                    )
+                    if new_flat.components == 1:
+                        raw(old_data, new_data, *tables)
+                    else:
+                        each_component(
+                            old_data,
+                            new_data,
+                            new_flat.components,
+                            lambda source, target, tables=tables: raw(
+                                source, target, *tables
+                            ),
+                        )
                     to_target(new_data, new_flat.data)
             else:
                 moved = _transfer_distributed_2d(self, new, names, raw)
