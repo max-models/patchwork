@@ -1,4 +1,6 @@
-r"""A T-shaped domain: a bar with a stem, refined at its two inner corners.
+r"""T-shaped domain with patches.
+
+A T-shaped domain: a bar with a stem, refined at its two inner corners.
 
 The bar is $3 \times 1$ and the stem below its middle $1 \times 1$. The foot
 of the stem is held at 1 V and the two ends of the bar are grounded; no flux
