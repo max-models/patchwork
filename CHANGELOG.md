@@ -94,6 +94,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `AMRHierarchy.save` with an h5py built for MPI writes the description of the patches once, on rank 0, before the ranks open the
+  file together; it wrote it twice, first into a trial file and then on every rank. A full disk at that
+  point raises on every rank and no longer ends the job. The arrays of the description come from NumPy and not from a loop over
+  the patches per field, with every h5py.
 - `Field` has a mesh instead of being a grid: `Field(UniformMesh(ndim, lower_bound, ...), num_components=3)`, and
   `field.mesh.grid_spacing`, `field.mesh.get_grid_points()`, `field.mesh.block_grid()`, `field.mesh.comm`, ... for what was on the field.
   `Field.on_grid` and `Field.from_array` take the same arguments as before. `Field.set_node_cuts` gives the field a new mesh.
