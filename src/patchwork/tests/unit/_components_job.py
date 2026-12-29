@@ -49,7 +49,28 @@ CASES = [
 ]
 
 
-def mesh_of(ndim: int, placed: str = "spread", periodic: bool = True) -> AMRHierarchy:
+#: Refinement ratios that differ between the axes and the levels.
+RATIOS: tuple[Any, ...] = (
+    [4, 2],
+    (2, 1),
+    (4, 2),
+    [2, (1, 2)],
+    (2, 1, 1),
+    [(1, 2, 4), (2, 1, 1)],
+)
+#: The operations with these ratios.
+RATIO_CASES = [
+    (operation, ratio, centering)
+    for ratio in RATIOS
+    for operation, ndim, centering in CASES
+    if ndim
+    == (1 if ratio == [4, 2] else len(ratio if isinstance(ratio, tuple) else ratio[1]))
+]
+
+
+def mesh_of(
+    ndim: int, placed: str = "spread", periodic: bool = True, ratio: Any = 2
+) -> AMRHierarchy:
     """Three levels with patches that touch, on ranks chosen by ``placed``.
 
     ``"spread"`` one patch after the other over the ranks, ``"split"`` the base patches
@@ -72,16 +93,27 @@ def mesh_of(ndim: int, placed: str = "spread", periodic: bool = True) -> AMRHier
         base_boxes=base,
         base_ranks=ranks,
         placement="balanced" if placed == "spread" else "all",
+        refinement_ratio=ratio,
         comm=MPI.COMM_WORLD,
     )
+    one, two = mesh.level_ratio(1), mesh.level_ratio(2)
+    first = tuple((2 * r, 5 * r) for r in one)
     patches = [
-        (1, ((4, 10),) * ndim),
-        (1, ((10, 14),) + ((4, 10),) * (ndim - 1)),
-        (2, ((12, 18),) * ndim),
+        (1, first),
+        (1, ((5 * one[0], 7 * one[0]), *first[1:])),
+        # up to the middle of a base cell, where the levels have a cell face there
+        (2, tuple((3 * r * s, 9 * r // 2 * s) for r, s in zip(one, two, strict=True))),
     ]
     for i, (level, box) in enumerate(patches):
         mesh.add_patch(level=level, box=box, ranks=(i + 1) % holders)
     return mesh
+
+
+def ratio_mesh(ratio: Any, placed: str = "spread") -> AMRHierarchy:
+    """`mesh_of` with one of `RATIOS`."""
+    last = ratio if isinstance(ratio, tuple) else ratio[1]
+    ndim = len(last) if isinstance(last, tuple) else 1
+    return mesh_of(ndim, placed, ratio=ratio)
 
 
 def names(name: str = "v") -> list[str]:
@@ -290,6 +322,8 @@ def device() -> None:
             mesh = mesh_of(ndim)
             compare(operation, mesh, centering, dtype=dtype)
             assert xp.is_gpu(mesh.storage("v").data)
+    for operation, ratio, centering in RATIO_CASES:
+        compare(operation, ratio_mesh(ratio), centering)
     assert len(list(storages(mesh_of(2)))) == 3
     print(f"DEVICE_COMPONENTS_OK {len(CASES)}", flush=True)
 
@@ -308,6 +342,17 @@ def main() -> None:
                 except Exception as error:
                     raise RuntimeError(
                         f"{placed} {operation} {ndim}D {centering}"
+                    ) from error
+            for operation, ratio, centering in RATIO_CASES:
+                if ratio not in ((2, 1), RATIOS[-1]) or centering not in CENTERINGS[1]:
+                    continue
+                if placed != "spread" and operation == "regrid":
+                    continue  # the new patches are thinner than the ranks are many
+                try:
+                    compare(operation, ratio_mesh(ratio, placed), centering)
+                except Exception as error:
+                    raise RuntimeError(
+                        f"{placed} {operation} {ratio} {centering}"
                     ) from error
             assert len(list(storages(mesh_of(2, placed)))) == 3
             compare("regrid", mesh_of(2, placed), "cell", conservative=True)
