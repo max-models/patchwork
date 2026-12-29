@@ -1290,8 +1290,7 @@ class AutoBackend(Backend):
     distributed backend: `"distributed-multigrid"` for every system the
     geometric multigrid supports, else PETSc (mapped patches). When PETSc or
     pyamg is missing, `resolve` falls back to the available distributed path
-    and its reason says so. Where refinement ratios differ between axes or levels
-    `NodalPoisson` sets ``distributed`` to false: then every rank solves the whole system.
+    and its reason says so.
     """
 
     name = "auto"

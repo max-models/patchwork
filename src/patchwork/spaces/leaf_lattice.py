@@ -10,10 +10,10 @@ lattice,
   weights (`interpolation` from a coarser space, `reduction` for the hanging nodes).
 
 A lattice point is a node if it is a corner of a leaf cell next to it, and it hangs if it
-is no corner of the coarsest one: with spans that are powers of the refinement ratio, if
-the largest span around it does not divide its coordinates. The numbers and weights are
-those of `patchwork.spaces.nodes.CompositeNodes`; the cost grows with the points asked
-for, not with the mesh.
+is no corner of the coarsest one: the spans along every axis divide each other, so the
+largest span around it along an axis does not divide its coordinate there. The numbers
+and weights are those of `patchwork.spaces.nodes.CompositeNodes`; the cost grows with the
+points asked for, not with the mesh.
 """
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ class LeafLattice:
 
     Attributes:
         cells: The cells of the finest lattice along each axis.
-        spans: The finest cells along a cell of each patch, in the order of the patches.
+        spans: The finest cells along a cell of each patch and axis, ``(patches, ndim)``.
     """
 
     def __init__(self, hierarchy: AMRHierarchy) -> None:
@@ -113,11 +113,13 @@ class LeafLattice:
         self.cells = np.asarray(hierarchy.level_shape(self.finest), dtype=np.int64)
         self.periodic = tuple(bool(p) for p in hierarchy.periodic)
         patches = hierarchy.patches
-        ratio = hierarchy.uniform_ratio("LeafLattice")
         self.levels = np.array([patch.level for patch in patches], dtype=np.int64)
-        self.spans = ratio ** (self.finest - self.levels)
+        self.spans = np.array(
+            [hierarchy.level_scale(self.finest, int(level)) for level in self.levels],
+            dtype=np.int64,
+        ).reshape(len(patches), self.ndim)
         boxes = np.array([patch.box for patch in patches], dtype=np.int64)
-        boxes = boxes.reshape(-1, self.ndim, 2) * self.spans[:, None, None]
+        boxes = boxes.reshape(-1, self.ndim, 2) * self.spans[:, :, None]
         self.lower, self.upper = boxes[..., 0], boxes[..., 1]
         self.corners = corner_offsets(self.ndim)
         #: The patches from the coarsest level up: a finer one covers those before it.
@@ -174,7 +176,7 @@ class LeafLattice:
         last = [np.searchsorted(cut, upper[:, a]) + 1 for a, cut in enumerate(cuts)]
         # those of one level do not overlap: the many small ones of a shape together
         first, last = np.column_stack(first), np.column_stack(last)
-        for same in alike(np.column_stack((self.levels[patches], last - first))):
+        for same in alike(np.hstack((self.levels[patches, None], last - first))):
             if same.size == 1:
                 box = zip(first[same[0]], last[same[0]], strict=True)
                 table[tuple(itertools.starmap(slice, box))] = patches[same[0]]
@@ -214,8 +216,9 @@ class LeafLattice:
         return self.patches_at(cells.reshape(-1, self.ndim)).reshape(cells.shape[:2])
 
     def spans_of(self, patches: np.ndarray) -> np.ndarray:
-        """The spans of the cells of ``patches``; 0 for -1."""
-        return np.append(self.spans, 0)[patches]
+        """The spans of the cells of ``patches``, ``(n, ndim)``; 0 for -1."""
+        empty = np.zeros((1, self.ndim), dtype=np.int64)
+        return np.concatenate((self.spans, empty))[patches]
 
     # Patches near boxes ----------------------------------------------------------#
     def touching(
@@ -271,7 +274,7 @@ class LeafLattice:
             return np.zeros(len(points), dtype=bool)
         patches = self.around(points) if patches is None else patches
         largest = self.spans_of(patches).max(axis=1)
-        return np.any(points % largest[:, None] != 0, axis=1)
+        return np.any(points % largest != 0, axis=1)
 
     def grid_keys(self, axes: list[np.ndarray]) -> np.ndarray:
         """The keys of grids of points from their coordinates, one ``(k, n)`` per axis."""
@@ -290,13 +293,13 @@ class LeafLattice:
         """
         keys = [np.zeros(0, dtype=np.int64)]
         near = np.unique(self.touching(lower, upper, range(1, self.finest + 1))[1])
-        counts = (self.upper - self.lower)[near] // self.spans[near, None]
-        for same in alike(np.column_stack((self.levels[near], counts))):
+        counts = (self.upper - self.lower)[near] // self.spans[near]
+        for same in alike(np.hstack((self.levels[near, None], counts))):
             patches = near[same]
             span = self.spans[patches[0]]
             axes = []
             for axis, n in enumerate(counts[same[0]]):
-                values = self.lower[patches, axis, None] + np.arange(n + 1) * span
+                values = self.lower[patches, axis, None] + np.arange(n + 1) * span[axis]
                 if self.periodic[axis]:
                     values %= self.cells[axis]
                 axes.append(values)
@@ -317,7 +320,7 @@ class LeafLattice:
         low = np.zeros(self.ndim, dtype=np.int64) if low is None else low
         high = self.cells if high is None else high
         keys, suspects = [], []
-        near = np.ones(self.spans.size, dtype=bool)
+        near = np.ones(self.levels.size, dtype=bool)
         for axis in range(self.ndim):
             if not self.periodic[axis]:
                 near &= self.lower[:, axis] <= high[axis]
@@ -326,15 +329,15 @@ class LeafLattice:
         near = np.flatnonzero(near)
         if not near.size:
             return np.zeros((0, self.ndim), dtype=np.int64), np.zeros(0, dtype=bool)
-        counts = (self.upper - self.lower)[near] // self.spans[near, None]
-        for same in alike(np.column_stack((counts, self.levels[near]))):
+        counts = (self.upper - self.lower)[near] // self.spans[near]
+        for same in alike(np.hstack((counts, self.levels[near, None]))):
             count, patches = counts[same[0]], near[same]
             span, level = self.spans[patches[0]], self.levels[patches[0]]
             key = np.zeros((patches.size,) + (1,) * self.ndim, dtype=np.int64)
             edge = np.zeros(key.shape, dtype=bool)
             inside = np.ones(key.shape, dtype=bool)
             for axis, n in enumerate(count):
-                values = self.lower[patches, axis, None] + np.arange(n + 1) * span
+                values = self.lower[patches, axis, None] + np.arange(n + 1) * span[axis]
                 if self.periodic[axis]:
                     values %= self.cells[axis]
                 chosen = (values >= low[axis]) & (values <= high[axis])
@@ -388,7 +391,8 @@ class LeafLattice:
             part = fraction[:, axis, None]
             weights = np.concatenate((weights * (1.0 - part), weights * part), axis=1)
         row, corner = np.nonzero(weights)
-        points = lower[row] + self.corners[corner] * span[row, None]
+        span = span[:, None] if span.ndim == 1 else span
+        points = lower[row] + self.corners[corner] * span[row]
         return row, self.keys(self.wrap(points)), weights[row, corner]
 
     def reduction(self, keys: np.ndarray) -> tuple[np.ndarray, sparse.csr_matrix]:
@@ -407,12 +411,11 @@ class LeafLattice:
             return found, sparse.csr_matrix(ones, shape=(count, found.size))
         points = points[hangs]
         spans = self.spans_of(self.around(points))
-        coarsest = spans.argmax(axis=1)
+        # the coarsest leaf cell at the node: the one with the largest span product
+        coarsest = np.prod(spans, axis=2).argmax(axis=1)
         span = spans[np.arange(hangs.size), coarsest]
-        lower = (points - 1 + self.corners[coarsest]) // span[:, None] * span[:, None]
-        row, corner, weight = self._in_cells(
-            lower, span, (points - lower) / span[:, None]
-        )
+        lower = (points - 1 + self.corners[coarsest]) // span * span
+        row, corner, weight = self._in_cells(lower, span, (points - lower) / span)
         corners, column = unique_places(corner)
         below, chain = self.reduction(corners)
         own = np.setdiff1d(np.arange(count), hangs)
@@ -465,7 +468,7 @@ class LeafLattice:
         span = self.spans_of(patch)
         if not span.all():
             raise RuntimeError("a point to interpolate to is outside the domain")
-        lower = lower // span[:, None] * span[:, None]
+        lower = lower // span * span
         fraction = np.empty(points.shape)
         for axis in range(self.ndim):
             position = np.arange(finer.cells[axis] + 1) / scale[axis]
@@ -477,7 +480,9 @@ class LeafLattice:
                 logical = logical / self.hierarchy.spacing(self.finest)[axis]
                 shared = np.arange(position.size) % scale[axis] == 0
                 position = np.where(shared, position, logical)
-            fraction[:, axis] = (position[points[:, axis]] - lower[:, axis]) / span
+            fraction[:, axis] = (position[points[:, axis]] - lower[:, axis]) / span[
+                :, axis
+            ]
         row, corner, weight = self._in_cells(lower, span, fraction)
         corners, column = unique_places(corner)
         found, chain = self.reduction(corners)

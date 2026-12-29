@@ -11,7 +11,19 @@ from maybempi import MPI
 from patchwork import AMRHierarchy, CellOperator, NodalPoisson
 
 WORLD = MPI.COMM_WORLD
-CASES = (((32, 24), (2, 1)), ((32, 24), (4, 2)), ((32, 24), [(2, 1), (1, 2)]))
+CASES = (
+    ((32, 24), (2, 1)),
+    ((32, 24), (4, 2)),
+    ((32, 24), (3, 2)),
+    ((32, 24), [(2, 1), (1, 2)]),
+    ((32, 24), [2, 3]),
+)
+
+
+def canonical(solver, values: np.ndarray) -> np.ndarray:
+    """``values`` on the solver's nodes, in one lattice order on any number of ranks."""
+    lattice = np.asarray(solver.nodes.lattice)
+    return values[np.lexsort(lattice.T[::-1])]
 
 
 def results(comm, shape, ratio) -> list[np.ndarray]:
@@ -22,14 +34,14 @@ def results(comm, shape, ratio) -> list[np.ndarray]:
     points, charges = rng.random((2, 400)), rng.random(400)
     mine = slice(comm.Get_rank(), None, comm.Get_size())
     found = []
-    for backend in ("lu", "multigrid", "auto"):
+    for backend in ("lu", "multigrid", "distributed-multigrid", "auto"):
         solver = NodalPoisson(mesh, backend=backend)
         charge = solver.nodes.deposit(points[:, mine], charges[mine])
-        found.append(solver.solve(charge=comm.allreduce(charge)))
+        found.append(canonical(solver, solver.solve(charge=comm.allreduce(charge))))
     # each rank keeps the charge of the nodes it owns
     nodes = solver.nodes
     part = nodes.deposit_owned(points[:, mine], charges[mine])
-    found.append(nodes.fetch(np.arange(nodes.num_nodes))(part))
+    found.append(canonical(solver, nodes.fetch(np.arange(nodes.num_nodes))(part)))
     for backend in ("lu", "auto"):
         found.append(CellOperator(mesh, backend=backend).solve(1.0))
     return found
