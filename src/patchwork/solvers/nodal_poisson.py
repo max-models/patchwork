@@ -1159,7 +1159,7 @@ class NodalPoisson:
         if self._extrapolates or old._extrapolates:
             return None  # a ghost may take its value from beyond the cells of a row
         nodes = cast(CompositeNodes, self.nodes)
-        cells = np.zeros(nodes.cell_span.size, dtype=bool)
+        cells = np.zeros(nodes.cell_patch.size, dtype=bool)
         for new_values, old_values in (
             (self._tensor, old._tensor),
             (self._edge_scale, old._edge_scale),

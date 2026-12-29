@@ -1460,6 +1460,11 @@ class CompositeNodes:
 
     def _deposit_maps(self, *, on_device: bool) -> tuple[Any, ...]:
         """The arguments of the deposit kernels that describe the mesh, on the host or device."""
+        if self.cell_span.ndim > 1:
+            raise NotImplementedError(
+                "the deposit and gather kernels need levels refined alike along all axes, "
+                f"the refinement ratio is {self.hierarchy.refinement_ratio}"
+            )
         if self._maps is None:
 
             def as64(array: np.ndarray) -> np.ndarray:

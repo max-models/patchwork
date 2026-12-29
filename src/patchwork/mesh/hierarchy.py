@@ -1337,11 +1337,11 @@ class AMRHierarchy:
 
     @property
     def isotropic(self) -> bool:
-        """Whether every level is refined alike along all axes (levels may still differ)."""
+        """Whether each level there is refined alike along all axes (levels may differ)."""
         ratio = self.refinement_ratio
         return isinstance(ratio, int) or all(
             len(set(self.level_ratio(level))) == 1
-            for level in range(1, max(self.max_level, 1) + 1)
+            for level in range(1, self.max_level + 1)
         )
 
     def uniform_ratio(self, what: str) -> int:
