@@ -1365,6 +1365,11 @@ class AutoBackend(Backend):
             if size == 1:
                 return multigrid, "distributed-multigrid on one rank (large mesh)"
             return multigrid, f"distributed-multigrid on {size} ranks"
+        from patchwork.solvers.multigrid import MultigridBackend  # noqa: PLC0415
+
+        if MultigridBackend().unsupported(system) is None:
+            # refinement ratios that differ between axes or levels
+            return MultigridBackend(), "multigrid, the whole system on every rank"
         # geometric multigrid refuses it (mapped patches): PETSc on several ranks
         from patchwork.solvers.distributed import has_petsc  # noqa: PLC0415
 

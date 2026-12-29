@@ -1335,6 +1335,15 @@ class AMRHierarchy:
         """Cells of ``level`` along one cell of level ``below`` (the base), per axis."""
         return scale_of_level(self.refinement_ratio, self.ndim, level, below)
 
+    @property
+    def isotropic(self) -> bool:
+        """Whether every level is refined alike along all axes (levels may still differ)."""
+        ratio = self.refinement_ratio
+        return isinstance(ratio, int) or all(
+            len(set(self.level_ratio(level))) == 1
+            for level in range(1, max(self.max_level, 1) + 1)
+        )
+
     def uniform_ratio(self, what: str) -> int:
         """The one refinement ratio of all axes and levels, which ``what`` needs.
 

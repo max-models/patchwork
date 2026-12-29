@@ -121,6 +121,8 @@ class PatchMove:
         # the patches are in the order of their levels
         if old[:-1] != new[:-1] or old[-1][-1][0] != new[-1][-1][0]:
             return None
+        if not isinstance(new[1], int):
+            return None  # the splices take one refinement ratio for all axes and levels
         # a patch that only changed its ranks is on both sides: twice in the list
         parts = sorted(
             entry[:2] for entry in set(old[-1]).symmetric_difference(new[-1])

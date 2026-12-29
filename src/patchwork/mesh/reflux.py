@@ -145,9 +145,9 @@ class FluxRegister:
         for axis in range(hierarchy.ndim):
             faces = cells.faces(axis)
             low, high = faces["low"], faces["high"]
-            mixed = cells.span[low] != cells.span[high]
+            mixed = cells.level[low] != cells.level[high]
             low, high = low[mixed], high[mixed]
-            fine_low = cells.span[low] < cells.span[high]
+            fine_low = cells.level[low] > cells.level[high]
             coarse = np.where(fine_low, high, low)
             # the side of the cell the face is on: 1 above it, 0 below
             coarse_side = (~fine_low).astype(np.int64)

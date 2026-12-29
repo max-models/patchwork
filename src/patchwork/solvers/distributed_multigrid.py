@@ -1929,7 +1929,13 @@ class DistributedMultigridBackend(Backend):
         }
 
     def unsupported(self, system: LinearSystem) -> str | None:
-        """What `MultigridBackend` cannot solve either (mapped patches)."""
+        """What `MultigridBackend` cannot solve either, and refinement ratios that differ."""
+        ratio = system.nodes.hierarchy.refinement_ratio
+        if not isinstance(ratio, int):
+            return (
+                "the 'distributed-multigrid' backend needs one refinement ratio for all "
+                f"axes and levels, the hierarchy has {ratio}: use 'multigrid' or 'lu'"
+            )
         return MultigridBackend().unsupported(system)
 
     def setup(self, system: LinearSystem) -> DistributedMultigrid:

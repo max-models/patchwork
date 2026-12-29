@@ -136,6 +136,7 @@ from patchwork.spaces.boundaries import (
     faces_of,
 )
 from patchwork.spaces.cells import CellValue, CompositeCells
+from patchwork.spaces.leaves import span_along
 from patchwork.spaces.mass import index_type
 from patchwork.spaces.moves import (
     CellChange,
@@ -1432,7 +1433,7 @@ class CellOperator:
         the sign of a mirror image).
         """
         cells = self.cells
-        span = cells.span[coarse]
+        span = span_along(cells.span, other)[coarse]
         lattice = cells.lattice[coarse]
         # physical positions along the face: its middle, the coarse centre and
         # (below) its neighbours', which differ in size from it on a graded axis
@@ -1456,9 +1457,9 @@ class CellOperator:
             found = np.full(coarse.size, -1, dtype=np.int64)
             found[inside] = cells.owner[tuple(spot[inside].T)]
             valid = found >= 0
-            valid[valid] &= (cells.span[found[valid]] == span[valid]) & np.all(
-                cells.lattice[found[valid]] == spot[valid], axis=1
-            )
+            valid[valid] &= (
+                cells.level[found[valid]] == cells.level[coarse[valid]]
+            ) & np.all(cells.lattice[found[valid]] == spot[valid], axis=1)
             valid[valid] &= ~self.solid[found[valid]]
             # beyond a symmetric face of the domain: the mirror image
             factor = np.ones(coarse.size)
@@ -1576,7 +1577,7 @@ class CellOperator:
 
         # the next fine cell away from the face
         spot = cells.lattice[fine].copy()
-        step = cells.span[fine]
+        step = span_along(cells.span, axis)[fine]
         spot[:, axis] += np.where(fine_below, -step, step)
         size = cells.owner.shape[axis]
         if cells.hierarchy.periodic[axis]:
@@ -1587,9 +1588,9 @@ class CellOperator:
         inner = np.full(fine.size, -1, dtype=np.int64)
         inner[inside] = cells.owner[tuple(spot[inside].T)]
         has_inner = inner >= 0
-        has_inner[has_inner] &= (cells.span[inner[has_inner]] == step[has_inner]) & (
-            np.all(cells.lattice[inner[has_inner]] == spot[has_inner], axis=1)
-        )
+        has_inner[has_inner] &= (
+            cells.level[inner[has_inner]] == cells.level[fine[has_inner]]
+        ) & (np.all(cells.lattice[inner[has_inner]] == spot[has_inner], axis=1))
         has_inner[has_inner] &= ~self.solid[inner[has_inner]]
         inner = np.where(has_inner, inner, fine)
 
@@ -1822,10 +1823,10 @@ class CellOperator:
         )  # the fine cell, the coarse stencil
         index = np.zeros((low.size, width), dtype=np.int64)
         weight = np.zeros((low.size, width))
-        span_low, span_high = cells.span[low], cells.span[high]
+        level_low, level_high = cells.level[low], cells.level[high]
         index[:, 0] = high
         weight[:, 0] = self._weight(axis, high)
-        same = span_low == span_high
+        same = level_low == level_high
         index[same, 1] = low[same]
         weight[same, 1] = -self._weight(axis, low[same])
         fine_coarse = ~same
@@ -1833,7 +1834,7 @@ class CellOperator:
         fc_faces = fc_distance = fc_position = None
         keep_faces = regular_indices
         if fine_coarse.any() and self.coarse_fine == "conservative":
-            low_fine = span_low < span_high
+            low_fine = level_low > level_high
             fine = np.where(low_fine, low, high)[fine_coarse]
             coarse = np.where(low_fine, high, low)[fine_coarse]
             start_fc, count_fc = start[fine_coarse], count[fine_coarse]
@@ -1863,7 +1864,7 @@ class CellOperator:
         elif fine_coarse.any():
             # the finer cell's value against the coarse one interpolated to the
             # middle of the face, along it
-            low_fine = span_low < span_high
+            low_fine = level_low > level_high
             fine = np.where(low_fine, low, high)[fine_coarse]
             coarse = np.where(low_fine, high, low)[fine_coarse]
             coarse_cells, coarse_weights = self._memo(
@@ -3906,9 +3907,9 @@ class CellOperator:
         size = _extent(count)
         distance = 0.5 * (cells.sizes[low, axis] + cells.sizes[high, axis])
         regular = ~self.solid[low] & ~self.solid[high]
-        span_low, span_high = cells.span[low], cells.span[high]
-        same = regular & (span_low == span_high)
-        mixed = regular & (span_low != span_high)
+        level_low, level_high = cells.level[low], cells.level[high]
+        same = regular & (level_low == level_high)
+        mixed = regular & (level_low != level_high)
         # faces between two cells of one size
         if same.any():
             lo, hi, d = low[same], high[same], distance[same]
@@ -3919,7 +3920,7 @@ class CellOperator:
         # coarse–fine faces: the operator's interpolation of the coarse values
         if mixed.any():
             lo, hi, d = low[mixed], high[mixed], distance[mixed]
-            low_fine = span_low[mixed] < span_high[mixed]
+            low_fine = level_low[mixed] > level_high[mixed]
             fine = np.where(low_fine, lo, hi)
             coarse = np.where(low_fine, hi, lo)
             sign = np.where(low_fine, 1.0, -1.0)  # +1: the coarse cell is above

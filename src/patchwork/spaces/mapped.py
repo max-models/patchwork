@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 
 from patchwork.mesh.mapping import CoordinateMap, quadrature
+from patchwork.spaces.leaves import span_rows
 from patchwork.spaces.mass import (
     center_gradient,
     corner_bits,
@@ -42,7 +43,7 @@ def logical_cells(nodes: Any) -> tuple[np.ndarray, np.ndarray]:
     lower = np.asarray(nodes.hierarchy.lower_bound, dtype=float) + np.asarray(
         nodes.cell_lower, dtype=float
     ) * np.asarray(nodes.hierarchy.spacing(nodes._finest), dtype=float)
-    span = np.asarray(nodes.cell_span, dtype=float)[:, None] * np.asarray(
+    span = span_rows(np.asarray(nodes.cell_span, dtype=float)) * np.asarray(
         nodes.hierarchy.spacing(nodes._finest), dtype=float
     )
     return lower, span
