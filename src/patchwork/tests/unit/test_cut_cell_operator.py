@@ -15,7 +15,7 @@ from patchwork import (
     Neumann,
     implicit_body,
 )
-from patchwork.mesh.mapping import AnnulusMap
+from patchwork.maps.mapping import AnnulusMap
 
 FACES2 = ("x_lower", "x_upper", "y_lower", "y_upper")
 FACES3 = FACES2 + ("z_lower", "z_upper")

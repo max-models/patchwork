@@ -19,8 +19,8 @@ from scipy.interpolate import CubicSpline
 from patchwork.kernels.gather_field_lines import kernel as gather_field_lines
 from patchwork.kernels.gather_line_gradient import kernel as gather_line_gradient
 from patchwork.kernels.scatter_field_lines import kernel as scatter_field_lines
-from patchwork.mesh.flux_surface_map import FluxSurfaceMap
-from patchwork.mesh.polar_map import TURN
+from patchwork.maps.flux_surface_map import FluxSurfaceMap
+from patchwork.maps.polar_map import TURN
 
 __all__ = ["FieldLines"]
 

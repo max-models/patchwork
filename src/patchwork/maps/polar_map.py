@@ -3,7 +3,7 @@ r"""The map of the polar splines: a disc-like cross-section with an axis, straig
 `PolarSplineMap` takes $(s, \theta[, z])$ to physical space. Its circle is a spline curve of
 the space it is used with, so that the coordinates of the disc are functions of that space
 and "smooth at the axis" holds exactly (`patchwork.spaces.polar`). Unlike the maps of
-`patchwork.mesh.mapping` it is singular, at $s = 0$, so a hierarchy does not take it.
+`patchwork.maps.mapping` it is singular, at $s = 0$, so a hierarchy does not take it.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import cunumpy as xp
 import numpy as np
 from methodcard import method
 
-from patchwork.mesh.mapping import CoordinateMap, torus_jacobian
+from patchwork.maps.mapping import CoordinateMap, torus_jacobian
 
 __all__ = ["PolarSplineMap"]
 
@@ -144,7 +144,13 @@ class PolarSplineMap(CoordinateMap):
         self.triangularity = float(triangularity)
         self.major_radius = float(major_radius)
         self.toroidal = bool(toroidal)
+        self.bounds = (
+            (0.0, 1.0),
+            (0.0, TURN),
+            (0.0, TURN if self.toroidal else 1.0),
+        )[: self.ndim]
         self.periodic = (False, True, True)[: self.ndim]
+        self.kinks = ((),) * self.ndim
         self.num_angle = int(num_angle)
         self.cell_size = TURN / self.num_angle
         angles = self.cell_size * np.arange(self.num_angle)

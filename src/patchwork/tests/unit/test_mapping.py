@@ -18,7 +18,7 @@ from patchwork import (
     Dirichlet,
     NodalPoisson,
 )
-from patchwork.mesh.mapping import AnnulusMap, CoordinateMap, IdentityMap, TokamakMap
+from patchwork.maps.mapping import AnnulusMap, CoordinateMap, IdentityMap, TokamakMap
 
 GROUNDED = {
     face: Dirichlet(0.0) for face in ("x_lower", "x_upper", "y_lower", "y_upper")
@@ -79,16 +79,13 @@ class OpenAngle(CoordinateMap):
 
 
 class NoDerivative(CoordinateMap):
-    """A map that forgets its Jacobian."""
+    """A map that gives only its physical point, so its Jacobian is derived."""
 
     ndim = 2
     periodic = (False, False)
 
     def physical(self, logical):
         return logical
-
-    def inverse(self, physical):
-        return physical
 
 
 class MidpointClose(CoordinateMap):
@@ -291,9 +288,13 @@ def test_a_map_and_graded_axes_do_not_combine() -> None:
         )
 
 
-def test_a_map_without_its_derivatives_is_refused() -> None:
-    with pytest.raises(ValueError, match="must provide"):
-        AMRHierarchy((4, 4), map=NoDerivative())
+def test_a_map_with_only_its_physical_formula_is_accepted() -> None:
+    mesh = AMRHierarchy((4, 4), map=NoDerivative())
+    assert mesh.mapped
+    point = (np.array([0.3]), np.array([0.4]))
+    np.testing.assert_allclose(
+        mesh.map.jacobian(point), np.eye(2)[:, :, None], atol=1e-12
+    )
     with pytest.raises(ValueError, match="CoordinateMap"):
         AMRHierarchy((4, 4), map=object())
 
@@ -395,7 +396,7 @@ def test_the_identity_map_is_cartesian_bit_for_bit(map: object) -> None:
 # The Colella map ------------------------------------------------------------------#
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_the_colella_jacobian_det_and_inverse(ndim: int) -> None:
-    from patchwork.mesh.mapping import ColellaMap
+    from patchwork.maps.mapping import ColellaMap
 
     mapping = ColellaMap(ndim, amplitude=0.08, lengths=(2.0, 0.5))
     rng = np.random.default_rng(1)
@@ -423,7 +424,7 @@ def test_the_colella_jacobian_det_and_inverse(ndim: int) -> None:
 
 
 def test_the_colella_map_keeps_the_sides_of_the_rectangle() -> None:
-    from patchwork.mesh.mapping import ColellaMap
+    from patchwork.maps.mapping import ColellaMap
 
     mapping = ColellaMap(2, amplitude=0.05, lengths=(3.0, 2.0))
     t = np.linspace(0.0, 1.0, 11)
@@ -438,7 +439,7 @@ def test_the_colella_map_keeps_the_sides_of_the_rectangle() -> None:
 
 
 def test_the_colella_map_in_a_hierarchy_and_its_refusals() -> None:
-    from patchwork.mesh.mapping import ColellaMap
+    from patchwork.maps.mapping import ColellaMap
 
     hierarchy = AMRHierarchy(
         (8, 8), ((0.0, 1.0), (0.0, 1.0)), periodic=(False, False), map="colella"
@@ -457,7 +458,7 @@ def test_the_colella_map_in_a_hierarchy_and_its_refusals() -> None:
 # The disc with a Cartesian core ----------------------------------------------------#
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_the_core_disc_jacobian_det_and_inverse(ndim: int) -> None:
-    from patchwork.mesh.mapping import CoreDiscMap
+    from patchwork.maps.mapping import CoreDiscMap
 
     mapping = CoreDiscMap(ndim, core=0.4, half_side=0.4, radius=1.3)
     rng = np.random.default_rng(2)
@@ -489,7 +490,7 @@ def test_the_core_disc_jacobian_det_and_inverse(ndim: int) -> None:
 
 
 def test_the_core_disc_is_cartesian_in_the_core_and_circular_at_the_wall() -> None:
-    from patchwork.mesh.mapping import CoreDiscMap
+    from patchwork.maps.mapping import CoreDiscMap
 
     a, radius, core = 0.45, 1.0, 1.0 / 3.0
     mapping = CoreDiscMap(2, core=core, half_side=a, radius=radius)
@@ -512,7 +513,7 @@ def test_the_core_disc_is_cartesian_in_the_core_and_circular_at_the_wall() -> No
 
 
 def test_the_core_disc_fills_the_disc_and_refuses_what_is_not_aligned() -> None:
-    from patchwork.mesh.mapping import CoreDiscMap
+    from patchwork.maps.mapping import CoreDiscMap
 
     hierarchy = AMRHierarchy(
         (24, 24), ((0.0, 1.0), (0.0, 1.0)), periodic=(False, False), map="core_disc"
@@ -578,7 +579,7 @@ def test_restriction_and_regridding_conserve_on_a_map() -> None:
 
 def test_the_core_disc_metric_is_finite_at_the_corner_nodes() -> None:
     """A lumped edge mass evaluates at the corners of the square, where ``DF`` is singular."""
-    from patchwork.mesh.mapping import CoreDiscMap
+    from patchwork.maps.mapping import CoreDiscMap
 
     mapping = CoreDiscMap(2)
     corners = (np.array([0.0, 1.0, 0.0, 1.0]), np.array([0.0, 0.0, 1.0, 1.0]))

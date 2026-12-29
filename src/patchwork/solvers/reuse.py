@@ -106,12 +106,19 @@ def hierarchy_layout(hierarchy: Any) -> tuple:
     )
     mapping = getattr(hierarchy, "map", None)
     mapped = bool(getattr(hierarchy, "mapped", False))
+    # Private attributes are caches (lookup grids, search trees, device copies),
+    # not configuration: only the public attributes define the layout.
+    public = (
+        {key: value for key, value in vars(mapping).items() if not key.startswith("_")}
+        if hasattr(mapping, "__dict__")
+        else None
+    )
     map_signature = (
         (
             type(mapping).__module__,
             type(mapping).__qualname__,
             id(mapping),
-            _value_signature(vars(mapping)) if hasattr(mapping, "__dict__") else None,
+            _value_signature(public),
         )
         if mapped and mapping is not None
         else None

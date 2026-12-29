@@ -16,13 +16,13 @@ from maybempi import MPI
 from methodcard import Rule, method
 
 from patchwork._profiling import PROFILE_TAGS, markers, rank_cells
-from patchwork.mesh.box_index import BoxIndex
-from patchwork.mesh.mapping import (
+from patchwork.maps.mapping import (
     CoordinateMap,
     cell_measures,
     face_measures,
     map_of,
 )
+from patchwork.mesh.box_index import BoxIndex
 from patchwork.mesh.ratios import (
     Ratio,
     normalized_ratio,
@@ -984,8 +984,9 @@ class AMRHierarchy:
         """Create the base level: ``base_shape`` cells over the physical ``bounds``.
 
         ``bounds`` is ``((x_lower, x_upper),)`` in 1D and ``((x_lower,
-        x_upper), (y_lower, y_upper))`` in 2D, the unit interval or square by
-        default; ``periodic`` has one flag per axis, none periodic by default.
+        x_upper), (y_lower, y_upper))`` in 2D, the map's ``bounds`` or the unit
+        interval or square by default; ``periodic`` has one flag per axis, the
+        map's ``periodic`` flags or none periodic by default.
         ``refinement_ratio`` is an integer for all axes and levels, a tuple with one
         integer per axis (``(2, 1)`` refines only across the first axis: a ratio of 1 is
         allowed as long as another axis refines), or a list with one of these per level
@@ -999,7 +1000,7 @@ class AMRHierarchy:
         bounds of a graded axis are its first and last node (``bounds`` may then
         leave them out as ``None``, or must agree).
         ``map`` takes the logical grid to the physical domain: a
-        `patchwork.mesh.mapping.CoordinateMap` (``"annulus"`` by name), with
+        `patchwork.maps.mapping.CoordinateMap` (``"annulus"`` by name), with
         ``bounds`` and ``periodic`` in logical coordinates. Patches, lattices and
         kernels stay in the logical coordinate; the map supplies the measures,
         the metric and the conversion of points. The identity map, and ``None``,
@@ -1012,6 +1013,11 @@ class AMRHierarchy:
             raise ValueError(
                 "base_shape must contain one to three positive integer cell counts"
             )
+        self.map: CoordinateMap | None = map_of(map, ndim)
+        if bounds is None and self.map is not None:
+            declared_bounds = getattr(self.map, "bounds", ())
+            if declared_bounds:
+                bounds = declared_bounds
         if axis_nodes is None:
             axis_nodes = (None,) * ndim
         if len(axis_nodes) != ndim:
@@ -1064,10 +1070,17 @@ class AMRHierarchy:
         #: axes and levels have the same; see `level_ratio` and `level_scale`.
         self.refinement_ratio: Ratio = normalized_ratio(refinement_ratio, ndim)
         if periodic is None:
-            periodic = (False,) * ndim
-        if len(periodic) != ndim:
+            declared_periodic = (
+                getattr(self.map, "periodic", ()) if self.map is not None else ()
+            )
+            given_periodic: Any = (
+                declared_periodic if declared_periodic else (False,) * ndim
+            )
+        else:
+            given_periodic = periodic
+        if len(given_periodic) != ndim:
             raise ValueError("periodic must have one flag per axis")
-        self.periodic = tuple(bool(flag) for flag in periodic)
+        self.periodic = tuple(bool(flag) for flag in given_periodic)
         if geometry not in GEOMETRIES:
             raise ValueError(f"geometry must be one of {GEOMETRIES}, got {geometry!r}")
         if geometry == "cylindrical":
@@ -1080,7 +1093,6 @@ class AMRHierarchy:
                     "the radius of a cylindrical domain cannot be periodic"
                 )
         self.geometry = geometry
-        self.map: CoordinateMap | None = map_of(map, ndim)
         if self.mapped:
             if self.graded:
                 raise ValueError("a coordinate map and graded axes do not combine yet")

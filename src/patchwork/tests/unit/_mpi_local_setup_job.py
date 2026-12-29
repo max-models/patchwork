@@ -796,7 +796,9 @@ def choices() -> None:
     whole("a coefficient", plane(WORLD), coefficient=np.ones(len(nodes.cell_span)))
     whole("a reaction", plane(WORLD), reaction=np.ones(nodes.num_nodes))
     whole("graded", plane(WORLD, axis_nodes=[np.linspace(0, 1, 33) ** 1.2, None]))
-    mapped = AMRHierarchy((16, 16), ((1.0, 2.0), (0.0, 0.25)), map="annulus")
+    mapped = AMRHierarchy(
+        (16, 16), ((1.0, 2.0), (0.0, 0.25)), periodic=(False, False), map="annulus"
+    )
     raises(
         "mapped patches",
         ValueError,

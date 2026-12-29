@@ -3,7 +3,7 @@ r"""The field equation of a poloidal plane whose reaction acts on $\phi$ less it
 $$-\nabla\cdot(\varepsilon\nabla\phi) + \kappa\,(\phi - \langle\phi\rangle) = \rho$$
 
 on a mesh whose lines of constant first logical coordinate are the flux surfaces
-(`patchwork.mesh.flux_surface_map.FluxSurfaceMap`). It is the gyrokinetic field equation of long
+(`patchwork.maps.flux_surface_map.FluxSurfaceMap`). It is the gyrokinetic field equation of long
 waves with adiabatic electrons for $\varepsilon = n_0 m_i / B^2$, the polarization of the ions, and
 $\kappa = e^2 n_0 / T_e$, the answer of electrons that even out only along the magnetic field. With
 $\lambda = e^2 n_0 / T_i$ (``saturation``) the polarization is that of all waves in the Padé form
@@ -22,7 +22,7 @@ import numpy as np
 from methodcard import method
 from scipy import sparse
 
-from patchwork.mesh.polar_map import real_values
+from patchwork.maps.polar_map import real_values
 from patchwork.solvers.backends import (
     Backend,
     DeviceOperators,

@@ -621,7 +621,11 @@ def test_the_types_that_the_gradient_takes() -> None:
     with pytest.raises(ValueError, match="at least one node"):
         mesh.field("bare").gradient()
     mapped = AMRHierarchy(
-        base_shape=(8, 8), map="annulus", bounds=((1.0, 2.0), (0.0, 1.0)), comm=COMM
+        base_shape=(8, 8),
+        map="annulus",
+        bounds=((1.0, 2.0), (0.0, 1.0)),
+        periodic=(False, False),
+        comm=COMM,
     )
     for call in (Field(mapped).gradient, Field(mapped).evaluate):
         with pytest.raises(NotImplementedError, match="mapped"):

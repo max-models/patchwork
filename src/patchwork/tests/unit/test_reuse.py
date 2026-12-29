@@ -26,7 +26,7 @@ from patchwork import (
     Neumann,
     NodalPoisson,
 )
-from patchwork.mesh.mapping import AnnulusMap
+from patchwork.maps.mapping import AnnulusMap
 from patchwork.solvers.multigrid import (
     ORPHAN_DIAGONAL,
     MultigridBackend,
@@ -297,7 +297,7 @@ def test_layout_changes_invalidate_the_cached_solver() -> None:
     with pytest.raises(ValueError, match="hierarchy changed"):
         mapped_solver.solve(1.0)
 
-    from patchwork.mesh.mapping import ColellaMap
+    from patchwork.maps.mapping import ColellaMap
 
     colella = AMRHierarchy((8, 8), ((0.0, 1.0), (0.0, 1.0)), map=ColellaMap(2, 0.05))
     colella_solver = CellOperator(

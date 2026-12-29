@@ -24,7 +24,7 @@ from patchwork import (
     Dirichlet,
     NodalPoisson,
 )
-from patchwork.mesh.flux_surface_map import FluxSurfaceMap
+from patchwork.maps.flux_surface_map import FluxSurfaceMap
 
 TURN = 2.0 * np.pi
 MAJOR, KAPPA = 3.0, 1.7

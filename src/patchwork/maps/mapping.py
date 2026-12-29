@@ -23,17 +23,291 @@ from typing import Any
 import numpy as np
 
 
+def _declared_bounds(mapping: Any, ndim: int) -> tuple[tuple[float, float], ...]:
+    """The logical bounds of a map, the unit box when it declares none."""
+    declared = getattr(mapping, "bounds", ())
+    if not declared:
+        return ((0.0, 1.0),) * ndim
+    if len(declared) != ndim:
+        raise ValueError(
+            f"a {ndim}D map needs {ndim} pairs of bounds, got {declared!r}"
+        )
+    pairs: list[tuple[float, float]] = []
+    for pair in declared:
+        values = tuple(float(value) for value in pair)
+        if len(values) != 2:
+            raise ValueError(
+                f"a {ndim}D map needs {ndim} pairs of bounds, got {declared!r}"
+            )
+        pairs.append((values[0], values[1]))
+    if any(hi <= lo for lo, hi in pairs):
+        raise ValueError("each upper bound of a map must exceed its lower bound")
+    return tuple(pairs)
+
+
+def _declared_periodic(mapping: Any, ndim: int) -> tuple[bool, ...]:
+    """The periodic axes a map declares; all false when it declares none."""
+    declared = getattr(mapping, "periodic", ())
+    if not declared:
+        return (False,) * ndim
+    if len(declared) != ndim:
+        raise ValueError(f"a {ndim}D map needs {ndim} periodic flags, got {declared!r}")
+    return tuple(bool(flag) for flag in declared)
+
+
+def _declared_kinks(mapping: Any, ndim: int) -> tuple[tuple[float, ...], ...]:
+    """The kink lines a map declares, one tuple per logical axis."""
+    declared = getattr(mapping, "kinks", ())
+    if not declared:
+        return ((),) * ndim
+    if len(declared) != ndim:
+        raise ValueError(f"a {ndim}D map needs {ndim} kink lists, got {declared!r}")
+    return tuple(tuple(float(line) for line in lines) for lines in declared)
+
+
+def _lagrange_derivative_weights(z: np.ndarray) -> np.ndarray:
+    """Derivative weights of the 7-point Lagrange stencil at nodes -3, ..., 3."""
+    nodes = np.arange(-3, 4)
+    weights = []
+    for j in nodes:
+        denominator = 1.0
+        for m in nodes:
+            if m != j:
+                denominator *= j - m
+        numerator = np.zeros_like(z)
+        for first in nodes:
+            if first == j:
+                continue
+            term = np.ones_like(z)
+            for m in nodes:
+                if m != j and m != first:
+                    term = term * (z - m)
+            numerator = numerator + term
+        weights.append(numerator / denominator)
+    return np.stack(weights, axis=0)
+
+
+def _solve_jacobian(jacobian: np.ndarray, residual: np.ndarray) -> np.ndarray:
+    """Solve ``J delta = residual`` at every point by an explicit inverse.
+
+    Elementwise arithmetic only, so a point's result does not depend on the
+    other points of the call.
+    """
+    ndim = jacobian.shape[0]
+    if ndim == 1:
+        return residual / jacobian[0, 0]
+    if ndim == 2:
+        a, b = jacobian[0, 0], jacobian[0, 1]
+        c, d = jacobian[1, 0], jacobian[1, 1]
+        determinant = a * d - b * c
+        return np.stack(
+            [
+                (d * residual[0] - b * residual[1]) / determinant,
+                (-c * residual[0] + a * residual[1]) / determinant,
+            ]
+        )
+    a, b, c = jacobian[0, 0], jacobian[0, 1], jacobian[0, 2]
+    d, e, f = jacobian[1, 0], jacobian[1, 1], jacobian[1, 2]
+    g, h, i = jacobian[2, 0], jacobian[2, 1], jacobian[2, 2]
+    determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    inverse = np.stack(
+        [
+            (e * i - f * h) / determinant,
+            (c * h - b * i) / determinant,
+            (b * f - c * e) / determinant,
+            (f * g - d * i) / determinant,
+            (a * i - c * g) / determinant,
+            (c * d - a * f) / determinant,
+            (d * h - e * g) / determinant,
+            (b * g - a * h) / determinant,
+            (a * e - b * d) / determinant,
+        ]
+    ).reshape((3, 3) + residual.shape[1:])
+    return np.stack(
+        [
+            inverse[row, 0] * residual[0]
+            + inverse[row, 1] * residual[1]
+            + inverse[row, 2] * residual[2]
+            for row in range(3)
+        ]
+    )
+
+
+def _derived_jacobian(mapping: Any, logical: tuple[Any, ...]) -> np.ndarray:
+    r"""$DF$ of a map from `physical` alone, by 6th-order differences.
+
+    Each axis is differentiated on a 7-point stencil kept inside the interval
+    between its bounds and kinks, so a kink never crosses a stencil. Periodic
+    axes wrap the stencil back into the domain.
+    """
+    ndim = mapping.ndim
+    if len(logical) != ndim:
+        raise ValueError(f"a {ndim}D map takes {ndim} logical coordinates")
+    q = tuple(
+        np.asarray(value, dtype=float)
+        for value in np.broadcast_arrays(*(np.asarray(v, dtype=float) for v in logical))
+    )
+    shape = q[0].shape
+    bounds = _declared_bounds(mapping, ndim)
+    periodic = _declared_periodic(mapping, ndim)
+    kinks = _declared_kinks(mapping, ndim)
+    # differentiate at the wrapped point of a periodic axis
+    working = []
+    for axis in range(ndim):
+        lo, hi = bounds[axis]
+        values = q[axis]
+        if periodic[axis]:
+            values = lo + np.mod(values - lo, hi - lo)
+        working.append(values)
+    working = tuple(working)
+    jacobian = np.zeros((ndim, ndim) + shape)
+    for axis in range(ndim):
+        lo, hi = bounds[axis]
+        span = hi - lo
+        cuts = [lo] + sorted(line for line in kinks[axis] if lo < line < hi) + [hi]
+        edges = np.asarray(cuts, dtype=float)
+        points = working[axis]
+        index = np.searchsorted(edges, points, side="right") - 1
+        index = np.clip(index, 0, edges.size - 2)
+        left = edges[index]
+        right = edges[index + 1]
+        width = right - left
+        step = np.minimum(2.0e-3 * span, width / 6.02)
+        center = np.clip(points, left + 3.01 * step, right - 3.01 * step)
+        shift = center - points
+        z = -shift / step
+        weights = _lagrange_derivative_weights(z)
+        derivative = np.zeros((ndim,) + shape)
+        for number, offset in enumerate(range(-3, 4)):
+            stencil = list(working)
+            stencil[axis] = points + shift + offset * step
+            for other in range(ndim):
+                if periodic[other]:
+                    low, high = bounds[other]
+                    stencil[other] = low + np.mod(stencil[other] - low, high - low)
+            physical = mapping.physical(tuple(stencil))
+            if len(physical) != ndim:
+                raise ValueError(
+                    f"the map returned {len(physical)} coordinates for {ndim} axes"
+                )
+            for component in range(ndim):
+                values = np.broadcast_to(
+                    np.asarray(physical[component], dtype=float), shape
+                )
+                derivative[component] = derivative[component] + weights[number] * values
+        jacobian[:, axis] = derivative / step
+    return jacobian
+
+
+def _derived_inverse(mapping: Any, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+    """The logical points of a map from `physical` alone, by Newton's method.
+
+    The starting points are the nearest samples of a fixed grid over the
+    logical domain (cached privately on the map). A finite point that does not
+    converge in ``max_newton_steps`` raises `RuntimeError`; a non-finite point
+    gives NaN, as the flux-surface map does.
+    """
+    ndim = mapping.ndim
+    if len(physical) != ndim:
+        raise ValueError(f"a {ndim}D map takes {ndim} physical coordinates")
+    arrays = np.broadcast_arrays(*(np.asarray(v, dtype=float) for v in physical))
+    shape = arrays[0].shape
+    target = np.stack([np.asarray(values).ravel().copy() for values in arrays])
+    count = target.shape[1]
+    result = np.full((ndim, count), np.nan)
+    if count == 0:
+        return tuple(result[axis].reshape(shape) for axis in range(ndim))
+    bounds = _declared_bounds(mapping, ndim)
+    periodic = _declared_periodic(mapping, ndim)
+    kinks = _declared_kinks(mapping, ndim)
+    cache = getattr(mapping, "_derived_inverse_lookup", None)
+    if cache is None or cache[0] != (bounds, periodic, kinks):
+        from scipy.spatial import KDTree  # noqa: PLC0415
+
+        axes = []
+        for axis in range(ndim):
+            lo, hi = bounds[axis]
+            lines = [line for line in kinks[axis] if lo < line < hi]
+            grid = np.unique(np.concatenate([np.linspace(lo, hi, 41), lines]))
+            axes.append(grid)
+        mesh = np.meshgrid(*axes, indexing="ij")
+        logical = np.stack([values.ravel() for values in mesh])
+        sample = np.stack(
+            [
+                np.asarray(values, dtype=float).ravel()
+                for values in mapping.physical(tuple(logical))
+            ]
+        )
+        finite_sample = np.isfinite(sample).all(axis=0)
+        if not finite_sample.any():
+            raise ValueError("the physical map is not finite on its domain")
+        tree = KDTree(sample[:, finite_sample].T)
+        cache = ((bounds, periodic, kinks), logical[:, finite_sample], tree)
+        mapping._derived_inverse_lookup = cache
+    _, logical_grid, tree = cache
+    finite = np.isfinite(target).all(axis=0)
+    active = finite.copy()
+    if not active.any():
+        return tuple(result[axis].reshape(shape) for axis in range(ndim))
+    found = np.flatnonzero(finite)
+    guess = tree.query(target[:, found].T)[1]
+    result[:, found] = logical_grid[:, guess]
+    width = np.array([hi - lo for lo, hi in bounds], dtype=float)
+    steps = int(getattr(mapping, "max_newton_steps", 50))
+    for _ in range(steps):
+        if not active.any():
+            break
+        chosen = np.flatnonzero(active)
+        logical = result[:, chosen]
+        here = mapping.physical(tuple(logical))
+        residual = (
+            np.stack([np.asarray(values, dtype=float) for values in here])
+            - target[:, chosen]
+        )
+        jacobian = mapping.jacobian(tuple(logical))
+        delta = _solve_jacobian(jacobian, residual)
+        logical = logical - delta
+        for axis in range(ndim):
+            if periodic[axis]:
+                lo, hi = bounds[axis]
+                logical[axis] = lo + np.mod(logical[axis] - lo, hi - lo)
+        result[:, chosen] = logical
+        moved = np.max(np.abs(delta) / width[:, None], axis=0)
+        converged = moved <= 1.0e-13
+        active[chosen[converged]] = False
+    if active.any():
+        first = np.flatnonzero(active)[0]
+        point = tuple(float(values) for values in target[:, first])
+        raise RuntimeError(
+            f"the inverse of the map did not converge for {int(active.sum())} "
+            f"points, the first at {point}"
+        )
+    for axis in range(ndim):
+        if periodic[axis]:
+            lo, hi = bounds[axis]
+            result[axis] = lo + np.mod(result[axis] - lo, hi - lo)
+    return tuple(result[axis].reshape(shape) for axis in range(ndim))
+
+
 class CoordinateMap:
     """A smooth, right-handed map from logical to physical coordinates.
 
-    Subclasses implement `physical`, `jacobian` and `inverse`; the other
-    derivatives follow from the Jacobian. ``ndim`` is the number of logical and
-    physical axes (they are the same), and ``periodic`` marks the logical axes
-    the map expects to be periodic (the angle of the annulus).
+    Subclasses implement `physical`; `jacobian` and `inverse` follow from it by
+    differences and Newton's method unless a map overrides them with a closed
+    form. The other derivatives follow from the Jacobian. ``ndim`` is the
+    number of logical and physical axes (they are the same). ``bounds`` is the
+    logical box of the map, ``periodic`` marks the logical axes that close,
+    ``kinks`` lists on each axis the lines where the Jacobian jumps (they must
+    be cell faces) and ``singular_corners`` marks the four degenerate corners
+    of the core-disc maps. An empty declaration takes the unit box and no
+    periodic or kink lines.
     """
 
     ndim: int
+    bounds: tuple[tuple[float, float], ...] = ()
     periodic: tuple[bool, ...] = ()
+    kinks: tuple[tuple[float, ...], ...] = ()
+    singular_corners: bool = False
 
     @property
     def is_identity(self) -> bool:
@@ -45,12 +319,21 @@ class CoordinateMap:
         raise NotImplementedError
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
-        r"""$DF$ at the logical points: ``(ndim, ndim) + shape``."""
-        raise NotImplementedError
+        r"""$DF$ at the logical points: ``(ndim, ndim) + shape``.
+
+        A map that does not override it gets the derivative of `physical` by
+        6th-order differences that respect its bounds, kinks and periodic axes.
+        """
+        return _derived_jacobian(self, logical)
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The logical points of physical ones, one array per axis."""
-        raise NotImplementedError
+        """The logical points of physical ones, one array per axis.
+
+        A map that does not override it is inverted by Newton's method from a
+        lookup grid over its logical domain. ``max_newton_steps`` bounds the
+        iterations; a finite point that has not converged raises `RuntimeError`.
+        """
+        return _derived_inverse(self, physical)
 
     # Derivatives that follow from the Jacobian ---------------------------------#
     def inverse_jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
@@ -96,7 +379,9 @@ class IdentityMap(CoordinateMap):
         if int(ndim) != ndim or not 1 <= int(ndim) <= 3:
             raise ValueError("a map has one, two or three axes")
         self.ndim = int(ndim)
+        self.bounds = ((0.0, 1.0),) * self.ndim
         self.periodic = (False,) * self.ndim
+        self.kinks = ((),) * self.ndim
 
     @property
     def is_identity(self) -> bool:
@@ -157,7 +442,9 @@ class AnnulusMap(CoordinateMap):
         if int(ndim) not in (2, 3):
             raise ValueError("the annulus map is the 2D or the 3D polar one")
         self.ndim = int(ndim)
+        self.bounds = ((1.0, 2.0), (0.0, 2.0 * np.pi), (0.0, 1.0))[: self.ndim]
         self.periodic = (False, True) + ((False,) if self.ndim == 3 else ())
+        self.kinks = ((),) * self.ndim
 
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         r"""The Cartesian point $(r\cos\theta, r\sin\theta[, z])$."""
@@ -230,7 +517,9 @@ class ColellaMap(CoordinateMap):
         self.ndim = int(ndim)
         self.amplitude = float(amplitude)
         self.lengths = (float(lengths[0]), float(lengths[1]))
+        self.bounds = ((0.0, 1.0),) * self.ndim
         self.periodic = (False,) * self.ndim
+        self.kinks = ((),) * self.ndim
 
     def _bump(self, xi: Any, eta: Any) -> Any:
         return self.amplitude * np.sin(2.0 * np.pi * xi) * np.sin(2.0 * np.pi * eta)
@@ -345,6 +634,7 @@ class CoreDiscMap(CoordinateMap):
         self.core = float(core)
         self.half_side = float(half_side)
         self.radius = float(radius)
+        self.bounds = ((0.0, 1.0),) * self.ndim
         self.periodic = (False,) * self.ndim
         # the logical positions of the kinks: the lines u, v = +-c of [0, 1]
         lines = ((1.0 - self.core) / 2.0, (1.0 + self.core) / 2.0)
@@ -416,15 +706,17 @@ class CoreDiscMap(CoordinateMap):
         xi = np.asarray(logical[0], dtype=float)
         eta = np.asarray(logical[1], dtype=float)
         shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
-        u = np.broadcast_to(2.0 * xi - 1.0, shape)
-        v = np.broadcast_to(2.0 * eta - 1.0, shape)
+        u = np.broadcast_to(2.0 * xi - 1.0, shape).reshape(-1)
+        v = np.broadcast_to(2.0 * eta - 1.0, shape).reshape(-1)
+        size = u.size
         c = self.core
-        x, y = np.zeros(shape), np.zeros(shape)
-        jac = np.zeros((2, 2) + shape)
+        x = np.zeros(size)
+        y = np.zeros(size)
+        jac = np.zeros((2, 2, size))
         inside = (np.abs(u) <= c) & (np.abs(v) <= c)
         scale = self.half_side / c
         x[inside], y[inside] = scale * u[inside], scale * v[inside]
-        jac[0, 0][inside] = jac[1, 1][inside] = 2.0 * scale
+        jac[0, 0, inside] = jac[1, 1, inside] = 2.0 * scale
         done = inside.copy()
         tolerance = 1e-12
         for quarter in range(4):
@@ -450,7 +742,7 @@ class CoreDiscMap(CoordinateMap):
                 "ij,jk...,kl->il...", rotate, right, forward
             )
             done |= block
-        return x, y, jac
+        return x.reshape(shape), y.reshape(shape), jac.reshape((2, 2) + shape)
 
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The point of the disc."""
@@ -649,6 +941,11 @@ class TokamakMap(CoordinateMap):
         self._disc = CoreDiscMap(2, core=core, half_side=half_side)
         self.core = self._disc.core
         self.half_side = self._disc.half_side
+        self.bounds = (
+            ((0.0, 1.0), (0.0, 1.0), (0.0, 2.0 * np.pi))
+            if self.ndim == 3
+            else ((0.0, 1.0), (0.0, 1.0))
+        )
         self.periodic = (False, False) + ((True,) if self.ndim == 3 else ())
         self.kinks = self._disc.kinks + (((),) if self.ndim == 3 else ())
 
@@ -755,6 +1052,7 @@ class SquareRingMap(CoordinateMap):
         self.radius = float(radius)
         self.outer = float(outer)
         self.center = (float(center[0]), float(center[1]))
+        self.bounds = ((0.0, 2.0), (0.0, 4.0))
         self.periodic = (False, True)
         self.kinks = ((1.0,), (1.0, 2.0, 3.0))
 

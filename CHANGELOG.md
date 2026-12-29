@@ -10,6 +10,19 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `kernels/patch_markers.hpp` and `.cuh`: the patch of one marker, the linear gather and the deposit there, for kernels of
   other packages that do several things with a marker in one pass; `AMRHierarchy.kernel_arguments` gives them the patches.
   New tutorial `Your own marker kernel`. The gather on 2D and 3D meshes with a periodic axis takes less than half the time.
+- `patchwork.maps`: the coordinate maps moved out of `patchwork.mesh` into a package that imports
+  no mesh or solver. Every map declares `bounds`, `periodic`, `kinks` and `singular_corners`;
+  `AMRHierarchy` takes its bounds and periodic axes from the map when they are not given; a map
+  that gives only `physical` gets its Jacobian by 6th-order differences (respecting bounds, kinks
+  and periods) and its inverse by Newton's method; `CoreDiscMap` and `TokamakMap` take scalar
+  points.
+- `TableMap`: one bicubic polynomial of any 2D map's `physical` per cell, rebuilt deterministically,
+  with `F`, `DF`, `DF^-1` (also applied to vectors) and Newton inverse from a lookup grid in
+  NumPy, C++ and CUDA (`patchwork/maps/table.hpp` is the shared device header that other packages
+  can include). Kinks must be table cell faces; tables at 128 x 256 or 192 x 192 cells match the
+  analytic maps to 1e-7 in `DF^-1 v` and to the printed digits of the Poisson errors; `DF^-1 v` is
+  10.3 to 10.6 ns per sorted marker on one CPU core (0.33 ns double on the RTX PRO 4000 GPU) and
+  the inverse 102 to 134 ns (2.3 to 2.6 ns on the GPU).
 - `FluxSurfacePoisson.solve` keeps CuPy charges on the device, by a block LU with a dense block per flux surface, and takes
   the charges of several planes at once, `(planes, nodes)`. The factors of the host and of the device are made at the first solve.
 - `kernels/field_line_markers.hpp` and `.cuh`: the gradient and the deposit at one point on a field line, for kernels with

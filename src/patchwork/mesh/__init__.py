@@ -23,19 +23,9 @@ if TYPE_CHECKING:
         measure_boxes,
         membership_body,
     )
-    from patchwork.mesh.flux_surface_map import FluxSurfaceMap
     from patchwork.mesh.grading import graded_nodes
     from patchwork.mesh.hierarchy import AMRHierarchy, IndexBox, Patch
     from patchwork.mesh.line import Line
-    from patchwork.mesh.mapping import (
-        AnnulusMap,
-        ColellaMap,
-        CoordinateMap,
-        CoreDiscMap,
-        IdentityMap,
-        SquareRingMap,
-        TokamakMap,
-    )
     from patchwork.mesh.plotting import plot_patches
     from patchwork.mesh.reflux import FluxRegister
     from patchwork.mesh.regrid import (
@@ -53,19 +43,11 @@ if TYPE_CHECKING:
 #: The module of each public name, imported when the name is first read.
 _MODULES = {
     "AMRHierarchy": "patchwork.mesh.hierarchy",
-    "AnnulusMap": "patchwork.mesh.mapping",
-    "ColellaMap": "patchwork.mesh.mapping",
-    "CoordinateMap": "patchwork.mesh.mapping",
-    "CoreDiscMap": "patchwork.mesh.mapping",
     "EmbeddedBody": "patchwork.mesh.embedded",
     "FluxRegister": "patchwork.mesh.reflux",
-    "FluxSurfaceMap": "patchwork.mesh.flux_surface_map",
-    "IdentityMap": "patchwork.mesh.mapping",
     "IndexBox": "patchwork.mesh.hierarchy",
     "Line": "patchwork.mesh.line",
     "Patch": "patchwork.mesh.hierarchy",
-    "SquareRingMap": "patchwork.mesh.mapping",
-    "TokamakMap": "patchwork.mesh.mapping",
     "box_costs": "patchwork.mesh.regrid",
     "box_surface_measures": "patchwork.mesh.embedded",
     "box_surface_quadrature": "patchwork.mesh.embedded",
@@ -88,7 +70,6 @@ _MODULES = {
 
 __all__ = [
     "AMRHierarchy",
-    "AnnulusMap",
     "EmbeddedBody",
     "box_surface_measures",
     "box_surface_quadrature",
@@ -97,17 +78,10 @@ __all__ = [
     "implicit_body",
     "measure_boxes",
     "membership_body",
-    "ColellaMap",
-    "CoreDiscMap",
-    "CoordinateMap",
     "FluxRegister",
-    "FluxSurfaceMap",
-    "IdentityMap",
     "IndexBox",
     "Line",
     "Patch",
-    "SquareRingMap",
-    "TokamakMap",
     "box_costs",
     "cluster",
     "curve_ranks",
