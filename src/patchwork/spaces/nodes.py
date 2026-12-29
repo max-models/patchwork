@@ -1259,7 +1259,8 @@ class CompositeNodes:
                 holder, place = self._node_reads()
                 index = flat.offsets[holder] + where.stored(holder, place)
                 self._flat_reads[key] = module.asarray(index)
-            values[...] = flat.values[self._flat_reads[key]]
+            read = flat.values[self._flat_reads[key]]  # with an axis of components
+            values[...] = read.reshape(values.shape)
             return values
         for patch, (nodes, index) in zip(
             hierarchy.patches, self._patch_reads(), strict=True

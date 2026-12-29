@@ -7,11 +7,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `Field` on an `AMRHierarchy`: `Field(mesh, 3, name="E")` registers a node field, `mesh.field("E")` returns it, and `E.cross(B)`,
+  `E.dot(B)`, the operators and NumPy ufuncs run on the nodes of all patches of a rank at once. Results are temporary fields
+  without a name. `field.on_patch(patch)` gives the array of a patch, `field.storage` what the methods of the hierarchy take in
+  the place of a name.
 - `allocate_field(name, num_components=3)` on an `AMRHierarchy`: vectors and tensors on a last axis that is never split. Halo
   exchange, restriction, accumulation, regridding, rebalancing, deposit, interpolation, integrals, files and `to_xarray` treat
   each component as a scalar field, to the last bit, and one exchange sends as many messages as for a scalar field.
-- `AMRHierarchy.storage(name)`: a field's values on a rank as one array over all its patches (`FieldStorage`). The methods of the
-  hierarchy take a storage instead of a name, also one that is registered nowhere (`FieldStorage.like`).
+- `AMRHierarchy.storage(name)`: a field's values on a rank as one array over all its patches (`HierarchyStorage`). The methods of the
+  hierarchy take a storage instead of a name, also one that is registered nowhere (`HierarchyStorage.like`).
 - `UniformMesh`: the uniform grid of a `Field`, which several fields share. It is an mpiarray `Grid` that does not change.
   `patchwork.fields.mesh` has the interfaces `Mesh` and `FieldStorage` with all that `Field` asks of a mesh.
 - The scaling campaign is ready for a cluster: a SLURM preset for Pitagora (`profiling/clusters/`), a smoke test of every kind

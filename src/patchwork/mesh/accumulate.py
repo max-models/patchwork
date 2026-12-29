@@ -46,7 +46,7 @@ from patchwork.mesh.schedules import (
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
-    from patchwork.mesh.schedules import FieldLike, FieldStorage
+    from patchwork.mesh.schedules import FieldLike, HierarchyStorage
 
 
 def _remote_rows(count: int, width: int) -> Any:
@@ -221,7 +221,7 @@ class Accumulation:
         self._device_plan: tuple[Any, Any] | None = None
         self._find_moves(name)
 
-    def _values(self, field: FieldStorage) -> Any:
+    def _values(self, field: HierarchyStorage) -> Any:
         """The values of ``field``, with a row per point if it has several components."""
         if self._components == 1:
             return field.data
@@ -290,7 +290,7 @@ class Accumulation:
             self._device_plan = (plan, xp.asarray(source.astype(np.intp)))
         return self._device_plan
 
-    def _execute_device(self, field: FieldStorage) -> None:
+    def _execute_device(self, field: HierarchyStorage) -> None:
         """Add the copies on the device; only the values for other ranks go to MPI."""
         plan, sources = self._gpu_plan()
         plan.execute([field.data], [field.data])
@@ -298,7 +298,7 @@ class Accumulation:
         if sources.size:
             self._values(field)[sources] = 0.0
 
-    def _execute_serial(self, field: FieldStorage) -> None:
+    def _execute_serial(self, field: HierarchyStorage) -> None:
         """`execute` on one rank: every patch is one block, nothing to send.
 
         The halos of a block that is a whole patch are dropped (as mpiarray's
@@ -354,7 +354,7 @@ class Accumulation:
             )
         return self._distributed_plan
 
-    def _execute_distributed_host(self, field: FieldStorage) -> None:
+    def _execute_distributed_host(self, field: HierarchyStorage) -> None:
         """Add the copies on the host: local moves in the flat field, remote by neighbours."""
         (
             sources,
@@ -395,7 +395,7 @@ class Accumulation:
             values if data.ndim > 1 else values[:, 0],
         )
 
-    def _execute(self, field: FieldStorage) -> None:
+    def _execute(self, field: HierarchyStorage) -> None:
         if self._hierarchy.comm.Get_size() == 1:
             self._execute_serial(field)
             return
