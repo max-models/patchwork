@@ -200,6 +200,34 @@ nodes of all local patches at once (times in ms per step):
   cloud-in-cell the compiled call lost to the `bincount` (gather 24 → 38 ms), so it is
   used for degrees 2 and 3 only.
 
+## Accumulation and node reads of all patches at once (2026-12-29)
+
+Serial, one thread, a 4-core container at 2.1 GHz, blocks of 8, 5 timed steps, `devel` (3a427b7) against
+the branch in alternating runs, ms per step. 388 patches: the defaults, median of 3 runs. 3462 patches:
+`--base 128 --width 0.1 --per-cell 5`, one run each.
+
+| patches | | tag | regrid | migrate | deposit | solver | solve | halos | gather | total |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 388 | before | 34.6 | 37.9 | 13.5 | 36.2 | 100.3 | 22.3 | 0.2 | 7.5 | 253 |
+| | after | 35.1 | 39.1 | 14.1 | 14.3 | 101.7 | 8.5 | 0.2 | 7.7 | 221 |
+| 3462 | before | 54.9 | 322.3 | 28.6 | 324.4 | 1440.5 | 193.6 | 1.3 | 68.1 | 2434 |
+| | after | 56.8 | 272.8 | 39.8 | 93.2 | 1460.8 | 77.8 | 1.3 | 47.6 | 2050 |
+
+Only the deposit (its `accumulate_halos`) and the solve (its `from_patches`) changed; the differences of the
+other parts are noise (at 3462 patches the two save about 350 ms, a seventh of the step). The two alone, against `devel` with component fields (11ed32d), on one mesh of 3438 patches, median of 3 alternating runs, ms:
+
+| | first call, before | after | later calls, before | after |
+|---|---|---|---|---|
+| `accumulate_halos` | 298 | 48 | 9.5 | 1.2 |
+| `from_patches` | 139 | 33 | 12.8 | 0.4 |
+
+- **The solver setup is the factorization.** With 3462 patches the LU is about 1160 of 1320 ms, the numbering of the
+  nodes 61 and the assembly 37. `backend="multigrid"` takes 470 ms for the setup and 310 for a solve on
+  that mesh.
+- The halos are no longer a cost: their schedule takes 7 ms with 3462 patches, the exchange 1.
+- Next per patch: the regrid (adding the patches about 160 ms, their arrays 140, with the overhead of the
+  profile) and the tables of the fused deposit and gather (about 50 ms for each field).
+
 ## Fixed on the way
 
 The regrid's transfer compared every new patch with every old one of its level, and copied
