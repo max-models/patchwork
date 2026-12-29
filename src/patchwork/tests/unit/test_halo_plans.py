@@ -308,7 +308,7 @@ def test_a_restriction_plan_with_more_pairs_than_guessed() -> None:
         1,
         np.repeat([0, 1], count),
         np.array(whole * count + [0, 8, 0, 1, 0, 1] * count),
-        2,
+        np.array([[1, 1, 1], [2, 2, 2]], dtype=np.int64),
         np.array([4, 1, 1]),
         np.zeros(3, dtype=np.int64),
         0,

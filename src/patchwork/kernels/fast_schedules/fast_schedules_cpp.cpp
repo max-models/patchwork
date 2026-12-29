@@ -53,13 +53,16 @@ struct Level {
 };
 
 struct Mesh {
-    i64 ndim, ratio, width, source_width;
+    i64 ndim, width, source_width;
+    const i64* ratios;
     const i64* levels;
     const i64* boxes;
     i64 npatches;
     i64 base[D3];
     bool nodal[D3];
     std::vector<Level> level;
+
+    const i64* ratio_of(i64 l) const { return ratios + D3 * l; }
 
     Box own(i64 p) const {
         Box b;
@@ -102,11 +105,11 @@ struct Mesh {
             if (L.count == 0) L.first = p;
             ++L.count;
         }
-        i64 scale = 1;
-        for (i64 l = 0; l <= top; ++l, scale *= ratio) {
+        i64 scale[D3] = {1, 1, 1};
+        for (i64 l = 0; l <= top; ++l) {
             Level& L = level[l];
             for (int k = 0; k < D3; ++k) {
-                L.shape[k] = k < (int)ndim ? base[k] * scale : 1;
+                L.shape[k] = k < (int)ndim ? base[k] * scale[k] : 1;
                 i64 extent = 0;
                 for (i64 m = 0; m < L.count; ++m) {
                     Box b = own(L.first + m);
@@ -134,6 +137,9 @@ struct Mesh {
             for (i64 m = 0; m < L.count; ++m)
                 each_bin(L, own(L.first + m), [&](i64 b) { L.members[fill[b]++] = m; });
             L.stamp.assign(L.count, -1);
+            if (l < top)
+                for (int k = 0; k < D3; ++k)
+                    scale[k] *= k < (int)ndim ? ratios[3 * (l + 1) + k] : 1;
         }
     }
 
@@ -153,9 +159,10 @@ struct Mesh {
         });
     }
 
-    double position(i64 f, int k) const {
-        if (nodal[k]) return static_cast<double>(f) / static_cast<double>(ratio);
-        return (static_cast<double>(f) + 0.5) / static_cast<double>(ratio) - 0.5;
+    double position(i64 f, i64 level, int k) const {
+        const double r = static_cast<double>(ratios[3 * level + k]);
+        if (nodal[k]) return static_cast<double>(f) / r;
+        return (static_cast<double>(f) + 0.5) / r - 0.5;
     }
 };
 
@@ -168,17 +175,17 @@ template <int D>
 void fill_restriction(Mesh& mesh, const i64* offsets, const i64* ranks, i64 single_rank,
                       i64* counts, i64 restrict_capacity, i64 samples, i64* restrict_target,
                       i64* restrict_samples) {
-    const i64 r = mesh.ratio;
     std::vector<i64> candidates;
     std::vector<std::vector<uint8_t>> seen(mesh.npatches);
     for (i64 f = mesh.npatches - 1; f >= 0; --f) {
         const i64 l = mesh.levels[f];
         if (l == 0) continue;
+        const i64* r = mesh.ratio_of(l);
         const Box fine_store = mesh.storage(f, mesh.width);
         Box under = mesh.own(f);
         for (int k = 0; k < D; ++k) {
-            under.lo[k] = mesh.boxes[(f * D3 + k) * 2] / r;
-            under.hi[k] = mesh.boxes[(f * D3 + k) * 2 + 1] / r + (mesh.nodal[k] ? 1 : 0);
+            under.lo[k] = mesh.boxes[(f * D3 + k) * 2] / r[k];
+            under.hi[k] = mesh.boxes[(f * D3 + k) * 2 + 1] / r[k] + (mesh.nodal[k] ? 1 : 0);
         }
         mesh.near(l - 1, under, candidates);
         for (i64 c : candidates) {
@@ -217,8 +224,8 @@ void fill_restriction(Mesh& mesh, const i64* offsets, const i64* ranks, i64 sing
                         i64 lo[D3], hi[D3];
                         for (int k = 0; k < D3; ++k) {
                             if (k < D) {
-                                lo[k] = y[k] * r;
-                                hi[k] = lo[k] + (mesh.nodal[k] ? 1 : r);
+                                lo[k] = y[k] * r[k];
+                                hi[k] = lo[k] + (mesh.nodal[k] ? 1 : r[k]);
                             } else {
                                 lo[k] = fine_store.lo[k];
                                 hi[k] = lo[k] + 1;
@@ -341,7 +348,6 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                 i64* interp_target, i64* interp_slots, double* interp_weights,
                 i64* slots) {
     const i64 w = mesh.width;
-    const i64 r = mesh.ratio;
     constexpr i64 corners = i64(1) << D;
     std::vector<i64> candidates, coarse_patch, coarse_index, slot_of;
     // The map is only used to share slots across ranks; single-rank schedules write
@@ -363,6 +369,7 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
     }
     for (i64 p = 0; p < mesh.npatches; ++p) {
         const i64 l = mesh.levels[p];
+        const i64* r = mesh.ratio_of(l);
         const Box own = mesh.own(p);
         const Box store = mesh.storage(p, w);
         const i64 sx = store.hi[0] - store.lo[0];
@@ -498,7 +505,7 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
                 axis_fraction[k].resize(extent);
                 i64 count = mesh.level[l - 1].shape[k] + (mesh.nodal[k] ? 1 : 0);
                 for (i64 idx = 0; idx < extent; ++idx) {
-                    double at = mesh.position(store.lo[k] + idx, k);
+                    double at = mesh.position(store.lo[k] + idx, l, k);
                     i64 low = static_cast<i64>(std::floor(at));
                     i64 lower = low;
                     if (count >= 2) lower = std::min(std::max(low, i64{0}), count - 2);
@@ -514,8 +521,8 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
             coarse_found = true;
             for (int k = 0; k < D3; ++k) {
                 if (k < D) {
-                    buffer.lo[k] = floordiv(own.lo[k] - w, r) - 2;
-                    buffer.hi[k] = floordiv(own.hi[k] + w - 1, r) + 3;
+                    buffer.lo[k] = floordiv(own.lo[k] - w, r[k]) - 2;
+                    buffer.hi[k] = floordiv(own.hi[k] + w - 1, r[k]) + 3;
                 } else {
                     buffer.lo[k] = 0;
                     buffer.hi[k] = 1;
@@ -852,8 +859,9 @@ void fill_halos(Mesh& mesh, const i64* offsets, const i64* source_offsets,
 
 extern "C" void fast_schedules(
     int64_t ndim, int64_t* levels, const int64_t* levels_shape, int64_t* boxes,
-    const int64_t* boxes_shape, int64_t ratio, int64_t* base_shape,
-    const int64_t* base_shape_shape, int64_t* nodal, const int64_t* nodal_shape,
+    const int64_t* boxes_shape, int64_t* ratios, const int64_t* ratios_shape,
+    int64_t* base_shape, const int64_t* base_shape_shape, int64_t* nodal,
+    const int64_t* nodal_shape,
     int64_t width, int64_t source_width, int64_t* offsets, const int64_t* offsets_shape,
     int64_t* source_offsets, const int64_t* source_offsets_shape, int64_t* ranks,
     const int64_t* ranks_shape, int64_t single_rank, int64_t skip_restrict,
@@ -866,6 +874,7 @@ extern "C" void fast_schedules(
     int64_t* restrict_target, const int64_t* restrict_target_shape, int64_t* restrict_samples,
     const int64_t* restrict_samples_shape) {
     (void)boxes_shape;
+    (void)ratios_shape;
     (void)base_shape_shape;
     (void)nodal_shape;
     (void)offsets_shape;
@@ -881,7 +890,7 @@ extern "C" void fast_schedules(
     (void)restrict_samples_shape;
     Mesh mesh;
     mesh.ndim = ndim;
-    mesh.ratio = ratio;
+    mesh.ratios = ratios;
     mesh.width = width;
     mesh.source_width = source_width;
     mesh.levels = levels;

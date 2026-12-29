@@ -79,6 +79,7 @@ from patchwork.mesh.schedules import (
     flat_field,
     geometry,
     placement,
+    ratio_table,
     sample_count,
 )
 
@@ -301,7 +302,7 @@ def _restriction_plan(
     ndim: int,
     levels: np.ndarray,
     boxes: np.ndarray,
-    ratio: int,
+    ratios: np.ndarray,
     base_shape: np.ndarray,
     nodal: np.ndarray,
     width: int,
@@ -310,8 +311,9 @@ def _restriction_plan(
     """The arguments of ``fast_restrict`` before the field: the patch pairs of the mesh."""
     counts = np.zeros(3, dtype=np.int64)
     top = int(levels.max(initial=0))
+    scale = int(np.prod(ratios[1 : top + 1, 0])) if top > 0 else 1
     # mostly enough: every fine patch over one coarse patch per corner
-    size = (levels.size << ndim, top, top * (int(base_shape[0]) * ratio**top + 2))
+    size = (levels.size << ndim, top, top * (int(base_shape[0]) * scale + 2))
     while True:
         pairs, groups, slabs = (
             np.empty(max(entries * count, 1), dtype=np.int64)
@@ -321,7 +323,7 @@ def _restriction_plan(
             ndim,
             levels,
             boxes,
-            ratio,
+            ratios,
             base_shape,
             nodal,
             width,
@@ -338,7 +340,7 @@ def _restriction_plan(
     # copies of the parts in use: the plan is kept as long as the mesh
     return (
         ndim,
-        ratio,
+        ratios,
         nodal,
         pairs[: max(10 * found[0], 1)].copy(),
         groups[: 6 * found[1]].copy(),
@@ -355,7 +357,7 @@ try:
             1,
             np.array([0, 1], dtype=np.int64),
             np.array([0, 2, 0, 1, 0, 1, 0, 4, 0, 1, 0, 1], dtype=np.int64),
-            2,
+            np.array([[1, 1, 1], [2, 2, 2]], dtype=np.int64),
             np.array([2, 1, 1], dtype=np.int64),
             np.zeros(3, dtype=np.int64),
             1,
@@ -2417,6 +2419,10 @@ class Restriction:
         self._direct: tuple | None = None
         self._restrict_apply: Any = None
         max_level = hierarchy.max_level
+        nodal = staggering(spec["centering"], hierarchy.ndim)
+        used: list[int] = [1] + [
+            sample_count(hierarchy, nodal, level) for level in range(1, max_level + 1)
+        ]
         self._uniform = not (hierarchy.cylindrical or hierarchy.mapped)
         self._structured_ok = bool(
             self._uniform
@@ -2457,12 +2463,18 @@ class Restriction:
             targets = rows["restrict_target"]
             sample_flat = rows["restrict_sample_flat"]
             width = sample_flat.shape[1]
-            weights = _uniform_weights(sample_flat.shape, 1.0 / max(width, 1))
             level_column = targets[:, 1]
             if level_column.size and np.all(level_column == level_column[0]):
                 level_list = [int(level_column[0])]
             else:
                 level_list = sorted(np.unique(level_column).tolist(), reverse=True)
+            if all(used[level] == width for level in level_list):
+                weights = _uniform_weights(sample_flat.shape, 1.0 / max(width, 1))
+            else:
+                weights = np.zeros(sample_flat.shape)
+                for level in level_list:
+                    at = used[level]
+                    weights[level_column == level, :at] = 1.0 / at
             for level in level_list:
                 if level_list == [int(level_column[0])] if level_column.size else False:
                     chosen = slice(None)
@@ -2479,14 +2491,22 @@ class Restriction:
         sample_flat = np.empty((0, 0), dtype=np.int64)
         sample_rank = np.empty((0, 0), dtype=np.int64)
         width = 0
-        used: list[int] = []  # the samples of a coarse point, per fine level
         places: Any = None
         if use_fast:
             targets = rows["restrict_target"]
             sample_rank = rows["restrict_sample_rank"]
             sample_flat = rows["restrict_sample_flat"]
             width = sample_flat.shape[1]
-            weights = _uniform_weights((targets.shape[0], width), 1.0 / max(width, 1))
+            here = targets[:, 2]
+            if all(used[level] == width for level in np.unique(here).tolist()):
+                weights = _uniform_weights(
+                    (targets.shape[0], width), 1.0 / max(width, 1)
+                )
+            else:
+                weights = np.zeros((targets.shape[0], width))
+                for level in np.unique(here).tolist():
+                    at = used[int(level)]
+                    weights[here == level, :at] = 1.0 / at
         else:
             geom = geometry(
                 hierarchy,
@@ -2836,7 +2856,7 @@ class Restriction:
                     self._hierarchy.ndim,
                     meta_levels,
                     meta_boxes.reshape(-1),
-                    self._hierarchy.uniform_ratio("the direct restriction"),
+                    ratio_table(self._hierarchy, int(meta_levels.max(initial=0))),
                     _padded(self._hierarchy.base_shape, 1),
                     _padded(
                         tuple(
