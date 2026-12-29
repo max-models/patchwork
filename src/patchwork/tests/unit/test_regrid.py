@@ -970,6 +970,8 @@ def test_regrid_fields_by_centering_match_the_reference(
 
 def test_regrid_uses_the_numpy_transfer_kernel_without_a_compiler() -> None:
     """The transfer calls the kernel dispatcher, which falls back to the NumPy version."""
+    if SIZE != 1:
+        pytest.skip("the compiled 2D transfer runs on one rank")
     from patchwork.kernels.transfer_cells_2d import kernel
     from patchwork.mesh import transfer as transfer_module
 
