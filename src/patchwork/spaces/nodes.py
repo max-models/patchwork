@@ -30,7 +30,7 @@ from patchwork.kernels import splice_cells
 from patchwork.kernels.splice_cells import splice_cells_numpy
 from patchwork.mesh.hierarchy import _refine_box
 from patchwork.spaces.boundaries import INNER, faces_of
-from patchwork.spaces.leaves import boxes_cells, leaf_cells
+from patchwork.spaces.leaves import boxes_cells, leaf_cells, span_along
 from patchwork.spaces.mapped import (
     cell_volumes as mapped_cell_volumes,
 )
