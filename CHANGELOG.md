@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- CUDA versions of the matrix-free nodal multigrid kernels `stencil_apply`, `stencil_cg` and
+  `stencil_cycle`, matching the C++ and NumPy ones to round-off in 2D and 3D (also with a reaction
+  and in single precision); `kernels/stencil_levels.cuh` holds the shared device code.
 - `kernels/linear_cell.hpp` (the cell of a position on a uniform axis, without a branch, for vectorised loops in float or double)
   and `kernels/whitney_cell.hpp` (the edge weights of `whitney_cell.cuh` in C++), for C++ kernels of other packages.
 - `patchwork_open_cell` in `kernels/linear_cell.cuh`: the cell without a clamp of the fraction, which continues the field beyond the ends.

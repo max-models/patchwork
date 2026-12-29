@@ -1,9 +1,23 @@
-"""The stencil_cycle kernel: half a V-cycle of the matrix-free nodal multigrid, C++ and NumPy.
+"""The stencil_cycle kernel: half a V-cycle of the matrix-free nodal multigrid, C++, NumPy and CUDA.
 
-A host-only kernel (no CUDA version). ``kernel(...)`` runs the C++ version, or the NumPy
-version if there is no compiler.
+``kernel(...)`` runs the CUDA version on CuPy arrays (one thread block), else the C++ version,
+or the NumPy version if there is no compiler.
 """
+
+import cunumpy as xp
 
 from patchwork.kernels import KERNEL_PACKAGE, no_pyccel
 
-kernel = KERNEL_PACKAGE.from_folder(__name__, compile_host=no_pyccel)
+
+def _one_block(args: tuple) -> int:
+    """Launch one block: the kernel's phases meet at __syncthreads()."""
+    return 1
+
+
+kernel = KERNEL_PACKAGE.from_folder(
+    __name__,
+    compile_host=no_pyccel,
+    block_size=256,
+    n_threads_from=_one_block,
+    include_dirs=xp.kernels.source_roots("cunumpy", "patchwork"),
+)

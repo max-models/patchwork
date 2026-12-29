@@ -84,7 +84,7 @@ src/patchwork/
     deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/  gather_blocks/  multigrid_vcycle/  csr_cg_step/
     csr_apply/  csr_relax/  csr_smooth/  cg_update/  (the multigrid split over the ranks)
     stencil_nodes/  stencil_apply/  stencil_cycle/  stencil_cg/  (the nodal multigrid without matrices; shared code
-                         in stencil_levels.hpp and _stencil_numpy.py, which documents the arrays)
+                         in stencil_levels.hpp, stencil_levels.cuh and _stencil_numpy.py, which documents the arrays)
     gather_linear_*  scatter_linear_*  gather_quadratic_* ...  scatter_patches_*  gather_patches_*
                          (catalog.py lists the field kernels)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
