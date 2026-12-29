@@ -65,11 +65,15 @@ def _at(
     lower: np.ndarray,
     span: np.ndarray,
     points: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    r"""The measure, the metric and its inverse at the quadrature points of every cell.
+    *,
+    metric: bool = False,
+    inverse: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
+    r"""The measure and the requested metric data at the quadrature points of every cell.
 
     Returns ``measure`` ``(m, q)``, ``metric`` and ``inverse`` ``(d, d, m, q)``
-    and the determinant ``(m, q)``. ``measure`` is $|K| \sqrt{\det G}$; the
+    (``None`` unless asked for; each costs a Jacobian or a matrix inverse) and
+    the determinant ``(m, q)``. ``measure`` is $|K| \sqrt{\det G}$; the
     quadrature weight is the caller's, and the lumped and consistent rules
     differ only in the points.
     """
@@ -81,10 +85,17 @@ def _at(
     flat = logical.reshape(-1, ndim)
     coordinates = tuple(flat[:, axis] for axis in range(ndim))
     determinant = mapping.det(coordinates).reshape(count, points.shape[0])
-    metric = mapping.metric(coordinates).reshape(ndim, ndim, count, -1)
-    inverse = mapping.inverse_metric(coordinates).reshape(ndim, ndim, count, -1)
     cell = np.prod(span, axis=1)
-    return determinant * cell[:, None], metric, inverse, determinant
+    measure = determinant * cell[:, None]
+    metric_values = (
+        mapping.metric(coordinates).reshape(ndim, ndim, count, -1) if metric else None
+    )
+    inverse_values = (
+        mapping.inverse_metric(coordinates).reshape(ndim, ndim, count, -1)
+        if inverse
+        else None
+    )
+    return measure, metric_values, inverse_values, determinant
 
 
 def _basis(ndim: int, points: np.ndarray) -> np.ndarray:
@@ -148,7 +159,8 @@ def edge_mass_blocks(
     """
     ndim = lower.shape[1]
     points, weights = _rule(ndim, lumped, order)
-    measure, _, inverse, _ = _at(mapping, lower, span, points)
+    measure, _, inverse, _ = _at(mapping, lower, span, points, inverse=True)
+    assert inverse is not None
     per_axis = 2 ** (ndim - 1)
     blocks = np.zeros((lower.shape[0], ndim * per_axis, ndim * per_axis))
     basis = [_edge_basis(ndim, axis, points) for axis in range(ndim)]
@@ -183,7 +195,8 @@ def face_mass_blocks(
     """
     ndim = lower.shape[1]
     points, weights = _rule(ndim, lumped, order)
-    measure, metric, _, determinant = _at(mapping, lower, span, points)
+    measure, metric, _, determinant = _at(mapping, lower, span, points, metric=True)
+    assert metric is not None
     area = np.prod(span, axis=1)[:, None] / span
     blocks = np.zeros((lower.shape[0], 2 * ndim, 2 * ndim))
     basis = [_face_basis(points, axis) for axis in range(ndim)]
