@@ -58,13 +58,13 @@ The cases are in `profiling/` of the repository, each a
 | Case | Script | What it runs |
 | --- | --- | --- |
 | `amr_pic.toml` | `benchmarks/quadtree/bench_quadtree.py` | A particle-in-cell cycle on three levels that follow a moving beam: tag, regrid, migrate, deposit, halos and gather, from 1 to 64 ranks, with clustered patches, quadtree blocks, and quadtree blocks on a Morton curve weighted by the markers |
-| `poisson_3d.toml` (B2) | `benchmarks/amrex/bench_solve.py` | `NodalPoisson` in 3D on three levels with PETSc and BoomerAMG: setup and solves |
+| `poisson_3d.toml` (B2) | `benchmarks/amrex/bench_solve.py` | `NodalPoisson` in 3D on three levels with the multigrid split over the ranks: setup and solves |
 | `halos.toml` (B4) | `benchmarks/amrex/bench_mesh.py` | Halo exchange and restriction on a fine level of many patches, in 2D and 3D |
 | `markers.toml` (B6) | `benchmarks/amrex/bench_particles.py` | mpiparticles markers: migrate, deposit, gather and sort |
 
 B2, B4 and B6 each run strong scaling (the same problem from 1 to 512 ranks) and weak scaling
 (`--weak`: the cells per axis grown by `ranks**(1/d)`, the markers by the ranks), as variants
-of the case file (`--variant weak`). Their timed parts are regions of their own (`b2.setup`,
+of the case file (`--variant weak`), and patchwork also with 4 threads per rank. Their timed parts are regions of their own (`b2.setup`,
 `b2.solve`, `b4.fill`, `b4.restrict`, `b6.migrate`, ...), with patchwork's regions inside, and
 are named the same in the AMReX drivers of `benchmarks/amrex/cpp`.
 
@@ -79,11 +79,15 @@ C API (`cpp/profiled.hpp`); `benchmarks/amrex/run_code.py` starts the driver of 
 and merges the AMReX run's per-rank traces into its profile. On the cluster, build AMReX and
 the drivers as `benchmarks/amrex/README.md` says and point `AMREX_BENCH_DIR` at the builds.
 
-On a cluster,
+On a cluster, with a preset for its partition (`profiling/clusters/pitagora.toml`; without one every
+job asks for a single node),
 
 ```bash
-scope-profiler jobs run profiling/amr_pic.toml --upload
-scope-profiler jobs run profiling/halos.toml --variant 3d_weak --upload
+export SBATCH_ACCOUNT=<account>
+PRESET="--cluster-config profiling/clusters/pitagora.toml"
+scope-profiler jobs run benchmarks/scaling/smoke.toml $PRESET    # first: every kind of run, small
+scope-profiler jobs run profiling/amr_pic.toml $PRESET --upload
+scope-profiler jobs run profiling/halos.toml $PRESET --variant 3d_weak --upload
 ```
 
 submits one job per run, packages the profiles with the machine, the commit and the mesh of
@@ -91,3 +95,6 @@ each run, and pushes them to the public results repository
 [max-models/profiling-catalog](https://github.com/max-models/profiling-catalog). Every upload
 is a new execution of its case, so the section follows the runs without a change here;
 `make profiling` fetches them and writes the pages before `make docs-dev` and `make docs-build`.
+
+`python benchmarks/scaling/report.py _profiling_jobs/packaged` prints the same runs as tables: time,
+parallel efficiency, ratio to AMReX and the largest memory of a rank.

@@ -584,6 +584,7 @@ def gradient_tags(
         raise NotImplementedError(
             f"gradient_tags takes cell- or node-centered fields, not {spec['centering']}s"
         )
+    hierarchy._needs_scalar(name, "gradient_tags")
     fast = _gradient_tags_2d(hierarchy, name, spec, threshold)
     if fast is not None:
         return fast
@@ -1576,7 +1577,7 @@ def _costs(
     equations={
         "morton": r"k(B) = \sum_{b} \sum_{d=0}^{D-1} \mathrm{bit}_b\big(r^{L - \ell}\, i_d\big)\, 2^{bD + d} \quad \text{(the lower corner } \mathbf i \text{ of } B \text{ on level } \ell\text{, in cells of the finest level } L\text{)}",
         "hilbert": r"k(B) = H\big(r^{L - \ell}\, \mathbf i\big), \quad H \text{ the Hilbert index (Skilling's construction): consecutive keys are neighbouring cells}",
-        "ranks": r"\text{along the curve, rank } q \text{ takes boxes while } w_q + c_B/2 \le T, \quad T = \frac{1}{R}\Big(\sum_q w_q^{0} + \sum_B c_B\Big)",
+        "ranks": r"\text{along the curve, rank } q \text{ takes boxes while } w_q + c_B/2 \le T_q, \quad T_q = \frac{1}{R - q}\Big(\sum_p w_p^{0} + \sum_B c_B - \sum_{p < q} w_p\Big)",
     },
     assumptions=(
         "the patches of all refined levels on one curve, a coarse patch before the finer ones at the same corner, so that a patch and the patches over it tend to share a rank",
@@ -1607,7 +1608,8 @@ def curve_ranks(
     whatever their level, and a box comes before the finer boxes at the same
     corner. Walking the curve, a rank takes boxes until its cost, with the
     ``load`` it already has (the cells of the base level, say), reaches an equal
-    share of all costs; then the next rank goes on. The cost of a box is its
+    share of the costs that are left for it and the ranks after it; then the next
+    rank goes on. The cost of a box is its
     cells, or ``weights`` (per level, one per box, in the units of ``load``;
     see `box_costs`). Returns, per level, the ranks in the order of
     ``boxes[level]``.
@@ -1627,11 +1629,15 @@ def curve_ranks(
         return result
     keys = _curve_keys(items, ratio, curve)
     costs = _costs(boxes, items, weights)
-    share = (sum(loads) + sum(costs)) / size
+    left = sum(loads) + sum(costs)
+    share = left / size
     rank = 0
     for k in sorted(range(len(items)), key=lambda k: (keys[k], items[k][0])):
         while rank < size - 1 and loads[rank] + costs[k] / 2 > share:
+            # shared again: what every rank missed its share by would add up on the last one
+            left -= loads[rank]
             rank += 1
+            share = left / (size - rank)
         level, n, _ = items[k]
         result[level][n] = rank
         loads[rank] += costs[k]

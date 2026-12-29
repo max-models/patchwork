@@ -22,7 +22,7 @@ Each part is a scope-profiler region (``quadtree_bench.<part>``); run with
 
 and read the times with ``scope-profiler inspect prof.h5 --sort total``. Rank 0 also prints
 one JSON line with the mesh: patches, refined cells, the share of patches a regrid keeps,
-and the cells per rank.
+the imbalance of cells and markers, the time per step and the largest peak memory of a rank.
 
 With ``--profile-out prof.h5`` the script profiles itself, with patchwork's own regions turned
 on, and writes the JSON line also into ``run_metadata.json`` beside the profile: the case
@@ -34,6 +34,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import resource
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -82,6 +85,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="what a marker costs against a cell: weighs the Morton cuts (with morton)",
     )
     parser.add_argument("--base", type=int, default=64)
+    parser.add_argument(
+        "--base-patch",
+        type=int,
+        default=None,
+        help="cut the base into patches of this many cells (default: one patch, on one rank)",
+    )
     parser.add_argument("--levels", type=int, default=3)
     parser.add_argument("--markers", type=int, default=200_000)
     parser.add_argument("--per-cell", type=float, default=20.0)
@@ -121,8 +130,11 @@ def cycle(args: argparse.Namespace, timed=None) -> dict | None:
         not args.move_fields
     ):  # the charge is deposited again and the potential solved for
         options["fields"] = []
+    edges = [*range(0, args.base, args.base_patch or args.base), args.base]
+    sides = list(zip(edges[:-1], edges[1:], strict=True))
     mesh = AMRHierarchy(
         base_shape=(args.base, args.base),
+        base_boxes=[(x, y) for x in sides for y in sides],
         placement=args.placement,
         comm=comm,
     )
@@ -158,6 +170,8 @@ def cycle(args: argparse.Namespace, timed=None) -> dict | None:
 
     kept, patches, cells, held = [], [], [], []
     previous = {(p.level, p.box) for p in mesh.patches if p.level}
+    comm.Barrier()
+    start = time.perf_counter()
     with timed or nullcontext():
         for step in range(1, args.steps + 1):
             x, y, q = markers(step)
@@ -198,14 +212,27 @@ def cycle(args: argparse.Namespace, timed=None) -> dict | None:
             with sp.region("quadtree_bench.gather"):
                 mesh.interpolate(mx, my, field)
 
+        comm.Barrier()
+        seconds = time.perf_counter() - start
+
     load = mesh.cells_on_rank
+    peak = max(
+        comm.allgather(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    )
     if rank:
         return None
     return {
+        "code": "patchwork",
         "method": args.method,
         "block_size": args.block_size if args.method == "quadtree" else None,
         "placement": args.placement,
         "ranks": size,
+        "threads": int(os.environ.get("OMP_NUM_THREADS", "1").split(",")[0] or 1),
+        "scaling": "strong",
+        "n_cell": args.base,
+        "markers": args.markers,
+        "step_s": seconds / args.steps,
+        "peak_mb": peak,
         "patches": float(np.mean(patches)),
         "refined_cells": float(np.mean(cells)),
         "kept": float(np.mean(kept)),

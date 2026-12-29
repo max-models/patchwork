@@ -2,7 +2,7 @@
 
 The same cases as ``cpp/bench_mesh.cpp``:
 
-- ``--mode halo`` (B4): the base of ``n`` cells per axis in boxes of at most 64, a fine
+- ``--mode halo`` (B4): the base of ``n`` cells per axis in boxes of at most ``box``, a fine
   level over the middle half in patches of ``tile`` fine cells per axis, a cell field
   with a halo of one; times (median) of `exchange_halos` and `restrict`, and of the
   first `exchange_halos` (which builds the schedule).
@@ -16,7 +16,6 @@ Prints one JSON line. ``--profile-out`` and ``--weak``: see ``profiled.py``.
 from __future__ import annotations
 
 import argparse
-import itertools
 import time
 
 import numpy as np
@@ -34,23 +33,22 @@ def density(x: np.ndarray, y: np.ndarray, t: float) -> np.ndarray:
     return np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / WIDTH) / (np.pi * WIDTH)
 
 
-def boxes(lo: int, hi: int, size: int, ndim: int) -> list[tuple]:
-    """The box ``[lo, hi)^ndim`` cut into boxes of at most ``size`` per axis."""
-    edges = list(range(lo, hi, size)) + [hi]
-    pieces = list(zip(edges[:-1], edges[1:], strict=True))
-    return [tuple(p) for p in itertools.product(pieces, repeat=ndim)]
-
-
-def halo_mode(ndim: int, n: int, tile: int, repeats: int, placement: str) -> dict:
+def halo_mode(
+    ndim: int, n: int, tile: int, repeats: int, placement: str, box: int
+) -> dict:
     """B4."""
+    levels = {
+        0: profiled.boxes(0, n, box, ndim),
+        1: profiled.boxes(n // 2, 3 * n // 2, tile, ndim),
+    }
     mesh = AMRHierarchy(
         base_shape=(n,) * ndim,
         bounds=((0.0, 1.0),) * ndim,
-        base_boxes=boxes(0, n, 64, ndim),
-        placement=placement,
+        base_boxes=levels[0],
+        placement=profiled.placement(placement, levels, MPI.COMM_WORLD.Get_size()),
     )
-    for box in boxes(n // 2, 3 * n // 2, tile, ndim):
-        mesh.add_patch(level=1, box=box)
+    for patch in levels[1]:
+        mesh.add_patch(level=1, box=patch)
     mesh.allocate_field("u", halo=1)
     comm = mesh.comm
     for patch in mesh.local_patches:
@@ -89,6 +87,7 @@ def halo_mode(ndim: int, n: int, tile: int, repeats: int, placement: str) -> dic
         "first_s": first,
         "fill_s": float(np.median(fill)),
         "restrict_s": float(np.median(restrict)),
+        "peak_mb": max(comm.allgather(profiled.peak_mb())),
     }
 
 
@@ -150,7 +149,7 @@ def main() -> None:
     with profiled.session(args):
         if args.mode == "halo":
             result = halo_mode(
-                args.ndim, args.n, args.tile, args.repeats, args.placement
+                args.ndim, args.n, args.tile, args.repeats, args.placement, args.box
             )
         else:
             result = regrid_mode(args.steps, args.threshold)
