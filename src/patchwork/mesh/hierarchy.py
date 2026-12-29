@@ -3290,10 +3290,10 @@ class AMRHierarchy:
             from patchwork.spaces.nodes import CompositeNodes
 
             nodes = CompositeNodes(self)
-            values = nodes.from_patches(name)
+            values = xp.to_numpy(nodes.from_patches(name))
             if count is None:
                 return float(nodes.volumes @ values)
-            columns = (xp.to_numpy(values[:, c]).copy() for c in range(count))
+            columns = (values[:, c].copy() for c in range(count))
             return np.array([float(nodes.volumes @ column) for column in columns])
         ratio = self.refinement_ratio
         total = np.zeros(count or 1)
@@ -4960,7 +4960,7 @@ class AMRHierarchy:
         if not isinstance(name, str) and name.name is not None:
             name = name.name
         if isinstance(name, str):
-            self._schedule("accumulate", name, Accumulation).execute(name)
+            self._schedule("accumulate", name, Accumulation).execute()
             return
         from patchwork.mesh.schedules import field_key
 

@@ -177,9 +177,8 @@ def compare(operation: str, mesh: AMRHierarchy, centering: str, **options: Any) 
     elif operation in ("deposit", "interpolate"):
         _compare_markers(operation, mesh)
         return
-    moves = (
-        operation.startswith(("halo", "restrict", "accumulate")) and mesh.comm.size == 1
-    )
+    kinds = ("restrict", "accumulate", *(("halo",) if options.get("halo", 2) else ()))
+    moves = operation.startswith(kinds) and mesh.comm.Get_size() == 1
     for turn in range(3):  # the plans of the first calls are kept for the later ones
         before = mesh.storage("v").data.copy()
         for i, name in enumerate(both):
@@ -258,12 +257,12 @@ def check_message_count(centering: str, ndim: int) -> None:
     mesh.add_patch(level=1, box=((4, 12),) * ndim, ranks=MPI.COMM_WORLD.Get_size() - 1)
     allocate(mesh, centering=centering, halo=1)
     sent = {}
-    for name in ("v", "v0"):
+    for name in ("v", *names()):
         mesh.exchange_halos(name)  # builds the plan
         comm.calls.clear()
         mesh.exchange_halos(name)
         sent[name] = list(comm.calls)
-    assert sent["v"] == sent["v0"]
+    assert all(sent["v"] == sent[name] for name in names())
     total = MPI.COMM_WORLD.allreduce(sum(n for _, n in sent["v"]))
     assert total > 0, "nothing was counted"
     assert_same(mesh)
