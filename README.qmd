@@ -100,19 +100,18 @@ plasma-plots and NetCDF export/load:
 ```python
 import numpy as np
 
-from patchwork import QUADRATIC, Field
+from patchwork import QUADRATIC, Field, UniformMesh
 
-phi = Field(
+mesh = UniformMesh(
     ndim=2, lower_bound=(0.0, 0.0), upper_bound=(0.1, 0.05), num_gridpoints=(101, 51)
 )
-x, y = np.meshgrid(*phi.get_grid_points(), indexing="ij")
+phi = Field(mesh)
+x, y = np.meshgrid(*mesh.get_grid_points(), indexing="ij")
 phi.set_field_data(1000.0 * np.exp(-((x - 0.05) ** 2 + (y - 0.025) ** 2) / 1e-4))
 E = -phi.gradient()
 positions = np.random.default_rng(0).random((2, 10_000)) * [[0.1], [0.05]]
 E_at_markers = E.gather(positions)
-density = Field(
-    ndim=2, lower_bound=(0.0, 0.0), upper_bound=(0.1, 0.05), num_gridpoints=(101, 51)
-)
+density = Field(mesh)  # fields share a mesh
 density.scatter(positions, np.ones((1, 10_000)), QUADRATIC)
 ```
 
