@@ -397,7 +397,10 @@ def test_the_repr_names_the_field() -> None:
 
 @pytest.mark.skipif(SIZE > 1, reason="a timing on one rank")
 def test_the_cross_product_on_1024_patches_costs_that_of_one_array() -> None:
-    """No loop over the patches: the smallest time of alternating calls, within 1.2."""
+    """No loop over the patches: within 1.2, the median ratio of two calls in a row.
+
+    Load on the machine slows both calls of a pair, but not the fastest of each kind alike.
+    """
     side = 16
     boxes = [
         ((i * side, (i + 1) * side), (j * side, (j + 1) * side))
@@ -415,4 +418,4 @@ def test_the_cross_product_on_1024_patches_costs_that_of_one_array() -> None:
             start = time.perf_counter()
             call()
             seconds.append(time.perf_counter() - start)
-    assert min(times[0]) <= 1.2 * min(times[1])
+    assert np.median(np.divide(*times)) <= 1.2
