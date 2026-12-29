@@ -549,8 +549,8 @@ class CutCellOperator:
     r"""Solve cut-cell diffusion on the fluid cells of a Cartesian hierarchy.
 
     Parameters:
-        hierarchy: A Cartesian 1D, 2D or 3D `AMRHierarchy`; mapped and
-            cylindrical hierarchies are refused.
+        hierarchy: A Cartesian 1D, 2D or 3D or a cylindrical (r-z)
+            `AMRHierarchy`; mapped hierarchies are refused.
         body: A simgeometry shape, an `EmbeddedBody`, or a sequence of them.
             A sequence gives their union; ``boundary`` gives one condition or
             one per body, and the last listed body's condition wins where
@@ -2083,13 +2083,8 @@ class CutCellOperator:
         """Assemble the cut-cell operator and factorize it."""
         if hierarchy.mapped:
             raise ValueError(
-                "cut-cell operators are defined on Cartesian hierarchies; a "
-                "mapped hierarchy is not supported"
-            )
-        if hierarchy.cylindrical:
-            raise ValueError(
-                "cut-cell operators are defined on Cartesian hierarchies; a "
-                "cylindrical (r-z) hierarchy is not supported"
+                "cut-cell operators are defined on Cartesian and cylindrical "
+                "hierarchies; a mapped hierarchy is not supported"
             )
         if (body is None) == (geometry is None):
             raise ValueError("give exactly one of body or geometry")
