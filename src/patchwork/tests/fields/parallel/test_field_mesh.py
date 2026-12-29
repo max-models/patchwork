@@ -6,6 +6,7 @@ Rank-count agnostic: these run serially and under any ``mpirun -n N``.
 from __future__ import annotations
 
 import operator
+from typing import Any
 
 import cunumpy as xp
 import numpy as np
@@ -361,6 +362,10 @@ class _FlatValues:
     def update(self, op, operand) -> None:
         op(self.values, getattr(operand, "values", operand), out=self.values)
 
+    def reduce(self, name: str, axis: Any, component: int | None) -> Any:
+        values = self.values if component is None else self.values[:, component]
+        return getattr(values, name)(axis=axis)
+
     def copy(self) -> _FlatValues:
         return self.with_values(self.values.copy())
 
@@ -377,7 +382,8 @@ def test_the_algebra_runs_on_any_mesh() -> None:
     np.testing.assert_array_equal((p * e + b)._storage.values, [[4.0, 2.0, 0.0]] * 7)
     np.testing.assert_array_equal(b.magnitude()._storage.values, np.full((7, 1), 2.0))
     assert e.copy().dot(b).mesh is mesh
+    assert (b.sum(), b.max(component=1)) == (14.0, 2.0)
     with pytest.raises(ValueError, match="not the same pieces"):
         e + Field(_Pieces((3, 4)), 3)  # type: ignore[arg-type]
     with pytest.raises(NotImplementedError, match="only for a field on a UniformMesh"):
-        e.sum()
+        e.to_numpy()
