@@ -225,7 +225,8 @@ def handovers() -> None:
             automatic = CellOperator(mesh, **options)
             check(on_first_rank(automatic), f"{what}: not the compiled solver")
             expected = lu.solve(source)
-            if "faces" in options:  # does not converge: the LU at once, and for good
+            if "faces" in options:  # without convergence: the LU at once, and for good
+                automatic.solver.max_iterations = 1
                 same(automatic.solve(source), expected, what)
                 check(automatic.last_solve == "direct", f"{what}: not the LU")
                 automatic.set_reaction(2.0e-6)

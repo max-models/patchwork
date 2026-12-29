@@ -291,14 +291,14 @@ AUTO_LU_UNKNOWNS_ON_DEVICE = 4096
 AUTO_LU_UNKNOWNS_ON_RANKS = 40000
 
 #: What `CellOperator(backend="auto")` counts to leave the compiled multigrid for the LU: a
-#: solve of the LU takes as long as about 6 iterations of the multigrid (3.5 to 7 on one
-#: thread), and as 16 (8 to 25) with more threads above `AUTO_THREADED_CELLS` cells.
+#: solve of the LU takes as long as about 6 iterations of the multigrid (3 to 9 on one
+#: thread), and as 16 (8 to 34) with more threads above `AUTO_THREADED_CELLS` cells.
 #: Counted and not timed, so that a run repeats itself and every rank decides alike.
 AUTO_LU_SOLVE = 6.0
 AUTO_LU_SOLVE_THREADED = 16.0
 AUTO_THREADED_CELLS = 65_000
 
-#: The setup of the LU, assembly included, in solves of the LU (30 to 45). ``"auto"`` goes on
+#: The setup of the LU, assembly included, in solves of the LU (23 to 51). ``"auto"`` goes on
 #: with the LU once the solves with one coefficient have cost this much more than the LU's:
 #: after 7 to 22 solves with a jump of 100 in the coefficient on one thread.
 AUTO_LU_SETUP = 32.0
@@ -1308,6 +1308,7 @@ class CellOperator:
     constant reaction, constant conditions, no bodies) rank 0 solves with it and sends the
     solution to the others: with ``"multigrid"``, and with ``"auto"`` above
     `AUTO_LU_UNKNOWNS_ON_RANKS` cells, until it goes on with the LU as on one rank.
+    From there on each rank solves for its own source, so give all of them the same one.
     Building the operator (`rebuild` too) and `solve` are then collective, and the source of
     rank 0 counts. More ranks do not make it faster, more threads of rank 0 do. Everywhere else
     the iterative backends refuse several ranks. ``rtol`` is the
@@ -2796,7 +2797,7 @@ class CellOperator:
         ):
             return False
         before = set(self.__dict__)
-        refusals: tuple[type[Exception], ...] = (ValueError,)
+        refusals: tuple[type[Exception], ...] = (ValueError, RuntimeError)
         if _ranks(self.cells.hierarchy.comm) == 1:
             refusals += (MemoryError,)  # one rank alone must not decide this
         try:
@@ -2807,7 +2808,7 @@ class CellOperator:
                 self._lu_only = tuple(set(self.__dict__) - before)
                 self._lu_used = False
         except refusals:
-            # nearly singular, which the multigrid solves: not asked again
+            # (nearly) singular, which the multigrid solves: not asked again
             self._lu_saving = -math.inf
             return False
         return True

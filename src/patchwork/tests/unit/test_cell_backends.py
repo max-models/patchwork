@@ -1080,12 +1080,13 @@ def test_two_changes_without_a_solve_are_one_new_coefficient(slow) -> None:
         assert not operator._fast_mode
 
 
-def test_an_lu_that_refuses_leaves_the_multigrid(slow, monkeypatch) -> None:
+@pytest.mark.parametrize("error", [ValueError, RuntimeError, MemoryError])
+def test_an_lu_that_refuses_leaves_the_multigrid(error, slow, monkeypatch) -> None:
     operator, source = slow
     expected = operator.solve(source)
 
     def refuse(self) -> None:
-        raise ValueError("the operator is singular")
+        raise error("the operator is singular")
 
     monkeypatch.setattr(CellOperator, "_factorize_matrix", refuse)
     for _ in range(40):
