@@ -110,7 +110,6 @@ class PolarIntegrals:
                 f"splines of degree {splines.degree} need a whole number of at least "
                 f"{splines.degree + 1} quadrature points per cell, got {order}"
             )
-        given = splines.map
         self.splines = splines
         self.order = int(order)
         self.plane = splines
@@ -118,10 +117,10 @@ class PolarIntegrals:
             self.plane = PolarSplines(
                 splines.num_cells[:2],
                 splines.degree,
-                minor_radius=given.minor_radius,
-                elongation=given.elongation,
-                triangularity=given.triangularity,
-                major_radius=given.major_radius,
+                minor_radius=splines.minor_radius,
+                elongation=splines.elongation,
+                triangularity=splines.triangularity,
+                major_radius=splines.major_radius,
             )
         s, along_s = _gauss(self.order, splines.num_cells[0], splines.cell_size[0])
         angle, along_angle = _gauss(
@@ -133,7 +132,7 @@ class PolarIntegrals:
         self._weights = np.outer(along_s, along_angle).ravel() * self.plane.map.det(
             self._logical
         )
-        radius = self.points[0] if given.toroidal else np.ones_like(self.points[0])
+        radius = self.points[0] if splines.toroidal else np.ones_like(self.points[0])
         #: The measure of the third axis per unit of its coordinate: $R$ on a torus.
         self._stretch = radius
         self._nodes = self.plane.evaluation(*self._logical)

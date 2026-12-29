@@ -14,9 +14,14 @@ import cunumpy as xp
 import numpy as np
 from methodcard import method
 
-from patchwork.maps.mapping import CoordinateMap, torus_jacobian
+from patchwork.maps.mapping import (
+    CoordinateMap,
+    Extruded,
+    Shaped,
+    Torus,
+)
 
-__all__ = ["PolarSplineMap"]
+__all__ = ["PolarDiscMap", "PolarSplineMap", "polar_disc"]
 
 TURN = 2.0 * np.pi
 
@@ -35,33 +40,39 @@ def real_values(module: Any, values: Any) -> Any:
     return values.astype(float, copy=False)
 
 
-@method(
-    equations={
-        "circle": r"v_c(\theta) = \lambda \sum_j \cos\theta_j\, N_j(\theta), \qquad v_s(\theta) = \lambda \sum_j \sin\theta_j\, N_j(\theta), \qquad v_c(\theta_j) = \cos\theta_j",
-        "disc": r"(p, q) = s\,(v_c(\theta), v_s(\theta)), \qquad 0 \le s \le 1",
-        "shape": r"R = R_0 + a\,(p - \delta q^2), \qquad Z = \kappa a\, q",
-        "torus": r"F(s, \theta, \varphi) = (R\cos\varphi,\ -R\sin\varphi,\ Z)",
-        "determinant": r"\det DF = \kappa a^2\, s\,(v_c v_s' - v_s v_c')\ [\times R \text{ on the torus}]",
-    },
-    assumptions=(
-        "periodic uniform B-splines $N_j$ of degree 2 or 3 centred at the angles $\\theta_j = 2\\pi j / m$",
-        "the wall $s = 1$ is the spline curve through the points of the circle, not the circle itself: they differ by $O(h_\\theta^{p+1})$",
-        "the shaping is polynomial with a constant determinant, for either sign of the triangularity",
-    ),
-    references=(
-        "[Toshniwal, Speleers, Hiemstra and Hughes, Comput. Methods Appl. Mech. Eng. 316, 1005 (2017)](https://doi.org/10.1016/j.cma.2016.11.009)",
-        "[Remmerswaal, High-order FEEC discretization on 2D and 3D domains with a disk-like coordinate singularity, arXiv:2611.09292 (2026)](https://arxiv.org/abs/2611.09292)",
-    ),
-)
-class PolarSplineMap(CoordinateMap):
-    r"""The disc of the splines, shaped to a D, and extruded or bent to a torus in 3D.
+class PolarDiscMap(CoordinateMap):
+    r"""The 2D disc $(p, q) = s\,(v_c(\theta), v_s(\theta))$ of the polar splines.
 
-    The logical axes are $s \in [0, 1]$ from the axis to the wall, the angle
-    $\theta \in [0, 2\pi)$ and in 3D a periodic third one: a length $z$, or the toroidal
-    angle $\varphi$. The physical axes are $(R, Z)$ in 2D, $(R, Z, z)$ for the straight
-    column and Cartesian $(x, y, z) = (R\cos\varphi, -R\sin\varphi, Z)$ for the torus, all
-    right-handed. The methods take NumPy or CuPy arrays, `jacobian` NumPy ones.
+    It is singular at the axis $s = 0$; `PolarSplineMap` shapes it, extrudes it or bends it
+    into a torus.
     """
+
+    axisymmetric = True
+
+    def __init__(self, num_angle: int, degree: int = 3) -> None:
+        """The disc of ``num_angle`` splines of ``degree`` around the axis."""
+        if degree not in (2, 3):
+            raise ValueError(
+                f"polar splines are smooth at the axis for degrees 2 and 3, got {degree}"
+            )
+        if num_angle < degree + 1:
+            raise ValueError(
+                f"degree {degree} needs at least {degree + 1} cells around the axis, "
+                f"got {num_angle}"
+            )
+        self.ndim = 2
+        self.num_angle = int(num_angle)
+        self.degree = int(degree)
+        self.cell_size = TURN / self.num_angle
+        self.bounds = ((0.0, 1.0), (0.0, TURN))
+        self.periodic = (False, True)
+        self.kinks = ((), ())
+        angles = self.cell_size * np.arange(self.num_angle)
+        # the splines of cos(theta_j) are mu cos(theta) at the nodes, by symmetry
+        cosine = np.cos(self.cell_size)
+        scale = 3.0 / (2.0 + cosine) if degree == 3 else 4.0 / (3.0 + cosine)
+        #: The coefficients of $v_c$ and $v_s$, ``(2, num_angle)``.
+        self.circle = scale * np.stack([np.cos(angles), np.sin(angles)])
 
     def _circle(self, angle: Any) -> tuple[Any, Any, Any, Any]:
         """$v_c$, $v_s$ and their derivatives at the angles.
@@ -102,145 +113,43 @@ class PolarSplineMap(CoordinateMap):
                 )
         return parts[0], parts[1], parts[2] / self.cell_size, parts[3] / self.cell_size
 
-    def __init__(
-        self,
-        ndim: int,
-        num_angle: int,
-        degree: int = 3,
-        minor_radius: float = 1.0,
-        elongation: float = 1.0,
-        triangularity: float = 0.0,
-        major_radius: float = 0.0,
-        toroidal: bool = False,
-    ) -> None:
-        """The map for ``num_angle`` splines of degree ``degree`` around the axis."""
-        if ndim not in (2, 3):
-            raise ValueError("a polar spline map has 2 or 3 axes")
-        if degree not in (2, 3):
-            raise ValueError(
-                f"polar splines are smooth at the axis for degrees 2 and 3, got {degree}"
-            )
-        if num_angle < degree + 1:
-            raise ValueError(
-                f"degree {degree} needs at least {degree + 1} cells around the axis, "
-                f"got {num_angle}"
-            )
-        shape = (minor_radius, elongation, triangularity, major_radius)
-        if not np.isfinite(shape).all():
-            raise ValueError(
-                "the minor radius, elongation, triangularity and major radius must be "
-                f"finite, got {shape}"
-            )
-        if not minor_radius > 0.0 or not elongation > 0.0:
-            raise ValueError("the minor radius and the elongation must be positive")
-        if not -1.0 < triangularity < 1.0:
-            raise ValueError("the triangularity must be in (-1, 1)")
-        if toroidal and ndim == 2:
-            raise ValueError("a torus has 3 axes")
-        self.ndim = int(ndim)
-        self.degree = int(degree)
-        self.minor_radius = float(minor_radius)
-        self.elongation = float(elongation)
-        self.triangularity = float(triangularity)
-        self.major_radius = float(major_radius)
-        self.toroidal = bool(toroidal)
-        self.bounds = (
-            (0.0, 1.0),
-            (0.0, TURN),
-            (0.0, TURN if self.toroidal else 1.0),
-        )[: self.ndim]
-        self.periodic = (False, True, True)[: self.ndim]
-        self.kinks = ((),) * self.ndim
-        self.num_angle = int(num_angle)
-        self.cell_size = TURN / self.num_angle
-        angles = self.cell_size * np.arange(self.num_angle)
-        # the splines of cos(theta_j) are mu cos(theta) at the nodes, by symmetry
-        cosine = np.cos(self.cell_size)
-        scale = 3.0 / (2.0 + cosine) if degree == 3 else 4.0 / (3.0 + cosine)
-        #: The coefficients of $v_c$ and $v_s$, ``(2, num_angle)``.
-        self.circle = scale * np.stack([np.cos(angles), np.sin(angles)])
-        if self.toroidal:
-            wall = np.linspace(0.0, TURN, 64 * self.num_angle, endpoint=False)
-            p, q, *_ = self._circle(wall)
-            nearest = float(np.min(p - self.triangularity * q * q))
-            if not self.major_radius + self.minor_radius * nearest > 0.0:
-                raise ValueError("the cross-section must not reach the axis R = 0")
-
-    @property
-    def axisymmetric(self) -> bool:
-        """Whether the metric does not depend on the third axis: true for every such map."""
-        return True
-
-    def _shape(self, p: Any, q: Any) -> tuple[Any, Any]:
-        """The point $(R, Z)$ of a point of the disc."""
-        a = self.minor_radius
-        return (
-            self.major_radius + a * (p - self.triangularity * q * q),
-            self.elongation * a * q,
-        )
-
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The physical points of the logical ones, one array per axis."""
+        r"""The point $(s\,v_c, s\,v_s)$ of the disc."""
         module = xp.get_array_module(*logical)
         logical = tuple(real_values(module, values) for values in logical)
         s = logical[0]
         vc, vs, _, _ = self._circle(logical[1])
-        radius, height = self._shape(s * vc, s * vs)
-        if self.ndim == 2:
-            return radius, height
-        third = logical[2]
-        if not self.toroidal:
-            return tuple(module.broadcast_arrays(radius, height, third))
-        x, y = radius * module.cos(third), -radius * module.sin(third)
-        return x, y, module.broadcast_to(height, x.shape)
+        return s * vc, s * vs
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
-        r"""$DF$ at the logical points: ``(ndim, ndim) + shape``; singular at $s = 0$."""
+        r"""$DF$ at the logical points: ``(2, 2) + shape``; singular at $s = 0$."""
         logical = tuple(real_values(np, values) for values in logical)
         s = logical[0]
         vc, vs, dc, ds = self._circle(logical[1])
         shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
-        a, q = self.minor_radius, s * vs
-        poloidal = np.zeros((2, 2) + shape)
+        jacobian = np.zeros((2, 2) + shape)
         for axis, (dp, dq) in enumerate(((vc, vs), (s * dc, s * ds))):
-            poloidal[0, axis] = a * (dp - 2.0 * self.triangularity * q * dq)
-            poloidal[1, axis] = self.elongation * a * dq
-        if self.ndim == 2:
-            return poloidal
-        if not self.toroidal:
-            jacobian = np.zeros((3, 3) + shape)
-            jacobian[:2, :2] = poloidal
-            jacobian[2, 2] = 1.0
-            return jacobian
-        return torus_jacobian(poloidal, self._shape(s * vc, q)[0], logical[2])
+            jacobian[0, axis] = dp
+            jacobian[1, axis] = dq
+        return jacobian
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
-        r"""$\det DF$: 0 at the axis, positive everywhere else."""
+        r"""$\det DF = s\,(v_c v_s' - v_s v_c')$: 0 at the axis, positive elsewhere."""
         logical = tuple(real_values(np, values) for values in logical)
         s = logical[0]
         vc, vs, dc, ds = self._circle(logical[1])
-        value = self.elongation * self.minor_radius**2 * s * (vc * ds - vs * dc)
-        if self.toroidal:
-            value = value * self._shape(s * vc, s * vs)[0]
+        value = s * (vc * ds - vs * dc)
         shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
         return np.broadcast_to(value, shape)
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        r"""The logical points: $s$ (beyond 1 outside the wall), $\theta$ and the third axis.
+        r"""The logical points, with the angle by Newton's method from the polar angle.
 
-        The shaping is inverted analytically and the angle by a fixed number of Newton steps
-        from the polar angle, which differs by the $O(h_\theta^{p+1})$ of the circle. The angles are in
-        $[0, 2\pi)$; the axis itself gets $\theta = 0$.
+        The angles are in $[0, 2\pi)$; the axis itself gets $\theta = 0$.
         """
         module = xp.get_array_module(*physical)
         points = [real_values(module, values) for values in physical]
-        if self.toroidal:
-            radius, height = module.hypot(points[0], points[1]), points[2]
-        else:
-            radius, height = points[0], points[1]
-        q = height / (self.elongation * self.minor_radius)
-        p = (radius - self.major_radius) / self.minor_radius
-        p = p + self.triangularity * q * q
+        p, q = points[0], points[1]
         distance = module.hypot(p, q)
         safe = module.where(distance > 0.0, distance, 1.0)
         p = module.where(distance > 0.0, p / safe, 1.0)
@@ -252,8 +161,119 @@ class PolarSplineMap(CoordinateMap):
         vc, vs, _, _ = self._circle(angle)
         s = distance / module.hypot(vc, vs)
         angle = _in_turn(module, angle)
-        if self.ndim == 2:
-            return s, angle
-        if not self.toroidal:
-            return s, angle, points[2]
-        return s, angle, _in_turn(module, module.arctan2(-points[1], points[0]))
+        return s, angle
+
+
+def polar_disc(mapping: Any) -> PolarDiscMap:
+    """The 2D disc map under the shaping and composition of a polar-spline map."""
+    while hasattr(mapping, "inner"):
+        mapping = mapping.inner
+    if not isinstance(mapping, PolarDiscMap):
+        raise TypeError(f"not a polar-spline map: {type(mapping).__name__}")
+    return mapping
+
+
+@method(
+    equations={
+        "circle": r"v_c(\theta) = \lambda \sum_j \cos\theta_j\, N_j(\theta), \qquad v_s(\theta) = \lambda \sum_j \sin\theta_j\, N_j(\theta), \qquad v_c(\theta_j) = \cos\theta_j",
+        "disc": r"(p, q) = s\,(v_c(\theta), v_s(\theta)), \qquad 0 \le s \le 1",
+        "shape": r"R = R_0 + a\,(p - \delta q^2), \qquad Z = \kappa a\, q",
+        "torus": r"F(s, \theta, \varphi) = (R\cos\varphi,\ -R\sin\varphi,\ Z)",
+        "determinant": r"\det DF = \kappa a^2\, s\,(v_c v_s' - v_s v_c')\ [\times R \text{ on the torus}]",
+    },
+    assumptions=(
+        "periodic uniform B-splines $N_j$ of degree 2 or 3 centred at the angles $\\theta_j = 2\\pi j / m$",
+        "the wall $s = 1$ is the spline curve through the points of the circle, not the circle itself: they differ by $O(h_\\theta^{p+1})$",
+        "the shaping is polynomial with a constant determinant, for either sign of the triangularity",
+    ),
+    references=(
+        "[Toshniwal, Speleers, Hiemstra and Hughes, Comput. Methods Appl. Mech. Eng. 316, 1005 (2017)](https://doi.org/10.1016/j.cma.2016.11.009)",
+        "[Remmerswaal, High-order FEEC discretization on 2D and 3D domains with a disk-like coordinate singularity, arXiv:2611.09292 (2026)](https://arxiv.org/abs/2611.09292)",
+    ),
+)
+class PolarSplineMap(Shaped):
+    r"""The disc of the splines, shaped to a D, and extruded or bent to a torus in 3D.
+
+    The logical axes are $s \in [0, 1]$ from the axis to the wall, the angle
+    $\theta \in [0, 2\pi)$ and in 3D a periodic third one: a length $z$, or the toroidal
+    angle $\varphi$. The physical axes are $(R, Z)$ in 2D, $(R, Z, z)$ for the straight
+    column and Cartesian $(x, y, z) = (R\cos\varphi, -R\sin\varphi, Z)$ for the torus, all
+    right-handed. The methods take NumPy or CuPy arrays, `jacobian` NumPy ones.
+
+    In 2D the map is a `Shaped` `PolarDiscMap`; in 3D it is the `Extruded` or `Torus` of
+    that map, so the shaping is written once and the third axis is a composition.
+    """
+
+    def __new__(
+        cls,
+        ndim: int,
+        num_angle: int,
+        degree: int = 3,
+        minor_radius: float = 1.0,
+        elongation: float = 1.0,
+        triangularity: float = 0.0,
+        major_radius: float = 0.0,
+        toroidal: bool = False,
+    ) -> Any:
+        """The 2D shaped disc, or its extrusion or torus on three axes."""
+        if ndim not in (2, 3):
+            raise ValueError("a polar spline map has 2 or 3 axes")
+        if toroidal and ndim == 2:
+            raise ValueError("a torus has 3 axes")
+        if ndim == 3:
+            inner = cls(
+                2,
+                num_angle,
+                degree,
+                minor_radius=minor_radius,
+                elongation=elongation,
+                triangularity=triangularity,
+                major_radius=major_radius,
+                toroidal=False,
+            )
+            if not toroidal:
+                return Extruded(inner)
+            wall = np.linspace(0.0, TURN, 64 * inner.num_angle, endpoint=False)
+            radius = inner.physical((np.ones_like(wall), wall))[0]
+            if not float(np.min(radius)) > 0.0:
+                raise ValueError("the cross-section must not reach the axis R = 0")
+            return Torus(inner)
+        return super().__new__(cls)
+
+    def __init__(
+        self,
+        ndim: int,
+        num_angle: int,
+        degree: int = 3,
+        minor_radius: float = 1.0,
+        elongation: float = 1.0,
+        triangularity: float = 0.0,
+        major_radius: float = 0.0,
+        toroidal: bool = False,
+    ) -> None:
+        """The 2D shaped disc of ``num_angle`` splines of ``degree`` around the axis."""
+        disc = PolarDiscMap(num_angle, degree)
+        super().__init__(
+            disc,
+            major_radius=major_radius,
+            minor_radius=minor_radius,
+            elongation=elongation,
+            triangularity=triangularity,
+        )
+        self.toroidal = bool(toroidal)
+        self.num_angle = disc.num_angle
+        self.degree = disc.degree
+        self.cell_size = disc.cell_size
+        self.circle = disc.circle
+
+    @property
+    def axisymmetric(self) -> bool:
+        """Whether the metric does not depend on the third axis: true for every such map."""
+        return True
+
+    def _circle(self, angle: Any) -> tuple[Any, Any, Any, Any]:
+        """$v_c$, $v_s$ and their derivatives of the disc circle."""
+        disc = self.inner
+        if not isinstance(disc, PolarDiscMap):
+            raise TypeError("a polar spline map is shaped from a PolarDiscMap")
+        return disc._circle(angle)

@@ -16,7 +16,7 @@ import numpy as np
 import scipy
 from methodcard import method
 
-from patchwork.maps.mapping import CoordinateMap, register_map, torus_jacobian
+from patchwork.maps.mapping import CoordinateMap, Torus, register_map
 from patchwork.maps.polar_map import TURN, _in_turn, real_values
 
 __all__ = ["FluxSurfaceMap"]
@@ -25,6 +25,23 @@ __all__ = ["FluxSurfaceMap"]
 def _cross(first: np.ndarray, second: np.ndarray) -> np.ndarray:
     """The cross product of vectors of the plane on the last axis."""
     return first[..., 0] * second[..., 1] - first[..., 1] * second[..., 0]
+
+
+@register_map("flux_surface_torus")
+class FluxSurfaceTorus(Torus):
+    """A 2D `FluxSurfaceMap` bent into a torus, with its field-line methods."""
+
+    def field_line_pitch(
+        self, field: Callable[..., Any], s: Any, angle: Any
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The pitch of the lines of ``field``, as on the poloidal map."""
+        return self.inner.field_line_pitch(field, s, angle)  # type: ignore[attr-defined]
+
+    def straight_field_lines(self, field: Callable[..., Any]) -> FluxSurfaceTorus:
+        """The same surfaces with the straight field-line angle, on the torus."""
+        return type(self)(
+            self.inner.straight_field_lines(field)  # type: ignore[attr-defined]
+        )
 
 
 @method(
@@ -68,6 +85,14 @@ class FluxSurfaceMap(CoordinateMap):
     #: Newton steps after which `inverse` gives up on a point.
     max_newton_steps = 50
 
+    def __new__(cls, labels: Any, radius: Any, height: Any, ndim: int = 2) -> Any:
+        """The 2D map of the surfaces, or its torus on three axes."""
+        if ndim not in (2, 3):
+            raise ValueError("the flux-surface map is the 2D or the 3D one")
+        if ndim == 3:
+            return FluxSurfaceTorus(cls(labels, radius, height, 2))
+        return super().__new__(cls)
+
     def _at(self, s: Any, angle: Any, order: tuple[int, int] = (0, 0)) -> np.ndarray:
         """The point $(R, Z)$ on the last axis, or its derivative of ``order``."""
         s, angle = np.broadcast_arrays(s, np.mod(angle, TURN))
@@ -83,8 +108,6 @@ class FluxSurfaceMap(CoordinateMap):
             height: $Z(s_i, \theta_j)$, the same shape.
             ndim: 2 for the poloidal plane, 3 for the full torus.
         """
-        if ndim not in (2, 3):
-            raise ValueError("the flux-surface map is the 2D or the 3D one")
         labels = real_values(np, labels)
         points = np.stack([real_values(np, radius), real_values(np, height)], axis=-1)
         if labels.ndim != 1 or points.shape[:-1] != (labels.size, *points.shape[1:-1]):
@@ -104,9 +127,9 @@ class FluxSurfaceMap(CoordinateMap):
                 "the labels must be positive and increasing: the magnetic axis (s = 0) "
                 "is not part of the map, start at a small hole around it"
             )
-        self.ndim = int(ndim)
-        self.periodic = (False, True, True)[: self.ndim]
-        self.kinks = ((),) * self.ndim
+        self.ndim = 2
+        self.periodic = (False, True)
+        self.kinks = ((), ())
         self.labels = labels
         #: The table of points, $R(s_i, \theta_j)$ and $Z(s_i, \theta_j)$.
         self.radius, self.height = points[..., 0].copy(), points[..., 1].copy()
@@ -334,13 +357,13 @@ class FluxSurfaceMap(CoordinateMap):
                 miss = (new(old) - start) * TURN / total - even
                 old = old - miss / slope(old)
             points[row] = self._at(np.full_like(old, self.labels[row]), old)
-        return type(self)(self.labels, points[..., 0], points[..., 1], self.ndim)
+        return type(self)(self.labels, points[..., 0], points[..., 1])
 
     @property
     def bounds(self) -> tuple[tuple[float, float], ...]:  # type: ignore[override]
         r"""The logical box of the map: $[s_0, s_1] \times [0, 2\pi]\,[\times [0, 2\pi]]$."""
         ends = (float(self.labels[0]), float(self.labels[-1]))
-        return (ends, (0.0, TURN), (0.0, TURN))[: self.ndim]
+        return (ends, (0.0, TURN))
 
     def _poloidal(self, logical: tuple[Any, ...]) -> tuple[np.ndarray, np.ndarray]:
         """The point $(R, Z)$, scaled about the centre beyond the end surfaces."""
@@ -352,33 +375,21 @@ class FluxSurfaceMap(CoordinateMap):
         return points[..., 0], points[..., 1]
 
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
-        r"""$(R, Z)$ in 2D, $(R\cos\varphi, -R\sin\varphi, Z)$ in 3D."""
-        radius, height = self._poloidal(logical)
-        if self.ndim == 2:
-            return radius, height
-        turn = real_values(np, logical[2])
-        x = radius * np.cos(turn)
-        return x, -radius * np.sin(turn), np.broadcast_to(height, x.shape)
+        r"""$(R, Z)$ of the logical points."""
+        return self._poloidal(logical)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
-        """The analytic derivatives of the splines (times the rotation in 3D)."""
+        """The analytic derivatives of the splines."""
         s = self._inside(logical[0])
         angle = real_values(np, logical[1])
         slopes = [self._at(s, angle, order) for order in ((1, 0), (0, 1))]
-        poloidal = np.moveaxis(np.stack(slopes, axis=-1), (-2, -1), (0, 1))
-        if self.ndim == 2:
-            return poloidal
-        return torus_jacobian(poloidal, self._at(s, angle)[..., 0], logical[2])
+        return np.moveaxis(np.stack(slopes, axis=-1), (-2, -1), (0, 1))
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
-        r"""$\partial_s R\,\partial_\theta Z - \partial_\theta R\,\partial_s Z$, times $R$ in 3D."""
+        r"""$\partial_s R\,\partial_\theta Z - \partial_\theta R\,\partial_s Z$."""
         s = self._inside(logical[0])
         angle = real_values(np, logical[1])
-        value = _cross(self._at(s, angle, (1, 0)), self._at(s, angle, (0, 1)))
-        if self.ndim == 2:
-            return value
-        shape = np.broadcast_shapes(value.shape, np.shape(logical[2]))
-        return np.broadcast_to(value * self._at(s, angle)[..., 0], shape)
+        return _cross(self._at(s, angle, (1, 0)), self._at(s, angle, (0, 1)))
 
     def _along_ray(self, ray: np.ndarray, end: int) -> tuple[np.ndarray, ...]:
         """Where rays from the centre cross an end surface.
@@ -435,10 +446,7 @@ class FluxSurfaceMap(CoordinateMap):
         does not depend on the others of the call.
         """
         coordinates = np.broadcast_arrays(*(real_values(np, v) for v in physical))
-        if self.ndim == 2:
-            radius, height = coordinates
-        else:
-            radius, height = np.hypot(coordinates[0], coordinates[1]), coordinates[2]
+        radius, height = coordinates
         target = np.stack([radius.ravel(), height.ravel()], axis=-1)
         s, angle = np.full((2, target.shape[0]), np.nan)
         finite = np.isfinite(target).all(axis=1)
@@ -457,7 +465,4 @@ class FluxSurfaceMap(CoordinateMap):
         s[index], angle[index] = self._newton(target[index])
         angle = np.where(np.isnan(angle), angle, _in_turn(np, angle))
         s, angle = s.reshape(radius.shape), angle.reshape(radius.shape)
-        if self.ndim == 2:
-            return s, angle
-        turn = _in_turn(np, np.arctan2(-coordinates[1], coordinates[0]))
-        return s, angle, turn
+        return s, angle

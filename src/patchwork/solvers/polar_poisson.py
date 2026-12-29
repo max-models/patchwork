@@ -168,7 +168,7 @@ class PolarPoisson:
             raise ValueError("the source is not finite")
         absolute = abs(absolute)
         angles = np.linspace(0.0, 2.0 * np.pi, 16 * self.splines.num_cells[1])
-        vc, vs, _, _ = self.splines.map._circle(angles)
+        vc, vs, _, _ = self.splines.disc._circle(angles)
         limit = NEUTRAL + WALL_ERRORS * np.abs(np.hypot(vc, vs) - 1.0).max()
         limit = limit * absolute + min(error, JUMP_ERRORS * absolute)
         if abs(net) > limit:

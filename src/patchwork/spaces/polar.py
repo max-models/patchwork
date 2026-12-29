@@ -31,7 +31,7 @@ from patchwork.fields.splines import splines
 from patchwork.kernels.push_polar_covectors import kernel as push_polar_covectors
 from patchwork.kernels.spline_cell import clamped_cell, spline_cell
 from patchwork.kernels.spline_edges import along
-from patchwork.maps.polar_map import TURN, PolarSplineMap, real_values
+from patchwork.maps.polar_map import TURN, PolarSplineMap, polar_disc, real_values
 
 __all__ = ["PolarSplines"]
 
@@ -124,6 +124,13 @@ class PolarSplines:
             major_radius=major_radius,
             toroidal=toroidal,
         )
+        #: The disc of the spline circle under the shaping and composition of the map.
+        self.disc = polar_disc(self.map)
+        self.minor_radius = float(minor_radius)
+        self.elongation = float(elongation)
+        self.triangularity = float(triangularity)
+        self.major_radius = float(major_radius)
+        self.toroidal = bool(toroidal)
         self.length = TURN if toroidal else float(length or 1.0)
         self.cell_size = (1.0 / cells[0], TURN / cells[1], self.length / cells[-1])
         self.cell_size = self.cell_size[: self.ndim]
@@ -430,7 +437,7 @@ class PolarSplines:
                 for p in points
             )
             rounding = max(rounding, float(np.finfo(float).eps))
-            offset = abs(self.map.major_radius) / self.map.minor_radius
+            offset = abs(self.major_radius) / self.minor_radius
             near = 1.0 + WALL * rounding * (1.0 + offset)
             s, *others = self.map.inverse(points)
             points = (module.where((s > 1.0) & (s < near), 1.0, s), *others)
@@ -511,14 +518,14 @@ class PolarSplines:
             positions,
             result,
             result,
-            module.asarray(self.map.circle),
-            self.map.cell_size,
+            module.asarray(self.disc.circle),
+            self.disc.cell_size,
             self.degree,
-            self.map.minor_radius,
-            self.map.elongation,
-            self.map.triangularity,
-            self.map.major_radius,
-            int(self.map.toroidal),
+            self.minor_radius,
+            self.elongation,
+            self.triangularity,
+            self.major_radius,
+            int(self.toroidal),
         )
         return result if inside is None else result * inside
 

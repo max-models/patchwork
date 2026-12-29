@@ -18,6 +18,7 @@ from scipy.sparse.linalg import lsqr, spsolve
 
 from patchwork import PolarSplineMap, PolarSplines
 from patchwork.kernels.push_polar_covectors import kernel
+from patchwork.maps.polar_map import polar_disc
 
 TURN = 2.0 * np.pi
 pytestmark = pytest.mark.skipif(
@@ -223,7 +224,7 @@ def test_the_map_its_derivative_and_its_inverse(name, degree) -> None:
     splines = space(name, degree=degree)
     s, *angles = points(splines)
     s = np.clip(s, 0.05, None)
-    if splines.ndim == 3 and splines.map.toroidal is False:
+    if splines.ndim == 3 and not splines.toroidal:
         angles[1] = np.mod(angles[1], 2.0)
     logical = (s, *angles)
     physical = splines.physical_points(*logical)
@@ -563,18 +564,18 @@ def test_every_version_of_the_kernel_agrees_with_the_jacobian(
     positions = np.stack(points(splines, count)).astype(dtype)
     positions[0] = np.clip(positions[0], 0.02, None)
     covectors = np.random.default_rng(4).normal(size=positions.shape).astype(dtype)
-    given = splines.map
+    disc = polar_disc(splines.map)
     shape = (
-        given.circle,
-        given.cell_size,
+        disc.circle,
+        disc.cell_size,
         degree,
-        given.minor_radius,
-        given.elongation,
-        given.triangularity,
-        given.major_radius,
-        int(given.toroidal),
+        splines.minor_radius,
+        splines.elongation,
+        splines.triangularity,
+        splines.major_radius,
+        int(splines.toroidal),
     )
-    inverse = given.inverse_jacobian(tuple(positions.astype(float)))
+    inverse = splines.map.inverse_jacobian(tuple(positions.astype(float)))
     expected = np.einsum("aij,ai...j->ij", inverse, covectors[:, None])
     scale = np.abs(expected).max()
     tolerance = 1e-12 if dtype is np.float64 else 2e-5

@@ -11,6 +11,8 @@ from patchwork import (
     ColellaMap,
     CoreDiscMap,
     Extruded,
+    FluxSurfaceMap,
+    PolarSplineMap,
     Shaped,
     TokamakMap,
     Torus,
@@ -150,6 +152,94 @@ def test_the_3d_constructors_are_the_compositions() -> None:
     assert isinstance(mesh.map, Extruded) and isinstance(mesh.map.inner, AnnulusMap)
     torus = AMRHierarchy((12, 12, 4), periodic=(False, False, True), map="tokamak")
     assert isinstance(torus.map, Torus) and isinstance(torus.map.inner, TokamakMap)
+
+
+def test_flux_surfaces_and_polar_splines_are_compositions() -> None:
+    rng = np.random.default_rng(9)
+    labels = np.linspace(0.2, 1.0, 8)
+    angles = 2.0 * np.pi * np.arange(16) / 16
+    radius = 3.0 + labels[:, None] * np.cos(angles)
+    height = 0.8 * labels[:, None] * np.sin(angles)
+    flat = FluxSurfaceMap(labels, radius, height)
+    torus = FluxSurfaceMap(labels, radius, height, ndim=3)
+    assert isinstance(torus, Torus)
+    assert type(torus.inner) is FluxSurfaceMap
+    reference = Torus(flat)
+    logical = (
+        rng.uniform(0.2, 1.0, 50),
+        rng.uniform(0.0, 2.0 * np.pi, 50),
+        rng.uniform(0.0, 2.0 * np.pi, 50),
+    )
+    for got, want in zip(
+        torus.physical(logical), reference.physical(logical), strict=True
+    ):
+        np.testing.assert_allclose(got, want, rtol=0.0, atol=1e-15)
+    np.testing.assert_array_equal(torus.jacobian(logical), reference.jacobian(logical))
+    np.testing.assert_array_equal(torus.det(logical), reference.det(logical))
+    physical = torus.physical(logical)
+    for got, want in zip(
+        torus.inverse(physical), reference.inverse(physical), strict=True
+    ):
+        np.testing.assert_allclose(got, want, rtol=0.0, atol=1e-15)
+
+    disc = PolarSplineMap(
+        2,
+        8,
+        minor_radius=0.7,
+        elongation=1.4,
+        triangularity=0.3,
+        major_radius=2.0,
+    )
+    assert isinstance(disc, Shaped) and type(disc.inner).__name__ == "PolarDiscMap"
+    column = PolarSplineMap(
+        3,
+        8,
+        minor_radius=0.7,
+        elongation=1.4,
+        triangularity=0.3,
+        major_radius=2.0,
+    )
+    bent = PolarSplineMap(
+        3,
+        8,
+        minor_radius=0.7,
+        elongation=1.4,
+        triangularity=0.3,
+        major_radius=2.0,
+        toroidal=True,
+    )
+    assert isinstance(column, Extruded) and isinstance(column.inner, PolarSplineMap)
+    assert isinstance(bent, Torus) and isinstance(bent.inner, PolarSplineMap)
+    bent_logical = (
+        rng.uniform(0.05, 1.0, 50),
+        rng.uniform(0.0, 2.0 * np.pi, 50),
+        rng.uniform(0.0, 2.0 * np.pi, 50),
+    )
+    for got, want in zip(
+        bent.physical(bent_logical),
+        Torus(disc).physical(bent_logical),
+        strict=True,
+    ):
+        np.testing.assert_allclose(got, want, rtol=0.0, atol=1e-15)
+    np.testing.assert_array_equal(
+        bent.jacobian(bent_logical), Torus(disc).jacobian(bent_logical)
+    )
+    np.testing.assert_array_equal(bent.det(bent_logical), Torus(disc).det(bent_logical))
+    column_logical = (
+        rng.uniform(0.05, 1.0, 50),
+        rng.uniform(0.0, 2.0 * np.pi, 50),
+        rng.uniform(0.0, 2.0, 50),
+    )
+    np.testing.assert_array_equal(
+        column.physical(column_logical)[:2], disc.physical(column_logical[:2])
+    )
+    np.testing.assert_array_equal(
+        column.jacobian(column_logical),
+        Extruded(disc).jacobian(column_logical),
+    )
+    np.testing.assert_array_equal(
+        column.det(column_logical), Extruded(disc).det(column_logical)
+    )
 
 
 def test_a_composed_map_comes_back_from_a_file(tmp_path) -> None:

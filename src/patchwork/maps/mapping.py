@@ -22,6 +22,7 @@ import inspect
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+import cunumpy as xp
 import numpy as np
 
 
@@ -466,6 +467,14 @@ def _check_inner(inner: Any, outer: str) -> CoordinateMap:
     return inner
 
 
+def _real(module: Any, values: Any) -> Any:
+    """``values`` as float64 arrays of ``module``; complex values are refused."""
+    values = module.asarray(values)
+    if values.dtype.kind == "c":
+        raise TypeError("the values must be real, got complex ones")
+    return values.astype(float, copy=False)
+
+
 class Extruded(CoordinateMap):
     r"""A 2D map extended along a third logical axis, left unchanged.
 
@@ -491,9 +500,8 @@ class Extruded(CoordinateMap):
             raise ValueError(
                 f"a 3D extruded map takes 3 coordinates, got {len(logical)}"
             )
-        values = np.broadcast_arrays(
-            *(np.asarray(value, dtype=float) for value in logical)
-        )
+        module = xp.get_array_module(*logical)
+        values = module.broadcast_arrays(*(_real(module, value) for value in logical))
         first, second = self.inner.physical((values[0], values[1]))
         return first, second, values[2]
 
@@ -503,14 +511,14 @@ class Extruded(CoordinateMap):
             raise ValueError(
                 f"a 3D extruded map takes 3 coordinates, got {len(physical)}"
             )
-        values = np.broadcast_arrays(
-            *(np.asarray(value, dtype=float) for value in physical)
-        )
+        module = xp.get_array_module(*physical)
+        values = module.broadcast_arrays(*(_real(module, value) for value in physical))
         first, second = self.inner.inverse((values[0], values[1]))
         return first, second, values[2]
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$DF$ of ``inner`` in the upper 2x2 block, one below."""
+        logical = tuple(_real(np, value) for value in logical)
         shape = np.broadcast_shapes(*(np.shape(value) for value in logical))
         jacobian = np.zeros((3, 3) + shape)
         jacobian[:2, :2] = self.inner.jacobian(tuple(logical[:2]))
@@ -519,8 +527,14 @@ class Extruded(CoordinateMap):
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$\det DF$ of ``inner``, broadcast over the third coordinate."""
+        logical = tuple(_real(np, value) for value in logical)
         shape = np.broadcast_shapes(*(np.shape(value) for value in logical))
         return np.broadcast_to(self.inner.det(tuple(logical[:2])), shape)
+
+    @property
+    def axisymmetric(self) -> bool:
+        """Whether the metric is independent of the third axis: true when extruded."""
+        return True
 
 
 def torus_jacobian(poloidal: np.ndarray, radius: Any, angle: Any) -> np.ndarray:
@@ -565,28 +579,42 @@ class Torus(CoordinateMap):
         self.kinks = tuple(self.inner.kinks) + ((),)
         self.singular_corners = bool(self.inner.singular_corners)
 
+    @property
+    def axisymmetric(self) -> bool:
+        """Whether the metric is independent of the third axis: true for every torus."""
+        return True
+
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         r"""The torus point $(R\cos\varphi, -R\sin\varphi, Z)$."""
-        radius, height = self.inner.physical(tuple(logical[:2]))
-        angle = logical[2]
-        return radius * np.cos(angle), -radius * np.sin(angle), height
+        module = xp.get_array_module(*logical)
+        values = module.broadcast_arrays(*(_real(module, value) for value in logical))
+        radius, height = self.inner.physical((values[0], values[1]))
+        angle = values[2]
+        return radius * module.cos(angle), -radius * module.sin(angle), height
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
         r"""The poloidal point of $R = \sqrt{x^2+y^2}$, then the toroidal angle."""
-        x, y, height = physical
-        radius = np.hypot(x, y)
-        angle = np.mod(np.arctan2(-y, x), 2.0 * np.pi)
+        module = xp.get_array_module(*physical)
+        x, y, height = module.broadcast_arrays(
+            *(_real(module, value) for value in physical)
+        )
+        radius = module.hypot(x, y)
+        turn = 2.0 * np.pi
+        angle = module.mod(module.arctan2(-y, x), turn)
+        angle = module.where(angle >= turn, 0.0, angle)
         first, second = self.inner.inverse((radius, height))
         return first, second, angle
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$DF$ of ``inner`` turned by the toroidal angle, with $\partial_\varphi F$."""
+        logical = tuple(_real(np, value) for value in logical)
         poloidal = self.inner.jacobian(tuple(logical[:2]))
         radius = self.inner.physical(tuple(logical[:2]))[0]
         return torus_jacobian(poloidal, radius, logical[2])
 
     def det(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$R \det D F_\text{inner}$."""
+        logical = tuple(_real(np, value) for value in logical)
         shape = np.broadcast_shapes(*(np.shape(value) for value in logical))
         radius = self.inner.physical(tuple(logical[:2]))[0]
         return np.broadcast_to(self.inner.det(tuple(logical[:2])) * radius, shape)
@@ -633,6 +661,11 @@ class Shaped(CoordinateMap):
         self.kinks = tuple(self.inner.kinks)
         self.singular_corners = bool(self.inner.singular_corners)
 
+    @property
+    def axisymmetric(self) -> bool:
+        """Whether the metric is independent of the third axis: that of ``inner``."""
+        return bool(getattr(self.inner, "axisymmetric", False))
+
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The shaped point $(R, Z)$."""
         p, q = self.inner.physical(logical)
@@ -644,9 +677,10 @@ class Shaped(CoordinateMap):
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The shaping inverted analytically, then the inner map's inverse."""
-        radius, height = physical[0], physical[1]
-        q = np.asarray(height, dtype=float) / (self.elongation * self.minor_radius)
-        p = (np.asarray(radius, dtype=float) - self.major_radius) / self.minor_radius
+        module = xp.get_array_module(*physical)
+        radius, height = _real(module, physical[0]), _real(module, physical[1])
+        q = height / (self.elongation * self.minor_radius)
+        p = (radius - self.major_radius) / self.minor_radius
         p = p + self.triangularity * q * q
         return self.inner.inverse((p, q))
 
