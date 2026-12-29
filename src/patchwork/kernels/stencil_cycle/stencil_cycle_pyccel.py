@@ -31,4 +31,4 @@ def stencil_cycle(
     rest: "W[:]",
 ) -> None:
     """The way down or up of a V-cycle with Chebyshev smoothing."""
-    raise NotImplementedError("stencil_cycle has C++ and NumPy versions only")
+    raise NotImplementedError("stencil_cycle has C++, CUDA and NumPy versions only")
