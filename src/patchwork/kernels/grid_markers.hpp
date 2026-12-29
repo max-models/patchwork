@@ -182,51 +182,85 @@ void scatter(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* positi
     }
     const i64 planes = layout.extent[0], plane = layout.stride[0];
     const int threads = max_threads();
-    if (threads > 1 && markers >= MIN_PARALLEL_SCATTER && markers >= min_count) {
+    // A private buffer is worth its fresh pages and traffic up to this many values (32 MB).
+    constexpr i64 SMALL_BUFFER = 4 * 1024 * 1024;
+    if (threads > 1 && markers >= MIN_PARALLEL_SCATTER) {
         const i64 chunk = (markers + threads - 1) / threads;
-        // start[part][i]: the place of x plane i in the buffer, -1 if the part has none
-        std::vector<i64> start(threads * planes, -1);
-#pragma omp parallel for num_threads(threads) schedule(static)
+        const i64 corners = Rule::size * (NDIM > 1 ? Rule::size : 1)
+                            * (NDIM > 2 ? Rule::size : 1);
+        const i64 updates = markers * corners * layout.components;
+        // The old gate asks for at least min_count markers; below it the stencil work must
+        // still clearly pay for the private planes. First bound the touched planes without
+        // a pass over the markers, so a rejected case pays nothing.
+        const bool old_gate = markers >= min_count;
+        i64 upper_planes = 0;
         for (int part = 0; part < threads; ++part) {
-            i64* own = start.data() + part * planes;
             const i64 first = std::min(part * chunk, markers);
             const i64 last = std::min(first + chunk, markers);
-            for (i64 marker = first; marker < last; ++marker) {
-                i64 node[Rule::size];
-                double weight[Rule::size];
-                Rule::fill(grid.cells(positions, markers, 0, marker), grid.num[0],
-                           grid.periodic[0], node, weight);
-                for (int a = 0; a < Rule::size; ++a) own[node[a]] = 0;
-            }
+            upper_planes += std::min(planes, (last - first) * Rule::size);
         }
-        i64 used = 0;
-        for (i64& place : start)
-            if (place == 0) place = plane * used++;
-        if (max_buffer_values == 0 || used * plane <= max_buffer_values) {
-            std::unique_ptr<double[]> buffer(new double[used * plane]);
-#pragma omp parallel num_threads(threads)
-            {
-#pragma omp for schedule(static)
-                for (int part = 0; part < threads; ++part) {
-                    const i64* own = start.data() + part * planes;
-                    for (i64 i = 0; i < planes; ++i)
-                        if (own[i] >= 0) std::fill_n(buffer.get() + own[i], plane, 0.0);
-                    const i64 first = std::min(part * chunk, markers);
-                    chunk_of(first, std::min(first + chunk, markers), buffer.get(), own);
+        const bool upper_ok =
+            plane > 0 && upper_planes <= MAX_BUFFER_VALUES / plane &&
+            (upper_planes <= SMALL_BUFFER / plane ||
+             (plane > 0 && 2 * upper_planes * plane < updates));
+        const bool attempt =
+            old_gate ||
+            (upper_ok &&
+             3 * upper_planes * plane < updates * (threads - 1));
+        if (attempt) {
+            // start[part][i]: the place of x plane i in the buffer, -1 if the part has none
+            std::vector<i64> start(threads * planes, -1);
+#pragma omp parallel for num_threads(threads) schedule(static)
+            for (int part = 0; part < threads; ++part) {
+                i64* own = start.data() + part * planes;
+                const i64 first = std::min(part * chunk, markers);
+                const i64 last = std::min(first + chunk, markers);
+                for (i64 marker = first; marker < last; ++marker) {
+                    i64 node[Rule::size];
+                    double weight[Rule::size];
+                    Rule::fill(grid.cells(positions, markers, 0, marker), grid.num[0],
+                               grid.periodic[0], node, weight);
+                    for (int a = 0; a < Rule::size; ++a) own[node[a]] = 0;
                 }
-#pragma omp for schedule(dynamic, 1)
-                for (i64 i = 0; i < planes; ++i) {
+            }
+            i64 used = 0;
+            for (i64& place : start)
+                if (place == 0) place = plane * used++;
+            const i64 buffer_values = used * plane;
+            const i64 result_limit = max_buffer_values ? max_buffer_values : MAX_BUFFER_VALUES;
+            const bool fits = buffer_values <= result_limit;
+            const bool small = buffer_values <= SMALL_BUFFER;
+            const bool cheap = small || 2 * buffer_values < updates;
+            const bool worth =
+                old_gate ? (max_buffer_values == 0 || fits)
+                         : (fits && cheap &&
+                            3 * buffer_values < updates * (threads - 1));
+            if (worth) {
+                std::unique_ptr<double[]> buffer(new double[used * plane]);
+#pragma omp parallel num_threads(threads)
+                {
+#pragma omp for schedule(static)
                     for (int part = 0; part < threads; ++part) {
-                        const i64 place = start[part * planes + i];
-                        if (place < 0) continue;
-                        double* to = field + i * plane;
-                        const double* from = buffer.get() + place;
+                        const i64* own = start.data() + part * planes;
+                        for (i64 i = 0; i < planes; ++i)
+                            if (own[i] >= 0) std::fill_n(buffer.get() + own[i], plane, 0.0);
+                        const i64 first = std::min(part * chunk, markers);
+                        chunk_of(first, std::min(first + chunk, markers), buffer.get(), own);
+                    }
+#pragma omp for schedule(dynamic, 1)
+                    for (i64 i = 0; i < planes; ++i) {
+                        for (int part = 0; part < threads; ++part) {
+                            const i64 place = start[part * planes + i];
+                            if (place < 0) continue;
+                            double* to = field + i * plane;
+                            const double* from = buffer.get() + place;
 #pragma omp simd
-                        for (i64 at = 0; at < plane; ++at) to[at] += from[at];
+                            for (i64 at = 0; at < plane; ++at) to[at] += from[at];
+                        }
                     }
                 }
+                return;
             }
-            return;
         }
     }
     std::vector<i64> start(planes);
