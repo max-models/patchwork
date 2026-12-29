@@ -252,6 +252,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The eight remaining C host kernels (`cell_keys`, `deposit_nodes`, `diagonal_solve`, `locate_points`,
   `owner_masks`, `owner_points`, `scatter_linear_1d`, `scatter_rows_2d`) are C++, with the same results to the
   last bit.
+- The multigrid of `CellOperator` coarsens the base level down to 1000 instead of 65536 cells by default (`coarsest_unknowns`).
+  The LU of a 3D base level took nearly all of the first solve: with 90112 cells that one takes 0.45 instead of 23 s, the next 0.44
+  instead of 1.5 s. 2D solves with smooth coefficients keep their structured multigrid.
 
 ### Fixed
 

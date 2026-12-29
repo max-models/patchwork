@@ -428,7 +428,9 @@ def test_a_setter_hands_over_what_the_compiled_solver_cannot_take(name: str) -> 
     found = operator.solve(source)
     options = {"reaction": 1.0, "backend": "lu", **change}
     expected = CellOperator(mesh, **options).solve(source)
-    np.testing.assert_allclose(found, expected, rtol=1.0e-8)
+    # against the largest value: the solution with a varying wall crosses zero
+    atol = 1.0e-10 * np.abs(expected).max()
+    np.testing.assert_allclose(found, expected, rtol=0, atol=atol)
 
 
 @pytest.mark.parametrize("right", [2.0, 1.0e4])

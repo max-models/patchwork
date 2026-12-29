@@ -1117,3 +1117,19 @@ def test_the_lu_of_the_count_keeps_to_its_size_and_survives(slow, monkeypatch) -
     assert not operator._fast_mode
     options = {"diffusion": _disc, "reaction": lambda x, y: 1.0 + x}
     _matches(operator, source, **options)
+
+
+def test_the_default_coarsest_level_in_3d_is_small() -> None:
+    """The base level is coarsened too: its LU would take most of a 3D solve."""
+    mesh = AMRHierarchy(base_shape=(12, 12, 12))
+    mesh.add_patch(level=1, box=((6, 18),) * 3)
+    source = np.random.default_rng(3).normal(size=CompositeCells(mesh).num_cells)
+    direct = CellOperator(mesh, reaction=1.0, backend="lu")
+    iterative = CellOperator(mesh, reaction=1.0, backend="multigrid", rtol=1.0e-12)
+    _close(iterative.solve(source), direct.solve(source))
+    solver = iterative.solver
+    assert isinstance(solver, CellMultigrid)
+    assert solver.iterations < 25
+    sizes = [np.shape(level.matrix)[0] for level in solver.vcycle.levels]
+    assert sizes == [12**3 + 12**3 - 6**3, 12**3]
+    assert np.shape(solver.vcycle._coarsest_operator)[0] == 6**3
