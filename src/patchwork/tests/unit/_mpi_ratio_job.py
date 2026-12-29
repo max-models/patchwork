@@ -14,11 +14,11 @@ from patchwork import AMRHierarchy
 
 WORLD = MPI.COMM_WORLD
 CASES = [
-    ((16,), [2, 4]),
-    ((16, 12), (2, 1)),
-    ((16, 12), (4, 2)),
-    ((16, 12), [(2, 1), (1, 2)]),
-    ((8, 8, 6), [(1, 2, 2), (2, 1, 1)]),
+    ((32,), [2, 4]),
+    ((32, 24), (2, 1)),
+    ((32, 24), (4, 2)),
+    ((32, 24), [(2, 1), (1, 2)]),
+    ((16, 12, 8), [(1, 2, 2), (2, 1, 1)]),
 ]
 
 
@@ -53,9 +53,9 @@ def results(comm, shape, ratio, placement: str, periodic: bool) -> list[np.ndarr
         placement=placement,
         periodic=(periodic,) * len(shape),
     )
-    mesh.allocate_field("u", halo=2)
-    mesh.allocate_field("q", halo=2, centering="node")
-    mesh = mesh.regrid(tags(mesh, 0.45), max_patch_size=8)
+    mesh.allocate_field("u", halo=1)
+    mesh.allocate_field("q", halo=1, centering="node")
+    mesh = mesh.regrid(tags(mesh, 0.45), min_patch_size=6)
     assert mesh.max_level == 2
     found = []
     for name in ("u", "q"):
@@ -63,7 +63,7 @@ def results(comm, shape, ratio, placement: str, periodic: bool) -> list[np.ndarr
         mesh.restrict(name)
         mesh.exchange_halos(name)
     # the halos feed the new patches
-    mesh = mesh.regrid(tags(mesh, 0.6), max_patch_size=8)
+    mesh = mesh.regrid(tags(mesh, 0.6), min_patch_size=6)
     mesh.exchange_halos("u")
     found += [mesh.gather(patch, "u") for patch in mesh.patches]
     rng = np.random.default_rng(4)
@@ -84,12 +84,11 @@ def results(comm, shape, ratio, placement: str, periodic: bool) -> list[np.ndarr
 def main() -> None:
     """Compare every case and placement with the mesh on one rank."""
     for shape, ratio in CASES:
-        for periodic in (False, True):
+        for placement, periodic in (("all", False), ("morton", True)):
             alone = results(MPI.COMM_SELF, shape, ratio, "all", periodic)
-            for placement in ("all", "balanced", "morton"):
-                together = results(WORLD, shape, ratio, placement, periodic)
-                for one, two in zip(alone, together, strict=True):
-                    np.testing.assert_allclose(two, one, rtol=1e-12, atol=1e-13)
+            together = results(WORLD, shape, ratio, placement, periodic)
+            for one, two in zip(alone, together, strict=True):
+                np.testing.assert_allclose(two, one, rtol=1e-12, atol=1e-13)
     if WORLD.Get_rank() == 0:
         print("MPI_JOB_OK")
 

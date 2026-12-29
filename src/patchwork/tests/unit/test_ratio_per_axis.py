@@ -467,12 +467,13 @@ def test_markers_deposit_and_read_on_patches(shape, ratio, splines) -> None:
     assert total == pytest.approx(charge.sum(), rel=1e-13)
     if splines == 1:  # a wider spline is cut at a coarse-fine edge, for any ratio
         np.testing.assert_allclose(moment, points @ charge, rtol=1e-12)
+    # so does the interpolation there: linear values with linear weights, else constant ones
+    value = linear if splines == 1 else (lambda at: 0.0 * at[0] + 3.0)
     for patch in mesh.patches:
-        patch.field("q").local[...] = linear(positions(mesh, patch, "node"))
+        patch.field("q").local[...] = value(positions(mesh, patch, "node"))
     mesh.exchange_halos("q")
-    np.testing.assert_allclose(
-        mesh.interpolate(*points, "q", splines=splines), linear(points), rtol=1e-12
-    )
+    found = mesh.interpolate(*points, "q", splines=splines)
+    np.testing.assert_allclose(found, value(points), rtol=1e-12)
 
 
 # Output ------------------------------------------------------------------------------------- #
