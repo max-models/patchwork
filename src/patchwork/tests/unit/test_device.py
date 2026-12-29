@@ -683,7 +683,7 @@ def test_the_device_halo_fill_and_restriction_give_what_the_host_ones_give() -> 
         "    main()\n",
         timeout=900,
     )
-    assert "DEVICE_HALOS_OK 154 cases" in done.stdout
+    assert "DEVICE_HALOS_OK 158 cases" in done.stdout
 
 
 MARKERS_CHECK = """

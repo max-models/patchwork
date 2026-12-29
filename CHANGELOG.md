@@ -14,6 +14,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `E.dot(B)`, the operators and NumPy ufuncs run on the nodes of all patches of a rank at once. Results are temporary fields
   without a name. `field.on_patch(patch)` gives the array of a patch, `field.storage` what the methods of the hierarchy take in
   the place of a name.
+- `gather`, `scatter`, `deposit_density`, `node_volumes`, `sum`, `mean`, `min`, `max`, `gradient`, `evaluate`, `plot`, `export` and
+  `load` of a `Field` on an `AMRHierarchy`, on any number of ranks. A node that several patches share counts once, with the
+  value of the finest patch. The gradient is second order, at coarse-fine edges too. `gather` fills stale halos first.
+  `gather` and `scatter` take a `Splines` too, and `evaluate` and `plot` the axis `r`.
 - `allocate_field(name, num_components=3)` on an `AMRHierarchy`: vectors and tensors on a last axis that is never split. Halo
   exchange, restriction, accumulation, regridding, rebalancing, deposit, interpolation, integrals, files and `to_xarray` treat
   each component as a scalar field, to the last bit, and one exchange sends as many messages as for a scalar field.

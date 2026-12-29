@@ -4766,11 +4766,13 @@ class AMRHierarchy:
         `patchwork.Field` does: each row is deposited as on a scalar field.
         """
         coordinates, (charge,), name = self._split(arguments, name, 1, "deposit")
-        self.storage(name).stale_halos = True
+        field = self.storage(name)
+        field.stale_halos = True
         options = (reset, splines, times, logical)
         count = self.num_components(name)
         if count is None:
             self._deposit(coordinates, charge, name, *options)
+            field.open_deposit = True
             return
         module = xp.get_array_module(charge)
         size = module.asarray(coordinates[0]).size
@@ -4782,11 +4784,11 @@ class AMRHierarchy:
                 f"the field has {count} components: the charges of {size} points must "
                 f"have shape ({count}, {size}), got {rows.shape}"
             )
-        field = self.storage(name)
         for c in range(count):
             part = field.like(num_components=None) if reset else field.component(c)
             self._deposit(coordinates, rows[c], part, *options)
             field.set_component(c, part)
+        field.open_deposit = True
 
     def _interpolate(
         self,
@@ -5013,7 +5015,8 @@ class AMRHierarchy:
             )
         from patchwork.mesh.accumulate import Accumulation
 
-        self.storage(name).stale_halos = True
+        field = self.storage(name)
+        field.stale_halos, field.open_deposit = True, False
         if not isinstance(name, str) and name.name is not None:
             name = name.name
         if isinstance(name, str):
