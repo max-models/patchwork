@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `kernels/patch_markers.hpp` and `.cuh`: the patch of one marker, the linear gather and the deposit there, for kernels of
+  other packages that do several things with a marker in one pass; `AMRHierarchy.kernel_arguments` gives them the patches.
+  New tutorial `Your own marker kernel`. The gather on 2D and 3D meshes with a periodic axis takes less than half the time.
 - `FluxSurfacePoisson.solve` keeps CuPy charges on the device, by a block LU with a dense block per flux surface, and takes
   the charges of several planes at once, `(planes, nodes)`. The factors of the host and of the device are made at the first solve.
 - `kernels/field_line_markers.hpp` and `.cuh`: the gradient and the deposit at one point on a field line, for kernels with

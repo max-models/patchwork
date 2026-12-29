@@ -4346,6 +4346,56 @@ class AMRHierarchy:
             )
         return (*self._marker_cache[key], tables[-1])
 
+    def kernel_arguments(self, name: FieldLike, *markers: Any) -> tuple[Any, ...]:
+        """The patches of this rank as the arguments of a compiled kernel of your own.
+
+        ``(origin, spacing, cells, periodic, map_shift, patch_map, patch_base,
+        patch_strides, patch_shift, patch_inv_span)``, in the order of ``MeshView`` in
+        ``patchwork/kernels/patch_markers.hpp`` and of ``PatchworkMeshView`` in
+        ``patch_markers.cuh``. A kernel builds that view of them and then finds, gathers and
+        deposits one marker at a time, for example to push it between the two. They serve
+        every field with the points of ``name``, whose values are ``storage(name).data``.
+        Take them again after `add_patch` and `regrid`.
+
+        Parameters
+        ----------
+        name : str or HierarchyStorage
+            A node-centered float64 field with a halo.
+        *markers : array
+            The marker arrays of the kernel: with CuPy arrays the tables are on the device too.
+
+        Returns:
+        -------
+        tuple
+            Nine arrays and the integer ``map_shift``. Do not write into them: they are kept.
+
+        Raises:
+        ------
+        ValueError
+            If the kernels cannot run on this field: it is not node-centered, not float64 or has
+            no halo, a refinement ratio is not a power of two or differs between the axes, a
+            field is replicated on several ranks, or only some of the arrays are on the device.
+
+        Notes:
+        -----
+        The positions are logical ones (`to_logical`) on a mapped or graded hierarchy. As with
+        `interpolate` and `deposit`, call `exchange_halos` before a kernel that gathers and
+        `accumulate_halos` after one that deposits, and keep each marker on its owner's rank.
+        """
+        spec = self._spec(name)
+        if spec["centering"] != "node" or spec["halo"] < 1:
+            raise ValueError(
+                "kernel_arguments needs a node-centered field with a halo of at least one node"
+            )
+        tables = self._marker_pass(name, markers)
+        if tables is None:
+            raise ValueError(
+                "the compiled marker kernels need a float64 field that is not replicated, "
+                "refinement ratios that are powers of two and the same along all axes, and the "
+                "markers and the field together on the host or on the device"
+            )
+        return tables[:-1]
+
     def _misplaced(self, status: Any) -> int:
         """The markers of all ranks that a kernel found on a wrong rank (collective).
 

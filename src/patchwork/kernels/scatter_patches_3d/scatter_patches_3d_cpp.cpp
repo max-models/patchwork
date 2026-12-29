@@ -14,124 +14,50 @@
 #include <omp.h>
 #endif
 
-#include "patchwork/kernels/scatter_patches.hpp"
+#include "patchwork/kernels/patch_markers.hpp"
 
 namespace {
 
-using i64 = int64_t;
-using patchwork_patches::across;
-using patchwork_patches::DEPOSIT_REACH;
-using patchwork_patches::place;
-using patchwork_patches::plane_of;
+using namespace patchwork_patches;
 
 /* Fewest markers worth the per-thread buffers. */
 constexpr i64 MIN_PARALLEL = 20000;
 
+/* One marker after the other, with the functions that other packages use. */
+template <bool BOUNDED, typename Real>
+void deposit_cells(i64 first, i64 last, const Real* __restrict__ positions, i64 stride,
+                   const Real* __restrict__ values, const MeshView<3>& mesh,
+                   double* __restrict__ field, i64* __restrict__ status) {
+    for (i64 p = first; p < last; ++p) {
+        PatchPoint<3> point;
+        const i64 patch = locate<BOUNDED>(mesh, {(double)positions[p], (double)positions[stride + p], (double)positions[2 * stride + p]}, point);
+        if (patch >= 0)
+            scatter(point, (double)values[p], field);
+        else if (patch == OTHER_RANK)
+            status[0] = 1;
+    }
+}
+
+/* No axis is periodic: four markers at a time. */
 template <typename Real>
-void deposit_bounded(
-    i64 first, i64 last, const Real* __restrict__ positions, i64 stride,
-    const Real* __restrict__ values, const double* __restrict__ origin,
-    const double* __restrict__ spacing, const i64* __restrict__ cells,
-    i64 map_shift, const int32_t* __restrict__ patch_map,
-    const i64* __restrict__ patch_base,
-    const i64* __restrict__ patch_strides,
-    const int32_t* __restrict__ patch_shift,
-    const double* __restrict__ patch_inv_span,
-    double* __restrict__ field, i64* __restrict__ status) {
-    const i64 num_x = cells[0], num_y = cells[1], num_z = cells[2];
-    const double spacing_x = spacing[0];
-    const double spacing_y = spacing[1];
-    const double spacing_z = spacing[2];
-    const double origin_x = origin[0], origin_y = origin[1], origin_z = origin[2];
-    const double high_x = origin[3], high_y = origin[4], high_z = origin[5];
-    const double far_x = std::fabs(origin_x) / spacing[0];
-    const double far_y = std::fabs(origin_y) / spacing[1];
-    const double far_z = std::fabs(origin_z) / spacing[2];
-    const i64 map_y = num_y >> map_shift, map_z = num_z >> map_shift;
+void deposit_bounded(i64 first, i64 last, const Real* __restrict__ positions, i64 stride,
+                     const Real* __restrict__ values, const MeshView<3>& mesh,
+                     double* __restrict__ field, i64* __restrict__ status) {
+    const i64 map_shift = mesh.map_shift;
+    const std::int32_t* __restrict__ patch_map = mesh.patch_map;
+    const i64* __restrict__ patch_base = mesh.patch_base;
+    const i64* __restrict__ patch_strides = mesh.patch_strides;
+    const std::int32_t* __restrict__ patch_shift = mesh.patch_shift;
+    const i64 num_x = mesh.cells[0], num_y = mesh.cells[1], num_z = mesh.cells[2];
+    const double spacing_x = mesh.spacing[0];
+    const double spacing_y = mesh.spacing[1];
+    const double spacing_z = mesh.spacing[2];
+    const double origin_x = mesh.low[0], origin_y = mesh.low[1], origin_z = mesh.low[2];
+    const double high_x = mesh.high[0], high_y = mesh.high[1], high_z = mesh.high[2];
+    const i64 map_y = mesh.map_cells[1], map_z = mesh.map_cells[2];
     const Real* __restrict__ pxa = positions;
     const Real* __restrict__ pya = positions + stride;
     const Real* __restrict__ pza = positions + 2 * stride;
-
-    auto one = [&](i64 p) {
-        double local_x, local_y, local_z;
-        i64 cell_x, cell_y, cell_z;
-        if (!place((double)pxa[p], origin_x, high_x, spacing_x, num_x, 0, DEPOSIT_REACH, local_x, cell_x)) return;
-        if (!place((double)pya[p], origin_y, high_y, spacing_y, num_y, 0, DEPOSIT_REACH, local_y, cell_y)) return;
-        if (!place((double)pza[p], origin_z, high_z, spacing_z, num_z, 0, DEPOSIT_REACH, local_z, cell_z)) return;
-        i64 patch = (i64)patch_map[
-            ((cell_x >> map_shift) * map_y + (cell_y >> map_shift)) * map_z
-            + (cell_z >> map_shift)];
-        if (patch == -2) {
-            status[0] = 1;
-            return;
-        }
-        if (patch < 0) {
-            const i64 ax = across(local_x, cell_x, num_x, 0, far_x);
-            const i64 ay = across(local_y, cell_y, num_y, 0, far_y);
-            const i64 az = across(local_z, cell_z, num_z, 0, far_z);
-            const int bits_list[7] = {1, 2, 4, 3, 5, 6, 7};
-            for (int bi = 0; bi < 7; ++bi) {
-                const int bits = bits_list[bi];
-                if ((bits & 1) && ax < 0) continue;
-                if ((bits & 2) && ay < 0) continue;
-                if ((bits & 4) && az < 0) continue;
-                const i64 cx = (bits & 1) ? ax : cell_x;
-                const i64 cy = (bits & 2) ? ay : cell_y;
-                const i64 cz = (bits & 4) ? az : cell_z;
-                const i64 q = (i64)patch_map[
-                    ((cx >> map_shift) * map_y + (cy >> map_shift)) * map_z
-                    + (cz >> map_shift)];
-                if (q >= 0) {
-                    patch = q;
-                    if (bits & 1) {
-                        local_x = plane_of(local_x, cell_x, ax);
-                        cell_x = ax;
-                    }
-                    if (bits & 2) {
-                        local_y = plane_of(local_y, cell_y, ay);
-                        cell_y = ay;
-                    }
-                    if (bits & 4) {
-                        local_z = plane_of(local_z, cell_z, az);
-                        cell_z = az;
-                    }
-                    break;
-                }
-            }
-            if (patch < 0) return;
-        }
-        const i64 shift = (i64)patch_shift[patch];
-        const i64 node_x = cell_x >> shift;
-        const i64 node_y = cell_y >> shift;
-        const i64 node_z = cell_z >> shift;
-        const i64 lower_x = node_x << shift;
-        const i64 lower_y = node_y << shift;
-        const i64 lower_z = node_z << shift;
-        const i64 sx = patch_strides[3 * patch];
-        const i64 sy = patch_strides[3 * patch + 1];
-        constexpr i64 sz = 1;
-        const double inverse = patchwork_patches::inverse_power_of_two(shift);
-        const double fx = (local_x - (double)lower_x) * inverse;
-        const double fy = (local_y - (double)lower_y) * inverse;
-        const double fz = (local_z - (double)lower_z) * inverse;
-        const i64 base =
-            patch_base[patch] + node_x * sx + node_y * sy + node_z * sz;
-        const double gx = 1.0 - fx, gy = 1.0 - fy, gz = 1.0 - fz;
-        const double value = (double)values[p];
-        const double w00 = gx * gy * value;
-        const double w10 = fx * gy * value;
-        const double w01 = gx * fy * value;
-        const double w11 = fx * fy * value;
-        field[base] += w00 * gz;
-        field[base + sx] += w10 * gz;
-        field[base + sy] += w01 * gz;
-        field[base + sx + sy] += w11 * gz;
-        const i64 top = base + sz;
-        field[top] += w00 * fz;
-        field[top + sx] += w10 * fz;
-        field[top + sy] += w01 * fz;
-        field[top + sx + sy] += w11 * fz;
-    };
 
     i64 p = first;
     for (; p + 3 < last; p += 4) {
@@ -155,7 +81,7 @@ void deposit_bounded(
             }
         }
         if (!all_clean) {
-            for (int a = 0; a < 4; ++a) one(p + a);
+            deposit_cells<true>(p, p + 4, positions, stride, values, mesh, field, status);
             continue;
         }
         i64 base[4], sx[4], sy[4], sz[4];
@@ -196,117 +122,7 @@ void deposit_bounded(
             field[top + sx[a] + sy[a]] += w11[a] * fz[a];
         }
     }
-    for (; p < last; ++p) one(p);
-}
-
-template <typename Real>
-void deposit_generic(
-    i64 first, i64 last, const Real* __restrict__ positions, i64 stride,
-    const Real* __restrict__ values, const double* __restrict__ origin,
-    const double* __restrict__ spacing, const i64* __restrict__ cells,
-    const i64* __restrict__ periodic, i64 map_shift,
-    const int32_t* __restrict__ patch_map,
-    const i64* __restrict__ patch_base,
-    const i64* __restrict__ patch_strides,
-    const int32_t* __restrict__ patch_shift,
-    const double* __restrict__ patch_inv_span,
-    double* __restrict__ field, i64* __restrict__ status) {
-    const i64 num_x = cells[0], num_y = cells[1], num_z = cells[2];
-    const double spacing_x = spacing[0];
-    const double spacing_y = spacing[1];
-    const double spacing_z = spacing[2];
-    const double origin_x = origin[0], origin_y = origin[1], origin_z = origin[2];
-    const double high_x = origin[3], high_y = origin[4], high_z = origin[5];
-    const double far_x = std::fabs(origin_x) / spacing[0];
-    const double far_y = std::fabs(origin_y) / spacing[1];
-    const double far_z = std::fabs(origin_z) / spacing[2];
-    const int periodic_x = periodic[0] == 1;
-    const int periodic_y = periodic[1] == 1;
-    const int periodic_z = periodic[2] == 1;
-    const i64 map_y = num_y >> map_shift, map_z = num_z >> map_shift;
-    const Real* __restrict__ px = positions;
-    const Real* __restrict__ py = positions + stride;
-    const Real* __restrict__ pz = positions + 2 * stride;
-    for (i64 p = first; p < last; ++p) {
-        double local_x, local_y, local_z;
-        i64 cell_x, cell_y, cell_z;
-        if (!place((double)px[p], origin_x, high_x, spacing_x, num_x, periodic_x, DEPOSIT_REACH, local_x, cell_x)) continue;
-        if (!place((double)py[p], origin_y, high_y, spacing_y, num_y, periodic_y, DEPOSIT_REACH, local_y, cell_y)) continue;
-        if (!place((double)pz[p], origin_z, high_z, spacing_z, num_z, periodic_z, DEPOSIT_REACH, local_z, cell_z)) continue;
-        i64 patch = (i64)patch_map[
-            ((cell_x >> map_shift) * map_y + (cell_y >> map_shift)) * map_z
-            + (cell_z >> map_shift)];
-        if (patch < 0) {
-            if (patch == -2) {
-                status[0] = 1;
-                continue;
-            }
-            const i64 ax = across(local_x, cell_x, num_x, periodic_x, far_x);
-            const i64 ay = across(local_y, cell_y, num_y, periodic_y, far_y);
-            const i64 az = across(local_z, cell_z, num_z, periodic_z, far_z);
-            const int bits_list[7] = {1, 2, 4, 3, 5, 6, 7};
-            for (int bi = 0; bi < 7; ++bi) {
-                const int bits = bits_list[bi];
-                if ((bits & 1) && ax < 0) continue;
-                if ((bits & 2) && ay < 0) continue;
-                if ((bits & 4) && az < 0) continue;
-                const i64 cx = (bits & 1) ? ax : cell_x;
-                const i64 cy = (bits & 2) ? ay : cell_y;
-                const i64 cz = (bits & 4) ? az : cell_z;
-                const i64 q = (i64)patch_map[
-                    ((cx >> map_shift) * map_y + (cy >> map_shift)) * map_z
-                    + (cz >> map_shift)];
-                if (q >= 0) {
-                    patch = q;
-                    if (bits & 1) {
-                        local_x = plane_of(local_x, cell_x, ax);
-                        cell_x = ax;
-                    }
-                    if (bits & 2) {
-                        local_y = plane_of(local_y, cell_y, ay);
-                        cell_y = ay;
-                    }
-                    if (bits & 4) {
-                        local_z = plane_of(local_z, cell_z, az);
-                        cell_z = az;
-                    }
-                    break;
-                }
-            }
-            if (patch < 0) continue;
-        }
-        const i64 shift = (i64)patch_shift[patch];
-        const i64 node_x = cell_x >> shift;
-        const i64 node_y = cell_y >> shift;
-        const i64 node_z = cell_z >> shift;
-        const i64 lower_x = node_x << shift;
-        const i64 lower_y = node_y << shift;
-        const i64 lower_z = node_z << shift;
-        const i64 sx = patch_strides[3 * patch];
-        const i64 sy = patch_strides[3 * patch + 1];
-        constexpr i64 sz = 1;
-        const double inverse = patchwork_patches::inverse_power_of_two(shift);
-        const double fx = (local_x - (double)lower_x) * inverse;
-        const double fy = (local_y - (double)lower_y) * inverse;
-        const double fz = (local_z - (double)lower_z) * inverse;
-        const i64 base =
-            patch_base[patch] + node_x * sx + node_y * sy + node_z * sz;
-        const double gx = 1.0 - fx, gy = 1.0 - fy, gz = 1.0 - fz;
-        const double value = (double)values[p];
-        const double w00 = gx * gy * value;
-        const double w10 = fx * gy * value;
-        const double w01 = gx * fy * value;
-        const double w11 = fx * fy * value;
-        field[base] += w00 * gz;
-        field[base + sx] += w10 * gz;
-        field[base + sy] += w01 * gz;
-        field[base + sx + sy] += w11 * gz;
-        const i64 top = base + sz;
-        field[top] += w00 * fz;
-        field[top + sx] += w10 * fz;
-        field[top + sy] += w01 * fz;
-        field[top + sx + sy] += w11 * fz;
-    }
+    deposit_cells<true>(p, last, positions, stride, values, mesh, field, status);
 }
 
 template <typename Real>
@@ -321,16 +137,12 @@ void deposit(
     const int32_t* __restrict__ patch_shift,
     const double* __restrict__ patch_inv_span,
     double* __restrict__ field, i64* __restrict__ status) {
+    const MeshView<3> mesh(origin, spacing, cells, periodic, map_shift, patch_map, patch_base,
+                           patch_strides, patch_shift, patch_inv_span);
     if (periodic[0] == 0 && periodic[1] == 0 && periodic[2] == 0)
-        deposit_bounded<Real>(first, last, positions, stride, values, origin,
-                              spacing, cells, map_shift, patch_map, patch_base,
-                              patch_strides, patch_shift, patch_inv_span, field,
-                              status);
+        deposit_bounded<Real>(first, last, positions, stride, values, mesh, field, status);
     else
-        deposit_generic<Real>(first, last, positions, stride, values, origin,
-                              spacing, cells, periodic, map_shift, patch_map,
-                              patch_base, patch_strides, patch_shift,
-                              patch_inv_span, field, status);
+        deposit_cells<false>(first, last, positions, stride, values, mesh, field, status);
 }
 
 }  // namespace

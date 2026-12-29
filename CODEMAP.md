@@ -348,6 +348,9 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
 - Charge deposit / field gather on patches -> `AMRHierarchy.deposit`, `interpolate`,
   `node_grid`; kernels `scatter_patches_*` (patchwork, linear), `scatter_blocks`,
   `gather_blocks`; `mesh/accumulate.py`.
+- One marker inside a kernel of your own (also of another package) -> `kernels/patch_markers.hpp`
+  and `.cuh` (`MeshView`, `locate`, `gather`, `scatter`), arguments from
+  `AMRHierarchy.kernel_arguments`. The C++ `scatter_patches_*` and `gather_patches_*` run them.
 - Composite-node deposit, hanging nodes, node numbering -> `CompositeNodes` in
   `spaces/nodes.py`.
 - Mass or stiffness matrices (lumped vs consistent) -> `spaces/mass.py`.

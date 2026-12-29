@@ -12,65 +12,27 @@
 #include <omp.h>
 #endif
 
-#include "patchwork/kernels/scatter_patches.hpp"
+#include "patchwork/kernels/patch_markers.hpp"
 
 namespace {
 
-using i64 = int64_t;
-using patchwork_patches::across;
-using patchwork_patches::DEPOSIT_REACH;
-using patchwork_patches::place;
-using patchwork_patches::plane_of;
+using namespace patchwork_patches;
 
 /* Fewest markers worth the per-thread buffers. */
 constexpr i64 MIN_PARALLEL = 20000;
 
-template <typename Real, bool BOUNDED>
-void deposit_cells(i64 first, i64 last, const Real* __restrict__ positions,
-             const Real* __restrict__ values, const double* __restrict__ origin,
-             const double* __restrict__ spacing, const i64* __restrict__ cells,
-             const i64* __restrict__ periodic, i64 map_shift,
-             const int32_t* __restrict__ patch_map,
-             const i64* __restrict__ patch_base,
-             const i64* __restrict__ patch_strides,
-             const int32_t* __restrict__ patch_shift,
-             const double* __restrict__ patch_inv_span,
-             double* __restrict__ field, i64* __restrict__ status) {
-    const i64 num_x = cells[0];
-    const double spacing_x = spacing[0];
-    const double origin_x = origin[0];
-    const double high_x = origin[1];
-    const double far_x = std::fabs(origin_x) / spacing[0];
-    const int periodic_x = periodic[0] == 1;
+/* One marker after the other, with the functions that other packages use. */
+template <bool BOUNDED, typename Real>
+void deposit_cells(i64 first, i64 last, const Real* __restrict__ positions, const Real* __restrict__ values,
+                   const MeshView<1>& mesh,
+                   double* __restrict__ field, i64* __restrict__ status) {
     for (i64 p = first; p < last; ++p) {
-        double local_x;
-        i64 cell_x;
-        if (!place((double)positions[p], origin_x, high_x, spacing_x, num_x, BOUNDED ? 0 : periodic_x, DEPOSIT_REACH, local_x, cell_x)) continue;
-        i64 patch = (i64)patch_map[cell_x >> map_shift];
-        if (patch < 0) {
-            if (patch == -2) {
-                status[0] = 1;
-                continue;
-            }
-            const i64 ax = across(local_x, cell_x, num_x, periodic_x, far_x);
-            if (ax < 0) continue;
-            const i64 found = (i64)patch_map[ax >> map_shift];
-            if (found < 0) continue;
-            patch = found;
-            local_x = plane_of(local_x, cell_x, ax);
-            cell_x = ax;
-        }
-        const i64 shift = (i64)patch_shift[patch];
-        const i64 node = cell_x >> shift;
-        const i64 lower = node << shift;
-        const i64 sx = 1;
-        (void)patch_strides;
-        const double fraction_x =
-            (local_x - (double)lower) * patchwork_patches::inverse_power_of_two(shift);
-        const i64 base = patch_base[patch] + node * sx;
-        const double value = (double)values[p];
-        field[base] += (1.0 - fraction_x) * value;
-        field[base + sx] += fraction_x * value;
+        PatchPoint<1> point;
+        const i64 patch = locate<BOUNDED>(mesh, {(double)positions[p]}, point);
+        if (patch >= 0)
+            scatter(point, (double)values[p], field);
+        else if (patch == OTHER_RANK)
+            status[0] = 1;
     }
 }
 
@@ -85,10 +47,12 @@ void deposit(i64 first, i64 last, const Real* __restrict__ positions,
              const int32_t* __restrict__ patch_shift,
              const double* __restrict__ patch_inv_span,
              double* __restrict__ field, i64* __restrict__ status) {
+    const MeshView<1> mesh(origin, spacing, cells, periodic, map_shift, patch_map, patch_base,
+                           patch_strides, patch_shift, patch_inv_span);
     if (periodic[0] == 0)
-        deposit_cells<Real, true>(first, last, positions, values, origin, spacing, cells, periodic, map_shift, patch_map, patch_base, patch_strides, patch_shift, patch_inv_span, field, status);
+        deposit_cells<true>(first, last, positions, values, mesh, field, status);
     else
-        deposit_cells<Real, false>(first, last, positions, values, origin, spacing, cells, periodic, map_shift, patch_map, patch_base, patch_strides, patch_shift, patch_inv_span, field, status);
+        deposit_cells<false>(first, last, positions, values, mesh, field, status);
 }
 
 }  // namespace
