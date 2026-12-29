@@ -29,6 +29,7 @@ from patchwork import (
 )
 from patchwork.mesh.node_fields import node_copies
 from patchwork.tests.unit._components_job import mesh_of, tags_of
+from patchwork.tests.unit.test_ratio_per_axis import every_case, refined
 
 COMM = MPI.COMM_WORLD
 SIZE = COMM.Get_size()
@@ -42,6 +43,7 @@ def serial(mesh: AMRHierarchy) -> AMRHierarchy:
     base = [p.box for p in mesh.patches if p.level == 0]
     made = AMRHierarchy(
         base_shape=mesh.base_shape,
+        refinement_ratio=mesh.refinement_ratio,
         bounds=mesh.bounds,
         periodic=mesh.periodic,
         geometry=mesh.geometry,
@@ -776,3 +778,44 @@ def test_export_and_load(tmp_path_factory: Any, placed: str, name: str | None) -
     mesh.save(path)
     with pytest.raises(ValueError, match="not one"):
         Field.load(path, comm=COMM)
+
+
+# Ratios that differ between the axes and the levels -----------------------------#
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+@every_case
+def test_every_ratio(shape: Any, ratio: Any, periodic: bool) -> None:
+    """Nodes, volumes, reductions, gradient and gather, on the ranks and on one."""
+    ndim = len(shape)
+    mesh = refined(shape, ratio, periodic=(periodic, *[False] * (ndim - 1)), comm=COMM)
+    assert mesh.max_level == 2
+    distinct = set()
+    for patch in mesh.patches:
+        x = [
+            a.ravel() for a in np.meshgrid(*patch.node_coordinates(mesh), indexing="ij")
+        ]
+        if periodic:
+            x[0] = np.where(x[0] > 1.0 - 1e-9, 0.0, x[0])
+        distinct |= set(zip(*(a.round(9).tolist() for a in x), strict=True))
+    ones = Field(mesh)
+    ones.set_field_data(1.0)
+    assert ones.sum() == len(distinct)
+    # the trapezoidal rule on the leaf cells is exact for x[-1], which has no seam
+    last = filled(Field(mesh), lambda *x: x[-1])
+    volumes = ones.node_volumes()
+    assert volumes.sum() == pytest.approx(1.0, rel=1e-13)
+    if ndim > 1 or not periodic:
+        assert (last * volumes).sum() == pytest.approx(0.5, rel=1e-13)
+        slope = last.gradient()
+        for axis in range(ndim):
+            for value in (slope.min(component=axis), slope.max(component=axis)):
+                assert value == pytest.approx(float(axis == ndim - 1), abs=1e-11)
+        x, _ = markers(ndim)
+        here = mine(last, x)
+        inside = x[-1, here] % 1.0 if periodic and ndim == 1 else x[-1, here]
+        np.testing.assert_allclose(last.gather(x[:, here])[0], inside, atol=1e-13)
+    field, whole = (filled(Field(m), wave) for m in (mesh, serial(mesh)))
+    assert_same_nodes(field.gradient(), whole.gradient(), tol=1e-11)
+    assert_same_nodes(field.node_volumes(), whole.node_volumes(), tol=1e-16)
+    assert field.sum() == pytest.approx(whole.sum(), rel=1e-12)

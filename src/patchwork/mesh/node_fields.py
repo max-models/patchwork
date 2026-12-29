@@ -115,7 +115,9 @@ class NodeCopies:
         ndim = mesh.ndim
         # the number of every node on the finest lattice, which wraps on a periodic axis
         finest = mesh.max_level
-        span = np.array([mesh.refinement_ratio ** (finest - p.level) for p in patches])
+        span = np.array(
+            [mesh.level_scale(finest, p.level) for p in patches], dtype=np.int64
+        ).reshape(-1, ndim)
         lattice = mesh.level_shape(finest)
         if prod(int(n) + 1 for n in lattice) > np.iinfo(np.int64).max:
             raise ValueError(
@@ -123,7 +125,7 @@ class NodeCopies:
             )
         key = np.zeros(nodes.point.size, dtype=np.int64)
         for axis, (cells, wraps) in enumerate(zip(lattice, mesh.periodic, strict=True)):
-            at = nodes.lattice[axis] * span[nodes.patch]
+            at = nodes.lattice[axis] * span[nodes.patch, axis]
             key = key * (int(cells) + 1) + (at % cells if wraps else at)
         # the points of a rank are in the order of the patches, C order in a patch: the
         # last copy on the rank comes before the others, as it does among the ranks
