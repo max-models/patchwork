@@ -43,7 +43,7 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.mesh.halos import _Points
 from patchwork.mesh.hierarchy import _coarsen_box, _grid_meta, _refine_box
 from patchwork.mesh.ratios import Ratio, scale_of_level
-from patchwork.mesh.schedules import flat_field
+from patchwork.mesh.schedules import flat_field, ratio_table
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -1159,8 +1159,8 @@ def _new_boxes_2d_raw(
             host: Any = kernel.host_kernel.kernel
             raw = host.get("cpp")
             _BOXES_KERNEL = raw
-        ratio = hierarchy.uniform_ratio("the compiled clustering")
-        max_size = -1 if max_patch_size is None else max_patch_size // ratio
+        ratios = np.ascontiguousarray(ratio_table(hierarchy, nlevels)[:, :2])
+        max_size = -1 if max_patch_size is None else int(max_patch_size)
         boxes_in, levels_in = _grid_meta(hierarchy)
         scratch = _BOX_SCRATCH.get(nlevels)
         if scratch is None:
@@ -1178,7 +1178,7 @@ def _new_boxes_2d_raw(
                 levels_in,
                 tags.shapes,
                 nlevels,
-                ratio,
+                ratios,
                 float(efficiency),
                 int(buffer),
                 int(nesting),
@@ -1308,7 +1308,6 @@ def _new_boxes_2d(
         or forbid is not None
         or any(hierarchy.periodic)
         or not isinstance(tags, (_PackedTags, _WordTags))
-        or hierarchy.refinement_ratio != 2
     ):
         return None
     full = getattr(hierarchy, "_full_domain_2d", None)
