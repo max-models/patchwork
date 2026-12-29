@@ -898,15 +898,22 @@ class CompositeNodes:
             gone = change.to_new[change.old.cell_corners[change.cells_gone()]]
             corners[gone[gone >= 0]] = True
             around = any_corner(corners, self.cell_corners)
-        self.volumes = np.zeros(self.num_nodes)
         shares = sizes[around] / parts
-        for corner in range(parts):
-            self.volumes += np.bincount(
-                self.cell_corners[around, corner],
-                weights=shares,
+        if change is None:
+            # one corner of the cells at a time takes less memory
+            self.volumes = np.zeros(self.num_nodes)
+            for corner in range(parts):
+                self.volumes += np.bincount(
+                    self.cell_corners[:, corner],
+                    weights=shares,
+                    minlength=self.num_nodes,
+                )
+        else:
+            self.volumes = np.bincount(
+                self.cell_corners[around].reshape(-1),
+                weights=np.repeat(shares, parts),
                 minlength=self.num_nodes,
-            )
-        if change is not None:
+            ).astype(float)  # integers where no cell changed (a move of ranks only)
             stays = np.flatnonzero(change.to_new >= 0)
             place = change.to_new[stays]
             same = ~corners[place]
@@ -975,9 +982,11 @@ class CompositeNodes:
             )
             rest = self._keys
             for axis in range(ndim - 1, 0, -1):
-                rest, self.lattice[:, axis] = np.divmod(
-                    rest, int(self._cells[axis]) + 1
-                )
+                # `//` by a number is much faster than `np.divmod`
+                size = int(self._cells[axis]) + 1
+                along = rest // size
+                self.lattice[:, axis] = rest - along * size
+                rest = along
             self.lattice[:, 0] = rest
         if hierarchy.mapped:
             self.coordinates = self._physical(

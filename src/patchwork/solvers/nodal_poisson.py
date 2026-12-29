@@ -1109,7 +1109,6 @@ class NodalPoisson:
             old = self._moved[0]
             from_old = getattr(self.backend, "setup_moved", None)
             if callable(from_old) and old.solver is not None:
-                change = replace(change, rows=self._reaction_rows(change))
                 solver = from_old(self.system, old.solver, old.system, change)
                 if solver is not None:
                     return solver
@@ -1156,13 +1155,43 @@ class NodalPoisson:
             self.solver = StencilMultigrid(self, options)
             self.solver_setups += 1
 
-    def _take_reaction(self) -> None:
-        """Set `matrix`, the lift and `system`: `stiffness` plus the reaction, if any."""
+    def _splice_reaction(self, change: SystemChange) -> None:
+        """Set `matrix` and the lift after a move: the old rows but for ``change.rows``."""
+        assert self._moved is not None
+        old = self._moved[0]
+        rows = np.flatnonzero(change.rows)
+        reaction = sparse.csr_matrix(
+            self._integral_load[rows]
+            @ sparse.diags(self.volumes * self._reaction)
+            @ self.nodes.reduction
+        )
+        source = np.where(change.rows, -1, change.source)
+        fixed = self._fixed_nodes
+        self.matrix = spliced(
+            old.matrix,
+            sparse.csr_matrix(self.stiffness[rows] + reaction[:, self._unknowns]),
+            source,
+            change.unknowns,
+        )
+        self._lift = spliced(
+            old._lift,
+            sparse.csr_matrix(self._stiffness_lift[rows] + reaction[:, fixed]),
+            source,
+            renumbering(old._fixed_nodes, fixed, change.nodes.to_new),
+        )
+
+    def _take_reaction(self, change: SystemChange | None = None) -> None:
+        """Set `matrix`, the lift and `system`: `stiffness` plus the reaction, if any.
+
+        ``change`` has the rows of `matrix` that differ from those before a move.
+        """
         fixed = self._fixed_nodes
         if self._reaction is None:
             # the same matrices: no copy
             self.matrix = self.stiffness
             self._lift = self._stiffness_lift
+        elif change is not None and not change.rows.all():
+            self._splice_reaction(change)
         else:
             reaction = sparse.csr_matrix(
                 self._integral_load
@@ -1201,7 +1230,9 @@ class NodalPoisson:
             else:
                 self._react_matrix_free()
             return
-        self._take_reaction()
+        if change is not None:
+            change = replace(change, rows=self._reaction_rows(change))
+        self._take_reaction(change)
         reason = self.backend.unsupported(self.system)
         if reason is not None:
             raise ValueError(reason)
