@@ -2444,6 +2444,7 @@ class CellOperator:
         samples: int = 8,
         maxiter: int = 200,
         _moved: tuple[CellOperator, PatchMove] | None = None,
+        _general: bool = False,
     ) -> None:
         """Assemble the operator and set up its backend.
 
@@ -2628,7 +2629,8 @@ class CellOperator:
         self.diffusion = self.cells.evaluate(diffusion)
         if np.any(self.diffusion < 0.0):
             raise ValueError("the diffusion coefficient must not be negative")
-        if self._try_fast_setup(reaction):
+        # ``_general``: assembled, also where the compiled solver could take it
+        if not _general and self._try_fast_setup(reaction):
             return
         self._classify_bodies()
         if (
@@ -3650,6 +3652,7 @@ class CellOperator:
             cells=self.cells,
             rtol=self.rtol,
             backend=CellMultigridBackend(**options),
+            _general=True,
         )
         self._beside = (general, current)
         return general

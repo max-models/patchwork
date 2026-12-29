@@ -433,6 +433,20 @@ def test_a_setter_hands_over_what_the_compiled_solver_cannot_take(name: str) -> 
     np.testing.assert_allclose(found, expected, rtol=0, atol=atol)
 
 
+def test_the_operator_beside_the_compiled_solver_is_assembled() -> None:
+    """It solves the sources on the device, which the compiled solver does not take."""
+    mesh = _mesh(64)
+    x, y = CompositeCells(mesh).centers.T
+    source = np.cos(3.0 * x) * y
+    operator = CellOperator(mesh, reaction=1.0, backend="multigrid")
+    general = operator._general_operator()
+    assert operator._fast_mode
+    assert not general._fast_mode
+    found, expected = general.solve(source), operator.solve(source)
+    atol = 1.0e-9 * np.abs(expected).max()
+    np.testing.assert_allclose(found, expected, rtol=0, atol=atol)
+
+
 @pytest.mark.parametrize("right", [2.0, 1.0e4])
 @pytest.mark.parametrize("backend", ["multigrid", "lu"])
 def test_a_refused_change_leaves_the_operator_as_it_was(
