@@ -23,12 +23,59 @@ __all__ = ["PolarIntegrals"]
 
 Function = float | Callable[..., Any]
 
+#: `PolarIntegrals.net_charge` refines until its error is this share of the absolute charge ...
+RESOLVED = 0.02
+#: ... or until it would need more points than this.
+MOST_POINTS = 4_000_000
+
 
 def _gauss(count: int, cells: int, size: float) -> tuple[np.ndarray, np.ndarray]:
     """The Gauss–Legendre points and weights of ``count`` points in each of ``cells`` cells."""
     nodes, weights = np.polynomial.legendre.leggauss(count)
     points = size * (np.arange(cells)[:, None] + 0.5 * (nodes + 1.0))
     return points.ravel(), np.tile(0.5 * size * weights, cells)
+
+
+def _jump_error(
+    values: np.ndarray, weights: np.ndarray, axis: int, periodic: bool, count: int
+) -> float:
+    r"""A bound of the error of ``sum(values * weights)`` from jumps along one axis.
+
+    ``count`` Gauss points lie in each cell of the axis. Two quadrature orders can agree by
+    chance at a jump. Its place between the points does not matter here: a jump $J$ within a
+    cell is in one of the two highest Legendre coefficients, whose polynomials have no common
+    zero, and one between the last point of a cell and the first of the next is in the
+    difference of the two polynomials at their face. With $e$ the sum of these squares, the
+    error of the cell's mean is at most $0.36\, e / J$ for any place of the jump (4 to 15
+    points). The bound is $e / (2 J)$, with the range of the values as $J$. For a smooth
+    function the squares decay twice as fast as the coefficients, as the error of Gauss points
+    does.
+    """
+    values = np.moveaxis(values, axis, -1)
+    values = values.reshape(*values.shape[:-1], -1, count)
+    weights = np.moveaxis(weights, axis, -1).reshape(values.shape).sum(axis=-1)
+    nodes, gauss = np.polynomial.legendre.leggauss(count)
+    vandermonde = np.polynomial.legendre.legvander(nodes, count - 1)
+    transform = vandermonde * gauss[:, None] * (np.arange(count) + 0.5)
+    coefficients = values @ transform
+    lowest, highest = values.min(axis=-1), values.max(axis=-1)
+
+    def share(squares: np.ndarray, span: np.ndarray) -> np.ndarray:
+        return np.divide(squares, span, out=np.zeros_like(squares), where=span > 0.0)
+
+    top = (coefficients[..., -2:] ** 2).sum(axis=-1)
+    total = (share(top, highest - lowest) * weights).sum()
+    before = coefficients.sum(axis=-1)
+    after = coefficients @ (-1.0) ** np.arange(count)
+    following = [np.roll(a, -1, axis=-1) for a in (after, lowest, highest, weights)]
+    after, low, high, weight = following
+    faces = share(
+        (before - after) ** 2, np.maximum(highest, high) - np.minimum(lowest, low)
+    )
+    faces = faces * (weights + weight)
+    if not periodic:
+        faces = faces[..., :-1]
+    return 0.5 * float(total + faces.sum())
 
 
 @method(
@@ -197,3 +244,47 @@ class PolarIntegrals:
         np.add.at(axial, (np.arange(third.size)[:, None], nodes), weight)
         rows = self._nodes.T @ (weights[:, None] * values)
         return (rows @ (along[:, None] * axial)).ravel()
+
+    def net_charge(self, function: Callable[..., Any]) -> tuple[float, float, float]:
+        r"""$\int f\, dV$, a bound of its error, and $\int |f|\, dV$, on points of its own.
+
+        The error of `load` at a jump of the function can be as large as the charge of a narrow
+        beam. The cells are halved here, along the axes that need it, until the error is below
+        2 % of $\int |f|\, dV$, or until 4 million points. A structure that lies between the
+        points of the mesh's own cells is not seen.
+        """
+        splines, count = self.splines, max(self.order, 4)
+        periodic = splines.map.periodic
+        cells = np.array(splines.num_cells)
+        while True:
+            rules = [
+                _gauss(count, int(n), size * whole / n)
+                for n, size, whole in zip(
+                    cells, splines.cell_size, splines.num_cells, strict=True
+                )
+            ]
+            # open grids: the map is a product of one function of s and one of the angle
+            logical = np.meshgrid(*(r[0] for r in rules), indexing="ij", sparse=True)
+            shape = tuple(r[0].size for r in rules)
+            weights = np.outer(rules[0][1], rules[1][1])
+            plane = np.meshgrid(rules[0][0], rules[1][0], indexing="ij", sparse=True)
+            weights = weights * splines.map.det(tuple(plane))
+            if splines.ndim == 3:
+                weights = weights[..., None] * rules[2][1]
+            # the function gets arrays of the shape that `load` gives it
+            given = (-1,) if splines.ndim == 2 else (-1, shape[2])
+            points = [a.reshape(given) for a in splines.map.physical(tuple(logical))]
+            values = real_values(np, function(*points))
+            values = np.broadcast_to(values, points[0].shape).reshape(shape)
+            net = float((values * weights).sum())
+            absolute = float((np.abs(values) * weights).sum())
+            errors = np.array(
+                [
+                    _jump_error(values, weights, axis, periodic[axis], count)
+                    for axis in range(splines.ndim)
+                ]
+            )
+            finer = np.where(errors > RESOLVED * absolute / splines.ndim, 2, 1)
+            if finer.max() == 1 or values.size * finer.prod() > MOST_POINTS:
+                return net, float(errors.sum()), absolute
+            cells = cells * finer

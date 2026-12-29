@@ -224,6 +224,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `PolarPoisson.solve(source)` with a natural wall refused neutral sources with a jump or a narrow peak, such as a uniform beam
+  less its mean. The net charge is now taken on finer points, with a bound of its error at jumps (`PolarIntegrals.net_charge`).
+  A net charge above about 2 % of the absolute one is still refused (a few percent on the coarsest meshes), and so is a source that
+  the mesh does not resolve; the messages say what to do.
 - Kernels built without OpenMP (Apple clang on macOS) skipped their loops when more than one thread was asked for: the multigrid of
   `NodalPoisson` returned a wrong potential without an error, or did not converge. They now run on one thread.
 - The halo fill gives the same bits at every number of threads also with GCC 15 for Haswell and Sapphire Rapids processors,
