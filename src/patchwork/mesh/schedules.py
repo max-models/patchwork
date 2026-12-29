@@ -280,10 +280,11 @@ def geometry(
     nodal = staggering(centering, ndim)
     columns = (3 if quadratic else 2) ** ndim
     # the most fine points of a coarse one: a level with fewer leaves the last columns
-    samples = max(
+    per_level = [
         sample_count(hierarchy, nodal, fine)
         for fine in range(1, max(hierarchy.max_level, 1) + 1)
-    )
+    ]
+    samples = max(per_level)
     if not halos and not restriction:
         return _empty_geometry(columns, samples)
     key = (
@@ -315,8 +316,9 @@ def geometry(
     ratios = np.ones((int(levels.max(initial=0)) + 1, 3), dtype=np.int64)
     for fine in range(1, ratios.shape[0]):
         ratios[fine, :ndim] = hierarchy.level_ratio(fine)
-    under = np.prod(boxes[:, :, 1] - boxes[:, :, 0], axis=1) // np.prod(
-        ratios[levels], axis=1
+    under = (
+        np.prod(boxes[:, :, 1] - boxes[:, :, 0], axis=1)
+        // (np.prod(ratios, axis=1)[levels])
     )
     restricted = int(np.sum(under[levels > 0])) * 2 ** (nodal_axes + 1) + 1
     capacity = [halo_points, halo_points, halo_points * columns, restricted]
@@ -344,11 +346,13 @@ def geometry(
             "interp_weights": np.empty((max(capacity[1], 1), columns)),
             "slots": np.empty((max(capacity[2], 1), 3), dtype=np.int64),
             "restrict_target": np.empty((max(capacity[3], 1), 3), dtype=np.int64),
-            # -1 in the columns that a level with fewer samples leaves
-            "restrict_samples": np.full(
-                (max(capacity[3], 1), samples), -1, dtype=np.int64
+            "restrict_samples": np.empty(
+                (max(capacity[3], 1), samples), dtype=np.int64
             ),
         }
+        if min(per_level) < samples:
+            # the columns that a level with fewer samples leaves
+            outputs["restrict_samples"].fill(-1)
         kernel(*arguments, counts, *outputs.values())
         if all(int(c) <= max(k, 1) for c, k in zip(counts, capacity, strict=True)):
             break
