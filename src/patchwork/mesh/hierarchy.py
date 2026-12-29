@@ -1134,7 +1134,7 @@ class AMRHierarchy:
         self._locators: tuple[Any, ...] | None = None
         # their device copies, and those of the node maps, for points on a GPU
         self._device_copies = xp.memory.DeviceCopies()
-        self._field_specs: dict[str, dict[str, Any]] = {}
+        self._field_specs: dict[Any, dict[str, Any]] = {}
         #: free attributes, such as the time and the step: numbers, strings or arrays,
         #: which `save`, `load`, `regrid` and `to_xarray` keep
         self.attrs: dict[str, Any] = {}
@@ -1901,7 +1901,8 @@ class AMRHierarchy:
 
     def _needs_scalar(self, name: FieldLike, what: str) -> None:
         """Raise unless field ``name`` has one value per point, as ``what`` needs."""
-        count = self.num_components(name)
+        spec = self._field_specs.get(name) or self._spec(name)
+        count = spec.get("num_components")
         if count is not None:
             raise NotImplementedError(
                 f"{what} takes scalar fields, and field {name!r} has "
@@ -2170,9 +2171,10 @@ class AMRHierarchy:
                 f"field {below!r} is {self.centering(below)}-centered, "
                 f"{name!r} is {self.centering(name)}-centered"
             )
-        self._halo_schedule(name, level, below, interpolation).execute(
-            name=name, below=name if below is None else below
-        )
+        schedule = self._halo_schedule(name, level, below, interpolation)
+        schedule.execute(name=name, below=name if below is None else below)
+        if not (isinstance(name, str) and isinstance(below, (str, type(None)))):
+            schedule.forget()  # it may be registered nowhere: do not keep its values
 
     @sp.profile(
         "patchwork.restrict", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"

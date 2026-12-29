@@ -70,7 +70,6 @@ from patchwork.kernels.row_sum import kernel as _row_sum_kernel
 from patchwork.kernels.uniform_row_sum import kernel as _uniform_row_sum_kernel
 from patchwork.mesh.hierarchy import staggering
 from patchwork.mesh.schedules import (
-    FieldStorage,
     _padded,
     _patch_meta,
     component_rows,
@@ -2064,8 +2063,34 @@ class HaloExchange:
             return [(data, source)]
         return [(data[c:], source[c:]) for c in range(self._components)]
 
-    def _fill(self, field: FieldStorage, data: Any, source: Any) -> None:
-        """`execute` on the host, or on the device where `_DeviceRows` does not apply."""
+    def execute(
+        self, name: FieldLike | None = None, below: FieldLike | None = None
+    ) -> None:
+        """Fill the halos. Collective over the hierarchy's communicator.
+
+        After the exchange of an unregistered field call `forget`.
+        """
+        if name is None:
+            name = self._name
+        if below is None:
+            below = self._below
+        if name is None or below is None:
+            raise ValueError(
+                "the schedule was built for an unregistered field: pass the field to fill"
+            )
+        hierarchy = self._hierarchy
+        field = hierarchy._flats.get(name)
+        if field is None:
+            field = flat_field(hierarchy, name)
+        data = field.data
+        if below == name:
+            origin, source = field, data
+        else:
+            origin = flat_field(hierarchy, below)
+            source = origin.data
+        if self._device_rows is not None:
+            self._device_rows.launch(data, source, (field.name, origin.name))
+            return
         applied_fill = False
         if (
             self._fill_mode is not None
@@ -2286,31 +2311,10 @@ class HaloExchange:
         for patch in self._shared:
             field.array(patch).update_halos()
 
-    def execute(
-        self, name: FieldLike | None = None, below: FieldLike | None = None
-    ) -> None:
-        """Fill the halos. Collective over the hierarchy's communicator."""
-        name = self._name if name is None else name
-        below = self._below if below is None else below
-        if name is None or below is None:
-            raise ValueError(
-                "the schedule was built for an unregistered field: pass the field to fill"
-            )
-        flats = self._hierarchy._flats
-        field = flats.get(name) or flat_field(self._hierarchy, name)
-        data = field.data
-        if below is name or below == name:
-            origin = field
-        else:
-            origin = flats.get(below) or flat_field(self._hierarchy, below)
-        source = origin.data
-        if self._device_rows is not None:
-            self._device_rows.launch(data, source, (field.name, origin.name))
-            return
-        self._fill(field, data, source)
-        if field.name is None or origin.name is None:
-            if isinstance(self._plan, _FastIndexPlan):
-                self._plan.forget()
+    def forget(self) -> None:
+        """Drop the views of the arrays of the last exchange, which a plan keeps."""
+        if isinstance(self._plan, _FastIndexPlan):
+            self._plan.forget()
 
 
 def _numbered(ranks: np.ndarray) -> np.ndarray:
