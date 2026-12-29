@@ -2,6 +2,8 @@
 
 import numpy as np
 import pytest
+import scipy.sparse as sparse
+import scipy.sparse.linalg
 
 from patchwork import (
     AMRHierarchy,
@@ -253,3 +255,126 @@ def test_the_lumped_ring_projection_is_refused_on_the_axis() -> None:
             project(space, field, lumped=True, metric="cylindrical")
     with pytest.raises(ValueError, match="axis"):
         project(faces, potential_gradient, lumped=True, metric="cylindrical")
+
+
+# Mapped hierarchies ----------------------------------------------------------------#
+def _mapped_mesh(ndim: int, map_name: str) -> AMRHierarchy:
+    """A refined mapped mesh: the annulus or the smooth non-affine Colella map."""
+    base = (4, 8, 4)[:ndim]
+    periodic = (False, True, False)[:ndim]
+    if map_name == "annulus":
+        bounds = ((1.0, 2.0), (0.0, 2.0 * np.pi), (0.0, 1.0))[:ndim]
+        mesh = AMRHierarchy(
+            base,
+            bounds,
+            periodic=periodic,
+            map="annulus",  # type: ignore[arg-type]
+        )
+        box = ((2, 6), (4, 12), (2, 6))[:ndim]
+    else:
+        mesh = AMRHierarchy(base, map="colella")
+        box = ((2, 6),) * ndim
+    mesh.add_patch(level=1, box=box)
+    return mesh
+
+
+def _mapped_potential(mesh: AMRHierarchy, coefficients: np.ndarray):
+    """A function linear in the logical coordinates (periodic angle excluded)."""
+
+    def potential(*x):
+        logical = mesh.logical_points(x)
+        return sum(c * value for c, value in zip(coefficients, logical, strict=True))
+
+    return potential
+
+
+def _mapped_gradient(mesh: AMRHierarchy, coefficients: np.ndarray):
+    """The physical gradient of `_mapped_potential`, ``J^{-T} c``."""
+
+    def gradient(*x):
+        logical = mesh.logical_points(x)
+        jacobian = mesh.map.jacobian(logical)
+        inverse = np.linalg.inv(np.moveaxis(jacobian, (0, 1), (-2, -1)))
+        gradient = np.einsum("...io,i->o...", inverse, coefficients)
+        return tuple(gradient[a] for a in range(mesh.ndim))
+
+    return gradient
+
+
+def _mapped_flux(mesh: AMRHierarchy, coefficients: np.ndarray):
+    """A physical field with constant logical 2-form coefficients, ``J c / det J``."""
+
+    def flux(*x):
+        logical = mesh.logical_points(x)
+        jacobian = mesh.map.jacobian(logical)
+        determinant = mesh.map.det(logical)
+        return tuple(
+            np.einsum("ik,i->k", jacobian[a], coefficients) / determinant
+            for a in range(mesh.ndim)
+        )
+
+    return flux
+
+
+@pytest.mark.parametrize(
+    ("ndim", "map_name"),
+    [(2, "annulus"), (2, "colella"), (3, "annulus"), (3, "colella")],
+)
+def test_the_mapped_projection_reproduces_fields_of_the_spaces(
+    ndim: int, map_name: str
+) -> None:
+    mesh = _mapped_mesh(ndim, map_name)
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    faces = CompositeFaces(edges)
+    cells = CompositeCells(mesh)
+    if map_name == "annulus":
+        # no linear theta: the angle wraps around the seam
+        order_coefficients = np.array([1.0, 0.0, 1.0])[:ndim]
+        flux_coefficients = np.array([1.3, -0.7, 0.4])[:ndim]
+    else:
+        order_coefficients = np.array([1.0, -2.0, 0.5])[:ndim]
+        flux_coefficients = np.array([1.3, -0.7, 0.4])[:ndim]
+    potential = _mapped_potential(mesh, order_coefficients)
+    values = interpolate(nodes, potential)
+    nodes_result = project(nodes, potential, order=3)
+    np.testing.assert_allclose(nodes_result, values, rtol=0.0, atol=1e-11)
+    gradient = _mapped_gradient(mesh, order_coefficients)
+    edge_exact = edges.reduction @ edges.gradient @ nodes.reduction @ values
+    np.testing.assert_allclose(
+        project(edges, gradient, order=3), edge_exact, rtol=0.0, atol=1e-11
+    )
+    flux = _mapped_flux(mesh, flux_coefficients)
+    face_exact = faces.reduction @ interpolate(faces, flux, order=3)
+    np.testing.assert_allclose(
+        project(faces, flux, order=3), face_exact, rtol=0.0, atol=1e-11
+    )
+    source = lambda *x: potential(*x) ** 2  # noqa: E731
+    np.testing.assert_allclose(
+        project(cells, source, order=3),
+        interpolate(cells, source, order=3),
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+
+def test_the_mapped_projection_takes_the_lumped_mass() -> None:
+    mesh = _mapped_mesh(2, "annulus")
+    nodes = CompositeNodes(mesh)
+    potential = _mapped_potential(mesh, np.array([1.0, 0.0]))
+    exact = interpolate(nodes, potential)
+    lumped = project(nodes, potential, lumped=True, order=3)
+    reduction = sparse.csr_matrix(nodes.reduction)
+    free = np.flatnonzero(~np.asarray(nodes.hanging))
+    conforming = sparse.csr_matrix(reduction[:, free])
+    system = sparse.csc_matrix(conforming.T @ nodes.mass(lumped=True) @ conforming)
+    right = conforming.T @ (nodes.mass(lumped=False) @ exact)
+    expected = conforming @ scipy.sparse.linalg.spsolve(system, right)
+    np.testing.assert_allclose(lumped, expected, rtol=0.0, atol=1e-11)
+
+
+def test_the_mapped_projection_refuses_the_cylindrical_metric() -> None:
+    mesh = _mapped_mesh(2, "annulus")
+    edges = CompositeEdges(CompositeNodes(mesh))
+    with pytest.raises(ValueError, match="r-z hierarchy"):
+        project(edges, lambda x, y: (y, x), metric="cylindrical")

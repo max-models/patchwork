@@ -10,6 +10,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `kernels/linear_cell.hpp` (the cell of a position on a uniform axis, without a branch, for vectorised loops in float or double)
   and `kernels/whitney_cell.hpp` (the edge weights of `whitney_cell.cuh` in C++), for C++ kernels of other packages.
 - `patchwork_open_cell` in `kernels/linear_cell.cuh`: the cell without a clamp of the fraction, which continues the field beyond the ends.
+- `project` on a mapped hierarchy: the L2 projection of nodes, edges and faces with the mapped
+  mass, consistent or lumped, and of cells by their mapped integrals, in 2D and 3D and on refined
+  patches. It reproduces a field of the space to the mapped mass' three-point quadrature.
 - `kernels/patch_markers.hpp` and `.cuh`: the patch of one marker, the linear gather and the deposit there, for kernels of
   other packages that do several things with a marker in one pass; `AMRHierarchy.kernel_arguments` gives them the patches.
   New tutorial `Your own marker kernel`. The gather on 2D and 3D meshes with a periodic axis takes less than half the time.
