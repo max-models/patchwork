@@ -85,7 +85,11 @@ def check_moves(owned: int) -> None:
         def build(mesh: AMRHierarchy, kind: str = kind):
             if kind == "cells":
                 return CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
-            backend = MultigridBackend(rtol=1.0e-12) if kind != "nodal" else "lu"
+            backend = (
+                "lu"
+                if kind == "nodal"
+                else MultigridBackend(rtol=1.0e-12, matrix_free=False)
+            )
             return NodalPoisson(mesh, faces=faces, reaction=1.0, backend=backend)
 
         solver = build(_patches(owned, *steps[0]))

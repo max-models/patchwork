@@ -182,7 +182,8 @@ def test_a_singular_operator_gives_the_solution_of_zero_mean(smoother: str) -> N
 
 def test_set_coefficient_keeps_the_interpolations() -> None:
     mesh = _nested(32, 2)
-    solver = NodalPoisson(mesh, backend=MultigridBackend(rtol=1e-12))
+    backend = MultigridBackend(rtol=1e-12, matrix_free=False)
+    solver = NodalPoisson(mesh, backend=backend)
     built = solver.solver
     interpolations = built.interpolations
     solver.set_coefficient(_tensor(solver))
