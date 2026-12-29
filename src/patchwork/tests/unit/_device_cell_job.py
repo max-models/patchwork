@@ -518,9 +518,8 @@ def on_the_host() -> None:
 def other_cycles() -> None:
     """One level, which the host solves in every cycle, and Gauss--Seidel smoothing."""
     for n in (16, 32):
-        operator = CellOperator(
-            mesh_of(2, 1, n), diffusion=varying, backend="multigrid"
-        )
+        backend = CellMultigridBackend(coarsest_unknowns=65536)
+        operator = CellOperator(mesh_of(2, 1, n), diffusion=varying, backend=backend)
         assert operator.solver.vcycle.num_levels == 1
         f = source_of(operator)
         close_to(operator.solve(xp.to_cupy(f)), operator.solve(f), ("one level", n))

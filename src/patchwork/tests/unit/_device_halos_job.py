@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from itertools import product
 from typing import Any
 
@@ -17,7 +18,7 @@ import cunumpy as xp
 import numpy as np
 from cunumpy.profiling import count_transfers
 
-from patchwork import AMRHierarchy
+from patchwork import AMRHierarchy, Field
 from patchwork.mesh import halos, schedules
 
 #: Largest difference from the host, relative to the largest value.
@@ -258,18 +259,55 @@ def marker_step(ndim: int) -> list[np.ndarray]:
     return values_of(mesh, "density")
 
 
+def whole_field(ndim: int, geometry: str) -> list[np.ndarray]:
+    """What a `Field` does besides its algebra; the second round copies only the sums."""
+    mesh = mesh_of(ndim, geometry == "cartesian", 3, geometry=geometry)
+    field = Field(mesh)
+    for number, patch in enumerate(mesh.local_patches):
+        array = field.on_patch(patch).local
+        values = np.random.default_rng(number).normal(size=array.shape)
+        array[...] = xp.asarray(values)
+    rng = np.random.default_rng(13)
+    x, charge = (xp.asarray(a) for a in (rng.random((ndim, 300)), rng.normal(size=300)))
+    for step in range(2):
+        with count_transfers() as counter:
+            result = 2.0 * field
+            gathered = result.gather(x)
+            result.scatter(x, charge)
+            result.exchange_halos()
+            slope = result.gradient()
+            density = Field(mesh)
+            density.deposit_density(x, charge)
+        if step and xp.get_backend() == "cupy":
+            assert not counter.events, (ndim, counter.events)
+    sums = [
+        getattr(slope, name)(axis=tuple(range(ndim))) for name in ("sum", "min", "max")
+    ]
+    slope.fill_halos()
+    fields = (result, slope, density, field.node_volumes())
+    on_host = [xp.to_numpy(f.storage.values).copy() for f in fields]
+    return [xp.to_numpy(gathered), *map(np.atleast_1d, sums), *on_host]
+
+
 def main() -> None:
     """Run every comparison and print the number of cases."""
     cases = exchanges() + options()
     both(two_fields, 1e-13, "two fields")
     for ndim in (2, 3):
         both(lambda ndim=ndim: marker_step(ndim), 1e-11, ("marker step", ndim))
+    for ndim, geometry in (
+        (1, "cartesian"),
+        (2, "cartesian"),
+        (3, "cartesian"),
+        (2, "cylindrical"),
+    ):
+        both(partial(whole_field, ndim, geometry), 1e-11, ("field", ndim, geometry))
     xp.set_backend("numpy")
     host = non_finite()
     xp.set_backend("cupy", strict=True)
     for a, b in zip(host, non_finite(), strict=True):
         np.testing.assert_allclose(b, a, rtol=1e-12, atol=1e-12)
-    print(f"DEVICE_HALOS_OK {cases + 4} cases")
+    print(f"DEVICE_HALOS_OK {cases + 8} cases")
 
 
 if __name__ == "__main__":

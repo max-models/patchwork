@@ -51,6 +51,11 @@ the number of refinement levels or with the cell count (`test_multigrid.py`).
 The smoother works on all unknowns of a level, also those outside the newest
 patch: a level costs the composite mesh's unknowns, not only the patch's.
 
+`NodalPoisson` needs no matrix where its operator is a plain stencil on the patches (the
+lumped scheme on a Cartesian mesh in 2D or 3D): `patchwork.solvers.stencil_multigrid` then
+runs this multigrid with stencils on every level, and this module's matrices are built only
+when something asks for them.
+
 The whole system is on every rank, as with ``"lu"``;
 `patchwork.solvers.distributed_multigrid` splits it over the ranks.
 """
@@ -1813,6 +1818,13 @@ class MultigridBackend(Backend):
     with the smallest residual (`SolutionHistory`): fewer iterations for a source that
     changes smoothly in time, hardly any for the noise of particles. A solution then
     depends on the solves before it, within the tolerance; a new operator forgets them.
+
+    ``matrix_free`` lets `NodalPoisson` solve the lumped scheme of a Cartesian hierarchy in 2D
+    or 3D without a matrix (`patchwork.solvers.stencil_multigrid`), with the same discrete
+    operator, a much cheaper setup and less memory. Where that does not apply
+    (`patchwork.solvers.stencil_multigrid.why_assembled`), or with ``False``, the operator and the
+    coarse ones are assembled. By default they are too without a compiler, where the matrices of
+    SciPy are faster than loops over the patches in NumPy; ``True`` takes the stencils there as well.
     """
 
     name = "multigrid"
@@ -1827,8 +1839,10 @@ class MultigridBackend(Backend):
         smoother: str = "chebyshev",
         num_threads: int | None = None,
         warm_start: int = 0,
+        matrix_free: bool | None = None,
     ) -> None:
-        """The options of `CompositeMultigrid`."""
+        """The options of `CompositeMultigrid`, and ``matrix_free`` (see the class)."""
+        self.matrix_free = matrix_free
         self.options: dict[str, Any] = {
             "rtol": rtol,
             "max_iterations": max_iterations,
@@ -1886,6 +1900,8 @@ class MultigridBackend(Backend):
     def __repr__(self) -> str:
         """The backend and its options."""
         options = ", ".join(f"{key}={value!r}" for key, value in self.options.items())
+        if self.matrix_free is not None:
+            options += f", matrix_free={self.matrix_free}"
         return f"MultigridBackend({options})"
 
 
