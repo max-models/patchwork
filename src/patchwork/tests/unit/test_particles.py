@@ -792,7 +792,7 @@ def test_remote_rows_keep_every_value_and_report_memory_errors(monkeypatch) -> N
     """Remote rows keep (owner, indices, charge) and oversized allocations raise."""
     from patchwork.mesh import accumulate
 
-    rows = accumulate._remote_rows(7, 3)
+    rows = accumulate._remote_rows(7, 5)
     assert rows.shape == (7, 5)
     assert rows.dtype == np.float64
     assert rows.nbytes == 7 * 5 * 8
@@ -802,7 +802,7 @@ def test_remote_rows_keep_every_value_and_report_memory_errors(monkeypatch) -> N
 
     monkeypatch.setattr(accumulate.np, "empty", fail)
     with pytest.raises(MemoryError, match="remote rows of 5 float64"):
-        accumulate._remote_rows(123, 3)
+        accumulate._remote_rows(123, 5)
 
 
 @pytest.mark.parametrize("placement", ["balanced", "morton"])

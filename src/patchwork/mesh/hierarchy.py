@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from mpiarray import DistributedArray
 
     from patchwork.mesh.line import Line
+    from patchwork.mesh.schedules import FieldLike, FieldStorage
 
 #: A half-open box of cells, ``((i_lower, i_upper),)`` in 1D and
 #: ``((i_lower, i_upper), (j_lower, j_upper))`` in 2D.
@@ -208,20 +209,23 @@ def _device_rows(flat: Sequence[Any]) -> Any:
 
 
 def field_blocks(
-    hierarchy: AMRHierarchy, name: str
+    hierarchy: AMRHierarchy, name: FieldLike
 ) -> dict[int, tuple[list[tuple[int, IndexBox]], bool]]:
     """Which block of field ``name`` every rank holds, by patch number (collective).
 
     For each patch (index in `AMRHierarchy.patches`): the ranks of the hierarchy's
     communicator that hold a part of it, each with its block ``((a0, a1), (b0, b1))`` in
     the patch's own indices, and whether the field is replicated (every rank of a patch
-    on several ranks holds all of it).
+    on several ranks holds all of it). A component axis is not in the blocks.
     """
+    from patchwork.mesh.schedules import point_layout
+
     mine = []
     rank = hierarchy.comm.Get_rank()
     for number, patch in enumerate(hierarchy.patches):
         if patch.is_local:
-            mine.append((number, rank, tuple(patch.field(name).layout.index_bounds)))
+            bounds = tuple(point_layout(hierarchy, name, patch).index_bounds)
+            mine.append((number, rank, bounds))
     table: dict[int, list[tuple[int, IndexBox]]] = {}
     for part in hierarchy.comm.allgather(mine):
         for number, holder, bounds in part:
@@ -361,6 +365,27 @@ def to_target(filled: np.ndarray, target: Any) -> None:
         target[...] = xp.to_cupy(filled)
 
 
+def each_component(
+    source: np.ndarray,
+    target: np.ndarray,
+    components: int,
+    move: Callable[[np.ndarray, np.ndarray], None],
+) -> None:
+    """Call ``move(source, target)`` for every component of two flat arrays on the host.
+
+    A field with several components is handed over as scalar copies of each, which the
+    compiled transfer of cells takes; the values written are copied back.
+    """
+    if components == 1:
+        move(source, target)
+        return
+    for component in range(components):
+        part = slice(component, None, components)
+        filled = target[part].copy()
+        move(source[part].copy(), filled)
+        target[part] = filled
+
+
 _FLAT_FIELD: Any = None
 
 
@@ -395,8 +420,10 @@ def _transfer_distributed_2d(
             new_meta = _fast_dist_meta_2d(new, name)
         old_chunks = old_meta[3]
         new_chunks = new_meta[3]
-        if old_data.size != max(old_chunks[rank], 1) or new_data.size != max(
-            new_chunks[rank], 1
+        components = new_flat.components
+        if (
+            old_data.size != max(old_chunks[rank], 1) * components
+            or new_data.size != max(new_chunks[rank], 1) * components
         ):
             return False
         old_halo = None if old_halos is None else old_halos.get(name)
@@ -405,39 +432,50 @@ def _transfer_distributed_2d(
         new_halo = None if new_halos is None else new_halos.get(name)
         if new_halo is None:
             new_halo = _fast_field_halo_2d(new, name)
-        old_boxes, old_levels, old_offsets, _old_chunks, old_starts = old_meta
-        new_boxes, new_levels, new_offsets, _new_chunks, new_starts = new_meta
-        total_old = int(sum(old_chunks))
-        old_full = _transfer_scratch("old", total_old, zero=False)
-        comm.Allgatherv(
-            old_data[: old_chunks[rank]],
-            [old_full, old_chunks, old_starts, MPI.DOUBLE],
-        )
-        total_new = int(sum(new_chunks))
-        new_full = _transfer_scratch("new", total_new, zero=True)
-        raw(
-            old_full,
-            new_full,
-            old_boxes,
-            old_levels,
-            old_offsets,
-            old_halo[0],
-            old_halo[1],
-            new_boxes,
-            new_levels,
-            new_offsets,
-            new_halo[0],
-            new_halo[1],
-            base_x,
-            base_y,
-            ratio,
-        )
-        begin = new_starts[rank]
-        end = begin + new_chunks[rank]
-        if end > begin:
-            new_data[:] = new_full[begin:end]
-        else:
-            new_data.fill(0.0)
+
+        def move(
+            source: np.ndarray,
+            target: np.ndarray,
+            old_meta: tuple = old_meta,
+            new_meta: tuple = new_meta,
+            old_halo: tuple = old_halo,
+            new_halo: tuple = new_halo,
+        ) -> None:
+            old_boxes, old_levels, old_offsets, old_chunks, old_starts = old_meta
+            new_boxes, new_levels, new_offsets, new_chunks, new_starts = new_meta
+            total_old = int(sum(old_chunks))
+            old_full = _transfer_scratch("old", total_old, zero=False)
+            comm.Allgatherv(
+                source[: old_chunks[rank]],
+                [old_full, old_chunks, old_starts, MPI.DOUBLE],
+            )
+            total_new = int(sum(new_chunks))
+            new_full = _transfer_scratch("new", total_new, zero=True)
+            raw(
+                old_full,
+                new_full,
+                old_boxes,
+                old_levels,
+                old_offsets,
+                old_halo[0],
+                old_halo[1],
+                new_boxes,
+                new_levels,
+                new_offsets,
+                new_halo[0],
+                new_halo[1],
+                base_x,
+                base_y,
+                ratio,
+            )
+            begin = new_starts[rank]
+            end = begin + new_chunks[rank]
+            if end > begin:
+                target[:] = new_full[begin:end]
+            else:
+                target.fill(0.0)
+
+        each_component(old_data, new_data, components, move)
         to_target(new_data, new_flat.data)
     return True
 
@@ -593,7 +631,7 @@ class Patch:
         axes = self.node_coordinates(hierarchy)
         return tuple(
             np.meshgrid(
-                *(a[b0:b1] for a, (b0, b1) in zip(axes, bounds, strict=True)),
+                *(a[b0:b1] for a, (b0, b1) in zip(axes, bounds, strict=False)),
                 indexing="ij",
             )
         )
@@ -615,7 +653,7 @@ class Patch:
             cell_fields = [
                 array
                 for array in self._fields.values()
-                if tuple(array.shape) == self.shape
+                if tuple(array.shape)[: len(self.shape)] == self.shape
             ]
             if not cell_fields:
                 raise RuntimeError(
@@ -624,13 +662,13 @@ class Patch:
             layout = cell_fields[0].layout
         else:
             layout = self.field(name).layout
-            if tuple(layout.shape) != self.shape:
+            if tuple(layout.shape)[: len(self.shape)] != self.shape:
                 raise ValueError(f"field {name!r} is not cell-centered")
         import numpy as np
 
         axes = []
         for axis, ((i0, _), (b0, b1)) in enumerate(
-            zip(self.box, layout.index_bounds, strict=True)
+            zip(self.box, layout.index_bounds, strict=False)  # not the components
         ):
             nodes = hierarchy._nodes_between(self.level, axis, i0 + b0, i0 + b1)
             axes.append(0.5 * (nodes[:-1] + nodes[1:]))
@@ -649,7 +687,7 @@ class Patch:
         nodal = staggering(hierarchy.centering(name), hierarchy.ndim)
         axes = []
         for axis, ((i0, _), (b0, b1), on_nodes) in enumerate(
-            zip(self.box, layout.index_bounds, nodal, strict=True)
+            zip(self.box, layout.index_bounds[: len(nodal)], nodal, strict=True)
         ):
             if on_nodes:
                 axes.append(
@@ -1074,7 +1112,7 @@ class AMRHierarchy:
         self._default_halo: dict[str, tuple[tuple, Any]] = {}
         self._default_restrict: dict[str, tuple[tuple, Any]] = {}
         # each field's storage on this rank in one flat array (schedules.flat_field)
-        self._flats: dict[str, Any] = {}
+        self._flats: dict[Any, Any] = {}
         # the schedule geometry rows and point placements, by geometry; rebuilt after add_patch
         self._geometries: dict[Any, Any] = {}
         self._fast_geometries: dict[Any, Any] = {}
@@ -1082,6 +1120,8 @@ class AMRHierarchy:
         self._placements: dict[Any, Any] = {}
         self._patch_meta: Any = None
         self._layout_cache: dict[Any, Any] = {}
+        # the layouts of fields with components and of unregistered ones (field_layout)
+        self._point_layouts: dict[Any, Any] = {}
         # the fast 2D regrid and marker tables (single rank)
         self._full_domain_2d: Any = None
         self._fast_transfer_meta: Any = None
@@ -1101,12 +1141,12 @@ class AMRHierarchy:
         self._deferred_fields: Any = None
         # the leaf-cell tables of the fast marker deposit and gather (single rank)
         self._marker_nodes: Any = None
-        self._marker_cache: dict[str, Any] = {}
+        self._marker_cache: dict[Any, Any] = {}
         # which patch owns each cell of every level, rebuilt after add_patch (locate)
         self._locators: tuple[Any, ...] | None = None
         # their device copies, and those of the node maps, for points on a GPU
         self._device_copies = xp.memory.DeviceCopies()
-        self._field_specs: dict[str, dict[str, Any]] = {}
+        self._field_specs: dict[Any, dict[str, Any]] = {}
         #: free attributes, such as the time and the step: numbers, strings or arrays,
         #: which `save`, `load`, `regrid` and `to_xarray` keep
         self.attrs: dict[str, Any] = {}
@@ -1253,6 +1293,7 @@ class AMRHierarchy:
             shape_cache, template, hx, hy, local_offsets = entry
             flat_field_obj = self._flats[name]
             flat = flat_field_obj.data
+            components = flat_field_obj.components
             for number, patch in enumerate(patches):
                 if not patch.is_local:
                     continue
@@ -1261,7 +1302,13 @@ class AMRHierarchy:
                 if found is None:
                     storage_shape = (shape[0] + 2 * hx, shape[1] + 2 * hy)
                     size = storage_shape[0] * storage_shape[1]
-                    if template._shape == shape:
+                    if flat_field_obj.num_components is not None:
+                        from patchwork.mesh.schedules import field_layout
+
+                        layout = field_layout(self, flat_field_obj.spec, patch)
+                        storage_shape = layout.storage_shape
+                        size *= components
+                    elif template._shape == shape:
                         layout = template
                     else:
                         layout = mpa.Layout.__new__(mpa.Layout)
@@ -1273,7 +1320,7 @@ class AMRHierarchy:
                     found = (layout, storage_shape, size)
                     shape_cache[shape] = found
                 layout, storage_shape, size = found
-                offset = local_offsets[number]
+                offset = local_offsets[number] * components
                 storage = flat[offset : offset + size].reshape(storage_shape)
                 array = array_new(array_cls)
                 array._layout = layout
@@ -1718,7 +1765,26 @@ class AMRHierarchy:
         """Cells of all patches held by every rank (a patch on several ranks is shared)."""
         return tuple(self._cells_on_rank)
 
-    def gather(self, patch: Patch, name: str, root: int | None = None) -> Any:
+    def storage(self, name: FieldLike) -> FieldStorage:
+        """The values of field ``name`` on this rank, as a `FieldStorage`.
+
+        One flat array over all patches this rank holds, halos included, of which the
+        arrays of `Patch.field` are views: for arithmetic on all patches at once. Its
+        `FieldStorage.like` makes a field on the same points that is not registered. Every
+        method of the hierarchy that takes the name of a field takes a storage too. Take
+        it again after `add_patch`. Not collective.
+        """
+        from patchwork.mesh.schedules import flat_field
+
+        return flat_field(self, name)
+
+    def _array(self, patch: Patch, name: FieldLike) -> DistributedArray:
+        """`Patch.field`, for a storage too."""
+        if isinstance(name, str):
+            return patch.field(name)
+        return self.storage(name).array(patch)
+
+    def gather(self, patch: Patch, name: FieldLike, root: int | None = None) -> Any:
         """The whole of field ``name`` of ``patch`` as a NumPy array.
 
         Collective over the hierarchy's communicator: every rank calls it,
@@ -1728,7 +1794,7 @@ class AMRHierarchy:
         size = self.comm.Get_size()
         rank = self.comm.Get_rank()
         # collective over the patch's own ranks: each of them gets the whole array
-        data = patch.field(name).to_numpy() if patch.is_local else None
+        data = self._array(patch, name).to_numpy() if patch.is_local else None
         if size == 1 or len(patch.ranks) == size:
             return data if root is None or rank == root else None
         holder = patch.ranks[0]
@@ -1744,6 +1810,12 @@ class AMRHierarchy:
 
     def _zeros(self, patch: Patch, spec: dict[str, Any]) -> DistributedArray:
         """A zero array for one patch of a field with allocation ``spec``."""
+        if spec["num_components"] is not None:
+            from patchwork.mesh.schedules import field_layout
+
+            return mpa.zeros(
+                dtype=spec["dtype"], layout=field_layout(self, spec, patch)
+            )
         nodal = staggering(spec["centering"], self.ndim)
         shape = tuple(n + on for n, on in zip(patch.shape, nodal, strict=True))
         return mpa.zeros(
@@ -1852,30 +1924,29 @@ class AMRHierarchy:
         index.add(normalized)
         return patch
 
-    def centering(self, name: str) -> str:
-        """Where the values of field ``name`` sit: one of `CENTERINGS` (see `staggering`)."""
-        try:
-            return self._field_specs[name]["centering"]
-        except KeyError as exc:
-            raise KeyError(f"hierarchy has no field {name!r}") from exc
+    def _spec(self, name: FieldLike) -> dict[str, Any]:
+        """The options of `allocate_field` of a field, given by name or storage."""
+        from patchwork.mesh.schedules import field_spec
 
-    def _schedule(self, kind: str, name: str, build: Any) -> Any:
-        if name not in self._field_specs:
-            raise KeyError(f"hierarchy has no field {name!r}")
-        key = (kind, name)
-        signature = (
-            self.periodic,
-            self.base_shape,
-            self.refinement_ratio,
-            len(self._patches),
-        )
-        if key in self._schedules and self._schedule_signatures.get(key) == signature:
-            return self._schedules[key]
-        with sp.region("patchwork.build_schedule", tags=PROFILE_TAGS):
-            found = build(self, name)
-        self._schedules[key] = found
-        self._schedule_signatures[key] = signature
-        return found
+        return field_spec(self, name)
+
+    def centering(self, name: FieldLike) -> str:
+        """Where the values of field ``name`` sit: one of `CENTERINGS` (see `staggering`)."""
+        return self._spec(name)["centering"]
+
+    def num_components(self, name: FieldLike) -> int | None:
+        """The components of field ``name``, or None for a scalar field without the axis."""
+        return self._spec(name).get("num_components")
+
+    def _needs_scalar(self, name: FieldLike, what: str) -> None:
+        """Raise unless field ``name`` has one value per point, as ``what`` needs."""
+        spec = self._field_specs.get(name) or self._spec(name)
+        count = spec.get("num_components")
+        if count is not None:
+            raise NotImplementedError(
+                f"{what} takes scalar fields, and field {name!r} has "
+                f"num_components={count}"
+            )
 
     def _shared_schedule(self, kind: str, key: Any, build: Any) -> Any:
         """A schedule shared by fields of one geometry, cleared like the rest."""
@@ -1897,6 +1968,34 @@ class AMRHierarchy:
         self._schedule_signatures[full_key] = signature
         return found
 
+    def _field_blocks(
+        self, name: FieldLike
+    ) -> dict[int, tuple[list[tuple[int, IndexBox]], bool]]:
+        """`field_blocks`, kept for all fields of one centering, halo and split."""
+        from patchwork.mesh.schedules import geometry_key
+
+        return self._shared_schedule(
+            "blocks", geometry_key(self, name), lambda: field_blocks(self, name)
+        )
+
+    def _schedule(self, kind: str, name: str, build: Any) -> Any:
+        if name not in self._field_specs:
+            raise KeyError(f"hierarchy has no field {name!r}")
+        key = (kind, name)
+        signature = (
+            self.periodic,
+            self.base_shape,
+            self.refinement_ratio,
+            len(self._patches),
+        )
+        if key in self._schedules and self._schedule_signatures.get(key) == signature:
+            return self._schedules[key]
+        with sp.region("patchwork.build_schedule", tags=PROFILE_TAGS):
+            found = build(self, name)
+        self._schedules[key] = found
+        self._schedule_signatures[key] = signature
+        return found
+
     def allocate_field(
         self,
         name: str,
@@ -1906,6 +2005,7 @@ class AMRHierarchy:
         split: Any = 0,
         centering: str = "cell",
         conservative: bool = False,
+        num_components: int | None = None,
         units: str | None = None,
         long_name: str | None = None,
     ) -> None:
@@ -1936,6 +2036,12 @@ class AMRHierarchy:
         below so that the fine cells of a coarse cell keep its mean. It must be
         cell-centered.
 
+        With ``num_components`` every point holds that many values, on a last axis of the
+        patch arrays that is never split and has no halo: a vector or a tensor whose
+        components sit at the same points. Every operation treats each component as a
+        scalar field of its own, and `exchange_halos` sends all of them in the messages of
+        one. ``num_components=1`` gives an axis of length 1; without it there is none.
+
         ``units`` and ``long_name`` label the field in `to_xarray` and in the file of
         `save`; patchwork computes nothing with them.
         """
@@ -1953,12 +2059,16 @@ class AMRHierarchy:
             )
         if conservative and centering != "cell":
             raise ValueError("a conservative field must be cell-centered")
+        from patchwork.mesh.schedules import checked_components
+
+        checked_components(num_components)
         spec = {
             "dtype": dtype,
             "halo": halo,
             "split": split,
             "centering": centering,
             "conservative": bool(conservative),
+            "num_components": None if num_components is None else int(num_components),
             "units": units,
             "long_name": long_name,
         }
@@ -2006,16 +2116,14 @@ class AMRHierarchy:
 
     def _halo_schedule(
         self,
-        name: str,
+        name: FieldLike,
         level: int | None,
-        below: str | None,
+        below: FieldLike | None,
         interpolation: str,
     ) -> Any:
         from patchwork.mesh.halos import HaloExchange
         from patchwork.mesh.schedules import field_key
 
-        if name not in self._field_specs:
-            raise KeyError(f"hierarchy has no field {name!r}")
         below_name = name if below is None else below
         key = (
             field_key(self, name),
@@ -2031,12 +2139,10 @@ class AMRHierarchy:
             ),
         )
 
-    def _restrict_schedule(self, name: str) -> Any:
+    def _restrict_schedule(self, name: FieldLike) -> Any:
         from patchwork.mesh.halos import Restriction
         from patchwork.mesh.schedules import field_key
 
-        if name not in self._field_specs:
-            raise KeyError(f"hierarchy has no field {name!r}")
         return self._shared_schedule(
             "restrict", (field_key(self, name),), lambda: Restriction(self, name)
         )
@@ -2046,10 +2152,10 @@ class AMRHierarchy:
     )
     def exchange_halos(
         self,
-        name: str,
+        name: FieldLike,
         *,
         level: int | None = None,
-        below: str | None = None,
+        below: FieldLike | None = None,
         interpolation: str = "bilinear",
     ) -> None:
         """Fill the halo of every patch of field ``name`` from the rest of the hierarchy.
@@ -2075,8 +2181,16 @@ class AMRHierarchy:
         current) is first order instead of O(1). The patch's own points,
         among them the nodes it shares with the level below, keep their
         values. Each interpolation has its own schedule.
+
+        A field with components (`allocate_field`) sends all of them in the messages of
+        a scalar one; ``below`` must have as many.
         """
-        if level is None and below is None and interpolation == "bilinear":
+        if (
+            isinstance(name, str)
+            and level is None
+            and below is None
+            and interpolation == "bilinear"
+        ):
             signature = (
                 self.periodic,
                 self.base_shape,
@@ -2096,14 +2210,15 @@ class AMRHierarchy:
                 f"field {below!r} is {self.centering(below)}-centered, "
                 f"{name!r} is {self.centering(name)}-centered"
             )
-        self._halo_schedule(name, level, below, interpolation).execute(
-            name=name, below=name if below is None else below
-        )
+        schedule = self._halo_schedule(name, level, below, interpolation)
+        schedule.execute(name=name, below=name if below is None else below)
+        if not (isinstance(name, str) and isinstance(below, (str, type(None)))):
+            schedule.forget()  # it may be registered nowhere: do not keep its values
 
     @sp.profile(
         "patchwork.restrict", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"
     )
-    def restrict(self, name: str, *, level: int | None = None) -> None:
+    def restrict(self, name: FieldLike, *, level: int | None = None) -> None:
         """Give the points of field ``name`` under finer patches the fine values.
 
         The mean of the fine cells (cell-centered) or the coinciding fine node
@@ -2113,6 +2228,9 @@ class AMRHierarchy:
         call `exchange_halos` after it for the halos. See
         `Restriction`.
         """
+        if not isinstance(name, str):
+            self._restrict_schedule(name).execute(level=level, name=name)
+            return
         signature = (
             self.periodic,
             self.base_shape,
@@ -2228,7 +2346,9 @@ class AMRHierarchy:
         they are the logical ``xi, eta, zeta``, and the physical position of every point is
         in the coordinates ``x, y, z`` (``x_node``, ... ``x_x_face``, ... for the other
         centerings). Fields carry the ``units`` and ``long_name`` of `allocate_field`,
-        lengths the ``length_units`` given here, and the dataset ``attrs``.
+        lengths the ``length_units`` given here, and the dataset ``attrs``. The components
+        of a field with ``num_components`` are its last dimension, ``component``
+        (``component_2``, ``component_3``, ... where the fields differ in their number).
 
         A level is one array over the smallest box around its patches, NaN where it has no
         patch (integer fields become floats there); where patches share a node it has the
@@ -2323,9 +2443,7 @@ class AMRHierarchy:
                         halo = old_halos[name]
                     else:
                         halo = self.patches[0].field(name).layout.halo
-                    raw(
-                        old_data,
-                        new_data,
+                    tables = (
                         old_boxes,
                         old_levels,
                         old_flat.offsets,
@@ -2340,6 +2458,17 @@ class AMRHierarchy:
                         base_y,
                         ratio,
                     )
+                    if new_flat.components == 1:
+                        raw(old_data, new_data, *tables)
+                    else:
+                        each_component(
+                            old_data,
+                            new_data,
+                            new_flat.components,
+                            lambda source, target, tables=tables: raw(
+                                source, target, *tables
+                            ),
+                        )
                     to_target(new_data, new_flat.data)
             else:
                 moved = _transfer_distributed_2d(self, new, names, raw)
@@ -2430,7 +2559,7 @@ class AMRHierarchy:
                     else repr(split)
                 )
                 halo_key = halo if isinstance(halo, (int, tuple)) else repr(halo)
-                spec_key = (split_key, halo_key)
+                spec_key = (split_key, halo_key, spec.get("num_components"))
                 shape_cache = cache.get(spec_key)
                 if shape_cache is None:
                     shape_cache = {}
@@ -2502,10 +2631,14 @@ class AMRHierarchy:
             total_local = int(chunks[rank_me])
             old_flat = self._flats.get(name)
             if old_flat is not None and isinstance(old_flat.data, np.ndarray):
-                flat = np.zeros(max(total_local, 1), dtype=spec["dtype"])
+                module: Any = np
             else:
-                flat = xp.zeros(max(total_local, 1), dtype=spec["dtype"])
-            new._flats[name] = _FLAT_CLASS(flat, flat_offsets)
+                module = xp
+            values = max(total_local, 1) * int(spec.get("num_components") or 1)
+            flat = module.zeros(values, dtype=spec["dtype"])
+            new._flats[name] = _FLAT_CLASS(
+                new, new._field_specs[name], flat, flat_offsets, name
+            )
             deferred[name] = (shape_cache, template, hx, hy, flat_offsets)
         new._deferred_fields = deferred
         new._fast_halos = halos
@@ -2577,11 +2710,11 @@ class AMRHierarchy:
             return None
         global _FLAT_CLASS, _FLAT_FIELD
         if _FLAT_FIELD is None:
-            from patchwork.mesh.schedules import FlatField, flat_field
+            from patchwork.mesh.schedules import FieldStorage, flat_field
 
-            _FLAT_CLASS = FlatField
+            _FLAT_CLASS = FieldStorage
             _FLAT_FIELD = flat_field
-        FlatField = _FLAT_CLASS
+        FieldStorage = _FLAT_CLASS
         flat_field = _FLAT_FIELD
         if fields is not None:
             unknown = set(fields) - set(self._field_specs)
@@ -2609,6 +2742,7 @@ class AMRHierarchy:
         new._fast_geometries = {}
         new._fast_capable_flag = None
         new._placements = {}
+        new._point_layouts = {}
         new._patch_meta = None
         new._marker_nodes = None
         new._marker_cache = {}
@@ -2741,7 +2875,7 @@ class AMRHierarchy:
                     else repr(split)
                 )
                 halo_key = halo if isinstance(halo, (int, tuple)) else repr(halo)
-                spec_key = (split_key, halo_key)
+                spec_key = (split_key, halo_key, spec.get("num_components"))
                 shape_cache = cache.get(spec_key)
                 if shape_cache is None:
                     shape_cache = {}
@@ -2805,10 +2939,18 @@ class AMRHierarchy:
                     total += sizes[number]
             old_flat = self._flats.get(name)
             if old_flat is not None and isinstance(old_flat.data, np.ndarray):
-                flat = np.zeros(max(total, 1), dtype=spec["dtype"])
+                module: Any = np
             else:
-                flat = xp.zeros(max(total, 1), dtype=spec["dtype"])
-            new._flats[name] = FlatField(flat, np.array(offsets_list, dtype=np.int64))
+                module = xp
+            values = max(total, 1) * int(spec.get("num_components") or 1)
+            flat = module.zeros(values, dtype=spec["dtype"])
+            new._flats[name] = FieldStorage(
+                new,
+                new._field_specs[name],
+                flat,
+                np.array(offsets_list, dtype=np.int64),
+                name,
+            )
             deferred[name] = (
                 shape_cache,
                 template,
@@ -3173,16 +3315,18 @@ class AMRHierarchy:
             cost = {}  # by cells: the knapsack, not the order of add_patch
         return self._rebuilt(boxes, placement, cost, fill_halos)
 
-    def integral(self, name: str) -> float:
+    def integral(self, name: FieldLike) -> float | np.ndarray:
         """The integral of field ``name`` over the domain, from the finest values.
 
         Cell-centered: the sum of value times area (in r–z: times volume,
         `cell_volumes`) over the cells that no finer patch covers.
         Node-centered: the trapezoidal rule over those cells (Cartesian only).
-        Collective over ``comm``; the same value on every rank.
+        Collective over ``comm``; the same value on every rank. A field with
+        ``num_components`` gives an array with the integral of each.
         """
         import numpy as np
 
+        count = self.num_components(name)
         if self.centering(name) == "node":
             if self.cylindrical:
                 raise NotImplementedError(
@@ -3191,10 +3335,14 @@ class AMRHierarchy:
             from patchwork.spaces.nodes import CompositeNodes
 
             nodes = CompositeNodes(self)
-            return float(nodes.volumes @ nodes.from_patches(name))
-        total = 0.0
+            values = xp.to_numpy(nodes.from_patches(name))
+            if count is None:
+                return float(nodes.volumes @ values)
+            columns = (values[:, c].copy() for c in range(count))
+            return np.array([float(nodes.volumes @ column) for column in columns])
+        total = np.zeros(count or 1)
         for patch in self.local_patches:
-            array = patch.field(name)
+            array = self._array(patch, name)
             # a replicated field (split=None): every rank of the patch holds it all
             if not array.layout.split and patch.comm.Get_rank() != 0:
                 continue
@@ -3202,8 +3350,8 @@ class AMRHierarchy:
             block = tuple(
                 (lo + b0, lo + b1)
                 for (lo, _), (b0, b1) in zip(
-                    patch.box, array.layout.index_bounds, strict=True
-                )
+                    patch.box, array.layout.index_bounds, strict=False
+                )  # not the components
             )
             leaf = np.ones([hi - lo for lo, hi in block], dtype=bool)
             for finer in self.patches_at_level(patch.level + 1):
@@ -3220,9 +3368,12 @@ class AMRHierarchy:
             volumes = self.cell_volumes(
                 patch.level, *np.ix_(*(np.arange(lo, hi) for lo, hi in block))
             )
-            weighted = xp.to_numpy(array.local) * volumes
-            total += float(weighted[leaf].sum())
-        return float(self.comm.allreduce(total, op=MPI.SUM))
+            local = xp.to_numpy(array.local)
+            for c in range(total.size):
+                values = local if count is None else local[..., c]
+                total[c] += float((values * volumes)[leaf].sum())
+        total = self.comm.allreduce(total, op=MPI.SUM)
+        return float(total[0]) if count is None else total
 
     def _locator(self) -> tuple[Any, ...]:
         """The tables of `locate`: which patch holds each cell, level by level.
@@ -3535,13 +3686,13 @@ class AMRHierarchy:
                 break
         return points
 
-    def _owners(self, found: Any, cell: tuple[Any, ...], name: str) -> Any:
+    def _owners(self, found: Any, cell: tuple[Any, ...], name: FieldLike) -> Any:
         """The rank that holds the block of field ``name`` where each marker's cell starts.
 
         Markers on the device get a device result; those of patches on several ranks
         are placed on the host.
         """
-        blocks = self._schedule("blocks", name, field_blocks)
+        blocks = self._field_blocks(name)
         patches = self.patches
         # a patch on one rank: that rank, for all its markers at once
         single = np.full(len(patches) + 1, -1, dtype=np.int64)
@@ -3580,14 +3731,16 @@ class AMRHierarchy:
         return result
 
     def _split(
-        self, arguments: tuple, name: str | None, extra: int, what: str
-    ) -> tuple[tuple, tuple, str]:
+        self, arguments: tuple, name: FieldLike | None, extra: int, what: str
+    ) -> tuple[tuple, tuple, FieldLike]:
         """``(coordinates, the next extra arguments, name)`` of a call by position.
 
         ``name`` is the last positional argument unless it is given by keyword.
         """
         if name is None:
-            if not arguments or not isinstance(arguments[-1], str):
+            from patchwork.mesh.schedules import FieldStorage
+
+            if not arguments or not isinstance(arguments[-1], (str, FieldStorage)):
                 raise TypeError(f"{what} needs the name of a field")
             arguments, name = arguments[:-1], arguments[-1]
         if len(arguments) != self.ndim + extra:
@@ -3598,7 +3751,13 @@ class AMRHierarchy:
             )
         return arguments[: self.ndim], arguments[self.ndim :], name
 
-    def _owner_tables(self, name: str) -> tuple[Any, ...] | None:
+    def _marker_key(self, kind: str, name: FieldLike) -> tuple:
+        """The key of a marker table: the same for all fields of one geometry."""
+        from patchwork.mesh.schedules import geometry_key
+
+        return (kind, geometry_key(self, name))
+
+    def _owner_tables(self, name: FieldLike) -> tuple[Any, ...] | None:
         """The fast owner-map inputs for field ``name``, or None for the general path.
 
         Returns ``(lower, upper, periodic, finest_spacing, finest_cells,
@@ -3610,7 +3769,7 @@ class AMRHierarchy:
         coarser ones. None on mapped, cylindrical or graded hierarchies and when
         any patch field is replicated (which `owner` refuses).
         """
-        key = "owner:" + name
+        key = self._marker_key("owner", name)
         cached = self._marker_cache.get(key)
         if cached is not None:
             return cached if cached != () else None
@@ -3621,7 +3780,7 @@ class AMRHierarchy:
         ):
             self._marker_cache[key] = ()
             return None
-        blocks = self._schedule("blocks", name, field_blocks)
+        blocks = self._field_blocks(name)
         if any(replicated for _, replicated in blocks.values()):
             self._marker_cache[key] = ()
             return None
@@ -3678,7 +3837,7 @@ class AMRHierarchy:
         return result
 
     def owner(
-        self, *points: Any, name: str | None = None, logical: bool = False
+        self, *points: Any, name: FieldLike | None = None, logical: bool = False
     ) -> Any:
         """The rank that should hold each marker: -1 outside the domain.
 
@@ -3706,7 +3865,9 @@ class AMRHierarchy:
             owners = module.empty(size, dtype=np.int32)
             if size:
                 if any(map(xp.is_gpu, flat)):
-                    tables = self._device_copies.get(("owner", name), tables)
+                    tables = self._device_copies.get(
+                        self._marker_key("owner", name), tables
+                    )
                 for start in range(0, size, LOCATE_CHUNK):
                     stop = min(start + LOCATE_CHUNK, size)
                     part = slice(start, stop)
@@ -3720,7 +3881,7 @@ class AMRHierarchy:
         return self._owners(found, cell, name).reshape(shape)
 
     def owner_mask(
-        self, *points: Any, name: str | None = None, rank: int | None = None
+        self, *points: Any, name: FieldLike | None = None, rank: int | None = None
     ) -> Any:
         """Which points have ``rank`` as their owner (see `owner`).
 
@@ -3736,7 +3897,7 @@ class AMRHierarchy:
         *points : array
             One array per axis of the hierarchy, all the same shape, in physical
             coordinates.
-        name : str, optional
+        name : str or FieldStorage, optional
             Field whose blocks define the owner ranks; by default the last
             positional argument as in `owner`.
         rank : int, optional
@@ -3769,7 +3930,9 @@ class AMRHierarchy:
         owned = module.empty(size, dtype=bool)
         if size:
             if any(map(xp.is_gpu, flat)):
-                tables = self._device_copies.get(("owner_mask", name), tables)
+                tables = self._device_copies.get(
+                    self._marker_key("owner_mask", name), tables
+                )
             if self.mapped or any(nodes is not None for nodes in self.axis_nodes):
                 for start in range(0, size, LOCATE_CHUNK):
                     stop = min(start + LOCATE_CHUNK, size)
@@ -3792,7 +3955,7 @@ class AMRHierarchy:
     def migrate(
         self,
         *points_and_arrays: Any,
-        name: str,
+        name: FieldLike,
         outside: str = "error",
         logical: bool = False,
     ) -> tuple[Any, ...]:
@@ -3953,7 +4116,7 @@ class AMRHierarchy:
         self._marker_cache[name] = result
         return result
 
-    def _deposit_tables(self, name: str) -> tuple | None:
+    def _deposit_tables(self, name: FieldLike) -> tuple | None:
         """The tables of the fused deposit of field ``name`` on many patches.
 
         Returns ``(origin, spacing, cells, periodic, block_shift, patch_map,
@@ -3970,35 +4133,29 @@ class AMRHierarchy:
         another field dtype, or a replicated field over several ranks. Cached
         until a patch is added.
         """
-        key = "deposit:" + name
+        from patchwork.mesh.schedules import flat_field, point_layout
+
+        flat = flat_field(self, name)
+        if flat.data.dtype != np.float64:
+            return None
+        key = self._marker_key("deposit", name)
         cached = self._marker_cache.get(key)
         if cached is not None:
-            return cached if cached != () else None
+            return (*cached, flat) if cached != () else None
         finest = self.max_level
         level_spans = [self.level_scale(finest, k) for k in range(finest + 1)]
         if (
             not powers_of_two(self.level_ratio(k) for k in range(1, max(finest, 1) + 1))
             or self.comm.Get_size() > 1
-            and any(
-                replicated
-                for _, replicated in self._schedule(
-                    "blocks", name, field_blocks
-                ).values()
-            )
+            and any(replicated for _, replicated in self._field_blocks(name).values())
         ):
-            self._marker_cache[key] = ()
-            return None
-        from patchwork.mesh.schedules import flat_field
-
-        flat = flat_field(self, name)
-        if flat.data.dtype != np.float64:
             self._marker_cache[key] = ()
             return None
         ndim = self.ndim
         rank = self.comm.Get_rank()
         blocks = None
         if self.comm.Get_size() > 1:
-            blocks = self._schedule("blocks", name, field_blocks)
+            blocks = self._field_blocks(name)
         local = [
             (number, patch)
             for number, patch in enumerate(self.patches)
@@ -4037,14 +4194,14 @@ class AMRHierarchy:
         patch_shift = np.zeros(len(local), dtype=np.int32)
         patch_inv_span = np.zeros(len(local), dtype=float)
         for lid, (number, patch) in enumerate(local):
-            array = patch.field(name)
-            shape = array.local_with_halos.shape
+            layout = point_layout(self, name, patch)
+            shape = layout.storage_shape
             patch_strides[lid] = [
                 int(np.prod(shape[axis + 1 :])) for axis in range(ndim)
             ]
-            halo = np.asarray(array.layout.halo, dtype=np.int64)
+            halo = np.asarray(layout.halo, dtype=np.int64)
             first = np.asarray(
-                [bounds[0] for bounds in array.layout.index_bounds], dtype=np.int64
+                [bounds[0] for bounds in layout.index_bounds], dtype=np.int64
             )
             box_lo = np.asarray([lo for lo, _ in patch.box], dtype=np.int64)
             origin_node = box_lo + first - halo
@@ -4100,12 +4257,12 @@ class AMRHierarchy:
             patch_strides,
             patch_shift,
             patch_inv_span,
-            flat,
         )
+        # without the field: the tables serve all of its geometry
         self._marker_cache[key] = result
-        return result
+        return (*result, flat)
 
-    def _marker_pass(self, name: str, arrays: Sequence[Any]) -> tuple | None:
+    def _marker_pass(self, name: FieldLike, arrays: Sequence[Any]) -> tuple | None:
         """The tables of `_deposit_tables` on the side, host or device, of the markers.
 
         ``arrays`` are the marker arrays. None also when some of them, or the field,
@@ -4120,7 +4277,7 @@ class AMRHierarchy:
             return tables
         if not xp.is_gpu(tables[-1].data):
             return None
-        key = "device:" + name
+        key = self._marker_key("device", name)
         if key not in self._marker_cache:
             self._marker_cache[key] = tuple(
                 xp.to_cupy(table) if isinstance(table, np.ndarray) else table
@@ -4162,13 +4319,13 @@ class AMRHierarchy:
         """
         return self._grid(patch, (0,) * self.ndim, patch.node_shape)
 
-    def _stored_block(self, patch: Patch, name: str) -> tuple[Any, Any]:
+    def _stored_block(self, patch: Patch, name: FieldLike) -> tuple[Any, Any]:
         """This rank's block of field ``name`` on ``patch``, halo included, and its grid.
 
         The grid is an `patchwork.BlockGrid` of the stored nodes (the first one is
         the first halo node), so patchwork's weightings run on the block as on a field's.
         """
-        array = patch.field(name)
+        array = self._array(patch, name)
         layout = array.layout
         storage = array.local_with_halos
         first = [
@@ -4177,7 +4334,9 @@ class AMRHierarchy:
         ]
         return storage, self._grid(patch, first, storage.shape)
 
-    def _patch_block(self, patch: Patch, name: str, degree: int) -> tuple[Any, Any]:
+    def _patch_block(
+        self, patch: Patch, name: FieldLike, degree: int
+    ) -> tuple[Any, Any]:
         """The stored block of `_stored_block` without its halo nodes outside ``patch``.
 
         A stencil wider than the cell (B-spline degree 2 and up) reaches past the
@@ -4189,7 +4348,7 @@ class AMRHierarchy:
         storage, grid = self._stored_block(patch, name)
         if degree == 1:
             return storage, grid
-        layout = patch.field(name).layout
+        layout = self._array(patch, name).layout
         first = [
             layout.index_bounds[axis][0] - layout.halo[axis]
             for axis in range(self.ndim)
@@ -4208,7 +4367,7 @@ class AMRHierarchy:
         return block, self._grid(patch, start, block.shape)
 
     def _linear_corners(
-        self, found: Any, cell: tuple[Any, ...], wrapped: Any, name: str
+        self, found: Any, cell: tuple[Any, ...], wrapped: Any, name: FieldLike
     ) -> tuple[Any, list[tuple[Any, Any]], list[tuple[int, int, Any]], int]:
         """The cloud-in-cell corners of all markers at once, in one buffer of the blocks.
 
@@ -4234,7 +4393,7 @@ class AMRHierarchy:
         spacing = np.ones((len(patches), ndim))
         for number in numbers.tolist():
             patch = patches[number]
-            array = patch.field(name)
+            array = self._array(patch, name)
             layout = array.layout
             storage = array.local_with_halos
             blocks.append((number, offset, storage))
@@ -4284,7 +4443,7 @@ class AMRHierarchy:
         return inside, corners, blocks, offset
 
     def _block_markers(
-        self, found: Any, wrapped: Any, name: str, degree: int
+        self, found: Any, wrapped: Any, name: FieldLike, degree: int
     ) -> tuple[Any, Any, Any, Any, Any, list[tuple[int, int, Any]], int]:
         """The markers of all patches, placed in one flat buffer of their patches' blocks.
 
@@ -4313,7 +4472,7 @@ class AMRHierarchy:
         scale = np.ones((len(patches), ndim))
         for number in numbers.tolist():
             patch = patches[number]
-            array = patch.field(name)
+            array = self._array(patch, name)
             layout = array.layout
             storage = array.local_with_halos
             blocks.append((number, offset, storage))
@@ -4356,12 +4515,12 @@ class AMRHierarchy:
             offset,
         )
 
-    def _shape(self, name: str, splines: Any, what: str) -> Any:
+    def _shape(self, name: FieldLike, splines: Any, what: str) -> Any:
         """The `patchwork.Splines` of ``splines`` (a degree or one), checked against the halo."""
         from patchwork import splines as resolve
 
         shape = resolve(splines)
-        halo = self._field_specs[name]["halo"]
+        halo = self._spec(name)["halo"]
         if halo < shape.halo:
             raise ValueError(
                 f"{what} with splines of degree {shape.degree} needs a halo of at least "
@@ -4369,83 +4528,18 @@ class AMRHierarchy:
             )
         return shape
 
-    @sp.profile(
-        "patchwork.deposit", tags=PROFILE_TAGS, work=markers, work_unit="marker"
-    )
-    @method(
-        equations={
-            "cloud_in_cell": r"q_{00} = q(1-\xi)(1-\eta), \quad q_{10} = q\,\xi(1-\eta), \quad q_{01} = q(1-\xi)\,\eta, \quad q_{11} = q\,\xi\eta, \qquad \xi = \frac{x - x_i}{h_x}, \ \eta = \frac{y - y_j}{h_y}",
-            "line": r"q_0 = q(1-\xi), \qquad q_1 = q\,\xi",
-            "splines": r"q_{\mathbf k} = q \prod_d B_p(r_d - k_d), \qquad r_d = \frac{x_d - x_{d,0}}{h_d} \quad (\text{degree } p; \ p = 1 \text{ above})",
-            "gather": r"E(\mathbf{x}) = \sum_{\text{corners } c} w_c(\mathbf{x})\,E_c \quad (\text{the transpose: } \texttt{interpolate})",
-        },
-        assumptions=(
-            "each marker in the finest patch that holds it; the values are charges, not a density",
-            "a marker gathers the field of its own patch, which may jump at a coarse-fine edge",
-            "the halos and the copies of shared nodes are summed afterwards (`accumulate_halos`)",
-            "from degree 2 on a stencil folds onto the edge nodes of the marker's patch where it would reach past them (at coarse-fine edges, walls and periodic seams alike): the charge is kept, the shape there is not the spline's",
-        ),
-        components=(
-            "patchwork.mesh.accumulate.Accumulation",
-            "patchwork.fields.splines.Splines",
-        ),
-    )
-    def deposit(
+    def _deposit(
         self,
-        *arguments: Any,
-        name: str | None = None,
-        reset: bool = True,
-        splines: Any = 1,
-        times: dict | None = None,
-        logical: bool = False,
+        coordinates: tuple,
+        charge: Any,
+        name: FieldLike,
+        reset: bool,
+        splines: Any,
+        times: dict | None,
+        logical: bool,
     ) -> None:
-        """Deposit the charge of markers on the node-centered field ``name``, patch by patch.
-
-        ``deposit(x, charge, name)`` in 1D, ``deposit(x, y, charge, name)`` in
-        2D. Each marker spreads its ``charge`` over the corners of its cell (two
-        in 1D, four in 2D), in the finest patch that holds it, with linear or
-        bilinear (cloud-in-cell) weights: the same weights as
-        `CompositeNodes.deposit`,
-        whose transposed interpolation the field gather is, and of
-        `interpolate`. With patchwork's built-in splines the markers of all patches are
-        deposited at once into a buffer of the blocks: the cloud-in-cell weights
-        by one ``scatter_patches_*`` compiled call of patchwork (no Python loop
-        over the patches or markers; the exact charge is kept), degrees 2 and 3
-        in one compiled call (``scatter_blocks``, with patchwork's
-        ``spline_cell``); another shape runs its own kernels patch by patch. The
-        values are charges, not a density. The markers must be on the ranks that
-        `owner` gives (use `migrate`), so that the corners fall in
-        the block or its halo, and the field needs a halo of at least one node.
-        The corners in the halo, and the nodes that several patches share, are
-        not yet where the composite mesh wants them: follow with
-        `accumulate_halos`. With ``reset`` the field is zeroed first,
-        halos included. Collective (the check of the owners).
-
-        ``splines`` is the B-spline degree of the shape (1, the cloud-in-cell weights
-        above, 2 or 3), or an `patchwork.Splines`: the marker spreads its charge
-        over ``(p + 1)`` nodes per axis, and the field needs a halo of at least
-        ``patchwork.fields.splines(p).halo`` nodes (2 from degree 2 on). Where the
-        stencil would reach past the edge of the marker's patch it folds onto the
-        patch's edge nodes, so the total is kept; such charge stays on the patch.
-
-        ``times``, a dict, collects the seconds spent on the markers of every
-        patch, added to the value of its ``(level, box)``: costs measured on
-        this rank, for `regrid` and `rebalance` (sum them over the ranks first).
-
-        Markers and charges on the device (CuPy, with the fields allocated on the
-        CuPy backend) are deposited there, by the CUDA versions of the same kernels. On one
-        rank the call does not wait for the device.
-
-        On a mapped hierarchy the weights are the ones of the logical cell. A charge is
-        the same number in both coordinates, so the map's Jacobian does not enter: it
-        does in the density, the charge over the mapped `CompositeNodes.volumes`.
-        With ``logical`` the positions are in the hierarchy's logical coordinate (as in
-        `CompositeNodes.deposit`), which skips the inversion of a map or graded axis.
-        """
-        coordinates, (charge,), name = self._split(arguments, name, 1, "deposit")
-        spec = self._field_specs.get(name)
-        if spec is None:
-            raise KeyError(f"hierarchy has no field {name!r}")
+        """`deposit` on a scalar field."""
+        spec = self._spec(name)
         if spec["centering"] != "node":
             raise ValueError("deposit is for node-centered fields")
         if spec["halo"] < 1:
@@ -4532,7 +4626,7 @@ class AMRHierarchy:
             )
         if reset:
             for patch in self.local_patches:
-                patch.field(name).local_with_halos[...] = 0.0
+                self._array(patch, name).local_with_halos[...] = 0.0
         patches = self.patches
         if _built_in(shape) and shape.degree == 1:  # all patches in one pass
             begin = time.perf_counter()
@@ -4580,46 +4674,112 @@ class AMRHierarchy:
                 times[key] = times.get(key, 0.0) + time.perf_counter() - start
 
     @sp.profile(
-        "patchwork.interpolate", tags=PROFILE_TAGS, work=markers, work_unit="marker"
+        "patchwork.deposit", tags=PROFILE_TAGS, work=markers, work_unit="marker"
     )
-    def interpolate(
+    @method(
+        equations={
+            "cloud_in_cell": r"q_{00} = q(1-\xi)(1-\eta), \quad q_{10} = q\,\xi(1-\eta), \quad q_{01} = q(1-\xi)\,\eta, \quad q_{11} = q\,\xi\eta, \qquad \xi = \frac{x - x_i}{h_x}, \ \eta = \frac{y - y_j}{h_y}",
+            "line": r"q_0 = q(1-\xi), \qquad q_1 = q\,\xi",
+            "splines": r"q_{\mathbf k} = q \prod_d B_p(r_d - k_d), \qquad r_d = \frac{x_d - x_{d,0}}{h_d} \quad (\text{degree } p; \ p = 1 \text{ above})",
+            "gather": r"E(\mathbf{x}) = \sum_{\text{corners } c} w_c(\mathbf{x})\,E_c \quad (\text{the transpose: } \texttt{interpolate})",
+        },
+        assumptions=(
+            "each marker in the finest patch that holds it; the values are charges, not a density",
+            "a marker gathers the field of its own patch, which may jump at a coarse-fine edge",
+            "the halos and the copies of shared nodes are summed afterwards (`accumulate_halos`)",
+            "from degree 2 on a stencil folds onto the edge nodes of the marker's patch where it would reach past them (at coarse-fine edges, walls and periodic seams alike): the charge is kept, the shape there is not the spline's",
+        ),
+        components=(
+            "patchwork.mesh.accumulate.Accumulation",
+            "patchwork.fields.splines.Splines",
+        ),
+    )
+    def deposit(
         self,
         *arguments: Any,
-        name: str | None = None,
+        name: FieldLike | None = None,
+        reset: bool = True,
         splines: Any = 1,
         times: dict | None = None,
         logical: bool = False,
-    ) -> Any:
-        """Interpolate the node-centered field ``name`` at markers, each in its own patch.
+    ) -> None:
+        """Deposit the charge of markers on the node-centered field ``name``, patch by patch.
 
-        ``interpolate(x, name)`` in 1D, ``interpolate(x, y, name)`` in 2D. Each marker
-        reads the corners of its cell in the finest patch that holds it, with the
-        linear or bilinear weights of `deposit`, of which this is the transpose:
-        for a field computed patch by patch, such as an electric field that jumps at a
-        coarse-fine edge, every marker sees the field of its own patch. With
-        patchwork's linear degree and a float64 field the markers of all patches are
-        gathered at once by one compiled call of the ``gather_patches_*`` kernels
-        (a finest-lattice patch map and the blocks' flat node arrays), with no
-        Python loop over the patches or markers. The markers
-        must be on the ranks that `owner` gives (use `migrate`) and the
-        halos filled (`exchange_halos`), since a cell's upper corners may be in
-        the halo. A marker outside the domain gets zero. Returns an array of the shape
-        of ``x``. Collective (the check of the owners).
+        ``deposit(x, charge, name)`` in 1D, ``deposit(x, y, charge, name)`` in
+        2D. Each marker spreads its ``charge`` over the corners of its cell (two
+        in 1D, four in 2D), in the finest patch that holds it, with linear or
+        bilinear (cloud-in-cell) weights: the same weights as
+        `CompositeNodes.deposit`,
+        whose transposed interpolation the field gather is, and of
+        `interpolate`. With patchwork's built-in splines the markers of all patches are
+        deposited at once into a buffer of the blocks: the cloud-in-cell weights
+        by one ``scatter_patches_*`` compiled call of patchwork (no Python loop
+        over the patches or markers; the exact charge is kept), degrees 2 and 3
+        in one compiled call (``scatter_blocks``, with patchwork's
+        ``spline_cell``); another shape runs its own kernels patch by patch. The
+        values are charges, not a density. The markers must be on the ranks that
+        `owner` gives (use `migrate`), so that the corners fall in
+        the block or its halo, and the field needs a halo of at least one node.
+        The corners in the halo, and the nodes that several patches share, are
+        not yet where the composite mesh wants them: follow with
+        `accumulate_halos`. With ``reset`` the field is zeroed first,
+        halos included. Collective (the check of the owners).
 
-        ``splines`` is the B-spline degree of the weights (1, 2 or 3) or an
-        `patchwork.Splines`, as for `deposit`, whose transpose this is for the same
-        degree, the fold at the patch edges included.
+        ``splines`` is the B-spline degree of the shape (1, the cloud-in-cell weights
+        above, 2 or 3), or an `patchwork.Splines`: the marker spreads its charge
+        over ``(p + 1)`` nodes per axis, and the field needs a halo of at least
+        ``patchwork.fields.splines(p).halo`` nodes (2 from degree 2 on). Where the
+        stencil would reach past the edge of the marker's patch it folds onto the
+        patch's edge nodes, so the total is kept; such charge stays on the patch.
 
-        ``times`` collects the seconds spent per patch, as in `deposit`. Markers on
-        the device are interpolated there, by the CUDA versions of the same kernels.
+        ``times``, a dict, collects the seconds spent on the markers of every
+        patch, added to the value of its ``(level, box)``: costs measured on
+        this rank, for `regrid` and `rebalance` (sum them over the ranks first).
 
-        On a mapped hierarchy the value at the logical point is returned, the transpose
-        of `deposit`. That is right for a scalar and for the physical (Cartesian)
-        components of a vector; components along the logical axes are not transformed.
+        Markers and charges on the device (CuPy, with the fields allocated on the
+        CuPy backend) are deposited there, by the CUDA versions of the same kernels. On one
+        rank the call does not wait for the device.
+
+        On a mapped hierarchy the weights are the ones of the logical cell. A charge is
+        the same number in both coordinates, so the map's Jacobian does not enter: it
+        does in the density, the charge over the mapped `CompositeNodes.volumes`.
         With ``logical`` the positions are in the hierarchy's logical coordinate (as in
         `CompositeNodes.deposit`), which skips the inversion of a map or graded axis.
+
+        A field with ``num_components`` takes ``charge`` of shape ``(components, n)``, as
+        `patchwork.Field` does: each row is deposited as on a scalar field.
         """
-        coordinates, _, name = self._split(arguments, name, 0, "interpolate")
+        coordinates, (charge,), name = self._split(arguments, name, 1, "deposit")
+        options = (reset, splines, times, logical)
+        count = self.num_components(name)
+        if count is None:
+            self._deposit(coordinates, charge, name, *options)
+            return
+        module = xp.get_array_module(charge)
+        size = module.asarray(coordinates[0]).size
+        rows = module.asarray(charge, dtype=float)
+        if rows.shape[:1] != (count,) and count == 1:
+            rows = rows[None]
+        if rows.shape[:1] != (count,) or rows.size != count * size:
+            raise ValueError(
+                f"the field has {count} components: the charges of {size} points must "
+                f"have shape ({count}, {size}), got {rows.shape}"
+            )
+        field = self.storage(name)
+        for c in range(count):
+            part = field.like(num_components=None) if reset else field.component(c)
+            self._deposit(coordinates, rows[c], part, *options)
+            field.set_component(c, part)
+
+    def _interpolate(
+        self,
+        coordinates: tuple,
+        name: FieldLike,
+        splines: Any,
+        times: dict | None,
+        logical: bool,
+    ) -> Any:
+        """`interpolate` of a scalar field."""
         if self.centering(name) != "node":
             raise ValueError("interpolate is for node-centered fields")
         weights = self._shape(name, splines, "interpolate")
@@ -4629,7 +4789,7 @@ class AMRHierarchy:
             times is None
             and _built_in(weights)
             and weights.degree == 1
-            and np.dtype(self._field_specs[name]["dtype"]) == np.dtype(float)
+            and np.dtype(self._spec(name)["dtype"]) == np.dtype(float)
         ):
             tables = self._marker_pass(name, flat)
             if tables is not None:
@@ -4747,12 +4907,66 @@ class AMRHierarchy:
         return values.reshape(shape)
 
     @sp.profile(
+        "patchwork.interpolate", tags=PROFILE_TAGS, work=markers, work_unit="marker"
+    )
+    def interpolate(
+        self,
+        *arguments: Any,
+        name: FieldLike | None = None,
+        splines: Any = 1,
+        times: dict | None = None,
+        logical: bool = False,
+    ) -> Any:
+        """Interpolate the node-centered field ``name`` at markers, each in its own patch.
+
+        ``interpolate(x, name)`` in 1D, ``interpolate(x, y, name)`` in 2D. Each marker
+        reads the corners of its cell in the finest patch that holds it, with the
+        linear or bilinear weights of `deposit`, of which this is the transpose:
+        for a field computed patch by patch, such as an electric field that jumps at a
+        coarse-fine edge, every marker sees the field of its own patch. With
+        patchwork's linear degree and a float64 field the markers of all patches are
+        gathered at once by one compiled call of the ``gather_patches_*`` kernels
+        (a finest-lattice patch map and the blocks' flat node arrays), with no
+        Python loop over the patches or markers. The markers
+        must be on the ranks that `owner` gives (use `migrate`) and the
+        halos filled (`exchange_halos`), since a cell's upper corners may be in
+        the halo. A marker outside the domain gets zero. Returns an array of the shape
+        of ``x``. Collective (the check of the owners).
+
+        ``splines`` is the B-spline degree of the weights (1, 2 or 3) or an
+        `patchwork.Splines`, as for `deposit`, whose transpose this is for the same
+        degree, the fold at the patch edges included.
+
+        ``times`` collects the seconds spent per patch, as in `deposit`. Markers on
+        the device are interpolated there, by the CUDA versions of the same kernels.
+
+        On a mapped hierarchy the value at the logical point is returned, the transpose
+        of `deposit`. That is right for a scalar and for the physical (Cartesian)
+        components of a vector; components along the logical axes are not transformed.
+        With ``logical`` the positions are in the hierarchy's logical coordinate (as in
+        `CompositeNodes.deposit`), which skips the inversion of a map or graded axis.
+
+        A field with ``num_components`` gives an array ``(components, *x.shape)``.
+        """
+        coordinates, _, name = self._split(arguments, name, 0, "interpolate")
+        options = (splines, times, logical)
+        count = self.num_components(name)
+        if count is None:
+            return self._interpolate(coordinates, name, *options)
+        field = self.storage(name)
+        parts = [
+            self._interpolate(coordinates, field.component(c), *options)
+            for c in range(count)
+        ]
+        return xp.get_array_module(*parts).stack(parts)
+
+    @sp.profile(
         "patchwork.accumulate_halos",
         tags=PROFILE_TAGS,
         work=rank_cells,
         work_unit="cell",
     )
-    def accumulate_halos(self, name: str) -> None:
+    def accumulate_halos(self, name: FieldLike) -> None:
         """Bring deposited charge to the composite nodes: the scatter-add after `deposit`.
 
         For a node-centered field, in two steps. First each patch adds the halos of its
@@ -4782,7 +4996,16 @@ class AMRHierarchy:
             )
         from patchwork.mesh.accumulate import Accumulation
 
-        self._schedule("accumulate", name, Accumulation).execute()
+        if not isinstance(name, str) and name.name is not None:
+            name = name.name
+        if isinstance(name, str):
+            self._schedule("accumulate", name, Accumulation).execute()
+            return
+        from patchwork.mesh.schedules import field_key
+
+        self._shared_schedule(
+            "accumulate", field_key(self, name), lambda: Accumulation(self, name)
+        ).execute(name)
 
     def __iter__(self) -> Iterator[Patch]:
         """Iterate through patches in level order."""

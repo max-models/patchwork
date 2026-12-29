@@ -46,6 +46,7 @@ from patchwork.spaces.moves import any_corner
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
+    from patchwork.mesh.schedules import FieldLike
     from patchwork.spaces.moves import Closure, NodeChange
     from patchwork.spaces.owned import Fetch, OwnedDeposit, RankSum
 
@@ -1192,14 +1193,19 @@ class CompositeNodes:
         return self._reads
 
     def to_patches(self, values: np.ndarray, name: str) -> None:
-        """Write node values ``(n,)`` into the node-centered field ``name``."""
+        """Write node values into the node-centered field ``name``.
+
+        ``(n,)``, or ``(n, components)`` for a field with ``num_components``.
+        """
         for patch in self.hierarchy.local_patches:
             array = patch.field(name)
             block = tuple(slice(b0, b1) for b0, b1 in array.layout.index_bounds)
             array.local[...] = values[self.patch_nodes(patch)][block]
 
-    def from_patches(self, name: str) -> np.ndarray:
-        """Node values ``(n,)`` of the node-centered field ``name``.
+    def from_patches(self, name: FieldLike) -> np.ndarray:
+        """Node values ``(n,)`` of the node-centered field ``name`` (or its storage).
+
+        A field with ``num_components`` gives ``(n, components)``.
 
         Where patches share a node the finest one's value is taken. Collective:
         every patch array is gathered (on one rank, read in place). Which nodes come from which patch is found at the first call.
@@ -1207,17 +1213,22 @@ class CompositeNodes:
         """
         module, on_gpu = np, False
         for patch in self.hierarchy.local_patches:
-            local = patch.field(name).local
+            local = self.hierarchy._array(patch, name).local
             module, on_gpu = xp.get_array_module(local), xp.is_gpu(local)
             break
-        values = module.empty(self.num_nodes)
         hierarchy = self.hierarchy
+        count = hierarchy.num_components(name)
+        values = module.empty(
+            self.num_nodes if count is None else (self.num_nodes, count)
+        )
         serial = hierarchy.comm.Get_size() == 1
         for patch, (nodes, index) in zip(
             hierarchy.patches, self._patch_reads(), strict=True
         ):
             if serial:
-                data = patch.field(name).local  # the whole patch, without halos
+                data = hierarchy._array(
+                    patch, name
+                ).local  # the whole patch, without halos
             else:
                 data = hierarchy.gather(patch, name)
             if on_gpu:

@@ -36,7 +36,6 @@ import cunumpy as xp
 import numpy as np
 import scipy.sparse as sparse
 
-from patchwork.mesh.hierarchy import field_blocks
 from patchwork.spaces.boundaries import INNER, faces_of
 from patchwork.spaces.leaf_lattice import (
     LeafLattice,
@@ -869,7 +868,8 @@ class DistributedNodes:
         centering = self.hierarchy.centering(name)
         if centering != "node":
             raise ValueError(f"field {name!r} is {centering}-centered, not node")
-        layouts = self.hierarchy._schedule("blocks", name, field_blocks)
+        self.hierarchy._needs_scalar(name, "DistributedCompositeNodes.from_patches")
+        layouts = self.hierarchy._field_blocks(name)
         if self._reads is None or self._reads[0] != layouts:
             self._reads = (layouts, *self._plan_reads(layouts))
         _, chosen, sent, arrived = self._reads

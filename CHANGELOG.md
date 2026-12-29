@@ -14,6 +14,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The scaling campaign is ready for a cluster: a SLURM preset for Pitagora (`profiling/clusters/`), a smoke test of every kind
   of run (`benchmarks/scaling/smoke.toml`), runs with 4 threads per rank, and `benchmarks/scaling/report.py` with time,
   efficiency, ratio to AMReX and peak memory of a rank. The Poisson case runs the multigrid split over the ranks instead of PETSc.
+- `allocate_field(name, num_components=3)` on an `AMRHierarchy`: vectors and tensors on a last axis that is never split. Halo
+  exchange, restriction, accumulation, regridding, rebalancing, deposit, interpolation, integrals, files and `to_xarray` treat
+  each component as a scalar field, to the last bit, and one exchange sends as many messages as for a scalar field.
+- `AMRHierarchy.storage(name)`: a field's values on a rank as one array over all its patches (`FieldStorage`). The methods of the
+  hierarchy take a storage instead of a name, also one that is registered nowhere (`FieldStorage.like`).
 - `warm_start=k` of `MultigridBackend`, `DistributedMultigridBackend` and `CellMultigridBackend`: each solve starts from the
   combination of the last `k` solutions with the smallest residual (`patchwork.solvers.warm_start`). A smooth source that
   moves 0.2 cells per step takes 2 iterations instead of 5 with `k=6`; the noise of particles gains 0 to 1. Off by default.

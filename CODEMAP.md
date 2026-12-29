@@ -20,7 +20,7 @@ src/patchwork/
     hierarchy.py         AMRHierarchy, Patch, IndexBox; fields, markers, deposit
     box_index.py         BoxIndex: which boxes of a set may overlap a box, in bins
     halos.py             HaloExchange, Restriction, coarse-to-fine interpolation
-    schedules.py         flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
+    schedules.py         FieldStorage, flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
     output.py            save and load (one HDF5 file, restart on any number of ranks), to_xarray
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
@@ -97,7 +97,8 @@ Mesh (`src/patchwork/mesh/`):
   `base_shape`, `bounds`, `refinement_ratio`, `periodic`, `base_boxes` (L/T domains),
   `placement`, `max_cells_per_rank`, `base_ranks`, `comm`, `geometry`
   (`"cartesian"` or `"cylindrical"` r-z), `axis_nodes` (graded axes). Key methods:
-  `add_patch`, `allocate_field` (centering `cell`, `node`, `x-face`, ..., `z-edge`),
+  `add_patch`, `allocate_field` (centering `cell`, `node`, `x-face`, ..., `z-edge`;
+  `num_components` for a trailing component axis), `storage` (the `FieldStorage` of a field),
   `exchange_halos`, `restrict`, `regrid` (returns a new hierarchy), `rebalance`,
   `integral`, `gather`, geometry helpers (`spacing`, `cell_volumes`, `face_areas`,
   `to_physical`, `to_logical`, `node_positions`), markers (`locate`, `owner`,
@@ -110,6 +111,11 @@ Mesh (`src/patchwork/mesh/`):
 - `Patch` (`mesh/hierarchy.py`): dataclass with `level`, `box`, `ranks`, `comm`;
   `field(name)` gives the patch's mpiarray array (only where `is_local`).
 - `IndexBox`: type alias, half-open integer cell bounds per axis on the patch's level.
+- `FieldStorage` (`mesh/schedules.py`): a field's values on a rank, one flat array over its
+  patches, components last; `like` makes an unregistered one on the same points. The operations
+  of `AMRHierarchy` take one instead of a name (`FieldLike`). Schedules and marker tables are
+  shared by all fields of one geometry and count points; `component_rows` turns them into the
+  indices of values.
 - `HaloExchange`, `Restriction` (`mesh/halos.py`): schedules built once per field from the
   rows of the C++ kernel `kernels/mesh_schedules` (`mesh/schedules.py`: `geometry`,
   `Placement`), executed as gathers and scatters on the field's flat array per rank

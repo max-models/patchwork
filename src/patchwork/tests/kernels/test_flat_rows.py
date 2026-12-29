@@ -11,12 +11,14 @@ from patchwork.kernels.flat_rows import kernel
 from patchwork.kernels.flat_rows.flat_rows_numpy import flat_rows
 
 
-def _case(copies: int, rows: int, width: int, shared: bool) -> list[np.ndarray]:
+def _case(
+    copies: int, rows: int, width: int, shared: bool, components: int
+) -> list[np.ndarray]:
     """A field whose first half is read and whose second half is written."""
     rng = np.random.default_rng([copies, rows, width])
     half = copies + rows + 8
     written = (half + rng.permutation(half)[: copies + rows]).astype(np.int32)
-    values = rng.normal(size=2 * half)
+    values = rng.normal(size=2 * half * components)
     values[3], values[5] = np.nan, np.inf
     return [
         values,
@@ -29,7 +31,7 @@ def _case(copies: int, rows: int, width: int, shared: bool) -> list[np.ndarray]:
 
 
 def _expected(case: list[np.ndarray], source: np.ndarray) -> np.ndarray:
-    """The definition, point by point."""
+    """The definition, point by point, of one component."""
     values, copy_from, copy_to, target, samples, weights = case
     result = values.copy()
     for a, b in zip(copy_from, copy_to, strict=True):
@@ -40,6 +42,7 @@ def _expected(case: list[np.ndarray], source: np.ndarray) -> np.ndarray:
     return result
 
 
+@pytest.mark.parametrize("components", [1, 3])
 @pytest.mark.parametrize("version", ["numpy", "cpp", "cuda"])
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize(
@@ -47,16 +50,19 @@ def _expected(case: list[np.ndarray], source: np.ndarray) -> np.ndarray:
     [(9, 40, 4), (0, 17, 8), (12, 0, 4), (0, 0, 2), (3, 1, 1)],
 )
 def test_every_version_gives_the_definition(
-    version: str, shared: bool, copies: int, rows: int, width: int
+    version: str, shared: bool, copies: int, rows: int, width: int, components: int
 ) -> None:
     if version != "numpy" and kernel_testing.emulation_compiler() is None:
         pytest.skip("no C++ compiler")
     for apart in (False, True):  # the source is the field itself, or another one
-        case = _case(copies, rows, width, shared)
+        case = _case(copies, rows, width, shared, components)
         result = case[0].copy()
         source = 2.0 * case[0] if apart else result
-        expected = _expected(case, source.copy())
-        arguments = (result, source, *case[1:])
+        expected = np.empty_like(result)
+        for c in range(components):  # as a scalar field each
+            part = slice(c, None, components)
+            expected[part] = _expected([case[0][part], *case[1:]], source[part].copy())
+        arguments = (result, source, *case[1:], components)
         if version == "numpy":
             flat_rows(*arguments)
         elif version == "cpp":
@@ -66,6 +72,6 @@ def test_every_version_gives_the_definition(
         elif copies + rows:
             assert kernel.cuda_kernel is not None
             kernel_testing.emulate_cuda_kernel(
-                kernel.cuda_kernel, *arguments, n_threads=copies + rows
+                kernel.cuda_kernel, *arguments, n_threads=(copies + rows) * components
             )
         np.testing.assert_allclose(result, expected, rtol=1e-13, atol=1e-14)
