@@ -35,7 +35,7 @@ from patchwork.spaces.mapped import (
     node_mass_blocks,
 )
 from patchwork.spaces.mass import corner_bits, edge_corners
-from patchwork.spaces.projections import interpolate, project
+from patchwork.spaces.projections import interpolate
 
 
 def annulus(n: int = 4, height: int = 3, **kwargs: object) -> AMRHierarchy:
@@ -378,6 +378,14 @@ def test_a_mapped_cell_operator_takes_symmetric_coarse_fine_faces_only() -> None
         CellOperator(mesh, coarse_fine="conservative")
 
 
+@pytest.mark.parametrize("name", ["colella", "core_disc", "tokamak"])
+def test_the_cell_operator_refuses_a_non_orthogonal_map(name: str) -> None:
+    """A two-point face flux is inconsistent where the coordinate lines are skewed."""
+    mesh = AMRHierarchy((12, 12), ((0.0, 1.0), (0.0, 1.0)), map=name)
+    with pytest.raises(NotImplementedError, match="orthogonal"):
+        CellOperator(mesh)
+
+
 def test_a_mapped_2d_curl_curl_uses_the_cell_areas() -> None:
     mesh = AMRHierarchy(
         (4, 8),
@@ -458,11 +466,9 @@ def test_the_mapped_edges_and_faces_have_their_physical_measure() -> None:
     np.testing.assert_allclose(faces.area[faces.normal == 1], 0.25 / 3.0)
 
 
-def test_mapped_operations_that_need_the_jacobian_are_refused() -> None:
+def test_mapped_fft_multigrid_and_cylindrical_are_refused() -> None:
     mesh = annulus()
     nodes = CompositeNodes(mesh)
-    with pytest.raises(NotImplementedError, match="Jacobian"):
-        project(nodes, lambda x, y, z: x)
     with pytest.raises(ValueError, match="fft"):
         NodalPoisson(mesh, backend="fft")
     with pytest.raises(ValueError, match="multigrid"):

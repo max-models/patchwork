@@ -10,6 +10,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `kernels/linear_cell.hpp` (the cell of a position on a uniform axis, without a branch, for vectorised loops in float or double)
   and `kernels/whitney_cell.hpp` (the edge weights of `whitney_cell.cuh` in C++), for C++ kernels of other packages.
 - `patchwork_open_cell` in `kernels/linear_cell.cuh`: the cell without a clamp of the fraction, which continues the field beyond the ends.
+- `project` on a mapped hierarchy: the L2 projection of nodes, edges and faces with the mapped
+  mass, consistent or lumped, and of cells by their mapped integrals, in 2D and 3D and on refined
+  patches. It reproduces a field of the space to the mapped mass' three-point quadrature.
 - Geometric multigrid on mapped patches: `"multigrid"` and `"distributed-multigrid"` keep the
   coordinate map in their coarse spaces, and `"auto"` now uses them on mapped meshes instead of
   pyamg. On the annulus, tokamak and core-disc maps with one refined patch, solves are 1.7 to

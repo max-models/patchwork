@@ -791,3 +791,59 @@ for ndim in (1, 2, 3):
 def test_a_second_deposit_and_gather_copy_nothing() -> None:
     """One kernel call on the device gives the host's fields and values."""
     kernel_testing.run_in_fake_cupy_subprocess(MARKERS_CHECK, timeout=900)
+
+
+def test_the_device_cycle_runs_as_captured_cuda_graphs() -> None:
+    """Both ways of the device V-cycle are CUDA graphs that replay their new input."""
+    cupy = pytest.importorskip("cupy")
+    if "fake" in cupy.__version__:
+        pytest.skip("cunumpy's fake CuPy has no CUDA graphs")
+    try:
+        if not cupy.cuda.runtime.getDeviceCount():
+            pytest.skip("no CUDA device")
+    except cupy.cuda.runtime.CUDARuntimeError:
+        pytest.skip("no CUDA device")
+
+    from patchwork import AMRHierarchy, NodalPoisson
+    from patchwork.solvers import multigrid
+    from patchwork.solvers.multigrid import MultigridBackend
+
+    mesh = AMRHierarchy(base_shape=(16, 16))
+    solver = NodalPoisson(
+        mesh, backend=MultigridBackend(coarsest_unknowns=5, matrix_free=False)
+    )
+    source = np.random.default_rng(3).standard_normal(solver.nodes.num_nodes)
+    host = solver.solve(source)
+    device = solver.solve(cupy.asarray(source))
+    assert isinstance(device, cupy.ndarray)
+    kept = cupy.asnumpy(device).copy()
+    np.testing.assert_allclose(kept, host, rtol=0, atol=1e-9 * abs(host).max())
+    cycle = solver.solver._device_cycle
+    assert cycle is not None
+    assert cycle._graph_down.captured and cycle._graph_up.captured
+
+    other = np.random.default_rng(4).standard_normal(solver.nodes.num_nodes)
+    expected = solver.solve(other)
+    again = solver.solve(cupy.asarray(other))
+    np.testing.assert_allclose(
+        cupy.asnumpy(again), expected, rtol=0, atol=1e-9 * abs(expected).max()
+    )
+    np.testing.assert_array_equal(cupy.asnumpy(device), kept)
+
+    # a coarsest level solved on the host leaves the two ways as graphs around it
+    limit, multigrid.DENSE_COARSEST = multigrid.DENSE_COARSEST, 0
+    try:
+        large = NodalPoisson(
+            mesh, backend=MultigridBackend(coarsest_unknowns=5, matrix_free=False)
+        )
+        expected = large.solve(source)
+        device = large.solve(cupy.asarray(source))
+        assert isinstance(device, cupy.ndarray)
+        np.testing.assert_allclose(
+            cupy.asnumpy(device), expected, rtol=0, atol=1e-9 * abs(expected).max()
+        )
+        cycle = large.solver._device_cycle
+        assert cycle is not None and callable(cycle._coarsest)
+        assert cycle._graph_down.captured and cycle._graph_up.captured
+    finally:
+        multigrid.DENSE_COARSEST = limit
