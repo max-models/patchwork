@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "patchwork/kernels/multiply_add.hpp"
 #include "patchwork/kernels/threads.hpp"
 
 namespace {
 
 using i64 = int64_t;
 using i32 = int32_t;
+using patchwork_kernels::multiply_add;
 
 /* Fewest copies and interpolation rows worth waking the threads. */
 constexpr i64 MIN_PARALLEL = 16384;
@@ -56,7 +58,7 @@ void interpolate(i64 first, i64 last, i64 columns, const double* __restrict__ so
         for (i32 row = offsets[group]; row < offsets[group + 1]; ++row) {
             const double* weight = table + kinds[row] * count;
             double total = 0.0;
-            for (i64 k = 0; k < count; ++k) total += source[from[k]] * weight[k];
+            for (i64 k = 0; k < count; ++k) total = multiply_add(source[from[k]], weight[k], total);
             result[targets[row]] = total;
         }
     }

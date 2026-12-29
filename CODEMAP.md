@@ -373,7 +373,7 @@ src/patchwork/fields/
     grid_cells.hpp       C++: cells and weights of an axis (Linear, Spline<DEGREE>, LineAxis)
     grid_markers.hpp     C++: threaded gather and scatter of nodes, forms and edges in 1D to 3D
     grid_paths.hpp       C++: the path deposits (Whitney and spline edges)
-    deposit_nodes.hpp, block_rows.hpp, csr_rows.hpp, threads.hpp
+    deposit_nodes.hpp, block_rows.hpp, csr_rows.hpp, threads.hpp, multiply_add.hpp
                          C++: the deposit on composite nodes, stencils on blocks, sparse rows
     patch_bins.hpp       C++: the 2D patches of a level over a rectangle (`transfer_cells_2d`)
     _metal_grid.py       Metal (MLX) helpers: float32 cell header, scatter with float atomics
