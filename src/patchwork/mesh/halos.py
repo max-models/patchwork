@@ -33,6 +33,13 @@ one rank no plan but the flat-buffer kernels (`fast_halo_apply`/`fast_halo_group
 replaces it (`_halo_plan`, applied by `fast_halo_planned`). Every other case, and every case without the
 compiled kernels, takes the general path: rows from ``mesh_schedules`` and
 `mpiarray.IndexPlan`.
+
+A field with components keeps them next to each other at every point
+(`schedules.FieldStorage`). Its schedule is that of a scalar field with every index
+multiplied by the number of components: a weighted sum runs once per component, on the
+arrays from that component on, so each gets what a scalar field would get, to the bit.
+Copies and messages take all components at once, so there are as many messages as for
+one scalar field.
 """
 
 from __future__ import annotations
@@ -65,8 +72,10 @@ from patchwork.mesh.hierarchy import staggering
 from patchwork.mesh.schedules import (
     _padded,
     _patch_meta,
+    component_rows,
     fast_capable,
     fast_geometry,
+    field_spec,
     flat_field,
     geometry,
     placement,
@@ -129,6 +138,7 @@ try:
         np.array([-1], dtype=np.int64),
         np.zeros(1, dtype=np.float64),
         np.zeros(1, dtype=np.float64),
+        1,
     )
 except Exception:  # noqa: BLE001 -- no compiled kernel: the uniform row path runs
     pass
@@ -183,6 +193,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
+    from patchwork.mesh.schedules import FieldLike
 
 # Load and warm the grouped interpolation kernel once, with the module.
 try:
@@ -351,6 +362,7 @@ try:
         ),
         np.zeros(16, dtype=np.float64),
         0,
+        1,
     )
 except Exception:  # noqa: BLE001 -- no compiled kernel: fall back
     pass
@@ -716,11 +728,13 @@ class _DeviceRows:
     The launch is bound to the field's flat array once and again when that array is
     another one (after `AMRHierarchy.add_patch`, a regrid, swapped time levels). One
     launch is kept per pair of field and source: the fields of one geometry share a
-    schedule. `make` gives None where the kernel does not apply.
+    schedule. An unregistered field (`schedules.FieldStorage`) is bound at every launch.
+    `make` gives None where the kernel does not apply.
     """
 
-    def __init__(self, tables: tuple[np.ndarray, ...]) -> None:
+    def __init__(self, tables: tuple[np.ndarray, ...], components: int) -> None:
         self._tables = tuple(xp.asarray(table) for table in tables)
+        self._components = components
         self._points = int(tables[1].size + tables[2].size)
         self._launches: dict[tuple[str, str], tuple[Any, Any, Any]] = {}
 
@@ -733,11 +747,13 @@ class _DeviceRows:
         samples: np.ndarray,
         weights: np.ndarray,
         *dtypes: Any,
+        components: int = 1,
     ) -> _DeviceRows | None:
         """The rows on the device; None on the host and where the kernel cannot run.
 
         ``dtypes`` are those of the fields: the kernel takes float64 only, and point
-        numbers below 2^31. ``weights`` has one row per target or one for all.
+        numbers below 2^31. ``weights`` has one row per target or one for all. The indices
+        are those of points, each of ``components`` values.
         """
         if xp.get_backend() == "numpy" or any(
             np.dtype(dtype) != np.float64 for dtype in dtypes
@@ -762,18 +778,34 @@ class _DeviceRows:
             (
                 *(np.ascontiguousarray(index, dtype=np.int32) for index in indices),
                 np.ascontiguousarray(weights, dtype=np.float64),
-            )
+            ),
+            components,
         )
 
-    def launch(self, data: Any, source: Any, names: tuple[str, str]) -> None:
+    def _bind(self, data: Any, source: Any) -> Any:
+        kernel: Any = _flat_rows_kernel.cuda_kernel
+        return kernel.bind(
+            data,
+            source,
+            *self._tables,
+            self._components,
+            n_threads=self._points * self._components,
+        )
+
+    def launch(
+        self, data: Any, source: Any, names: tuple[str | None, str | None]
+    ) -> None:
         """Write into ``data``, reading ``source``: the flat arrays of the fields ``names``."""
         if not self._points:
             return
-        bound = self._launches.get(names)
+        name, below = names
+        if name is None or below is None:  # kept by nobody, so not here either
+            self._bind(data, source).launch()
+            return
+        bound = self._launches.get((name, below))
         if bound is None or bound[0] is not data or bound[1] is not source:
-            kernel: Any = _flat_rows_kernel.cuda_kernel
-            launch = kernel.bind(data, source, *self._tables, n_threads=self._points)
-            bound = self._launches[names] = (data, source, launch)
+            bound = (data, source, self._bind(data, source))
+            self._launches[name, below] = bound
         bound[2].launch()
 
 
@@ -814,6 +846,35 @@ def _halo_problem() -> ConvergenceProblem:
     return ConvergenceProblem(error, steps=[1 / 16, 1 / 32, 1 / 64])
 
 
+def _index_plan(
+    source_rank: Any,
+    source_array: Any,
+    source_index: Any,
+    target_rank: Any,
+    target_array: Any,
+    target_index: Any,
+    *,
+    comm: Any,
+    components: int,
+) -> mpa.IndexPlan:
+    """The `mpiarray.IndexPlan` of rows of points with ``components`` values each."""
+    source_index, target_index, *others = component_rows(
+        components,
+        (source_index, target_index),
+        (source_rank, source_array, target_rank, target_array),
+    )
+    source_rank, source_array, target_rank, target_array = others
+    return mpa.IndexPlan(
+        source_rank,
+        source_array,
+        source_index,
+        target_rank,
+        target_array,
+        target_index,
+        comm=comm,
+    )
+
+
 @method(
     equations={
         "same_level": r"u_\mathrm{halo} = u \text{ of a patch of the same level (periodic images included)}",
@@ -836,7 +897,8 @@ class _FastIndexPlan:
     so the send and receive sides already agree and no consistency collective
     is needed at build time. Execution is one ``Alltoallv``, like
     ``mpiarray.IndexPlan``, but the plan is only the rows this rank reads or
-    writes.
+    writes. The rows are those of points: with ``components`` each stands for that
+    many values, which travel in the same message.
     """
 
     @staticmethod
@@ -920,11 +982,13 @@ class _FastIndexPlan:
         comm: Any,
         gather_root: int | None = None,
         message_bound: int = 0,
+        components: int = 1,
     ) -> None:
         self._comm = comm
+        self._components = components
         self._size = comm.Get_size()
         self._me = comm.Get_rank()
-        self._message_bound = max(0, int(message_bound))
+        self._message_bound = max(0, int(message_bound)) * components
         self._gather_root: int | None = None
         self._gather_counts: Any = None
         self._gather_offsets: Any = None
@@ -940,6 +1004,7 @@ class _FastIndexPlan:
                 target_index,
             )
         )
+        si, ti, sr, sa, tr, ta = component_rows(components, (si, ti), (sr, sa, tr, ta))
         local = (sr == me) & (tr == me)
         self._local = self._pairs(sa[local], si[local], ta[local], ti[local])
         send = (sr == me) & (tr != me)
@@ -1052,7 +1117,7 @@ class _FastIndexPlan:
                 largest = max(largest, int(np.max(self._send_counts)))
             if self._receive_counts.size:
                 largest = max(largest, int(np.max(self._receive_counts)))
-        step = max(1, int(_MESSAGE_CHUNK_ELEMENTS))
+        step = max(1, int(_MESSAGE_CHUNK_ELEMENTS)) * self._components
         return max(1, (largest + step - 1) // step)
 
     def _chunked_alltoallv(
@@ -1063,7 +1128,7 @@ class _FastIndexPlan:
         overlap: Any,
     ) -> tuple[int, int, int]:
         """Run ``Alltoallv`` in chunks of at most ``_MESSAGE_CHUNK_ELEMENTS`` per partner."""
-        step = max(1, int(_MESSAGE_CHUNK_ELEMENTS))
+        step = max(1, int(_MESSAGE_CHUNK_ELEMENTS)) * self._components
         calls = 0
         sent_messages = 0
         received_messages = 0
@@ -1089,6 +1154,10 @@ class _FastIndexPlan:
                 self._comm.Alltoallv(send_spec, receive_spec)
             calls += 1
         return calls, sent_messages, received_messages
+
+    def forget(self) -> None:
+        """Drop the arrays kept from the last `execute`."""
+        self._cache_key = self._cache_value = None
 
     def execute(
         self,
@@ -1278,90 +1347,24 @@ class HaloExchange:
 
     def _on_device(self, rows: tuple[np.ndarray, ...], *dtypes: Any) -> bool:
         """Whether one kernel launch does the whole exchange of one rank (`_DeviceRows`)."""
-        self._device_rows = _DeviceRows.make(*rows, *dtypes)
+        self._device_rows = _DeviceRows.make(
+            *rows, *dtypes, components=self._components
+        )
         return self._device_rows is not None
 
-    def __init__(
+    def _build(
         self,
         hierarchy: AMRHierarchy,
-        name: str,
-        *,
-        level: int | None = None,
-        below: str | None = None,
-        interpolation: str = "bilinear",
+        name: FieldLike,
+        below_name: FieldLike,
+        level: int | None,
+        interpolation: str,
     ) -> None:
-        """Find where every halo point comes from.
-
-        With ``level``, only for the patches of that level; with ``below``,
-        interpolating field ``below`` of the level below instead of ``name``.
-        ``interpolation`` is ``"bilinear"`` (two coarse points per axis) or
-        ``"quadratic"`` (three, `_lagrange`): the halo points no patch of the
-        same level covers take it from the level below. The patch's own
-        points, those it shares with the level below included, are not
-        touched.
-        """
-        if interpolation not in INTERPOLATIONS:
-            raise ValueError(
-                f"interpolation must be one of {INTERPOLATIONS}, got {interpolation!r}"
-            )
-        spec = hierarchy._field_specs[name]
-        below_name = name if below is None else below
-        source_spec = hierarchy._field_specs[below_name]
-        self._hierarchy = hierarchy
-        self._name = name
-        self._below = below_name
-        self._level = level
-        self._width = int(spec["halo"])
-        self._plan: Any = None
-        self._serial_copy: tuple | None = None
-        self._copy_count = 0
-        self._interpolated: tuple | None = None
-        self._compact: tuple | None = None
-        self._expanded: tuple[np.ndarray, np.ndarray] | None = None
-        self._fill_mode: str | None = None
-        self._host_execution = False
-        self._copy_scratch: np.ndarray | None = None
-        self._plannable = True
-        self._fills = 0
-        self._planned_kernel: Any = None
-        self._fill_plans: dict[
-            bool, tuple[tuple, bool]
-        ] = {}  # with and without the copies
-        self._apply_kernel: Any = None
-        self._fill_target: Any = None
-        self._fill_base: Any = None
-        self._fill_fractions: Any = None
-        self._fill_strides: Any = None
-        self._fill_slots: Any = None
-        self._fill_weights: Any = None
-        self._fill_columns = 0
-        self._fill_ndim = 0
-        self._restrict_apply: Any = None
-        self._scratch: Any = None
-        self._local_same: tuple[np.ndarray, np.ndarray] | None = None
-        self._local_slots: tuple[np.ndarray, np.ndarray] | None = None
-        self._fast_mpi = False
-        self._fast_geometry = False
-        self._compact_fractions = False
-        self._cell_centered = spec["centering"] == "cell"
-        self._local_copy_count = 0
-        self._local_slots_full = False
-        self._local_slots_from32: np.ndarray | None = None
-        self._local_slots_to32: np.ndarray | None = None
-        self._local_pair_kernel: Any = None
-        self._local_pair_checked = False
-        self._local_transfer: Any = None
-        self._local_kernel: Any = None
-        self._local_kernel_checked = False
-        self._local_boxes: Any = None
-        self._local_offsets: dict[str, np.ndarray] = {}
-        self._local_plans: dict[str, tuple] = {}
-        self._grouped_fill: Any = None
-        self._mpi_fill: Any = None
-        self._device_rows: _DeviceRows | None = None
-        self._shared: list[Any] = []
-        if not self._width:
-            return
+        """The rows of the points, as for a scalar field; the MPI plan takes components."""
+        spec = field_spec(hierarchy, name)
+        source_spec = field_spec(hierarchy, below_name)
+        # the same for every field of this geometry
+        self._offsets = flat_field(hierarchy, name).offsets
         comm = hierarchy.comm
         me = comm.Get_rank()
         rows = None
@@ -1525,6 +1528,7 @@ class HaloExchange:
                     target_index,
                     comm=comm,
                     message_bound=message_bound,
+                    components=self._components,
                 )
             self._local_copy_count = (
                 0 if self._local_same is None else int(self._local_same[0].size)
@@ -1604,10 +1608,11 @@ class HaloExchange:
             ].reshape(stencil[mine].shape)
             self._scratch = xp.zeros(max(int(ours.sum()), 1), dtype=spec["dtype"])
         if comm.Get_size() != 1:
-            self._plan = mpa.IndexPlan(
+            self._plan = _index_plan(
                 *(np.concatenate(column) for column in zip(*reads, strict=True)),
                 *(np.concatenate(column) for column in zip(*writes, strict=True)),
                 comm=comm,
+                components=self._components,
             )
         if mine.any():
             self._interpolated = (
@@ -1623,7 +1628,151 @@ class HaloExchange:
             if len(patch.ranks) > 1 and (level is None or patch.level == level)
         ]
 
-    def _apply_local_halo(self, data: Any, field_name: str) -> bool:
+    def _scale(self, components: int) -> None:
+        """Turn the rows of points into those of the values of ``components``.
+
+        The copies are all values at once; the rows of the interpolation are those of
+        the first component, for arrays that start at the one wanted.
+        """
+
+        def copies(pair: Any) -> Any:
+            return None if pair is None else component_rows(components, pair)
+
+        if self._serial_copy is not None:
+            host = tuple(xp.to_numpy(index) for index in self._serial_copy)
+            self._serial_copy = tuple(xp.asarray(index) for index in copies(host))
+        self._local_same = copies(self._local_same)
+        self._local_slots = copies(self._local_slots)
+        self._copy_count *= components
+        self._local_copy_count *= components
+        if self._local_slots_from32 is not None and self._local_slots_to32 is not None:
+            self._local_slots_to32, self._local_slots_from32 = (
+                index.astype(np.int32)
+                if int(index.max(initial=0)) <= 2**31 - 1
+                else None
+                for index in self._local_slots or ()
+            )
+        if self._interpolated is not None:
+            target, stencil, weights = self._interpolated
+            self._interpolated = (target * components, stencil * components, weights)
+        if self._compact is not None:
+            target, base, fractions, strides = self._compact
+            self._compact = (
+                target * components,
+                base * components,
+                fractions,
+                strides * components,
+            )
+        if self._scratch is not None:
+            self._scratch = xp.zeros(
+                self._scratch.size * components, dtype=self._scratch.dtype
+            )
+
+    def __init__(
+        self,
+        hierarchy: AMRHierarchy,
+        name: FieldLike,
+        *,
+        level: int | None = None,
+        below: FieldLike | None = None,
+        interpolation: str = "bilinear",
+    ) -> None:
+        """Find where every halo point comes from.
+
+        A field is given by name or by storage (`schedules.FieldStorage`).
+
+        With ``level``, only for the patches of that level; with ``below``,
+        interpolating field ``below`` of the level below instead of ``name``.
+        ``interpolation`` is ``"bilinear"`` (two coarse points per axis) or
+        ``"quadratic"`` (three, `_lagrange`): the halo points no patch of the
+        same level covers take it from the level below. The patch's own
+        points, those it shares with the level below included, are not
+        touched.
+        """
+        if interpolation not in INTERPOLATIONS:
+            raise ValueError(
+                f"interpolation must be one of {INTERPOLATIONS}, got {interpolation!r}"
+            )
+        spec = field_spec(hierarchy, name)
+        below_name = name if below is None else below
+        source_spec = field_spec(hierarchy, below_name)
+        if spec.get("num_components") != source_spec.get("num_components"):
+            raise ValueError(
+                f"the fields have different numbers of components: "
+                f"{spec.get('num_components')} and {source_spec.get('num_components')}"
+            )
+        self._hierarchy = hierarchy
+        # an unregistered field is not kept: `execute` needs one then
+        self._name = name if isinstance(name, str) else name.name
+        self._below = below_name if isinstance(below_name, str) else below_name.name
+        self._components = int(spec.get("num_components") or 1)
+        self._level = level
+        self._width = int(spec["halo"])
+        self._plan: Any = None
+        self._serial_copy: tuple | None = None
+        self._copy_count = 0
+        self._interpolated: tuple | None = None
+        self._compact: tuple | None = None
+        self._expanded: tuple[np.ndarray, np.ndarray] | None = None
+        self._fill_mode: str | None = None
+        self._host_execution = False
+        self._copy_scratch: np.ndarray | None = None
+        self._plannable = True
+        self._fills = 0
+        self._planned_kernel: Any = None
+        self._fill_plans: dict[
+            bool, tuple[tuple, bool]
+        ] = {}  # with and without the copies
+        self._apply_kernel: Any = None
+        self._fill_target: Any = None
+        self._fill_base: Any = None
+        self._fill_fractions: Any = None
+        self._fill_strides: Any = None
+        self._fill_slots: Any = None
+        self._fill_weights: Any = None
+        self._fill_columns = 0
+        self._fill_ndim = 0
+        self._restrict_apply: Any = None
+        self._scratch: Any = None
+        self._local_same: tuple[np.ndarray, np.ndarray] | None = None
+        self._local_slots: tuple[np.ndarray, np.ndarray] | None = None
+        self._fast_mpi = False
+        self._fast_geometry = False
+        self._compact_fractions = False
+        self._cell_centered = spec["centering"] == "cell"
+        self._local_copy_count = 0
+        self._local_slots_full = False
+        self._local_slots_from32: np.ndarray | None = None
+        self._local_slots_to32: np.ndarray | None = None
+        self._local_pair_kernel: Any = None
+        self._local_pair_checked = False
+        self._local_transfer: Any = None
+        self._local_kernel: Any = None
+        self._local_kernel_checked = False
+        self._local_boxes: Any = None
+        self._local_plan: tuple | None = None
+        self._grouped_fill: Any = None
+        self._mpi_fill: Any = None
+        self._device_rows: _DeviceRows | None = None
+        self._shared: list[Any] = []
+        if self._width:
+            self._build(hierarchy, name, below_name, level, interpolation)
+            if self._components > 1:
+                self._scale(self._components)
+
+    def _copy_components(self, data: Any) -> None:
+        """The copies of `_apply_local_halo` for several components: their flat indices."""
+        if self._local_plan is None:
+            if self._serial_copy is not None:
+                source, target = self._serial_copy
+            else:
+                assert self._local_same is not None
+                target, source = self._local_same
+            self._local_plan = (source, target)
+        source, target = self._local_plan
+        data[target] = data[source]
+
+    def _apply_local_halo(self, data: Any) -> bool:
         """Copy the same-level local halos from the cached flat copy plan."""
         if (
             not self._fast_geometry
@@ -1653,15 +1802,13 @@ class HaloExchange:
                 np.ascontiguousarray(levels, dtype=np.int64),
                 np.ascontiguousarray(boxes.reshape(-1), dtype=np.int64),
                 int(self._width),
+                np.ascontiguousarray(self._offsets, dtype=np.int64),
             )
-        offsets = self._local_offsets.get(field_name)
-        if offsets is None:
-            offsets = np.ascontiguousarray(
-                flat_field(self._hierarchy, field_name).offsets, dtype=np.int64
-            )
-            self._local_offsets[field_name] = offsets
-        ndim, levels, boxes_flat, width = self._local_boxes
-        plan = self._local_plans.get(field_name)
+        if self._components > 1:
+            self._copy_components(data)
+            return True
+        ndim, levels, boxes_flat, width, offsets = self._local_boxes
+        plan = self._local_plan
         if plan is None:
             capacity = max(self._local_copy_count, 1)
             dst = np.empty(capacity, dtype=np.int64)
@@ -1705,7 +1852,7 @@ class HaloExchange:
                 self._local_kernel = None
                 return False
             plan = (dst, src, geom, counts)
-            self._local_plans[field_name] = plan
+            self._local_plan = plan
         dst, src, geom, counts = plan
         try:
             self._local_kernel(
@@ -1756,7 +1903,10 @@ class HaloExchange:
         the rows are compact already or have too many different weights.
         """
         self._fills += 1
-        rows = 0 if self._fill_mode == "compact" else self._fill_target.size
+        components = self._components
+        rows = (
+            0 if self._fill_mode == "compact" else self._fill_target.size * components
+        )
         if (
             copy_to.size + rows < _PLAN_LEAST
             or _fast_halo_plan_kernel.selected() != "cpp"
@@ -1769,14 +1919,22 @@ class HaloExchange:
         points = max(data.size, source.size)
         found = None
         if rows:
+            columns = self._fill_columns
+            target, slots = self._fill_target, self._fill_slots
+            weights = self._fill_weights
+            if components > 1:  # the rows of every component
+                each = np.arange(components)
+                target = (target[:, None] + each).reshape(-1)
+                slots = slots.reshape(-1, 1, columns) + each[:, None]
+                weights = np.repeat(weights.reshape(-1, columns), components, axis=0)
             found = _halo_plan(
                 points,
                 copy_to,
                 copy_from,
-                self._fill_target,
-                self._fill_slots,
-                self._fill_weights,
-                self._fill_columns,
+                target,
+                slots.reshape(-1),
+                weights.reshape(-1),
+                columns,
             )
         with_rows = found is not None
         if found is None and copy_to.size:
@@ -1899,28 +2057,39 @@ class HaloExchange:
             ndim if compact_fraction else 0,
         )
 
-    def execute(self, name: str | None = None, below: str | None = None) -> None:
-        """Fill the halos. Collective over the hierarchy's communicator."""
-        field_name = self._name if name is None else name
-        source_name = self._below if below is None else below
-        flats = self._hierarchy._flats
-        flat = flats.get(field_name)
-        data = (
-            flat.data
-            if flat is not None
-            else flat_field(self._hierarchy, field_name).data
-        )
-        if source_name == field_name:
-            source = data
-        else:
-            flat = flats.get(source_name)
-            source = (
-                flat.data
-                if flat is not None
-                else flat_field(self._hierarchy, source_name).data
+    def _parts(self, data: Any, source: Any) -> list[tuple[Any, Any]]:
+        """The arrays of the field and its source from each component on."""
+        if self._components == 1:
+            return [(data, source)]
+        return [(data[c:], source[c:]) for c in range(self._components)]
+
+    def execute(
+        self, name: FieldLike | None = None, below: FieldLike | None = None
+    ) -> None:
+        """Fill the halos. Collective over the hierarchy's communicator.
+
+        After the exchange of an unregistered field call `forget`.
+        """
+        if name is None:
+            name = self._name
+        if below is None:
+            below = self._below
+        if name is None or below is None:
+            raise ValueError(
+                "the schedule was built for an unregistered field: pass the field to fill"
             )
+        hierarchy = self._hierarchy
+        field = hierarchy._flats.get(name)
+        if field is None:
+            field = flat_field(hierarchy, name)
+        data = field.data
+        if below == name:
+            origin, source = field, data
+        else:
+            origin = flat_field(hierarchy, below)
+            source = origin.data
         if self._device_rows is not None:
-            self._device_rows.launch(data, source, (field_name, source_name))
+            self._device_rows.launch(data, source, (field.name, origin.name))
             return
         applied_fill = False
         if (
@@ -1932,9 +2101,7 @@ class HaloExchange:
             if self._apply_kernel is None:
                 self._prepare_fill()
             assert self._apply_kernel is not None
-            local_done = self._local_copy_count > 0 and self._apply_local_halo(
-                data, field_name
-            )
+            local_done = self._local_copy_count > 0 and self._apply_local_halo(data)
             copy_to = copy_from = _NO_INDEX
             copy_count = 0
             if self._serial_copy is not None and not local_done:
@@ -1959,49 +2126,34 @@ class HaloExchange:
             try:
                 if rows_done:
                     pass
-                elif self._fill_mode == "compact":
-                    self._apply_kernel(
-                        self._fill_ndim,
-                        source,
-                        self._fill_target,
-                        self._fill_base,
-                        self._fill_fractions,
-                        self._fill_strides,
-                        _NO_INDEX,
-                        _NO_FLOAT,
-                        0,
-                        copy_to,
-                        copy_from,
-                        copy_count,
-                        1 | (4 if self._cell_centered else 0),
-                        scratch,
-                        data,
-                    )
                 else:
-                    self._apply_kernel(
-                        0,
-                        source,
-                        self._fill_target,
-                        _NO_INDEX,
-                        _NO_FLOAT,
-                        _NO_INDEX,
-                        self._fill_slots,
-                        self._fill_weights,
-                        self._fill_columns,
-                        copy_to,
-                        copy_from,
-                        copy_count,
-                        4 if self._cell_centered else 0,
-                        scratch,
-                        data,
-                    )
+                    compact = self._fill_mode == "compact"
+                    for part, origin in self._parts(data, source):
+                        self._apply_kernel(
+                            self._fill_ndim,
+                            origin,
+                            self._fill_target,
+                            self._fill_base if compact else _NO_INDEX,
+                            self._fill_fractions if compact else _NO_FLOAT,
+                            self._fill_strides if compact else _NO_INDEX,
+                            _NO_INDEX if compact else self._fill_slots,
+                            _NO_FLOAT if compact else self._fill_weights,
+                            self._fill_columns,
+                            copy_to,
+                            copy_from,
+                            copy_count,
+                            int(compact) | (4 if self._cell_centered else 0),
+                            scratch,
+                            part,
+                        )
+                        copy_count = 0  # every component, with the first
                 applied_fill = True
             except Exception:  # noqa: BLE001 -- no compiled kernel: fallback
                 applied_fill = False
         if applied_fill:
             if self._shared:
                 for patch in self._shared:
-                    patch.field(field_name).update_halos()
+                    field.array(patch).update_halos()
             return
         if self._serial_copy is not None:
             from_index, to_index = self._serial_copy
@@ -2071,7 +2223,7 @@ class HaloExchange:
                 and isinstance(data, np.ndarray)
                 and data.dtype == np.float64
             ):
-                local_done = self._apply_local_halo(data, field_name)
+                local_done = self._apply_local_halo(data)
             target_buffers = [data] if self._scratch is None else [data, self._scratch]
             self._plan.execute([data, source], target_buffers)
             if self._scratch is not None:
@@ -2108,51 +2260,61 @@ class HaloExchange:
                         member_mask,
                     ) = self._grouped_fill
                     try:
-                        grouped_kernel(
-                            grouped_ndim,
-                            self._scratch,
-                            group_slots,
-                            group_offsets,
-                            member_target,
-                            member_mask,
-                            data,
-                        )
+                        for part, origin in self._parts(data, self._scratch):
+                            grouped_kernel(
+                                grouped_ndim,
+                                origin,
+                                group_slots,
+                                group_offsets,
+                                member_target,
+                                member_mask,
+                                part,
+                            )
                         applied_fill = True
                     except Exception:  # noqa: BLE001 -- row apply fallback
                         self._grouped_fill = None
                 if not applied_fill:
-                    self._apply_kernel(
-                        fill_ndim,
-                        self._scratch,
-                        target,
-                        _NO_INDEX,
-                        _NO_FLOAT,
-                        _NO_INDEX,
-                        slots,
-                        weights,
-                        columns,
-                        copy_to,
-                        copy_from,
-                        copy_count,
-                        mode,
-                        temp,
-                        data,
-                    )
+                    for part, origin in self._parts(data, self._scratch):
+                        self._apply_kernel(
+                            fill_ndim,
+                            origin,
+                            target,
+                            _NO_INDEX,
+                            _NO_FLOAT,
+                            _NO_INDEX,
+                            slots,
+                            weights,
+                            columns,
+                            copy_to,
+                            copy_from,
+                            copy_count,
+                            mode,
+                            temp,
+                            part,
+                        )
+                        copy_count = 0  # every component, with the first
                     applied_fill = True
         elif self._compact is None and self._interpolated is None:
             return
         if not applied_fill and self._interpolated is not None:
             target, stencil, weights = self._interpolated
-            data[target] = _weighted_rows(source, stencil, weights)
+            for part, origin in self._parts(data, source):
+                part[target] = _weighted_rows(origin, stencil, weights)
         if not applied_fill and self._compact is not None:
             # no compiled kernel for this field: the rows, expanded at the first call
             target, base, fractions, strides = self._compact
             if self._expanded is None:
                 self._expanded = _expanded_rows(base, fractions, strides)
             if target.size:
-                data[target] = _weighted_rows(source, *self._expanded)
+                for part, origin in self._parts(data, source):
+                    part[target] = _weighted_rows(origin, *self._expanded)
         for patch in self._shared:
-            patch.field(field_name).update_halos()
+            field.array(patch).update_halos()
+
+    def forget(self) -> None:
+        """Drop the views of the arrays of the last exchange, which a plan keeps."""
+        if isinstance(self._plan, _FastIndexPlan):
+            self._plan.forget()
 
 
 def _numbered(ranks: np.ndarray) -> np.ndarray:
@@ -2217,31 +2379,40 @@ class Restriction:
     def _gathered_step(
         self, target: np.ndarray, samples: np.ndarray, weights: np.ndarray
     ) -> list[Any] | None:
-        """The rows of one level as arrays for a weighted gather."""
+        """The rows of one level as arrays for a weighted gather of the first component."""
+        if self._components > 1:
+            target, samples = target * self._components, samples * self._components
         return _gathered(target, samples, weights, narrow=self._uniform)
 
     def _one_rank_step(
         self, target: np.ndarray, samples: np.ndarray, weights: np.ndarray
     ) -> _DeviceRows | list[Any] | None:
         """The rows of one level that only this rank reads and writes."""
-        dtype = self._hierarchy._field_specs[self._name]["dtype"]
         rows = _DeviceRows.make(
             _NO_COPIES,
             _NO_COPIES,
             target,
             samples,
             weights[:1] if self._uniform else weights,
-            dtype,
+            self._spec["dtype"],
+            components=self._components,
         )
         return (
             rows if rows is not None else self._gathered_step(target, samples, weights)
         )
 
-    def __init__(self, hierarchy: AMRHierarchy, name: str) -> None:
-        """Find the fine points of every coarse point under a finer patch."""
-        spec = hierarchy._field_specs[name]
+    def __init__(self, hierarchy: AMRHierarchy, name: FieldLike) -> None:
+        """Find the fine points of every coarse point under a finer patch.
+
+        The field is given by name or by storage (`schedules.FieldStorage`).
+        """
+        spec = self._spec = field_spec(hierarchy, name)
         self._hierarchy = hierarchy
-        self._name = name
+        # an unregistered field is not kept: `execute` needs one then
+        self._name = name if isinstance(name, str) else name.name
+        self._components = int(spec.get("num_components") or 1)
+        # the same for every field of this geometry
+        self._offsets = flat_field(hierarchy, name).offsets
         self._steps: list[tuple] = []
         self._direct: tuple | None = None
         self._restrict_apply: Any = None
@@ -2257,8 +2428,7 @@ class Restriction:
         self._structured_kernel: Any = None
         self._structured_checked = False
         self._structured_boxes: Any = None
-        self._structured_offsets: dict[str, np.ndarray] = {}
-        self._structured_counts: dict[str, tuple[int, bool]] = {}
+        self._structured_count: tuple[int, bool] | None = None
         if max_level == 0:
             return  # no finer patch to restrict from
         comm = hierarchy.comm
@@ -2455,24 +2625,30 @@ class Restriction:
                         comm=comm,
                         gather_root=gather_root,
                         message_bound=message_bound,
+                        components=self._components,
                     )
                 else:
-                    plan = mpa.IndexPlan(*plan_args, comm=comm)
+                    plan = _index_plan(
+                        *plan_args, comm=comm, components=self._components
+                    )
                 averaged = mean_rank == me
-                means = xp.zeros(max(int(averaged.sum()), 1), dtype=spec["dtype"])
-                mean = _gathered(
+                means = xp.zeros(
+                    max(int(averaged.sum()), 1) * self._components, dtype=spec["dtype"]
+                )
+                mean = self._gathered_step(
                     mean_place[averaged],
                     flats[sent][averaged],
                     weight[sent][averaged],
-                    narrow=self._uniform,
                 )
                 ours = scratch_rank == me
-                scratch = xp.zeros(max(int(ours.sum()) * width, 1), dtype=spec["dtype"])
-                remote = _gathered(
+                scratch = xp.zeros(
+                    max(int(ours.sum()) * width, 1) * self._components,
+                    dtype=spec["dtype"],
+                )
+                remote = self._gathered_step(
                     flat[split][ours],
                     place.reshape(-1, width)[ours],
                     weight[split][ours],
-                    narrow=self._uniform,
                 )
             local &= mine
             step = self._one_rank_step if comm.Get_size() == 1 else self._gathered_step
@@ -2486,7 +2662,7 @@ class Restriction:
                 )
             )
 
-    def _apply_structured(self, data: Any, means: Any, field_name: str) -> bool:
+    def _apply_structured(self, data: Any, means: Any) -> bool:
         """Average local fine patches with the structured kernel."""
         if (
             xp.get_backend() != "numpy"
@@ -2508,15 +2684,10 @@ class Restriction:
             self._structured_boxes = (
                 np.ascontiguousarray(levels, dtype=np.int64),
                 np.ascontiguousarray(boxes.reshape(-1), dtype=np.int64),
+                np.ascontiguousarray(self._offsets, dtype=np.int64),
             )
-        levels, boxes_flat = self._structured_boxes
-        offsets = self._structured_offsets.get(field_name)
-        if offsets is None:
-            offsets = np.ascontiguousarray(
-                flat_field(self._hierarchy, field_name).offsets, dtype=np.int64
-            )
-            self._structured_offsets[field_name] = offsets
-        valid = self._structured_counts.get(field_name)
+        levels, boxes_flat, offsets = self._structured_boxes
+        valid = self._structured_count
         if valid is None:
             expected_remote = 0
             valid_flag = True
@@ -2559,52 +2730,90 @@ class Restriction:
                 if offsets[c] < 0:
                     expected_remote += rows
             valid = (expected_remote, valid_flag)
-            self._structured_counts[field_name] = valid
+            self._structured_count = valid
         expected_remote, valid_flag = valid
         if not valid_flag:
             return False
         if means is None:
             if expected_remote:
                 return False
-            means_array = np.zeros(1, dtype=np.float64)
+            means_array = np.zeros(self._components, dtype=np.float64)
         else:
             if not isinstance(means, np.ndarray) or means.dtype != np.float64:
                 return False
-            if expected_remote and means.size != expected_remote:
+            if expected_remote and means.size != expected_remote * self._components:
                 return False
             means_array = means
-        spec = self._hierarchy._field_specs[field_name]
         try:
             self._structured_kernel(
                 self._hierarchy.ndim,
                 levels,
                 boxes_flat,
                 self._hierarchy.refinement_ratio,
-                int(spec["halo"]),
+                int(self._spec["halo"]),
                 offsets,
                 data,
                 means_array,
+                self._components,
             )
         except Exception:  # noqa: BLE001 -- uniform row fallback
             self._structured_kernel = None
             return False
         return True
 
-    def execute(self, level: int | None = None, name: str | None = None) -> None:
+    def _average(
+        self,
+        target: Any,
+        source: Any,
+        gathered: list[Any] | None,
+        *,
+        whole: bool = True,
+    ) -> None:
+        """Write the averages of the rows ``gathered`` over ``source`` into ``target``.
+
+        With ``whole`` straight into it where the rows are all its values, in order.
+        """
+        if gathered is None:
+            return
+        places, samples, weights, full = gathered
+        if whole and self._uniform and full is None:
+            full = bool(
+                places.size
+                and places[0] == 0
+                and places[-1] == places.size - 1
+                and np.array_equal(places, np.arange(places.size, dtype=places.dtype))
+            )
+            gathered[3] = full
+        if (
+            whole
+            and self._uniform
+            and full
+            and target.size == places.size
+            and _uniform_rows_into(target, source, samples)
+        ):
+            return
+        average = _uniform_rows if self._uniform else _weighted_rows
+        if self._components == 1:
+            target[places] = average(source, samples, weights)
+            return
+        for c in range(self._components):
+            target[c:][places] = average(source[c:], samples, weights)
+
+    def execute(self, level: int | None = None, name: FieldLike | None = None) -> None:
         """Restrict onto every level, or onto ``level`` only from the next finer one.
 
         Collective over the hierarchy's communicator.
         """
-        if self._direct is not None:
-            field_name = self._name if name is None else name
-            flat = self._hierarchy._flats.get(field_name)
-            data = (
-                flat.data
-                if flat is not None
-                else flat_field(self._hierarchy, field_name).data
+        name = self._name if name is None else name
+        if name is None:
+            raise ValueError(
+                "the schedule was built for an unregistered field: pass the field to restrict"
             )
+        field = self._hierarchy._flats.get(name) or flat_field(self._hierarchy, name)
+        data = field.data
+        if self._direct is not None:
             if not self._direct:
-                spec = self._hierarchy._field_specs[self._name]
+                spec = self._spec
                 _, meta_boxes, meta_levels, _, _, _ = _patch_meta(self._hierarchy)
                 self._direct = _restriction_plan(
                     self._hierarchy.ndim,
@@ -2622,7 +2831,7 @@ class Restriction:
                         0,
                     ),
                     int(spec["halo"]),
-                    flat_field(self._hierarchy, self._name).offsets,
+                    self._offsets,
                 )
             if self._restrict_apply is None:
                 self._restrict_apply = _fast_restrict_kernel.resolve()
@@ -2630,58 +2839,25 @@ class Restriction:
                 *self._direct,
                 data,
                 0 if level is None else level + 1,
+                self._components,
             )
             return
         if not self._steps:
             return
-        field_name = self._name if name is None else name
-        data = flat_field(self._hierarchy, field_name).data
         for fine_level, plan, (means, mean), local, (scratch, remote) in self._steps:
             if level is not None and fine_level != level + 1:
                 continue
             if isinstance(local, _DeviceRows):
-                local.launch(data, data, (field_name, field_name))
+                local.launch(data, data, (field.name, field.name))
                 continue
             structured = False
             if self._structured_ok and remote is None:
-                structured = self._apply_structured(data, means, field_name)
+                structured = self._apply_structured(data, means)
             if not structured:
-                for target, source, gathered in (
-                    (means, data, mean),
-                    (data, data, local),
-                ):
-                    if gathered is not None:
-                        places, samples, weights, full = gathered
-                        if self._uniform and full is None:
-                            full = bool(
-                                places.size
-                                and places[0] == 0
-                                and places[-1] == places.size - 1
-                                and np.array_equal(
-                                    places, np.arange(places.size, dtype=places.dtype)
-                                )
-                            )
-                            gathered[3] = full
-                        if (
-                            self._uniform
-                            and full
-                            and target.size == places.size
-                            and _uniform_rows_into(target, source, samples)
-                        ):
-                            continue
-                        values = (
-                            _uniform_rows(source, samples, weights)
-                            if self._uniform
-                            else _weighted_rows(source, samples, weights)
-                        )
-                        target[places] = values
+                self._average(means, data, mean)
+                self._average(data, data, local)
             if plan is not None:
                 plan.execute([data, means], [data, scratch])
-            if remote is not None:
-                places, samples, weights, _ = remote
-                values = (
-                    _uniform_rows(scratch, samples, weights)
-                    if self._uniform
-                    else _weighted_rows(scratch, samples, weights)
-                )
-                data[places] = values
+            self._average(data, scratch, remote, whole=False)
+            if field.name is None and isinstance(plan, _FastIndexPlan):
+                plan.forget()

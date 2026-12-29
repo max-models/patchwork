@@ -119,7 +119,7 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
     mesh.restrict("u")
     fast = _halo_values(mesh)
     grouped = halo._grouped_fill
-    local_plans = dict(halo._local_plans)
+    local_plan = halo._local_plan
     if plan is not None:
         # collective, so before any assertion that only some ranks could fail
         grouped_somewhere = any(MPI.COMM_WORLD.allgather(grouped is not None))
@@ -131,7 +131,7 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
             # only a rank with points to interpolate has grouped rows
             assert (grouped is not None) == (halo._interpolated is not None)
             if halo._local_copy_count:
-                assert local_plans
+                assert local_plan is not None
         else:
             assert grouped is None
     assert mesh._default_halo["u"][1] is halo
@@ -153,7 +153,7 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
         wrapped_grouped = (counted_grouped, *grouped[1:])
         halo._grouped_fill = wrapped_grouped
     local_modes: list[int] = []
-    if halo._local_kernel is not None and local_plans:
+    if halo._local_kernel is not None and local_plan is not None:
         local_kernel = halo._local_kernel
 
         def counted_local(*args, **kwargs):
@@ -171,9 +171,9 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
     if wrapped_grouped is not None:
         assert again._grouped_fill is wrapped_grouped
         assert grouped_calls == 1
-    if local_plans:
+    if local_plan is not None:
         assert local_modes == [1]
-    assert again._local_plans is halo._local_plans
+    assert again._local_plan is local_plan
 
     # an independent general-geometry path with mpiarray.IndexPlan agrees
     slow = _mpi_fair_halo_mesh(
@@ -214,7 +214,8 @@ def test_the_mpi_fast_kernels_match_the_general_rows_and_cache_plans(
         assert new_plan is not plan
         if grouped is not None:
             assert new_halo._grouped_fill is not grouped
-        assert new_halo._local_plans is not local_plans
+        if local_plan is not None:
+            assert new_halo._local_plan is not local_plan
     # no plan where every restricted value stays on its rank, or on one rank
     if any(step is not None for step in restrict_plans):
         assert [step[1] for step in new_restrict._steps] != restrict_plans
