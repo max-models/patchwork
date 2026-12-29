@@ -23,4 +23,4 @@ def stencil_apply(
     out: "float[:]",
 ) -> None:
     """A part of the operator of one system, in double precision."""
-    raise NotImplementedError("stencil_apply has C++ and NumPy versions only")
+    raise NotImplementedError("stencil_apply has C++, CUDA and NumPy versions only")

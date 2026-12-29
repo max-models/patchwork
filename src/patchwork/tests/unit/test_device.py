@@ -34,6 +34,9 @@ from patchwork.kernels import (
     locate_points,
     multigrid_vcycle,
     scatter_blocks,
+    stencil_apply,
+    stencil_cg,
+    stencil_cycle,
 )
 from patchwork.mesh import hierarchy
 from patchwork.spaces.nodes import CompositeNodes, _deposit_kernel
@@ -63,6 +66,9 @@ def test_every_kernel_has_a_cuda_version() -> None:
         csr_chebyshev,
         csr_combine,
         csr_relax,
+        stencil_apply,
+        stencil_cg,
+        stencil_cycle,
     ):
         assert module.kernel.has_cuda, module.__name__
 
@@ -791,6 +797,109 @@ for ndim in (1, 2, 3):
 def test_a_second_deposit_and_gather_copy_nothing() -> None:
     """One kernel call on the device gives the host's fields and values."""
     kernel_testing.run_in_fake_cupy_subprocess(MARKERS_CHECK, timeout=900)
+
+
+def test_the_cuda_stencil_kernels_give_what_the_host_ones_give() -> None:
+    """The three matrix-free multigrid kernels on the real GPU against the host."""
+    cupy = pytest.importorskip("cupy")
+    if "fake" in cupy.__version__:
+        pytest.skip("cunumpy's fake CuPy cannot compile CUDA kernels")
+    try:
+        if not cupy.cuda.runtime.getDeviceCount():
+            pytest.skip("no CUDA device")
+    except cupy.cuda.runtime.CUDARuntimeError:
+        pytest.skip("no CUDA device")
+    import cunumpy as xp
+
+    from patchwork import NodalPoisson
+    from patchwork.solvers.multigrid import MultigridBackend
+    from patchwork.solvers.stencil_multigrid import INTERVAL, StencilMultigrid
+    from patchwork.tests.unit.test_stencil_multigrid import nested
+
+    def on_gpu(arguments: tuple) -> tuple:
+        return tuple(
+            cupy.asarray(a) if isinstance(a, np.ndarray) else a for a in arguments
+        )
+
+    rng = np.random.default_rng(11)
+    for ndim in (2, 3):
+        mesh = nested(ndim, 8 if ndim == 3 else 12, levels=2)
+        solver = NodalPoisson(
+            mesh, backend=MultigridBackend(coarsest_unknowns=30, matrix_free=True)
+        )
+        assert isinstance(solver.solver, StencilMultigrid)
+        levels = solver.solver.levels_of_nodes
+        args = levels.arguments
+
+        # the operator (what 0)
+        x, out = rng.standard_normal(levels.size), np.zeros(levels.size)
+        host = (x.copy(), out.copy())
+        stencil_apply.kernel(*args, 0, 0, *host)
+        device_args = on_gpu((*args, 0, 0, x.copy(), out.copy()))
+        with xp.kernels.use_device_kernel_implementation("cuda"):
+            stencil_apply.kernel(*device_args)
+        cupy.cuda.Stream.null.synchronize()
+        assert xp.is_gpu(device_args[-1])
+        for name, a, b in zip(
+            ("x", "out"), host, (device_args[-2], device_args[-1]), strict=True
+        ):
+            scale = max(np.abs(a).max(initial=0.0), 1.0)
+            assert np.allclose(cupy.asnumpy(b), a, rtol=0, atol=1e-9 * scale), (
+                ndim,
+                name,
+            )
+
+        # both halves of the V-cycle in double and single precision
+        for kind, tolerance in ((np.float64, 1e-9), (np.float32, 1e-4)):
+            xs = rng.standard_normal(levels.vector_size).astype(kind)
+            bs = rng.standard_normal(levels.vector_size).astype(kind)
+            for up in (0, 1):
+                step = np.zeros(levels.size, dtype=kind)
+                rest = np.zeros(levels.size, dtype=kind)
+                host = (xs.copy(), bs.copy(), step.copy(), rest.copy())
+                device = (xs.copy(), bs.copy(), step.copy(), rest.copy())
+                stencil_cycle.kernel(*args, up, 2, *INTERVAL, *host)
+                device_args = on_gpu((*args, up, 2, *INTERVAL, *device))
+                with xp.kernels.use_device_kernel_implementation("cuda"):
+                    stencil_cycle.kernel(*device_args)
+                cupy.cuda.Stream.null.synchronize()
+                assert xp.is_gpu(device_args[-1])
+                for name, a, b in zip(
+                    ("xs", "bs", "step", "rest"),
+                    host,
+                    device_args[-4:],
+                    strict=True,
+                ):
+                    scale = max(np.abs(a).max(initial=0.0), 1.0)
+                    assert np.allclose(
+                        cupy.asnumpy(b), a, rtol=0, atol=tolerance * scale
+                    ), (ndim, kind, up, name)
+
+        # one conjugate-gradient step
+        z = rng.standard_normal(levels.size)
+        direction, image, x, residual = (
+            rng.standard_normal(levels.size) for _ in range(4)
+        )
+        sums = np.array([1.5, 0.0, 0.0])
+        host = tuple(v.copy() for v in (z, direction, image, x, residual, sums))
+        device = tuple(v.copy() for v in (z, direction, image, x, residual, sums))
+        stencil_cg.kernel(*args, 0.25, *host)
+        device_args = on_gpu((*args, 0.25, *device))
+        with xp.kernels.use_device_kernel_implementation("cuda"):
+            stencil_cg.kernel(*device_args)
+        cupy.cuda.Stream.null.synchronize()
+        assert xp.is_gpu(device_args[-1])
+        for name, a, b in zip(
+            ("direction", "image", "x", "residual", "sums"),
+            host[1:],
+            device_args[-5:],
+            strict=True,
+        ):
+            scale = max(np.abs(a).max(initial=0.0), 1.0)
+            assert np.allclose(cupy.asnumpy(b), a, rtol=0, atol=1e-9 * scale), (
+                ndim,
+                name,
+            )
 
 
 def test_the_device_cycle_runs_as_captured_cuda_graphs() -> None:

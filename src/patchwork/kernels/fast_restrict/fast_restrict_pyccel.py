@@ -3,7 +3,7 @@
 
 def fast_restrict(
     ndim: int,
-    ratio: int,
+    ratios: "int[:,:]",
     nodal: "int[:]",
     pairs: "int[:]",
     groups: "int[:]",

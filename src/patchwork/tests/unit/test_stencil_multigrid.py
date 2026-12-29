@@ -10,6 +10,7 @@ import subprocess
 import sys
 import warnings
 from pathlib import Path
+from typing import Any
 
 import cunumpy as xp
 import numpy as np
@@ -26,7 +27,7 @@ from patchwork import (
     Neumann,
     NodalPoisson,
 )
-from patchwork.kernels import stencil_cycle
+from patchwork.kernels import stencil_apply, stencil_cg, stencil_cycle
 from patchwork.solvers.multigrid import CompositeMultigrid, MultigridBackend
 from patchwork.solvers.stencil_multigrid import (
     INTERVAL,
@@ -218,6 +219,113 @@ def test_the_numpy_kernels_give_what_the_compiled_ones_give(
         else:
             scale = max(np.abs(one).max(initial=0.0), 1.0)
             assert np.allclose(one, other, rtol=0, atol=1e-10 * scale)
+
+
+def _emulate_stencil(module: Any, arguments: tuple, block: int = 32) -> None:
+    """Run the CUDA version of a stencil kernel on the CPU through cunumpy's emulator."""
+    cuda = module.kernel.cuda_kernel
+    assert cuda is not None, module.__name__
+    instance = cuda.kernel_for(*arguments) if hasattr(cuda, "kernel_for") else cuda
+    kernel_testing.emulate_cuda_kernel(instance, *arguments, grid=1, block=block)
+
+
+def _stencil_solver(seed: int, ndim: int) -> tuple[StencilMultigrid, tuple]:
+    """A matrix-free solver and the mesh arguments of its levels."""
+    mesh, options = random_case(seed, ndim)
+    solver = NodalPoisson(
+        mesh,
+        backend=MultigridBackend(coarsest_unknowns=30, matrix_free=True),
+        **options,
+    )
+    assert isinstance(solver.solver, StencilMultigrid), why_assembled(solver)
+    return solver.solver, solver.solver.levels_of_nodes.arguments
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("seed", [0, 1, 5])
+def test_the_emulated_cuda_stencil_kernels_give_what_the_host_ones_give(
+    seed: int, ndim: int
+) -> None:
+    """The CUDA versions in emulation: apply's five modes, the cycle and one CG step."""
+    if shutil.which("c++") is None or kernel_testing.emulation_compiler() is None:
+        pytest.skip("no C++ compiler")
+    solver, args = _stencil_solver(seed, ndim)
+    levels = solver.levels_of_nodes
+    rng = np.random.default_rng(seed + 10)
+    inverse = args[12]
+    original_inverse = inverse.copy()
+
+    # the operator and its parts on every system
+    for system in range(levels.num_systems):
+        size = int(levels._systems[system, 4])
+        for what in (0, 1, 2, 3):
+            x, out = rng.standard_normal(size), rng.standard_normal(size)
+            host = (x.copy(), out.copy())
+            device = (x.copy(), out.copy())
+            stencil_apply.kernel(*args, system, what, *host)
+            expected_inverse = inverse.copy()
+            inverse[...] = original_inverse
+            _emulate_stencil(stencil_apply, (*args, system, what, *device))
+            for a, b in zip(host, device, strict=True):
+                scale = max(np.abs(a).max(initial=0.0), 1.0)
+                assert np.allclose(b, a, rtol=0, atol=1e-10 * scale), (system, what)
+            if what == 1:
+                assert np.allclose(inverse, expected_inverse, rtol=0, atol=1e-12)
+            inverse[...] = original_inverse
+        if system + 1 < levels.num_systems:
+            x = rng.standard_normal(size)
+            out = rng.standard_normal(int(levels._systems[system + 1, 4]))
+            host, device = (x.copy(), out.copy()), (x.copy(), out.copy())
+            stencil_apply.kernel(*args, system, 4, *host)
+            _emulate_stencil(stencil_apply, (*args, system, 4, *device))
+            scale = max(np.abs(host[1]).max(initial=0.0), 1.0)
+            assert np.allclose(device[1], host[1], rtol=0, atol=1e-10 * scale)
+
+    # both halves of the V-cycle, in double and single precision
+    for kind, tolerance in ((np.float64, 1e-10), (np.float32, 1e-5)):
+        xs = rng.standard_normal(levels.vector_size).astype(kind)
+        bs = rng.standard_normal(levels.vector_size).astype(kind)
+        for up in (0, 1):
+            for steps in (1, 2):
+                step = np.zeros(levels.size, dtype=kind)
+                rest = np.zeros(levels.size, dtype=kind)
+                host = (xs.copy(), bs.copy(), step.copy(), rest.copy())
+                device = (xs.copy(), bs.copy(), step.copy(), rest.copy())
+                stencil_cycle.kernel(*args, up, steps, *INTERVAL, *host)
+                _emulate_stencil(stencil_cycle, (*args, up, steps, *INTERVAL, *device))
+                for a, b in zip(host, device, strict=True):
+                    scale = max(np.abs(a).max(initial=0.0), 1.0)
+                    assert np.allclose(b, a, rtol=0, atol=tolerance * scale), (
+                        kind,
+                        up,
+                        steps,
+                    )
+
+    # one conjugate-gradient step, with single and double preconditioned residuals
+    for z_kind in (np.float64, np.float32):
+        for prior in (0.0, 1.5):
+            z = rng.standard_normal(levels.size).astype(z_kind)
+            direction, image, x, residual = (
+                rng.standard_normal(levels.size) for _ in range(4)
+            )
+            sums = np.array([prior, 0.0, 0.0])
+            host = tuple(v.copy() for v in (z, direction, image, x, residual, sums))
+            device = tuple(v.copy() for v in (z, direction, image, x, residual, sums))
+            scale = 0.25
+            stencil_cg.kernel(*args, scale, *host)
+            _emulate_stencil(stencil_cg, (*args, scale, *device))
+            for name, a, b in zip(
+                ("z", "direction", "image", "x", "residual", "sums"),
+                host,
+                device,
+                strict=True,
+            ):
+                bound = max(np.abs(a).max(initial=0.0), 1.0)
+                assert np.allclose(b, a, rtol=0, atol=1e-10 * bound), (
+                    z_kind,
+                    prior,
+                    name,
+                )
 
 
 def test_the_cycle_is_symmetric_and_the_smoother_bounded() -> None:

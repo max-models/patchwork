@@ -461,12 +461,17 @@ def test_markers_cut_faces_normals_and_cell_order() -> None:
     assert order3.cell_centres[expected_cell[0]] == pytest.approx([0.25, 0.75, 0.25])
 
 
-def test_mapped_and_cylindrical_are_refused() -> None:
+def test_mapped_is_refused_and_cylindrical_uses_ring_measure() -> None:
     cylindrical = AMRHierarchy(
-        (4, 4), bounds=((0.5, 1.0), (0.0, 1.0)), geometry="cylindrical"
+        (16, 16), bounds=((0.5, 1.0), (0.0, 1.0)), geometry="cylindrical"
     )
-    with pytest.raises(ValueError, match="cylindrical"):
-        CutCellGeometry(cylindrical, Circle((0.7, 0.5), 0.1))
+    geometry = CutCellGeometry(cylindrical, Circle((0.7, 0.5), 0.1))
+    assert geometry.total_fluid_volume + geometry.total_body_volume == pytest.approx(
+        2.0 * np.pi * 0.5 * (1.0 - 0.25), rel=1e-12
+    )
+    assert geometry.total_body_volume == pytest.approx(
+        2.0 * np.pi**2 * 0.7 * 0.1**2, rel=2e-2
+    )
     annular = AMRHierarchy(
         (8, 16),
         bounds=((1.0, 2.0), (0.0, 2.0 * np.pi)),
@@ -478,6 +483,26 @@ def test_mapped_and_cylindrical_are_refused() -> None:
     periodic = AMRHierarchy(base_shape=(8, 8), periodic=(True, True))
     with pytest.raises(ValueError, match="inverted"):
         CutCellGeometry(periodic, Circle((0.5, 0.5), 0.2, inverted=True))
+
+    # A linear measure weight: box integral of r, and centroid 2/3 r.
+    body = from_simgeometry(Rectangle((0.5, 0.5), (1.0, 1.0)))
+    fraction, centroid = measure_boxes(
+        body,
+        np.array([[0.0, 0.0]]),
+        np.array([[1.0, 1.0]]),
+        weight_axis=0,
+    )
+    assert fraction == pytest.approx(1.0)
+    assert centroid[0, 0] == pytest.approx(2.0 / 3.0)
+    assert centroid[0, 1] == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="weight_axis"):
+        measure_boxes(
+            body, np.array([[0.1, 0.1]]), np.array([[0.9, 0.9]]), weight_axis=2
+        )
+    with pytest.raises(ValueError, match="weight_axis"):
+        measure_boxes(
+            body, np.array([[0.1, 0.1]]), np.array([[0.9, 0.9]]), weight_axis=0.5
+        )
 
 
 def test_measure_boxes_api_and_validation() -> None:

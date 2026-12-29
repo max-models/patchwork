@@ -3,11 +3,12 @@
 
 extern "C" void fast_schedule_sizes(
     int64_t ndim, int64_t* levels, const int64_t* levels_shape,
-    int64_t* boxes, const int64_t* boxes_shape, int64_t ratio,
-    int64_t* nodal, const int64_t* nodal_shape, int64_t width,
+    int64_t* boxes, const int64_t* boxes_shape, int64_t* ratios,
+    const int64_t* ratios_shape, int64_t* nodal, const int64_t* nodal_shape, int64_t width,
     int64_t source_width, int64_t single_rank,
     int64_t* out, const int64_t* out_shape) {
     (void)boxes_shape;
+    (void)ratios_shape;
     (void)nodal_shape;
     (void)out_shape;
     const int64_t npatches = levels_shape[0];
@@ -16,8 +17,6 @@ extern "C" void fast_schedule_sizes(
     int64_t max_level = 0;
     int64_t level0_count = 0;
     int64_t level0 = -1;
-    int64_t denom = 1;
-    for (int64_t k = 0; k < ndim; ++k) denom *= ratio;
     for (int64_t p = 0; p < npatches; ++p) {
         int64_t own[3] = {1, 1, 1};
         int64_t store[3] = {1, 1, 1};
@@ -34,7 +33,11 @@ extern "C" void fast_schedule_sizes(
         int64_t store_vol = store[0] * store[1] * store[2];
         halo_points += store_vol - own_vol;
         int64_t l = levels[p];
-        if (l > 0) under_cells += (extent[0] * extent[1] * extent[2]) / denom;
+        if (l > 0) {
+            int64_t denom = 1;
+            for (int64_t k = 0; k < ndim; ++k) denom *= ratios[3 * l + k];
+            under_cells += (extent[0] * extent[1] * extent[2]) / denom;
+        }
         if (l > max_level) max_level = l;
         if (l == 0) {
             ++level0_count;

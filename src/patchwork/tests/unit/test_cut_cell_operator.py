@@ -853,12 +853,7 @@ def test_tiny_3d_body_periodic_seam_and_clear_refusals() -> None:
             faces={face: Dirichlet(_linear) for face in FACES2},
         )
 
-    # Mapped and cylindrical hierarchies refuse.
-    with pytest.raises(ValueError, match="Cartesian"):
-        CutCellOperator(
-            AMRHierarchy(base_shape=(4, 4), geometry="cylindrical"),
-            body=Circle((0.5, 0.5), 0.2),
-        )
+    # Mapped hierarchies refuse.
     mapped = AMRHierarchy(
         base_shape=(4, 8),
         bounds=((0.5, 1.0), (0.0, 2.0 * np.pi)),
@@ -969,3 +964,90 @@ def test_least_squares_gradient_matches_linear_field_and_pseudoinverse_path() ->
     solution = slender.solve(constant)
     assert np.all(np.isfinite(solution))
     assert np.max(np.abs(slender.residual(solution, constant))) < 1.0e-12
+
+
+def test_cylindrical_cut_cells_measures_and_manufactured_solve() -> None:
+    n = 32
+    mesh = AMRHierarchy(
+        base_shape=(n, n),
+        geometry="cylindrical",
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+    )
+    centre, radius = 0.5, 0.25
+    geometry = CutCellGeometry(mesh, Circle((centre, centre), radius))
+    # Ring volume of a torus tube: 2 pi r0 * pi a^2; ring interface: 2 pi r0 * 2 pi a.
+    assert geometry.total_body_volume == pytest.approx(
+        2.0 * np.pi**2 * centre * radius**2, rel=2e-4
+    )
+    assert geometry.interface_area.sum() == pytest.approx(
+        4.0 * np.pi**2 * centre * radius, rel=2e-4
+    )
+    assert geometry.total_fluid_volume + geometry.total_body_volume == pytest.approx(
+        2.0 * np.pi * 0.5, rel=1e-12
+    )
+
+    # A circle centred on the axis revolves to a sphere.
+    axis_mesh = AMRHierarchy(
+        base_shape=(n, n),
+        geometry="cylindrical",
+        bounds=((0.0, 1.0), (0.0, 2.0)),
+    )
+    sphere = CutCellGeometry(axis_mesh, Circle((0.0, 1.0), 0.4))
+    assert sphere.total_body_volume == pytest.approx(
+        4.0 / 3.0 * np.pi * 0.4**3, rel=2e-3
+    )
+    assert sphere.interface_area.sum() == pytest.approx(4.0 * np.pi * 0.4**2, rel=2e-3)
+    assert sphere.total_fluid_volume + sphere.total_body_volume == pytest.approx(
+        2.0 * np.pi * 0.5 * 2.0, rel=1e-12
+    )
+
+    def exact(r, z):
+        return r * r + 0.5 * z
+
+    def source(r, z):
+        return -4.0 + 0.0 * r + 0.0 * z
+
+    previous = None
+    for count in (16, 32, 64):
+        mesh = AMRHierarchy(
+            base_shape=(count, count),
+            geometry="cylindrical",
+            bounds=((0.0, 1.0), (0.0, 1.0)),
+        )
+        operator = CutCellOperator(
+            mesh,
+            body=Circle((0.5, 0.5), 0.25),
+            boundary=Dirichlet(exact),
+            faces={face: Dirichlet(exact) for face in FACES2},
+        )
+        solution = operator.solve(source)
+        fluid = operator.fluid
+        error = np.abs(solution[fluid] - exact(*operator.geometry.centroids[fluid].T))
+        l2 = _volume_l2(error, operator.geometry.fluid_volume[fluid])
+        assert np.all(np.isfinite(solution))
+        balance = operator.energy_balance(solution, source)
+        assert (
+            abs(balance["source"] + balance["boundary_flux"] - balance["reaction"])
+            < 1.0e-10
+        )
+        if previous is not None:
+            assert _repo_order(previous, l2, 2.0) > 1.5
+        previous = l2
+
+    cell_operator = CellOperator(
+        mesh,
+        cut_cells=CutCellGeometry(mesh, Circle((0.5, 0.5), 0.25)),
+        cut_boundary=Dirichlet(exact),
+        faces={face: Dirichlet(exact) for face in FACES2},
+    )
+    cell_solution = cell_operator.solve(source)
+    assert np.all(np.isfinite(cell_solution))
+    cell_balance = cell_operator.cut_cell.energy_balance(cell_solution, source)
+    assert (
+        abs(
+            cell_balance["source"]
+            + cell_balance["boundary_flux"]
+            - cell_balance["reaction"]
+        )
+        < 1.0e-8
+    )

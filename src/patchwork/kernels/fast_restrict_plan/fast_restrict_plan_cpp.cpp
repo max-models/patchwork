@@ -56,7 +56,8 @@ struct Found {
 };
 
 struct Mesh {
-    i64 ndim, ratio;
+    i64 ndim;
+    const i64* ratios;
     const i64* levels;
     const i64* boxes;
     i64 npatches;
@@ -105,15 +106,15 @@ struct Mesh {
             if (L.count == 0) L.first = p;
             ++L.count;
         }
-        i64 scale = 1;
-        for (i64 l = 0; l <= top; ++l, scale *= ratio) {
+        i64 scale[D3] = {1, 1, 1};
+        for (i64 l = 0; l <= top; ++l) {
             Level& L = level[l];
             if (l == top) {
                 // Restriction only searches the coarse levels below a finer patch.
                 continue;
             }
             for (int k = 0; k < D3; ++k) {
-                L.shape[k] = k < (int)ndim ? base[k] * scale : 1;
+                L.shape[k] = k < (int)ndim ? base[k] * scale[k] : 1;
                 i64 extent = 0;
                 for (i64 m = 0; m < L.count; ++m) {
                     Box b = own(L.first + m);
@@ -140,6 +141,9 @@ struct Mesh {
             std::vector<i64> fill(count.begin(), count.end() - 1);
             for (i64 m = 0; m < L.count; ++m)
                 each_bin(L, own(L.first + m), [&](i64 b) { L.members[fill[b]++] = m; });
+            if (l < top)
+                for (int k = 0; k < D3; ++k)
+                    scale[k] *= k < (int)ndim ? ratios[3 * (l + 1) + k] : 1;
         }
     }
 
@@ -165,8 +169,8 @@ struct Mesh {
 // gets the ones that fit; the caller then calls again with the counts.
 extern "C" void fast_restrict_plan(
     int64_t ndim, int64_t* levels, const int64_t* levels_shape,
-    int64_t* boxes, const int64_t* boxes_shape, int64_t ratio,
-    int64_t* base_shape, const int64_t* base_shape_shape,
+    int64_t* boxes, const int64_t* boxes_shape, int64_t* ratios,
+    const int64_t* ratios_shape, int64_t* base_shape, const int64_t* base_shape_shape,
     int64_t* nodal, const int64_t* nodal_shape, int64_t width,
     int64_t* offsets, const int64_t* offsets_shape,
     int64_t* pairs, const int64_t* pairs_shape,
@@ -174,6 +178,7 @@ extern "C" void fast_restrict_plan(
     int64_t* slabs, const int64_t* slabs_shape,
     int64_t* counts, const int64_t* counts_shape) {
     (void)boxes_shape;
+    (void)ratios_shape;
     (void)base_shape_shape;
     (void)nodal_shape;
     (void)offsets_shape;
@@ -181,7 +186,7 @@ extern "C" void fast_restrict_plan(
     counts[0] = counts[1] = counts[2] = 0;
     Mesh mesh;
     mesh.ndim = ndim;
-    mesh.ratio = ratio;
+    mesh.ratios = ratios;
     mesh.levels = levels;
     mesh.boxes = boxes;
     mesh.npatches = levels_shape[0];
@@ -194,9 +199,10 @@ extern "C" void fast_restrict_plan(
     const int axes = static_cast<int>(ndim);
     const auto under = [&](i64 f) {
         Box box = mesh.own(f);
+        const i64* r = ratios + 3 * levels[f];
         for (int k = 0; k < axes; ++k) {
-            box.lo[k] = boxes[(f * D3 + k) * 2] / ratio;
-            box.hi[k] = boxes[(f * D3 + k) * 2 + 1] / ratio + (mesh.nodal[k] ? 1 : 0);
+            box.lo[k] = boxes[(f * D3 + k) * 2] / r[k];
+            box.hi[k] = boxes[(f * D3 + k) * 2 + 1] / r[k] + (mesh.nodal[k] ? 1 : 0);
         }
         return box;
     };
@@ -227,7 +233,7 @@ extern "C" void fast_restrict_plan(
                 if ((number + 1) * PAIR > pairs_shape[0]) return;
                 const Box store = mesh.storage(c, width);
                 i64 corner[D3] = {0, 0, 0};
-                for (int k = 0; k < axes; ++k) corner[k] = part.lo[k] * ratio;
+                for (int k = 0; k < axes; ++k) corner[k] = part.lo[k] * ratios[3 * l + k];
                 i64* pair = pairs + number * PAIR;
                 pair[0] = offsets[f] + index_in(fine_store, corner);
                 pair[1] = offsets[c] + index_in(store, part.lo);

@@ -737,13 +737,17 @@ def test_cut_cell_solver_edges_and_refusals(monkeypatch) -> None:
         map=__import__("patchwork").AnnulusMap(2),
     )
     geometry = _cut_disk(4, 0.2)
+    with pytest.raises(ValueError, match="Cartesian"):
+        CutCellOperator(mapped, body=Circle((0.5, 0.5), 0.2))
+    with pytest.raises(ValueError, match="Cartesian"):
+        CellOperator(mapped, cut_cells=geometry)
     for mesh in (cylindrical, mapped):
         with pytest.raises(ValueError, match="Cartesian"):
-            CutCellOperator(mesh, body=Circle((0.5, 0.5), 0.2))
-        with pytest.raises(ValueError, match="Cartesian"):
-            CellOperator(mesh, cut_cells=geometry)
-        with pytest.raises(ValueError, match="Cartesian"):
             NodalPoisson(mesh, cut_cells=geometry)
+    cylindrical_operator = CutCellOperator(
+        cylindrical, body=Circle((0.5, 0.5), 0.2), boundary=Dirichlet(0.0)
+    )
+    assert cylindrical_operator.geometry.total_body_volume > 0.0
     with pytest.raises(ValueError, match="scalar"):
         CellOperator(
             AMRHierarchy(base_shape=(4, 4), geometry="cylindrical"),

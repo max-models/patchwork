@@ -5,7 +5,7 @@ def fast_schedule_sizes(
     ndim: int,
     levels: "int[:]",
     boxes: "int[:]",
-    ratio: int,
+    ratios: "int[:,:]",
     nodal: "int[:]",
     width: int,
     source_width: int,

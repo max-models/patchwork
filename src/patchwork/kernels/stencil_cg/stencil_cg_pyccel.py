@@ -30,4 +30,4 @@ def stencil_cg(
     sums: "float[:]",
 ) -> None:
     """One step of conjugate gradients on the finest system."""
-    raise NotImplementedError("stencil_cg has C++ and NumPy versions only")
+    raise NotImplementedError("stencil_cg has C++, CUDA and NumPy versions only")
