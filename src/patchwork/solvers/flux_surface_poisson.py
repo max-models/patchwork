@@ -40,14 +40,22 @@ class _AveragedLU:
     """The LU of the operator with the average of every surface as one more unknown."""
 
     def __init__(
-        self, matrix: sparse.csr_matrix, surface: np.ndarray, weight: np.ndarray
+        self,
+        matrix: sparse.csr_matrix,
+        surface: np.ndarray,
+        weight: np.ndarray,
+        averaged: bool,
     ) -> None:
-        """Factorize: ``surface`` and ``weight`` are the surface and reaction of every unknown."""
+        """Factorize: ``surface`` and ``weight`` are the surface and reaction of every unknown.
+
+        Unless ``averaged`` the averages are not coupled to the potential.
+        """
         self._size = surface.size
         _, surface = np.unique(surface, return_inverse=True)
         total = np.bincount(surface, weight)
         coupling = sparse.csr_matrix(
-            (-weight, (np.arange(surface.size), surface)), (surface.size, total.size)
+            (-weight * averaged, (np.arange(surface.size), surface)),
+            (surface.size, total.size),
         )
         joint = sparse.bmat([[matrix, coupling], [coupling.T, sparse.diags(total)]])
         self._factor = _superlu(sparse.csc_matrix(joint))
@@ -71,6 +79,7 @@ class _SaturatedLU:
         matrix: sparse.csr_matrix,
         surface: np.ndarray,
         weight: np.ndarray,
+        averaged: bool,
         limit: np.ndarray,
     ) -> None:
         """Factorize: ``limit`` is the integrated saturation of every unknown."""
@@ -83,7 +92,8 @@ class _SaturatedLU:
             sparse.identity(self._size) + stiffness @ sparse.diags(1.0 / limit)
         )
         shares = sparse.csr_matrix(
-            (weight, (np.arange(surface.size), surface)), (surface.size, total.size)
+            (weight * averaged, (np.arange(surface.size), surface)),
+            (surface.size, total.size),
         )
         joint = sparse.bmat(
             [
@@ -104,19 +114,25 @@ class _AveragedBackend(Backend):
     """`_AveragedLU` or `_SaturatedLU` for `NodalPoisson`.
 
     ``weight`` is the integrated reaction of every node, ``limit`` the integrated saturation.
+    Without ``averaged`` the reaction acts on the whole potential.
     """
 
     name = "surface-averaged lu"
 
     def __init__(
-        self, surface: np.ndarray, weight: np.ndarray, limit: np.ndarray | None = None
+        self,
+        surface: np.ndarray,
+        weight: np.ndarray,
+        limit: np.ndarray | None = None,
+        averaged: bool = True,
     ) -> None:
         self._surface, self._weight, self._limit = surface, weight, limit
+        self._averaged = averaged
 
     def setup(self, system: LinearSystem) -> _AveragedLU | _SaturatedLU:
         """Factorize the operator of ``system`` with the averages."""
         rows = system.unknowns
-        given = system.matrix, self._surface[rows], self._weight[rows]
+        given = system.matrix, self._surface[rows], self._weight[rows], self._averaged
         if self._limit is None:
             return _AveragedLU(*given)
         return _SaturatedLU(*given, self._limit[rows])
@@ -169,6 +185,11 @@ class FluxSurfacePoisson:
     $2\pi R V$, and a charge is that of the ring through its node. For a wedge or one of $n$ planes
     scale the charge by the number of them that fill the torus.
 
+    In a torus the average goes around both angles, so it is that of the mean over the planes. With
+    ``averaged=False`` the reaction is $\kappa\phi$, for a wave that has no such average: solve the
+    mean over the planes with the average, and what every plane differs from it without. A
+    plane solved by itself with the average takes a wave $m = 0, n \neq 0$ for a zonal flow.
+
     The operator is factorized once; every `solve` costs two triangular solves.
 
     Attributes:
@@ -211,6 +232,7 @@ class FluxSurfacePoisson:
         saturation: Coefficient | None = None,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         toroidal: bool = True,
+        averaged: bool = True,
     ) -> None:
         """Assemble the operator of the plane and factorize it."""
         if hierarchy.ndim != 2 or tuple(hierarchy.periodic) != (False, True):
@@ -258,7 +280,7 @@ class FluxSurfacePoisson:
         surfaces, around = (int(n) for n in hierarchy.base_shape)
         if nodes.num_nodes != (surfaces + 1) * around:
             raise ValueError("the mesh must be the whole rectangle of its two axes")
-        self.toroidal = bool(toroidal)
+        self.toroidal, self.averaged = bool(toroidal), bool(averaged)
         rings, cell_rings = np.ones(nodes.num_nodes), np.ones(len(nodes.cell_corners))
         if self.toroidal:
             if not nodes.coordinates[:, 0].min() > 0.0:
@@ -283,7 +305,7 @@ class FluxSurfacePoisson:
             faces=conditions,
             coefficient=across * cell_rings,
             reaction=self.reaction * rings,
-            backend=_AveragedBackend(self.surface, self._weight, limit),
+            backend=_AveragedBackend(self.surface, self._weight, limit, self.averaged),
         )
 
     def surface_average(self, values: np.ndarray) -> np.ndarray:
@@ -299,8 +321,10 @@ class FluxSurfacePoisson:
     def response(self, potential: np.ndarray) -> np.ndarray:
         r"""The reaction $\kappa(\phi - \langle\phi\rangle)$ to a potential on the nodes.
 
-        Its integral over every surface is zero.
+        Its integral over every surface is zero, unless the solver is not ``averaged``.
         """
+        if not self.averaged:
+            return self.reaction * np.asarray(potential)
         average = self.surface_average(potential)
         return self.reaction * (np.asarray(potential) - average[self.surface])
 

@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FluxSurfacePoisson(averaged=False)`: the reaction acts on the whole potential, for the waves around the torus, whose
+  average over a flux surface is zero also where they have `m = 0` on a plane.
 - `FluxSurfacePoisson(saturation=...)`: the polarization of ions with Larmor circles in the Padé form,
   `lambda b / (1 + b)` with `b = k^2 rho_i^2`, instead of that of long waves. One LU as before.
 - `FieldLines`: fields on a few poloidal planes of a torus, joined along the magnetic field lines. `derivative` is the

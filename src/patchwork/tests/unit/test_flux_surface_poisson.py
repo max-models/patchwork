@@ -289,6 +289,33 @@ def test_the_saturated_operator_is_symmetric_and_has_its_limit() -> None:
     np.testing.assert_allclose(large.solve(one), plain.solve(one), rtol=1e-6)
 
 
+@pytest.mark.parametrize("limit", [None, 30.0])
+def test_without_the_average_the_reaction_acts_on_every_wave(limit) -> None:
+    """In a slab: k^2 and the reaction for m = 0 as for m = 2, with either polarization."""
+    mesh = slab((64, 64))
+    settings = {
+        "coefficient": 2.0,
+        "reaction": 5.0,
+        "saturation": limit,
+        "toroidal": False,
+    }
+    solver = FluxSurfacePoisson(mesh, averaged=False, **settings)
+    zonal = FluxSurfacePoisson(mesh, **settings)
+    x, y = solver.nodes.coordinates.T
+    for mode in (0, 2):
+        wave = np.sin(np.pi * x) * np.cos(np.pi * mode * y)
+        ions = 2.0 * np.pi**2 * (1 + mode**2)
+        if limit is not None:
+            ions /= 1.0 + ions / limit
+        found = solver.solve(wave)
+        np.testing.assert_allclose(found, wave / (ions + 5.0), atol=2e-4)
+        np.testing.assert_allclose(solver.response(found), 5.0 * found)
+        if mode:
+            np.testing.assert_allclose(zonal.solve(wave), found, atol=1e-12)
+        else:  # the electrons do not answer it there
+            np.testing.assert_allclose(zonal.solve(wave), wave / ions, atol=2e-4)
+
+
 def test_the_volumes_are_those_of_the_torus() -> None:
     solver = FluxSurfacePoisson(
         mesh_of(solovev(), (32, 128)), coefficient=1.0, reaction=1.0
