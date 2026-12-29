@@ -9,6 +9,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `FluxSurfacePoisson(averaged=False)`: the reaction acts on the whole potential, for the waves around the torus, whose
   average over a flux surface is zero also where they have `m = 0` on a plane.
+- `LineModes`: operators on a uniform box, Dirichlet along one axis and periodic along the others, whose coefficients vary
+  along the first only. Every Fourier mode is a small dense matrix, which the caller combines and inverts (`stiffness`,
+  `diagonal`, `apply`). 20 x 40 x 10 cells take 0.1 ms per application, where an LU takes 90 ms to factorize.
 - `FluxSurfacePoisson(saturation=...)`: the polarization of ions with Larmor circles in the Padé form,
   `lambda b / (1 + b)` with `b = k^2 rho_i^2`, instead of that of long waves. One LU as before.
 - `FieldLines`: fields on a few poloidal planes of a torus, joined along the magnetic field lines. `derivative` is the
@@ -47,6 +50,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   combination of the last `k` solutions with the smallest residual (`patchwork.solvers.warm_start`). A smooth source that
   moves 0.2 cells per step takes 2 iterations instead of 5 with `k=6`; the noise of particles gains 0 to 1. Off by default.
 - Showcase notebooks with particle beams: ion extraction from a plasma, an einzel lens, a virtual cathode, a Pierce gun and the field at an emitter tip.
+- Showcase notebooks of other fields and of the numerical methods: heat along magnetic field lines around an X-point
+  (`NodalPoisson(mass="centered")`), cut-cell heat around a cylinder, heat in a composite material with a refined patch
+  following the gradient, mantle convection with a refined patch at the plume, and two-slit wave interference. Each film
+  shows the grid and the outlines of the patches, and each notebook checks the result against theory or a convergence
+  order.
 - `AMRHierarchy.cell_share(level)`: the cells of all patches over those of a uniform grid at that level. The showcase
   notebooks collect their films with `plasma_plots.Movie` instead of a class of their own.
 - `nodes_of_patches(patches)` of `CompositeNodes` and `DistributedNodes`: the node numbers of any number of patches in one

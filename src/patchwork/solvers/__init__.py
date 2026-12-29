@@ -38,6 +38,7 @@ from patchwork.solvers.distributed_multigrid import (
 )
 from patchwork.solvers.flux_surface_poisson import FluxSurfacePoisson
 from patchwork.solvers.joined_poisson import JoinedPoisson
+from patchwork.solvers.line_modes import LineModes
 from patchwork.solvers.multigrid import CompositeMultigrid, MultigridBackend
 from patchwork.solvers.nodal_poisson import NodalPoisson, solve_nodal_poisson
 from patchwork.solvers.poisson import solve_poisson
@@ -61,6 +62,7 @@ __all__ = [
     "DistributedMultigridBackend",
     "FFTBackend",
     "LUBackend",
+    "LineModes",
     "LinearSystem",
     "MultigridBackend",
     "FluxSurfacePoisson",

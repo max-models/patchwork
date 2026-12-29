@@ -27,7 +27,7 @@
     "section": "examples",
     "groups": {
       "showcase": {
-        "description": "Plasmas, beams, flows, fires, shocks and crystals, each computed on adaptive patches in one notebook."
+        "description": "Plasmas, beams, light, flows, heat, convection, shocks, crystals and the numerical methods behind them, each computed on adaptive patches in one notebook."
       },
       "showcase/plasma": {
         "label": "Plasma",
@@ -39,11 +39,23 @@
       "showcase/fluids": {
         "label": "Fluids and fire"
       },
+      "showcase/light": {
+        "label": "Light and quanta"
+      },
+      "showcase/materials": {
+        "label": "Materials and heat"
+      },
+      "showcase/earth": {
+        "label": "Earth and space"
+      },
       "showcase/waves": {
         "label": "Waves and shocks"
       },
       "showcase/patterns": {
-        "label": "Patterns, growth and light"
+        "label": "Patterns and growth"
+      },
+      "showcase/methods": {
+        "label": "Numerical methods"
       },
       "first_steps": {
         "label": "First steps",
