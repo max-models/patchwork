@@ -42,6 +42,7 @@ export default defineDocs({
 			'patchwork.fields.bsplines': 'Clamped splines in 1D',
 			'patchwork.fields.weighting': 'Deposit and gather',
 			'patchwork.fields.field': 'Halos, gradient, smoothing',
+			'patchwork.fields.uniform': 'Uniform mesh',
 			'patchwork.fields.edges': 'Edge fields and currents',
 			'patchwork.fields.faces': 'Field on faces',
 			'patchwork.fields.prescribed': 'Prescribed fields',

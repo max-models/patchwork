@@ -19,7 +19,7 @@ import cunumpy as xp
 import numpy as np
 import pytest
 
-from patchwork import CUBIC, LINEAR, QUADRATIC, Field
+from patchwork import CUBIC, LINEAR, QUADRATIC, Field, UniformMesh
 from patchwork.kernels.catalog import (
     KERNEL_NAMES,
     KERNELS,
@@ -85,12 +85,14 @@ def _compiled(name):
 def _field(ndim, periodic=None, components=1):
     shape = (13, 9, 7)[:ndim]
     return Field(
-        ndim=ndim,
+        UniformMesh(
+            ndim=ndim,
+            lower_bound=(-0.2, 0.1, 0.0)[:ndim],
+            upper_bound=(1.3, 0.7, 0.9)[:ndim],
+            num_gridpoints=shape,
+            periodic=periodic,
+        ),
         num_components=components,
-        lower_bound=(-0.2, 0.1, 0.0)[:ndim],
-        upper_bound=(1.3, 0.7, 0.9)[:ndim],
-        num_gridpoints=shape,
-        periodic=periodic,
     )
 
 

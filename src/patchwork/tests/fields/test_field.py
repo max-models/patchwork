@@ -10,7 +10,7 @@ import pytest
 from maybempi import MPI
 from simgeometry.objects import Circle, Rectangle
 
-from patchwork import LINEAR, BlockGrid, Bounds, Field
+from patchwork import LINEAR, BlockGrid, Bounds, Field, UniformMesh
 
 BoundsLike = tuple[float, ...]
 
@@ -25,10 +25,9 @@ def _as_numpy(data: xp.ndarray) -> np.ndarray:
 def test_set_inside_accepts_python_scalar() -> None:
     """Verify object fills coerce Python scalars to the field dtype."""
     field = Field(
-        ndim=2,
-        lower_bound=(0, 0),
-        upper_bound=(1, 1),
-        num_gridpoints=(3, 3),
+        UniformMesh(
+            ndim=2, lower_bound=(0, 0), upper_bound=(1, 1), num_gridpoints=(3, 3)
+        ),
         num_components=1,
     )
     rectangle = Rectangle(midpoint=(0.5, 0.5), side_lengths=(0.25, 0.25))
@@ -42,17 +41,19 @@ def test_set_inside_accepts_python_scalar() -> None:
 def test_set_inside_uses_the_node_positions_with_the_lower_bound() -> None:
     """The nodes inside a shape are found at their physical positions."""
     field = Field(
-        ndim=2,
-        lower_bound=(-1.0, 2.0),
-        upper_bound=(1.0, 4.0),
-        num_gridpoints=(21, 21),
+        UniformMesh(
+            ndim=2,
+            lower_bound=(-1.0, 2.0),
+            upper_bound=(1.0, 4.0),
+            num_gridpoints=(21, 21),
+        ),
         num_components=2,
     )
     circle = Circle(midpoint=(0.0, 3.0), radius=0.5)
 
     field.set_inside(circle, value=-5.0, component=1)
 
-    x, y = np.meshgrid(*field.get_grid_points(), indexing="ij")
+    x, y = np.meshgrid(*field.mesh.get_grid_points(), indexing="ij")
     inside = np.hypot(x, y - 3.0) < 0.5 - 1e-9
     data = field.local_with_halos
     assert np.all(data[..., 1][inside] == -5.0)
@@ -63,10 +64,9 @@ def test_set_inside_uses_the_node_positions_with_the_lower_bound() -> None:
 def test_linear_interpolation_matches_linear_analytic_function_1d() -> None:
     """Linear interpolation is exact for a linear analytic field."""
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        num_gridpoints=(9,),
+        UniformMesh(
+            ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=(9,)
+        ),
         num_components=1,
     )
     grid = xp.linspace(0.0, 1.0, 9)
@@ -81,10 +81,9 @@ def test_linear_interpolation_matches_linear_analytic_function_1d() -> None:
 def test_linear_scatter_matches_cloud_in_cell_weights_1d() -> None:
     """A point halfway between two nodes deposits equal CIC weights."""
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        num_gridpoints=(3,),
+        UniformMesh(
+            ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=(3,)
+        ),
         num_components=1,
     )
 
@@ -110,12 +109,14 @@ def test_linear_scatter_of_host_marker_arrays_matches_the_general_path(
 
     def make() -> Field:
         return Field(
-            ndim=ndim,
-            lower_bound=(0.0,) * ndim,
-            upper_bound=(1.0, 2.0, 3.0)[:ndim],
-            num_gridpoints=(5, 4, 6)[:ndim],
+            UniformMesh(
+                ndim=ndim,
+                lower_bound=(0.0,) * ndim,
+                upper_bound=(1.0, 2.0, 3.0)[:ndim],
+                num_gridpoints=(5, 4, 6)[:ndim],
+                periodic=(False,) * (ndim - 1) + (periodic,),
+            ),
             num_components=1,
-            periodic=(False,) * (ndim - 1) + (periodic,),
         )
 
     rng = np.random.default_rng(3)
@@ -139,10 +140,9 @@ def test_linear_scatter_of_host_marker_arrays_matches_the_general_path(
 def test_linear_scatter_accumulates_repeated_indices_1d() -> None:
     """Multiple points in the same cell must all contribute to the grid."""
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        num_gridpoints=(3,),
+        UniformMesh(
+            ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=(3,)
+        ),
         num_components=1,
     )
 
@@ -160,10 +160,9 @@ def test_linear_scatter_accumulates_repeated_indices_1d() -> None:
 def test_linear_scatter_accepts_single_point_component_values_1d() -> None:
     """A flat value list for one point maps to field components."""
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        num_gridpoints=(3,),
+        UniformMesh(
+            ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=(3,)
+        ),
         num_components=2,
     )
 
@@ -178,10 +177,9 @@ def test_linear_scatter_accepts_single_point_component_values_1d() -> None:
 def test_gradient_matches_linear_potential_1d() -> None:
     """The numerical gradient of a linear potential is exact."""
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        num_gridpoints=(11,),
+        UniformMesh(
+            ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=(11,)
+        ),
         num_components=1,
     )
     grid = xp.linspace(0.0, 1.0, 11)
@@ -195,12 +193,14 @@ def test_gradient_matches_linear_potential_1d() -> None:
 
 def test_gradient_of_a_2d_field_has_one_component_per_axis() -> None:
     field = Field(
-        ndim=2,
-        lower_bound=(0.0, 0.0),
-        upper_bound=(1.0, 2.0),
-        num_gridpoints=(11, 21),
+        UniformMesh(
+            ndim=2,
+            lower_bound=(0.0, 0.0),
+            upper_bound=(1.0, 2.0),
+            num_gridpoints=(11, 21),
+        )
     )
-    x, y = np.meshgrid(*field.get_grid_points(), indexing="ij")
+    x, y = np.meshgrid(*field.mesh.get_grid_points(), indexing="ij")
     field.set_field_data(3.0 * x - 2.0 * y)
 
     gradient = field.gradient()
@@ -214,13 +214,15 @@ def test_gradient_wraps_on_a_periodic_axis() -> None:
     """Across the seam the central difference uses the nodes on both sides."""
     n = 32
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(2 * np.pi,),
-        num_gridpoints=(n,),
-        periodic=True,
+        UniformMesh(
+            ndim=1,
+            lower_bound=(0.0,),
+            upper_bound=(2 * np.pi,),
+            num_gridpoints=(n,),
+            periodic=True,
+        )
     )
-    (x,) = field.get_grid_points()
+    (x,) = field.mesh.get_grid_points()
     field.set_field_data(np.sin(x))
 
     gradient = field.gradient().local[:, 0]
@@ -232,10 +234,9 @@ def test_gradient_wraps_on_a_periodic_axis() -> None:
 
 def test_gradient_needs_a_scalar_field() -> None:
     field = Field(
-        ndim=2,
-        lower_bound=(0.0, 0.0),
-        upper_bound=(1.0, 1.0),
-        num_gridpoints=4,
+        UniformMesh(
+            ndim=2, lower_bound=(0.0, 0.0), upper_bound=(1.0, 1.0), num_gridpoints=4
+        ),
         num_components=2,
     )
     with pytest.raises(ValueError, match="scalar field"):
@@ -256,10 +257,12 @@ def test_initialize_field_1d(
     """Verify one-dimensional field initialization."""
     ndim = 1
     field = Field(
-        ndim=ndim,
-        lower_bound=lower_bound,
-        upper_bound=upper_bound,
-        num_gridpoints=num_gridpoints,
+        UniformMesh(
+            ndim=ndim,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+            num_gridpoints=num_gridpoints,
+        ),
         num_components=num_components,
     )
 
@@ -285,10 +288,12 @@ def test_inpolate_field_1d(
     """Verify one-dimensional field interpolation."""
     ndim = 1
     field = Field(
-        ndim=ndim,
-        lower_bound=lower_bound,
-        upper_bound=upper_bound,
-        num_gridpoints=num_gridpoints,
+        UniformMesh(
+            ndim=ndim,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+            num_gridpoints=num_gridpoints,
+        ),
         num_components=num_components,
     )
 
@@ -316,10 +321,12 @@ def test_field_magic_methods_2d(
     # Initialize fields
     """Verify two-dimensional field arithmetic operations."""
     field1 = Field(
-        ndim=2,
-        lower_bound=lower_bound,
-        upper_bound=upper_bound,
-        num_gridpoints=num_gridpoints,
+        UniformMesh(
+            ndim=2,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+            num_gridpoints=num_gridpoints,
+        ),
         num_components=num_components,
     )
     field2 = field1.copy()
@@ -431,12 +438,14 @@ def test_field_vector_operations() -> None:
 def test_field_smoothing_filters_reduce_peak(filter_name: str) -> None:
     """Smoothing filters spread an impulse while preserving periodic total mass."""
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        num_gridpoints=(33,),
+        UniformMesh(
+            ndim=1,
+            lower_bound=(0.0,),
+            upper_bound=(1.0,),
+            num_gridpoints=(33,),
+            periodic=True,
+        ),
         num_components=1,
-        periodic=True,
     )
     impulse = xp.zeros((33,), dtype=float)
     impulse[16] = 1.0
@@ -454,12 +463,14 @@ def test_field_smoothing_filters_reduce_peak(filter_name: str) -> None:
 def test_field_smoothing_single_component_only() -> None:
     """Component-selective smoothing leaves other components unchanged."""
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        num_gridpoints=(9,),
+        UniformMesh(
+            ndim=1,
+            lower_bound=(0.0,),
+            upper_bound=(1.0,),
+            num_gridpoints=(9,),
+            periodic=True,
+        ),
         num_components=2,
-        periodic=True,
     )
     comp0 = xp.zeros((9,), dtype=float)
     comp0[4] = 1.0
@@ -488,10 +499,12 @@ def test_field_io(
 
     # Initialize fields
     field1 = Field(
-        ndim=ndim,
-        lower_bound=lower_bound,
-        upper_bound=upper_bound,
-        num_gridpoints=num_gridpoints,
+        UniformMesh(
+            ndim=ndim,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+            num_gridpoints=num_gridpoints,
+        ),
         num_components=3,
     )
     field1.set_field_data(data=3.0)
@@ -501,9 +514,9 @@ def test_field_io(
     field1.export(file_path=file_path)
     field2 = Field.load(file_path=file_path)
     assert field2.num_components == 3
-    assert field2.num_gridpoints == field1.num_gridpoints
-    assert np.allclose(field2.lower_bound, lower_bound)
-    assert np.allclose(field2.upper_bound, upper_bound)
+    assert field2.mesh.num_gridpoints == field1.mesh.num_gridpoints
+    assert np.allclose(field2.mesh.lower_bound, lower_bound)
+    assert np.allclose(field2.mesh.upper_bound, upper_bound)
     assert xp.allclose(field2.local_with_halos, 3.0)
 
 
@@ -524,7 +537,7 @@ def test_export_and_load_keep_the_values_and_the_periodic_axes(
     loaded = Field.load(tmp_path / "field.nc")
 
     assert loaded.num_components == num_components
-    assert tuple(bool(p) for p in loaded.periodic) == (True, False)
+    assert tuple(bool(p) for p in loaded.mesh.periodic) == (True, False)
     np.testing.assert_array_equal(loaded.to_numpy(), field.to_numpy())
 
 
@@ -559,9 +572,9 @@ def test_stored_block_with_halo_nodes_deposits_and_interpolates_as_the_whole_gri
         "periodic": periodic,
         "comm": MPI.COMM_SELF,
     }
-    bare = Field(**kwargs)
-    padded = Field(**kwargs, num_ghost_points=1)
-    stored = padded.block_grid(cpu=True)
+    bare = Field(UniformMesh(**kwargs))
+    padded = Field(UniformMesh(**kwargs, num_ghost_points=1))
+    stored = padded.mesh.block_grid(cpu=True)
     assert tuple(stored.num_gridpoints) == tuple(n + 2 for n in shape)
     assert stored.periodic == (False,) * ndim
 
@@ -601,8 +614,12 @@ def test_derived_fields_keep_the_subclass() -> None:
 
 
 def test_arithmetic_with_a_field_on_another_grid_raises() -> None:
-    field = Field(ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=5)
-    other = Field(ndim=1, lower_bound=(0.0,), upper_bound=(2.0,), num_gridpoints=5)
+    field = Field(
+        UniformMesh(ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=5)
+    )
+    other = Field(
+        UniformMesh(ndim=1, lower_bound=(0.0,), upper_bound=(2.0,), num_gridpoints=5)
+    )
     with pytest.raises(ValueError, match="upper_bound"):
         field.dot(other)
     with pytest.raises(TypeError, match="expected a Field"):
@@ -611,23 +628,27 @@ def test_arithmetic_with_a_field_on_another_grid_raises() -> None:
 
 def test_block_grid_of_an_undivided_field_is_the_grid() -> None:
     field = Field(
-        ndim=2,
-        lower_bound=(-1.0, 0.0),
-        upper_bound=(1.0, 3.0),
-        num_gridpoints=(5, 7),
-        periodic=(True, False),
+        UniformMesh(
+            ndim=2,
+            lower_bound=(-1.0, 0.0),
+            upper_bound=(1.0, 3.0),
+            num_gridpoints=(5, 7),
+            periodic=(True, False),
+        )
     )
-    grid = field.block_grid(cpu=True)
+    grid = field.mesh.block_grid(cpu=True)
 
     np.testing.assert_allclose(grid.bounds.lower_bound, [-1.0, 0.0])
     np.testing.assert_allclose(grid.grid_spacing, [0.4, 0.5])  # periodic: n cells
     assert tuple(grid.num_gridpoints) == (5, 7)
     assert grid.periodic == (True, False)
-    assert field.block_grid(cpu=True) is grid  # cached
+    assert field.mesh.block_grid(cpu=True) is grid  # cached
 
 
 def test_set_field_data_rejects_a_wrong_shape_and_component() -> None:
-    field = Field(ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=5)
+    field = Field(
+        UniformMesh(ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=5)
+    )
     with pytest.raises(ValueError, match="Expected data of shape"):
         field.set_field_data(np.zeros(7))
     with pytest.raises(IndexError):
@@ -636,7 +657,9 @@ def test_set_field_data_rejects_a_wrong_shape_and_component() -> None:
 
 def test_repr_names_the_grid() -> None:
     field = Field(
-        ndim=2, lower_bound=(0.0, 0.0), upper_bound=(1.0, 1.0), num_gridpoints=3
+        UniformMesh(
+            ndim=2, lower_bound=(0.0, 0.0), upper_bound=(1.0, 1.0), num_gridpoints=3
+        )
     )
     assert repr(field).startswith("Field(ndim=2, num_gridpoints=(3, 3)")
     assert "stored block (3, 3, 1)" in str(field)
@@ -649,9 +672,9 @@ def test_bounds_is_a_named_pair() -> None:
 
 def test_a_scalar_field_broadcasts_over_the_components() -> None:
     kwargs = {"ndim": 2, "lower_bound": (0.0, 0.0), "upper_bound": (1.0, 1.0)}
-    vector = Field(num_gridpoints=4, num_components=3, **kwargs)
+    vector = Field(UniformMesh(num_gridpoints=4, **kwargs), num_components=3)
     vector.set_field_data(np.arange(4 * 4 * 3, dtype=float).reshape(4, 4, 3))
-    scale = Field(num_gridpoints=4, **kwargs)
+    scale = Field(UniformMesh(num_gridpoints=4, **kwargs))
     scale.set_field_data(np.full((4, 4), 2.0))
 
     for result in (vector / scale, scale * vector, vector - scale, scale - vector):
@@ -664,7 +687,7 @@ def test_a_scalar_field_broadcasts_over_the_components() -> None:
         vector.local[..., 1], 2.0 * (3 * np.arange(16) + 1).reshape(4, 4)
     )
 
-    two = Field(num_gridpoints=4, num_components=2, **kwargs)
+    two = Field(UniformMesh(num_gridpoints=4, **kwargs), num_components=2)
     with pytest.raises(ValueError, match="cannot combine"):
         vector + two
     with pytest.raises(ValueError, match="cannot update"):
@@ -672,7 +695,9 @@ def test_a_scalar_field_broadcasts_over_the_components() -> None:
 
 
 def test_a_whole_field_keeps_its_layout_when_cut() -> None:
-    field = Field(ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=5)
+    field = Field(
+        UniformMesh(ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=5)
+    )
     data = field.field_data
     field.set_node_cuts(((0, 2, 5),))
     assert field.field_data is data

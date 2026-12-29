@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `UniformMesh`: the uniform grid of a `Field`, which several fields share. It is an mpiarray `Grid` that does not change.
+  `patchwork.fields.mesh` has the interfaces `Mesh` and `FieldStorage` with all that `Field` asks of a mesh.
 - `warm_start=k` of `MultigridBackend`, `DistributedMultigridBackend` and `CellMultigridBackend`: each solve starts from the
   combination of the last `k` solutions with the smallest residual (`patchwork.solvers.warm_start`). A smooth source that
   moves 0.2 cells per step takes 2 iterations instead of 5 with `k=6`; the noise of particles gains 0 to 1. Off by default.
@@ -83,6 +85,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `Field` has a mesh instead of being a grid: `Field(UniformMesh(ndim, lower_bound, ...), num_components=3)`, and
+  `field.mesh.grid_spacing`, `field.mesh.get_grid_points()`, `field.mesh.block_grid()`, `field.mesh.comm`, ... for what was on the field.
+  `Field.on_grid` and `Field.from_array` take the same arguments as before. `Field.set_node_cuts` gives the field a new mesh.
+- Every operation on fields checks that their meshes are equal and names the difference: arithmetic between fields with other bounds or periodic
+  axes raises, where it went through before. Bounds are equal within 1e-6 of the side length, no longer within an absolute 1e-8.
+- `Field.gradient` of a split field exchanges one layer of halo nodes instead of gathering the whole field on every rank, with the
+  same bits. `gradient` and `magnitude` of a float32 field are float32.
+- NumPy ufuncs broadcast a scalar field over a vector field, as the operators do.
+- `Field.deposit_density` and `node_volumes` also exchange the halo nodes of an undivided periodic grid that has them; the charge in
+  them was lost.
 - `backend="auto"` of `NodalPoisson` takes the FFT with its body correction for every uniform box with bodies of more than
   `AUTO_LU_UNKNOWNS` (2000) unknowns. It took the multigrid below 65,536 unknowns, which is 6 to 30 times slower: 256 x 256
   cells with two electrodes 14.0 against 2.6 ms per solve. `CAPACITANCE_MIN_UNKNOWNS` is gone;
