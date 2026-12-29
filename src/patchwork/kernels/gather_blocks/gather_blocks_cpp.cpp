@@ -17,11 +17,12 @@ extern "C" void gather_blocks(
     with_degree(degree, [&](auto p) {
         constexpr int P = decltype(p)::value;
         const i64 ndim = rel_shape[0], markers = rel_shape[1];
-        // the unused axes keep one node of weight 1 and no stride
-        i64 size[3] = {1, 1, 1}, node[3][4] = {};
-        double weight[3][4] = {{1.0}, {1.0}, {1.0}};
-        for (i64 a = 0; a < ndim; ++a) size[a] = P + 1;
+#pragma omp parallel for schedule(dynamic, 4096) if (markers >= MIN_PARALLEL_GATHER)
         for (i64 i = 0; i < markers; ++i) {
+            // the unused axes keep one node of weight 1 and no stride
+            i64 size[3] = {1, 1, 1}, node[3][4] = {};
+            double weight[3][4] = {{1.0}, {1.0}, {1.0}};
+            for (i64 a = 0; a < ndim; ++a) size[a] = P + 1;
             for (i64 a = 0; a < ndim; ++a) {
                 Spline<P>::fill(rel[a * markers + i], count[a * markers + i], 0, node[a],
                                 weight[a]);
