@@ -274,6 +274,7 @@ class CompositeNodes:
         volumes: Control volume of every node: a share of each cell around it
             (a half in 1D, a quarter in 2D).
         hanging: Whether a node is hanging (interpolated from other nodes).
+        hanging_rows: The rows of ``T`` of the hanging nodes, in their order.
         reduction: The interpolation ``T``: ``T @ u`` fills the hanging nodes of
             ``u`` from the others (which it leaves unchanged).
     """
@@ -304,7 +305,47 @@ class CompositeNodes:
         position = np.minimum(position, self.num_nodes - 1)
         return np.where(self._keys[position] == keys, position, -1)
 
-    def _number(self, keys: np.ndarray) -> None:
+    def _keys_of_corner(
+        self, corner: np.ndarray, first: np.ndarray | None = None
+    ) -> np.ndarray:
+        """The lattice keys (`_key`) of one ``corner`` ``(ndim,)`` of all leaf cells.
+
+        ``first`` holds the keys of the lower corner, for all the others.
+        """
+        if first is None:
+            return self._key(*self.cell_lower.T)
+        if not corner.any():
+            return first
+        step, stride = 0, 1
+        for axis in reversed(range(self.ndim)):
+            step += int(corner[axis]) * stride
+            stride *= int(self._cells[axis]) + 1
+        keys = self.cell_span * np.int64(step)
+        keys += first
+        stride = 1
+        for axis in reversed(range(self.ndim)):
+            if corner[axis] and self._periodic[axis]:
+                # the last cells of a periodic axis end at its first nodes
+                end = self.cell_lower[:, axis] + self.cell_span == self._cells[axis]
+                keys[end] -= int(self._cells[axis]) * stride
+            stride *= int(self._cells[axis]) + 1
+        return keys
+
+    def _corner_keys(self, cells: np.ndarray | slice) -> np.ndarray:
+        """The lattice keys (`_key`) of the corners of ``cells``, ``(m, 2**ndim)``."""
+        offsets = _corner_offsets(self.ndim)
+        lower, span = self.cell_lower[cells], self.cell_span[cells]
+        keys = np.zeros((lower.shape[0], offsets.shape[0]), dtype=np.int64)
+        for axis in range(self.ndim):
+            values = lower[:, None, axis] + span[:, None] * (offsets[None, :, axis])
+            if self._periodic[axis]:
+                values %= self._cells[axis]
+            keys *= int(self._cells[axis]) + 1
+            keys += values
+            del values
+        return keys
+
+    def _number(self) -> None:
         """Number the distinct lattice keys of the cell corners in increasing order.
 
         Sets `num_nodes`, `cell_corners` and the sorted keys. Where
@@ -315,17 +356,26 @@ class CompositeNodes:
         size = int(np.prod(self._cells + 1))
         self._table: np.ndarray | None = None
         #: Whether the nodes were numbered with the lattice table (else by sorting).
-        self._by_table = size <= _DENSE_TABLE_FACTOR * keys.size
+        corners = _corner_offsets(self.ndim)
+        count = self.cell_span.size
+        self._by_table = size <= _DENSE_TABLE_FACTOR * count * corners.shape[0]
         if self._by_table:
+            # one corner of the cells at a time: their keys together are the largest arrays
+            # of the numbering
             present = np.zeros(size, dtype=bool)
-            present[keys.reshape(-1)] = True
+            first = self._keys_of_corner(corners[0])
+            for corner in corners:
+                present[self._keys_of_corner(corner, first)] = True
             self._keys = np.flatnonzero(present)
             # 32-bit node numbers where they fit: the table covers the lattice
             table = np.full(size, -1, dtype=index_type(self._keys.size))
             table[self._keys] = np.arange(self._keys.size)
             self._table = table
-            self.cell_corners = table[keys]
+            self.cell_corners = np.empty((count, corners.shape[0]), dtype=table.dtype)
+            for k, corner in enumerate(corners):
+                self.cell_corners[:, k] = table[self._keys_of_corner(corner, first)]
         else:
+            keys = self._corner_keys(slice(None))
             self._keys, inverse = np.unique(keys, return_inverse=True)
             self.cell_corners = inverse.reshape(keys.shape).astype(
                 index_type(self._keys.size)
@@ -511,7 +561,7 @@ class CompositeNodes:
         #: weights, before the corners that hang themselves are replaced.
         self._constraints = found
         if found is None:
-            self.reduction = sparse.csr_matrix(sparse.identity(n))
+            self.hanging_rows = sparse.csr_matrix((0, n))
             if change is not None:
                 assert near is not None
                 change.moved_rows = np.zeros(n, dtype=bool)
@@ -554,36 +604,10 @@ class CompositeNodes:
         else:
             raise RuntimeError("the hanging-node constraints do not close")
         rows.sort_indices()
-        counts = np.ones(n, dtype=np.intp)  # 32 bits in Pyodide: `repeat` takes no more
-        counts[slave] = np.diff(rows.indptr)
-        indptr = np.concatenate(([0], np.cumsum(counts)))
-        filled = np.repeat(self.hanging, counts)
-        integer = index_type(max(n, int(indptr[-1])))
-        indices = np.empty(filled.size, dtype=integer)
-        data = np.ones(filled.size)
-        indices[filled] = rows.indices
-        data[filled] = rows.data
-        indices[~filled] = np.flatnonzero(~self.hanging)
-        self.reduction = sparse.csr_matrix(
-            (data, indices, indptr.astype(integer)), shape=(n, n)
-        )
+        self.hanging_rows = rows
         if change is not None:
             assert near is not None
             self._mark_moved_rows(change, near)
-
-    def _corner_keys(self, cells: np.ndarray | slice) -> np.ndarray:
-        """The lattice keys (`_key`) of the corners of ``cells``, ``(m, 2**ndim)``."""
-        offsets = _corner_offsets(self.ndim)
-        lower, span = self.cell_lower[cells], self.cell_span[cells]
-        keys = np.zeros((lower.shape[0], offsets.shape[0]), dtype=np.int64)
-        for axis in range(self.ndim):
-            values = lower[:, None, axis] + span[:, None] * (offsets[None, :, axis])
-            if self._periodic[axis]:
-                values %= self._cells[axis]
-            keys *= int(self._cells[axis]) + 1
-            keys += values
-            del values
-        return keys
 
     def _splice_cells(self, change: NodeChange) -> None:
         """The leaf cells and nodes after a move: the old ones outside its region, new in it."""
@@ -849,12 +873,22 @@ class CompositeNodes:
             gone = change.to_new[change.old.cell_corners[change.cells_gone()]]
             corners[gone[gone >= 0]] = True
             around = any_corner(corners, self.cell_corners)
-        self.volumes = np.bincount(
-            self.cell_corners[around].reshape(-1),
-            weights=np.repeat(sizes[around] / parts, parts),
-            minlength=self.num_nodes,
-        ).astype(float)  # integers where no cell changed (a move of ranks only)
-        if change is not None:
+        shares = sizes[around] / parts
+        if change is None:
+            # one corner of the cells at a time takes less memory
+            self.volumes = np.zeros(self.num_nodes)
+            for corner in range(parts):
+                self.volumes += np.bincount(
+                    self.cell_corners[:, corner],
+                    weights=shares,
+                    minlength=self.num_nodes,
+                )
+        else:
+            self.volumes = np.bincount(
+                self.cell_corners[around].reshape(-1),
+                weights=np.repeat(shares, parts),
+                minlength=self.num_nodes,
+            ).astype(float)  # integers where no cell changed (a move of ranks only)
             stays = np.flatnonzero(change.to_new >= 0)
             place = change.to_new[stays]
             same = ~corners[place]
@@ -912,27 +946,34 @@ class CompositeNodes:
         if change is None:
             # the lattice table of the numbering serves the lookups of the
             # hanging nodes too
-            self._number(self._corner_keys(slice(None)))
+            self._number()
             assert self._keys is not None
             # the lattice table has served the numbering: `_lookup` searches the
             # sorted keys from here on (a coarser level's nodes are found by
             # their lattice coordinates and the leaf map, not the table)
             self._table = None
-            self.lattice = np.column_stack(
-                np.unravel_index(self._keys, tuple(int(n) + 1 for n in self._cells))
-            ).astype(index_type(int(self._cells.max()) + 1))
+            self.lattice = np.empty(
+                (self.num_nodes, ndim), dtype=index_type(int(self._cells.max()) + 1)
+            )
+            rest = self._keys
+            for axis in range(ndim - 1, 0, -1):
+                # `//` by a number is much faster than `np.divmod`
+                size = int(self._cells[axis]) + 1
+                along = rest // size
+                self.lattice[:, axis] = rest - along * size
+                rest = along
+            self.lattice[:, 0] = rest
         if hierarchy.mapped:
             self.coordinates = self._physical(
                 self._origin + self.lattice * self._spacing
             )
         else:
             # on a graded axis the base nodes to the last bit, the ends on the bounds
-            self.coordinates = np.column_stack(
-                [
-                    hierarchy.node_positions(self._finest, axis)[self.lattice[:, axis]]
-                    for axis in range(self.ndim)
-                ]
-            )
+            self.coordinates = np.empty((self.num_nodes, ndim))
+            for axis in range(ndim):
+                self.coordinates[:, axis] = hierarchy.node_positions(
+                    self._finest, axis
+                )[self.lattice[:, axis]]
 
         if self.mapped:
             mapping = hierarchy.map
@@ -958,6 +999,7 @@ class CompositeNodes:
                     np.prod(self._spacing)
                 )
         self._leaf_map: np.ndarray | None = None
+        self._reduction: sparse.csr_matrix | None = None
         self._find_hanging_nodes(change)
         self._num_patches = len(hierarchy.patches)
         self._patch_nodes: dict[tuple, np.ndarray] = {}
@@ -979,6 +1021,31 @@ class CompositeNodes:
         self._keys = None
         # the distributed transports (`owned`, `deposit_owned`), made when first used
         self._owned_deposit: OwnedDeposit | None = None
+
+    def _all_rows(self) -> sparse.csr_matrix:
+        """`hanging_rows` between the rows of the other nodes, which are the identity."""
+        n, rows = self.num_nodes, self.hanging_rows
+        slave = np.flatnonzero(self.hanging)
+        if not slave.size:
+            return sparse.csr_matrix(sparse.identity(n))
+        counts = np.ones(n, dtype=np.intp)  # 32 bits in Pyodide: `repeat` takes no more
+        counts[slave] = np.diff(rows.indptr)
+        indptr = np.concatenate(([0], np.cumsum(counts)))
+        filled = np.repeat(self.hanging, counts)
+        integer = index_type(max(n, int(indptr[-1])))
+        indices = np.empty(filled.size, dtype=integer)
+        data = np.ones(filled.size)
+        indices[filled] = rows.indices
+        data[filled] = rows.data
+        indices[~filled] = np.flatnonzero(~self.hanging)
+        return sparse.csr_matrix((data, indices, indptr.astype(integer)), shape=(n, n))
+
+    @property
+    def reduction(self) -> sparse.csr_matrix:
+        """The interpolation ``T`` of all nodes, built when it is first asked for."""
+        if self._reduction is None:
+            self._reduction = self._all_rows()
+        return self._reduction
 
     # Lazy leaf-cell geometry and ranks -----------------------------------------#
     @property

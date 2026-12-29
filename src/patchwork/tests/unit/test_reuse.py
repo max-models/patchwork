@@ -160,7 +160,11 @@ def test_nodal_poisson_reuses_numbering_sparsity_and_multigrid(backend: str) -> 
     options = {
         "faces": faces,
         "coefficient": 1.0,
-        "backend": ("lu" if backend == "lu" else MultigridBackend(rtol=1.0e-12)),
+        "backend": (
+            "lu"
+            if backend == "lu"
+            else MultigridBackend(rtol=1.0e-12, matrix_free=False)
+        ),
     }
     solver = NodalPoisson(mesh, **options)
     original_solver = solver.solver
@@ -861,7 +865,12 @@ def _solver_of(kind: str, mesh: AMRHierarchy, options: dict, backend: str):
         tight = {"rtol": 1.0e-12}
         return CellOperator(mesh, backend=backend, **tight, **options), {}
     given = {}
-    chosen = MultigridBackend(rtol=1.0e-12) if backend == "multigrid" else backend
+    # with the matrices, whose rows a move keeps (`test_stencil_multigrid` has the others)
+    chosen = (
+        MultigridBackend(rtol=1.0e-12, matrix_free=False)
+        if backend == "multigrid"
+        else backend
+    )
     if callable(options.get("coefficient")):
         centers = CompositeNodes(mesh).cell_centers
         given = {"coefficient": options["coefficient"](*centers.T)}
@@ -1135,7 +1144,8 @@ def test_a_wall_changes_its_condition_next_to_a_patch_that_stays(
 ) -> None:
     # nodes hang from the nodes of the wall
     after = Dirichlet(0.0) if isinstance(before, Neumann) else Neumann(0.0)
-    options = {"reaction": 1.0, "mass": mass, "backend": backend}
+    chosen = MultigridBackend(matrix_free=False) if backend == "multigrid" else backend
+    options = {"reaction": 1.0, "mass": mass, "backend": chosen}
     wall = ((4, 6), (0, 2))
     old = _with_patches(wall, ((10, 12), (4, 6)), base=16, ratio=ratio)
     new = _with_patches(wall, ((12, 14), (12, 14)), base=16, ratio=ratio)
@@ -1344,7 +1354,9 @@ def test_a_node_that_hangs_from_hanging_ones_takes_a_linear_function(
         hierarchy.add_patch(1, ((first, first + 4),) + ((24, 28),) * (ndim - 1))
         return hierarchy
 
-    solver = NodalPoisson(mesh(4 if moved else 20), backend="multigrid")
+    solver = NodalPoisson(
+        mesh(4 if moved else 20), backend=MultigridBackend(matrix_free=False)
+    )
     if moved:
         solver = solver.rebuild(mesh(20))
         assert solver.assembled_rows < solver.free.size
@@ -1361,6 +1373,7 @@ NO_COMPILER_CHECK = """
 import numpy as np
 from patchwork import AMRHierarchy, CellOperator, NodalPoisson
 from patchwork.kernels import cells_touching, splice_cells, splice_rows, transpose_rows
+from patchwork.solvers.multigrid import MultigridBackend
 
 def mesh(last):
     h = AMRHierarchy(base_shape=(32, 32))
@@ -1369,7 +1382,7 @@ def mesh(last):
     return h
 
 for make in (
-    lambda h: NodalPoisson(h, backend="multigrid"),
+    lambda h: NodalPoisson(h, backend=MultigridBackend(matrix_free=False)),
     lambda h: CellOperator(h, reaction=1.0, backend="multigrid"),
 ):
     old, new = mesh(20), mesh(24)

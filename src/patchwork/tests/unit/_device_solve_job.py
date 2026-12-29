@@ -40,7 +40,8 @@ def poisson(
             f"{axis}_{side}" for axis in "xyz"[:ndim] for side in ("lower", "upper")
         ]
         faces = {name: Neumann(0.0) for name in names}
-    options = {"coarsest_unknowns": 5, **options}
+    # the device runs the assembled multigrid: the same one on the host
+    options = {"coarsest_unknowns": 5, "matrix_free": False, **options}
     return NodalPoisson(mesh, faces=faces, backend=MultigridBackend(**options))
 
 

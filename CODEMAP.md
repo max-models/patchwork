@@ -63,6 +63,7 @@ src/patchwork/
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
     reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
+    stencil_multigrid.py StencilMultigrid: the nodal multigrid without matrices (plain Cartesian cases)
     warm_start.py        SolutionHistory: a starting guess from the last solutions (warm_start= of the multigrids)
     device_cycle.py      DeviceCycle: the Chebyshev V-cycle on the GPU, a list of bound launches
     device_krylov.py     gmres_cycle: GMRES on the device with one read per iteration (CellMultigrid)
@@ -75,6 +76,8 @@ src/patchwork/
     locate_points/  cell_keys/  owner_points/  owner_masks/  deposit_nodes/
     deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/  gather_blocks/  multigrid_vcycle/  csr_cg_step/
     csr_apply/  csr_relax/  csr_smooth/  cg_update/  (the multigrid split over the ranks)
+    stencil_nodes/  stencil_apply/  stencil_cycle/  stencil_cg/  (the nodal multigrid without matrices; shared code
+                         in stencil_levels.hpp and _stencil_numpy.py, which documents the arrays)
     gather_linear_*  scatter_linear_*  gather_quadratic_* ...  scatter_patches_*  gather_patches_*
                          (catalog.py lists the field kernels)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
@@ -293,6 +296,12 @@ from `LeafLattice` without any `CompositeNodes`, `_Level` per level, ghosts by
 persistent messages in `_Halo`; kernels on each rank's threads: `csr_smooth`, single-precision Chebyshev, by
 default or `csr_relax` for Gauss--Seidel, `csr_apply` for products and transfers, `cg_update`) and runs the levels below on every rank
 (`VCycle`).
+
+`NodalPoisson(backend="multigrid")` takes `StencilMultigrid` (`solvers/stencil_multigrid.py`) instead where `why_assembled`
+returns `None`: lumped, Cartesian, 2D or 3D, ratio 2, one coefficient, a reaction that is not negative, no bodies, Chebyshev
+smoothing, and a compiler (`matrix_free=True` forces the NumPy kernels). Its vectors hold every node of every patch, its operators are stencils on the patches plus lists of the other nodes
+(`StencilLevels`), and `stiffness`, `matrix` and `system` of the solver are assembled when first read (`NodalPoisson.__getattr__`).
+`MultigridBackend(matrix_free=False)` always assembles.
 
 Kernels (`src/patchwork/kernels/`): each folder has `__init__.py` defining
 `kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=...)`, plus
