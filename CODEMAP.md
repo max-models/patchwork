@@ -167,7 +167,8 @@ the leaf cells (cells not covered by a finer patch):
 - `PolarSplines` (`spaces/polar.py`), not on a hierarchy: `num_dofs`, `extraction(form)`, `gradient`,
   `curl`, `divergence`; `extend`/`restrict` to and from the tensor grid; markers with `deposit`,
   `evaluate`, `gather`, `gather_gradient`; `evaluation`, `edge_evaluation` (matrices at logical points).
-  `PolarIntegrals` (`spaces/polar_integrals.py`): `mass(form)`, `volumes`, `load(f)` and their factors.
+  `PolarIntegrals` (`spaces/polar_integrals.py`): `mass(form)`, `volumes`, `load(f)` and their factors;
+  `net_charge(f)`, the integral of a function that may jump, with a bound of its error.
 - `CompositeCells` (`spaces/cells.py`): leaf cells, volumes, `faces(axis)`,
   `boundary(axis)`, `face_metric`, `locate`, `evaluate`, `from_patches`,
   `to_patches`, `deposit` / `gather` (Q0 markers, with `cut_cells=` and MPI `comm`);
@@ -219,7 +220,7 @@ Solvers (`src/patchwork/solvers/`):
   that only assembles; `joins` are pairs of `(block, face or faces)`; a sparse LU of the joint matrix; `solve`,
   `set_coefficient`, `flux`.
 - `PolarPoisson` (`solvers/polar_poisson.py`): `-div(eps grad phi) = rho` on `PolarSplines`, a sparse LU per
-  mode of the third axis; `wall` a `Dirichlet` or `Neumann()`; `solve(source | charge=)`.
+  mode of the third axis; `wall` a `Dirichlet` or `Neumann()` (a neutral source only); `solve(source | charge=)`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
   `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
   (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.

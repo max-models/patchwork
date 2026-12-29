@@ -247,6 +247,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `PolarPoisson.solve(source)` with a natural wall refused neutral sources with a jump or a narrow peak, such as a uniform beam
+  less its mean. The net charge is now taken on finer points, with a bound of its error at jumps (`PolarIntegrals.net_charge`).
+  A net charge above about 2 % of the absolute one is still refused (a few percent on the coarsest meshes), and so is a source that
+  the mesh does not resolve; the messages say what to do.
 - `curve_ranks` (`placement="morton"` and `"hilbert"`) no longer leaves the rest of the curve to the last rank, which on
   512 ranks held up to 3.3 times the mean number of cells. Every rank now takes an equal share of what is left.
 - Kernels built without OpenMP (Apple clang on macOS) skipped their loops when more than one thread was asked for: the multigrid of
