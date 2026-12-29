@@ -73,6 +73,7 @@ its two sides. That is exact for linear fields and for the uniform axial field
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -289,12 +290,22 @@ AUTO_LU_UNKNOWNS_ON_DEVICE = 4096
 #: setup is at least 10 times faster, but below the limit no rank waits for another.
 AUTO_LU_UNKNOWNS_ON_RANKS = 40000
 
-#: The iterations after which ``"auto"`` on several ranks goes on with the LU, whose time does
-#: not depend on the operator: with a jump of 100 in the coefficient the multigrid takes 16 to
-#: 34 iterations, 2.6 to 4.9 times the LU's solve on one thread and 0.9 to 4.3 times on 4. The
-#: LU pays off after 9 to 17 solves on one thread; with a new coefficient before every solve it
-#: takes 6 to 16 times as long (510 to 560 instead of 35 to 90 ms at 164000 cells).
-AUTO_ITERATIONS_ON_RANKS = 11
+#: What `CellOperator(backend="auto")` counts to leave the compiled multigrid for the LU: a
+#: solve of the LU takes as long as about 6 iterations of the multigrid (3 to 9 on one
+#: thread), and as 16 (8 to 34) with more threads above `AUTO_THREADED_CELLS` cells.
+#: Counted and not timed, so that a run repeats itself and every rank decides alike.
+AUTO_LU_SOLVE = 6.0
+AUTO_LU_SOLVE_THREADED = 16.0
+AUTO_THREADED_CELLS = 65_000
+
+#: The setup of the LU, assembly included, in solves of the LU (23 to 51). ``"auto"`` goes on
+#: with the LU once the solves with one coefficient have cost this much more than the LU's:
+#: after 7 to 22 solves with a jump of 100 in the coefficient on one thread.
+AUTO_LU_SETUP = 32.0
+
+#: Solves of up to this many iterations do not count: smooth coefficients take 7 or 8, where
+#: the LU gains little and needs about 10 times the memory.
+AUTO_FAST_ITERATIONS = 11
 
 #: Below this many leaf cells the compiled structured-cell solver is not used:
 #: the compact Python multigrid has less setup and is the reference on small meshes.
@@ -1026,7 +1037,8 @@ class CellAutoBackend:
 
     In 3D the limit is `AUTO_LU_UNKNOWNS_3D`, and for CuPy sources at most
     `AUTO_LU_UNKNOWNS_ON_DEVICE`. The compiled multigrid of `CellOperator` does not go
-    through here: where it fits, it is taken above `FAST_MULTIGRID_MIN_CELLS` cells.
+    through here: where it fits, it is taken above `FAST_MULTIGRID_MIN_CELLS` cells, and
+    left for the LU once many slow solves with one coefficient would have paid for it.
 
     On a mapped hierarchy or a complex operator it takes the LU. On several ranks too,
     unless `CellOperator` can take its compiled multigrid, which it does above
@@ -1282,8 +1294,12 @@ class CellOperator:
     for every iterative backend (documented rule); mapped hierarchies
     refuse the iterative backends with a clear error and
     ``"auto"`` takes the LU there, as on small meshes.
-    For many solves with one operator on one thread, ``"lu"`` can be the faster choice: about
-    2 times on small meshes, 3 to 6 times with a jump of 100 in the coefficient.
+    Where the compiled multigrid takes many iterations (16 to 34 with a jump of 100 in the
+    coefficient), ``"auto"`` counts them and goes on with the LU once the solves with one
+    coefficient have cost as much more than the LU's as its setup takes (`AUTO_LU_SETUP`),
+    after 7 to 22 solves on one thread. It goes back at a new coefficient if the last one had
+    too few solves to pay for the LU. For many solves with a smooth coefficient on one thread
+    and a small mesh, ``"lu"`` can be about 2 times faster.
     On one rank ``"auto"`` goes on with the LU once `CellMultigrid` does not converge, as on
     strongly indefinite operators (a large negative reaction); ``"multigrid"`` raises there.
 
@@ -1291,9 +1307,8 @@ class CellOperator:
     Only where the compiled multigrid fits (one centred ``n x n`` patch per level, a
     constant reaction, constant conditions, no bodies) rank 0 solves with it and sends the
     solution to the others: with ``"multigrid"``, and with ``"auto"`` above
-    `AUTO_LU_UNKNOWNS_ON_RANKS` cells, until a solve takes more than
-    `AUTO_ITERATIONS_ON_RANKS` iterations: from there on with the LU, also after a new
-    coefficient. Where that changes before every solve, ``"multigrid"`` is faster.
+    `AUTO_LU_UNKNOWNS_ON_RANKS` cells, until it goes on with the LU as on one rank.
+    From there on each rank solves for its own source, so give all of them the same one.
     Building the operator (`rebuild` too) and `solve` are then collective, and the source of
     rank 0 counts. More ranks do not make it faster, more threads of rank 0 do. Everywhere else
     the iterative backends refuse several ranks. ``rtol`` is the
@@ -2353,8 +2368,6 @@ class CellOperator:
             # the other ranks assemble too, and wait on their cores while rank 0 solves
             "num_threads": threads_per_rank(comm) if _ranks(comm) > 1 else None,
         }
-        if _ranks(comm) > 1 and isinstance(self.backend, CellAutoBackend):
-            self._fast_options["max_iterations"] = AUTO_ITERATIONS_ON_RANKS
         try:
             solver = CompiledCellSolver(
                 self.cells.hierarchy,
@@ -2586,6 +2599,15 @@ class CellOperator:
         self._fast_mode = False
         self._fast: CompiledCellSolver | None = None
         self._fast_options: dict[str, Any] | None = None
+        # what ``"auto"`` counts for the present coefficient, in solves of the LU: the time
+        # the LU would have saved so far, and what it saves per solve
+        self._lu_saving = 0.0
+        self._lu_gain = 0.0
+        # with the LU taken by that count: the attributes that only it needs, and whether
+        # the present coefficient was solved with it
+        self._lu_only: tuple[str, ...] | None = None
+        self._lu_used = False
+        self._first_rank_threads: int | None = None
         # the general operator beside the compiled solver, for CuPy sources, with the
         # diffusion, reaction and conditions it has
         self._beside: tuple[CellOperator, tuple[Any, ...]] | None = None
@@ -2663,6 +2685,7 @@ class CellOperator:
         The latter, with ``False``, where the diagonal is zero: it solves the operator or
         says why not. The new coefficients and conditions are stored already.
         """
+        self._lu_saving = 0.0
         try:
             self._ensure_fast_solver().update(diffusion=self.diffusion, **changes)
         except ZeroDiagonalError:
@@ -2671,9 +2694,17 @@ class CellOperator:
         self.solver_updates += 1
         return True
 
-    def _check_layout(self) -> None:
-        """Raise if the hierarchy changed since the operator was assembled."""
-        require_layout(self.cells.hierarchy, self._layout, "CellOperator")
+    def _count_solve(self) -> None:
+        """Add what the LU would have saved in the last solve of the compiled solver."""
+        if not isinstance(self.backend, CellAutoBackend):
+            return
+        cells = self.cells.num_cells
+        threads = self._first_rank_threads or _num_threads()
+        threaded = threads > 1 and cells > AUTO_THREADED_CELLS
+        solve = AUTO_LU_SOLVE_THREADED if threaded else AUTO_LU_SOLVE
+        slow = self.iterations > AUTO_FAST_ITERATIONS
+        self._lu_gain = max(self.iterations / solve - 1.0, 0.0) if slow else 0.0
+        self._lu_saving += self._lu_gain
 
     @contextmanager
     def _all_or_nothing(self) -> Iterator[None]:
@@ -2694,6 +2725,124 @@ class CellOperator:
             self.__dict__.clear()
             self.__dict__.update(before, **dict.fromkeys(solvers))
             raise
+
+    @property
+    def _num_unknowns(self) -> int:
+        return int(self.free.size + len(self._floating))
+
+    def _check_anchored(self, c: np.ndarray) -> None:
+        if not self._num_unknowns:
+            return
+        anchored = (
+            bool(self._wall_cells and any(cells.size for cells in self._wall_cells))
+            or bool(np.any(c[self.free] != 0.0))
+            or (self._azimuthal and self.cells.hierarchy.on_axis)
+        )
+        if not anchored:
+            raise ValueError(
+                "the operator is singular: without a Dirichlet face, a body or a "
+                "reaction the solution is only known up to a constant"
+            )
+        if self._num_unknowns:
+            # its rows without an entry other than zero
+            nonzero = np.zeros(self._num_unknowns, dtype=bool)
+            nonzero[self.matrix.indices[self.matrix.data != 0.0]] = True
+            empty = ~nonzero
+            if empty.any():
+                raise ValueError(
+                    f"the operator is singular: {int(empty.sum())} unknowns have "
+                    "neither diffusion nor reaction"
+                )
+
+    def _factorize_matrix(self) -> None:
+        self._check_anchored(self.reaction)
+        if not self._num_unknowns:
+            return
+        taken = -np.real(self.reaction[self.free]) * self._volumes_free
+        indefinite = bool(np.any(taken > 0.0))
+        pivots = indefinite and bool(
+            np.any(taken > COLAMD_REACTION * self._stiffness_free.diagonal())
+        )
+        singular = (
+            "the operator is singular: the negative reaction is minus an eigenvalue of the "
+            "diffusion, up to rounding"
+        )
+        try:
+            factorization = scipy.sparse.linalg.splu(
+                self.matrix, permc_spec="COLAMD" if pivots else "MMD_AT_PLUS_A"
+            )
+        except RuntimeError as error:
+            if indefinite and "singular" in str(error):
+                raise ValueError(singular) from error
+            raise
+        if indefinite:
+            condition = _condition(factorization, self.matrix)
+            if condition > SINGULAR_CONDITION:
+                raise ValueError(f"{singular} (condition number {condition:.0e})")
+        self._factorization = factorization
+        self.solver_setups += 1
+
+    def _take_lu(self) -> bool:
+        """Go on with the LU if the solves so far would have paid for it.
+
+        Asked before a solve, not after one: the last solve with a coefficient then sets
+        up nothing. Not beside a multigrid for CuPy sources, and not above the size where
+        ``"auto"`` prefers the multigrid of assembled levels.
+        """
+        if (
+            self._lu_saving < AUTO_LU_SETUP
+            or self._beside is not None
+            or self._on_device
+            or self.cells.num_cells > AUTO_LU_UNKNOWNS
+        ):
+            return False
+        before = set(self.__dict__)
+        refusals: tuple[type[Exception], ...] = (ValueError, RuntimeError)
+        if _ranks(self.cells.hierarchy.comm) == 1:
+            refusals += (MemoryError,)  # one rank alone must not decide this
+        try:
+            with self._all_or_nothing():
+                self._assemble_general()
+                if self._factorization is None:  # left to the next solve otherwise
+                    self._factorize_matrix()
+                self._lu_only = tuple(set(self.__dict__) - before)
+                self._lu_used = False
+        except refusals:
+            # (nearly) singular, which the multigrid solves: not asked again
+            self._lu_saving = -math.inf
+            return False
+        return True
+
+    def _lu_did_not_pay(self) -> bool:
+        """Before a new coefficient: whether the LU, taken by the count, was not worth it.
+
+        If the last coefficient had enough solves to pay for the LU, the next one is
+        expected to have them too. Two changes without a solve between them are one.
+        """
+        if self._lu_only is None or not self._lu_used:
+            return False
+        paid = self._lu_saving >= AUTO_LU_SETUP
+        self._lu_saving = 0.0
+        self._lu_used = False
+        return not paid
+
+    def _back_to_compiled(self, reaction: CellValue) -> bool:
+        """Set the compiled solver up again in place of the LU taken by the count."""
+        added = self._lu_only
+        assert added is not None
+        setups = self.solver_setups
+        if not self._try_fast_setup(reaction):
+            return False
+        for name in added:
+            self.__dict__.pop(name, None)
+        self.solver_setups = setups + 1
+        self._lu_only = None
+        self._lu_saving = 0.0
+        return True
+
+    def _check_layout(self) -> None:
+        """Raise if the hierarchy changed since the operator was assembled."""
+        require_layout(self.cells.hierarchy, self._layout, "CellOperator")
 
     def _fast_unknowns(
         self, source: CellValue | None, integrated: np.ndarray | None
@@ -2748,10 +2897,17 @@ class CellOperator:
                 None if result is None else result.dtype,
                 solver.iterations,
                 solver.last_residual,
+                # the ranks may have different numbers of threads
+                solver.num_threads or _num_threads(),
             )
-        text, kind, dtype, solver.iterations, solver.last_residual = comm.bcast(
-            head, root=0
-        )
+        (
+            text,
+            kind,
+            dtype,
+            solver.iterations,
+            solver.last_residual,
+            self._first_rank_threads,
+        ) = comm.bcast(head, root=0)
         solver.residuals = [solver.last_residual]
         if error is not None:
             raise error
@@ -2775,6 +2931,8 @@ class CellOperator:
         self._check_layout()
         if (source is None) == (integrated is None):
             raise ValueError("give either a source or an integrated source")
+        if self._take_lu():
+            return self.solve(source, potential, integrated=integrated)
         solver = self._ensure_fast_solver()
         values, load = source, integrated
         if isinstance(source, str):
@@ -2795,6 +2953,7 @@ class CellOperator:
             return self.solve(source, potential, integrated=integrated)
         self.iterations = int(solver.iterations)
         self.last_solve = "iterative"
+        self._count_solve()
         if potential is not None:
             hierarchy = cells.hierarchy
             if potential not in hierarchy.field_names:
@@ -2873,10 +3032,6 @@ class CellOperator:
             not self.cells.boundary(axis)["rectangle"].all()
             for axis in range(self.cells.hierarchy.ndim)
         )
-
-    @property
-    def _num_unknowns(self) -> int:
-        return int(self.free.size + len(self._floating))
 
     def _refuse_singular(
         self,
@@ -2990,6 +3145,11 @@ class CellOperator:
                 return
 
             if kind_changed or embedded_changed:
+                if self._lu_did_not_pay() and self._back_to_compiled(
+                    self._reaction_arg
+                ):
+                    self.condition_updates += 1
+                    return
                 self._pattern = None
                 self._geometry = {}
                 self._factorization = None
@@ -3004,30 +3164,6 @@ class CellOperator:
             else:
                 self._update_values()
             self.condition_updates += 1
-
-    def _check_anchored(self, c: np.ndarray) -> None:
-        if not self._num_unknowns:
-            return
-        anchored = (
-            bool(self._wall_cells and any(cells.size for cells in self._wall_cells))
-            or bool(np.any(c[self.free] != 0.0))
-            or (self._azimuthal and self.cells.hierarchy.on_axis)
-        )
-        if not anchored:
-            raise ValueError(
-                "the operator is singular: without a Dirichlet face, a body or a "
-                "reaction the solution is only known up to a constant"
-            )
-        if self._num_unknowns:
-            # its rows without an entry other than zero
-            nonzero = np.zeros(self._num_unknowns, dtype=bool)
-            nonzero[self.matrix.indices[self.matrix.data != 0.0]] = True
-            empty = ~nonzero
-            if empty.any():
-                raise ValueError(
-                    f"the operator is singular: {int(empty.sum())} unknowns have "
-                    "neither diffusion nor reaction"
-                )
 
     def _cell_system(self) -> CellSystem:
         """The assembled operator as the iterative backends receive it."""
@@ -3088,34 +3224,6 @@ class CellOperator:
             and self._is_lu(self._chosen_backend)
             and backend.choose(self._system, device=True) is backend.multigrid
         )
-
-    def _factorize_matrix(self) -> None:
-        self._check_anchored(self.reaction)
-        if not self._num_unknowns:
-            return
-        taken = -np.real(self.reaction[self.free]) * self._volumes_free
-        indefinite = bool(np.any(taken > 0.0))
-        pivots = indefinite and bool(
-            np.any(taken > COLAMD_REACTION * self._stiffness_free.diagonal())
-        )
-        singular = (
-            "the operator is singular: the negative reaction is minus an eigenvalue of the "
-            "diffusion, up to rounding"
-        )
-        try:
-            factorization = scipy.sparse.linalg.splu(
-                self.matrix, permc_spec="COLAMD" if pivots else "MMD_AT_PLUS_A"
-            )
-        except RuntimeError as error:
-            if indefinite and "singular" in str(error):
-                raise ValueError(singular) from error
-            raise
-        if indefinite:
-            condition = _condition(factorization, self.matrix)
-            if condition > SINGULAR_CONDITION:
-                raise ValueError(f"{singular} (condition number {condition:.0e})")
-        self._factorization = factorization
-        self.solver_setups += 1
 
     def _system_change(
         self, backend: Any
@@ -3366,6 +3474,8 @@ class CellOperator:
                 return
 
             self._reaction_arg = reaction
+            if self._lu_did_not_pay() and self._back_to_compiled(reaction):
+                return
             self.reaction = c
             if self.free.size == self.cells.num_cells:
                 # no bodies: every cell has a diagonal entry to add the reaction to
@@ -3412,6 +3522,8 @@ class CellOperator:
             self.diffusion = values
             if self._fast_mode:
                 self._update_fast()
+                return
+            if self._lu_did_not_pay() and self._back_to_compiled(self._reaction_arg):
                 return
             self._assemble()
             reaction = self._reaction_arg
@@ -3550,6 +3662,10 @@ class CellOperator:
             return None  # its multigrid runs on one rank
         if self._multigrid_failed:
             return None
+        if self._lu_only is not None:
+            # the LU taken by the count: host sources go on with the compiled solver
+            with self._all_or_nothing():
+                self._back_to_compiled(self._reaction_arg)
         if self._fast_mode:
             return self._general_operator()
         prescribed = (self._constant, self._values, self._float_source)
@@ -3751,6 +3867,9 @@ class CellOperator:
                 unknowns = _solve(
                     self._factorization, right_hand_side, np.iscomplexobj(self.matrix)
                 )
+            if self._lu_only is not None:
+                self._lu_saving += self._lu_gain
+                self._lu_used = True
         if unknowns is not None:
             result[self.free] = unknowns[: self.free.size]
             for k, number in enumerate(self._floating):

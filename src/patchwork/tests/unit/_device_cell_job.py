@@ -403,6 +403,21 @@ def indefinite() -> None:
     raises(RuntimeError, "broke down", given, xp.to_cupy(f))
 
 
+def counted() -> None:
+    """After the LU taken by the count, a CuPy source brings the compiled solver back."""
+    operator = CellOperator(mesh_of(2, 1, 100), diffusion=1.0, reaction=1.0)
+    f = source_of(operator)
+    expected = operator.solve(f)
+    operator._lu_saving = 1.0e9
+    close_to(xp.to_cupy(operator.solve(f)), expected, "the LU")
+    assert operator.last_solve == "direct" and not operator._fast_mode
+    close_to(operator.solve(xp.to_cupy(f)), expected, "a CuPy source after the LU")
+    assert type(operator.solver) is CompiledCellSolver
+    operator._lu_saving = 1.0e9  # not beside the multigrid of the CuPy sources
+    close_to(xp.to_cupy(operator.solve(f)), expected, "a host source")
+    assert operator._fast_mode
+
+
 def cancelled() -> None:
     """A diagonal that the reaction cancels: the multigrid has none, the host's LU solves."""
     options = {"faces": {"y_upper": Neumann(0.0)}}
@@ -532,6 +547,7 @@ def main() -> None:
     changes(compiled=False)
     changes(compiled=True)
     automatic()
+    counted()
     indefinite()
     cancelled()
     coarsest()
