@@ -167,6 +167,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `project` solves the mass system with a Jacobi-preconditioned conjugate gradient and falls back
+  to the sparse LU. On the mapped annulus it is 1.2 to 1.5 times faster at 512 cells in 2D and
+  1.9 to 2.8 times faster at 1031 cells in 3D, where the edges go from 47 to 17 ms.
 - Geometric multigrid on mapped patches evaluates the coarse interpolant in the prolongation
   at the fine nodes' logical lattice positions instead of inverting the map there: on the
   tokamak and core-disc maps with one refined patch the setup falls from 0.85 to 0.26 s

@@ -520,6 +520,33 @@ def _ring_weights(
     return weights * 2.0 * np.pi * points[:, 0]
 
 
+def _solve_mass(system: sparse.csc_matrix, load: np.ndarray) -> np.ndarray:
+    """Solve the symmetric positive definite mass system ``system u = load``.
+
+    A Jacobi-preconditioned conjugate gradient solve converges in a few tens of
+    iterations for the mass matrices of the spaces; the sparse LU is the
+    fallback. ``load`` is one-dimensional, as the projection load is.
+    """
+    size = int(np.shape(system)[0])
+    if not size:
+        return np.zeros(0)
+    diagonal = system.diagonal()
+    if not (np.isfinite(diagonal).all() and (diagonal > 0.0).all()):
+        return np.atleast_1d(scipy.sparse.linalg.spsolve(system, load))
+    inverse = sparse.diags(1.0 / diagonal, format="csc")
+    solution, info = scipy.sparse.linalg.cg(
+        system,
+        load,
+        rtol=1.0e-15,
+        atol=0.0,
+        maxiter=max(100, min(5000, size)),
+        M=inverse,
+    )
+    if info != 0 or not np.isfinite(solution).all():
+        return np.atleast_1d(scipy.sparse.linalg.spsolve(system, load))
+    return np.asarray(solution)
+
+
 @method(
     equations={
         "projection": r"\big(P^\top M P\big)\,u = P^\top b, \qquad b_i = \int \mathbf{f}\cdot\boldsymbol{\Lambda}_i\, d\mu, \qquad \Pi^{L^2} \mathbf{f} = P u",
@@ -599,5 +626,5 @@ def project(
     free = np.nonzero(~np.asarray(space.hanging))[0]
     conforming = sparse.csr_matrix(reduction[:, free])
     system = sparse.csc_matrix(conforming.T @ mass @ conforming)
-    solution = scipy.sparse.linalg.spsolve(system, conforming.T @ load)
-    return conforming @ np.atleast_1d(solution)
+    solution = _solve_mass(system, conforming.T @ load)
+    return conforming @ solution
