@@ -753,21 +753,22 @@ def _line_fractions(
     start: np.ndarray,
     end: np.ndarray,
     samples: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Inside length fraction and ``int_inside t dt`` for axis-aligned segments.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Inside moments ``int_inside t^k dt`` for ``k = 0, 1, 2`` along segments.
 
-    ``start`` and ``end`` are ``(ndim, L)``; returns two ``(L,)`` arrays:
-    ``dt = int_inside dt`` (the fraction of the segment inside) and
-    ``t_dt = int_inside t dt``.
+    ``start`` and ``end`` are ``(ndim, L)``; returns three ``(L,)`` arrays:
+    ``dt = int_inside dt`` (the fraction of the segment inside),
+    ``t_dt = int_inside t dt`` and ``t2_dt = int_inside t^2 dt``.
     """
     count = start.shape[1]
     if count == 0:
-        return np.zeros(0), np.zeros(0)
+        return np.zeros(0), np.zeros(0), np.zeros(0)
     step = end - start
     inside, values = _segment_samples(body, start, step, samples)
     t_grid = np.linspace(0.0, 1.0, samples + 1)
     dt = np.zeros(count)
     t_dt = np.zeros(count)
+    t2_dt = np.zeros(count)
     # intervals with the same status
     both = inside[:, :-1] & inside[:, 1:]
     if np.any(both):
@@ -775,6 +776,7 @@ def _line_fractions(
         tb = np.broadcast_to(t_grid[1:], both.shape)
         dt += np.sum(np.where(both, tb - ta, 0.0), axis=1)
         t_dt += np.sum(np.where(both, 0.5 * (tb * tb - ta * ta), 0.0), axis=1)
+        t2_dt += np.sum(np.where(both, (tb**3 - ta**3) / 3.0, 0.0), axis=1)
     # intervals with a crossing
     differing = inside[:, :-1] != inside[:, 1:]
     rows, cols = np.nonzero(differing)
@@ -804,7 +806,8 @@ def _line_fractions(
         hi = np.where(a_inside, fractions, tb)
         np.add.at(dt, rows, hi - lo)
         np.add.at(t_dt, rows, 0.5 * (hi * hi - lo * lo))
-    return dt, t_dt
+        np.add.at(t2_dt, rows, (hi**3 - lo**3) / 3.0)
+    return dt, t_dt, t2_dt
 
 
 def _subbox_edges(
@@ -874,6 +877,7 @@ def _integrate_lines(
     samples: int,
     *,
     exact_col: int | None = None,
+    weight_axis: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Integrate the body indicator over boxes by Gauss in all but one direction.
 
@@ -881,9 +885,12 @@ def _integrate_lines(
     (other full coordinates ``fixed`` as ``(N,)`` arrays). The box is integrated
     exactly along the ``exact_col`` subspace axis (inside intervals by root
     finding) and by Gauss-Legendre of ``order`` points along the other
-    directions. Returns body fractions ``(N,)`` and body centroids
-    ``(N, ndim)``. ``exact_col`` defaults to the last column (1D: 0, 2D: 1) and
-    may be chosen per call for 3D box orientation.
+    directions. With ``weight_axis`` (a full axis among ``axes``) the measure
+    carries the linear density ``x[weight_axis]``, as for axisymmetric rings in
+    cylindrical coordinates; fractions are relative to the weighted box
+    measure and centroids are weighted by it. Returns body fractions ``(N,)``
+    and body centroids ``(N, ndim)``. ``exact_col`` defaults to the last column
+    (1D: 0, 2D: 1) and may be chosen per call for 3D box orientation.
     """
     count, m = lower.shape
     ndim = body.ndim
@@ -925,32 +932,106 @@ def _integrate_lines(
         ends[full_axis] = values.reshape(-1)
     starts[exact_axis] = np.repeat(lower[:, exact_index], q_count)
     ends[exact_axis] = np.repeat(upper[:, exact_index], q_count)
-    dt, t_dt = _line_fractions(body, starts, ends, samples)
+    dt, t_dt, t2_dt = _line_fractions(body, starts, ends, samples)
     dt = dt.reshape(count, q_count)
     t_dt = t_dt.reshape(count, q_count)
-    weights = combo_weights[None, :]
-    denominator = np.sum(weights * dt, axis=1)
+    t2_dt = t2_dt.reshape(count, q_count)
+    weight_col = None if weight_axis is None else list(axes).index(int(weight_axis))
+    if weight_col is not None and weight_col == exact_index:
+        # the linear density varies along the exact line
+        w0 = np.repeat(lower[:, exact_index], q_count).reshape(count, q_count)
+        dw = np.repeat(width[:, exact_index], q_count).reshape(count, q_count)
+        measured = w0 * dt + dw * t_dt
+        second = w0 * t_dt + dw * t2_dt
+        box_measure = (lower[:, exact_index] + 0.5 * width[:, exact_index])[:, None]
+        weights = combo_weights[None, :]
+        numerator = np.sum(weights * measured, axis=1)
+        denominator = np.sum(weights * dt, axis=1)
+        # only used where the body is present, where numerator > 0
+        scale = np.where(numerator > 0.0, numerator, 1.0)
+        values_scale = np.where(numerator > 0.0, measured, dt)
+        fraction = np.where(
+            box_measure[:, 0] != 0.0, numerator / box_measure[:, 0], 0.0
+        )
+        fraction = np.where(numerator > 0.0, fraction, 0.0)
+    elif weight_col is not None:
+        # the linear density is evaluated at the transverse Gauss points
+        slot_w = gauss_cols.index(weight_col)
+        w_nodes = (
+            lower[:, weight_col, None]
+            + width[:, weight_col, None] * combos[None, :, slot_w]
+        )
+        weights = combo_weights[None, :] * w_nodes
+        box_measure = lower[:, weight_col] + 0.5 * width[:, weight_col]
+        weighted_sum = np.sum(weights * dt, axis=1)
+        fraction = np.where(
+            box_measure > 0.0,
+            weighted_sum / np.where(box_measure > 0.0, box_measure, 1.0),
+            0.0,
+        )
+        measured = None
+        second = None
+        scale = None
+        values_scale = dt
+        denominator = weighted_sum
+        numerator = weighted_sum
+    else:
+        weights = combo_weights[None, :]
+        numerator = np.sum(weights * dt, axis=1)
+        fraction = numerator
+        measured = None
+        second = None
+        scale = None
+        values_scale = dt
+        denominator = numerator
     centroid = np.empty((ndim, count), dtype=float)
     for axis, value in fixed.items():
         centroid[axis] = value
     for slot, column in enumerate(gauss_cols):
         full_axis = axes[column]
         values = lower[:, column, None] + width[:, column, None] * combos[None, :, slot]
-        numerator = np.sum(weights * values * dt, axis=1)
-        centroid[full_axis] = np.where(
-            denominator > 0.0,
-            numerator / np.where(denominator > 0.0, denominator, 1.0),
-            lower[:, column] + 0.5 * width[:, column],
-        )
+        if weight_col == exact_index:
+            line_moment = weights * values * values_scale
+        else:
+            line_moment = weights * values * dt
+        moment = np.sum(line_moment, axis=1)
+        if weight_col is not None and weight_col == exact_index:
+            centroid[full_axis] = np.where(
+                numerator > 0.0,
+                moment / scale,
+                lower[:, column] + 0.5 * width[:, column],
+            )
+        elif weight_col is not None:
+            centroid[full_axis] = np.where(
+                denominator > 0.0,
+                moment / np.where(denominator > 0.0, denominator, 1.0),
+                lower[:, column] + 0.5 * width[:, column],
+            )
+        else:
+            centroid[full_axis] = np.where(
+                denominator > 0.0,
+                moment / np.where(denominator > 0.0, denominator, 1.0),
+                lower[:, column] + 0.5 * width[:, column],
+            )
     h = width[:, exact_index][:, None]
     origin = lower[:, exact_index][:, None]
-    numerator = np.sum(weights * (origin * dt + h * t_dt), axis=1)
-    centroid[exact_axis] = np.where(
-        denominator > 0.0,
-        numerator / np.where(denominator > 0.0, denominator, 1.0),
-        lower[:, exact_index] + 0.5 * width[:, exact_index],
-    )
-    return denominator, centroid.T
+    if weight_col is not None and weight_col == exact_index:
+        exact_moment = weights * (origin * measured + h * second)
+        moment = np.sum(exact_moment, axis=1)
+        centroid[exact_axis] = np.where(
+            numerator > 0.0,
+            moment / scale,
+            lower[:, exact_index] + 0.5 * width[:, exact_index],
+        )
+    else:
+        exact_moment = weights * (origin * dt + h * t_dt)
+        moment = np.sum(exact_moment, axis=1)
+        centroid[exact_axis] = np.where(
+            denominator > 0.0,
+            moment / np.where(denominator > 0.0, denominator, 1.0),
+            lower[:, exact_index] + 0.5 * width[:, exact_index],
+        )
+    return fraction, centroid.T
 
 
 def _exact_columns(
@@ -1010,6 +1091,7 @@ def _integrate_grouped(
     fixed: dict[int, np.ndarray],
     order: int,
     samples: int,
+    weight_axis: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Integrate boxes with the per-box exact-line orientation of `_exact_columns`."""
     count = lower.shape[0]
@@ -1031,6 +1113,7 @@ def _integrate_grouped(
             order,
             samples,
             exact_col=int(choice),
+            weight_axis=weight_axis,
         )
         fraction[selected] = f
         centroid[selected] = c
@@ -1333,21 +1416,37 @@ def _measure_nonperiodic(
     fixed: dict[int, np.ndarray],
     order: int,
     samples: int,
+    weight_axis: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Body fractions and body centroids for boxes on ``axes`` (full coordinates)."""
     count, m = lower.shape
     ndim = body.ndim
     width = upper - lower
+    weight_col: int | None = None
+    if weight_axis is not None and weight_axis in axes:
+        weight_col = axes.index(weight_axis)
     if count == 0:
         return np.zeros(0), np.zeros((0, ndim))
     if m == 0:
         return _integrate_lines(body, lower, upper, axes, fixed, order, samples)
-    # full geometric centres
+    # full geometric centres; under a linear density the box centroid is shifted
     centres = np.empty((count, ndim), dtype=float)
     for axis, value in fixed.items():
         centres[:, axis] = value
     for j, axis in enumerate(axes):
         centres[:, axis] = 0.5 * (lower[:, j] + upper[:, j])
+    weighted_centres = centres.copy()
+    if weight_col is not None:
+        first = lower[:, weight_col]
+        second = upper[:, weight_col]
+        total = first + second
+        weighted_centres[:, axes[weight_col]] = np.where(
+            total != 0.0,
+            (2.0 / 3.0)
+            * (first * first + first * second + second * second)
+            / np.where(total != 0.0, total, 1.0),
+            0.5 * total,
+        )
     half_diagonal = 0.5 * np.sqrt(np.sum(width * width, axis=1))
     fractions = np.full(count, np.nan)
     centroids = centres.copy()
@@ -1359,6 +1458,7 @@ def _measure_nonperiodic(
         inside = values < -bound
         fractions[outside] = 0.0
         fractions[inside] = 1.0
+        centroids[inside] = weighted_centres[inside]
         classified = outside | inside
     uncertain = np.flatnonzero(~classified)
     if uncertain.size == 0:
@@ -1430,9 +1530,24 @@ def _measure_nonperiodic(
     sub_count = owner.size
     sub_width = sub_upper - sub_lower
     sub_measure = np.prod(sub_width, axis=1)
+    if weight_col is not None:
+        sub_measure = (
+            sub_measure * 0.5 * (sub_lower[:, weight_col] + sub_upper[:, weight_col])
+        )
     sub_centre = 0.5 * (sub_lower + sub_upper)
     sub_fraction = np.full(sub_count, np.nan)
     sub_centroid_sub = sub_centre.copy()
+    if weight_col is not None:
+        first = sub_lower[:, weight_col]
+        second = sub_upper[:, weight_col]
+        total = first + second
+        sub_centroid_sub[:, weight_col] = np.where(
+            total != 0.0,
+            (2.0 / 3.0)
+            * (first * first + first * second + second * second)
+            / np.where(total != 0.0, total, 1.0),
+            0.5 * total,
+        )
     sub_classified = np.zeros(sub_count, dtype=bool)
     if body.has_level_set and body.lipschitz is not None and sub_count:
         full_centres = np.empty((sub_count, ndim), dtype=float)
@@ -1460,6 +1575,7 @@ def _measure_nonperiodic(
             sub_fixed,
             order,
             samples,
+            weight_axis=None if weight_col is None else axes[weight_col],
         )
         sub_fraction[sub_uncertain] = frac_u
         sub_centroid_sub[sub_uncertain] = centroid_u[:, axes]
@@ -1473,6 +1589,10 @@ def _measure_nonperiodic(
     body_volume = np.zeros(box_count, dtype=float)
     moments = np.zeros((box_count, ndim), dtype=float)
     box_volume = np.prod(box_upper - box_lower, axis=1)
+    if weight_col is not None:
+        box_volume = (
+            box_volume * 0.5 * (box_lower[:, weight_col] + box_upper[:, weight_col])
+        )
     contrib = sub_measure * sub_fraction
     np.add.at(body_volume, owner, contrib)
     np.add.at(
@@ -1503,6 +1623,7 @@ def measure_boxes(
     ) = None,
     order: int = 6,
     samples: int = 8,
+    weight_axis: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Body volume fraction and centroid over axis-aligned boxes.
 
@@ -1514,6 +1635,11 @@ def measure_boxes(
     geometric centre of the box where the body fraction is zero). Values of
     fraction within ``1e-12`` of zero or one are snapped so full and empty
     cells are exact; no NaN is returned.
+
+    With ``weight_axis`` the measure carries the linear density
+    ``x[weight_axis]``, as for axisymmetric rings in cylindrical coordinates:
+    fractions and centroids are weighted by it, and ``x`` outside the box
+    axes (a fixed coordinate) is a constant factor that cancels.
     """
     body = body if isinstance(body, EmbeddedBody) else from_simgeometry(body)
     if not 1 <= int(order) <= 12:
@@ -1567,8 +1693,14 @@ def measure_boxes(
         return np.zeros(0), np.zeros((0, body.ndim))
     if np.any(upper < lower):
         raise ValueError("each upper box bound must not be below its lower bound")
+    if weight_axis is not None:
+        if isinstance(weight_axis, bool) or int(weight_axis) != weight_axis:
+            raise ValueError("weight_axis must be an integer axis")
+        weight_axis = int(weight_axis)
+        if not 0 <= weight_axis < body.ndim:
+            raise ValueError(f"weight_axis {weight_axis} is not an axis of the body")
     fractions, centroids = _measure_nonperiodic(
-        body, lower, upper, axes_tuple, fixed_map, order, samples
+        body, lower, upper, axes_tuple, fixed_map, order, samples, weight_axis
     )
     fractions = np.clip(fractions, 0.0, 1.0)
     fractions = np.where(fractions < _SNAP, 0.0, fractions)

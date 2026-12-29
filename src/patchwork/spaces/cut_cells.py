@@ -1,14 +1,17 @@
 """Cut-cell geometry of an embedded body on the leaf cells of a hierarchy.
 
 `CutCellGeometry` carries an `EmbeddedBody` (or a simgeometry shape adapted to
-one) on a Cartesian `AMRHierarchy`: every leaf cell has its fluid volume
-fraction and volume, the centroid of its fluid part and its classification
-(full fluid, cut, full body); every face of `CompositeCells` (between two leaf
-cells, including coarse-fine faces and the periodic seam) and every boundary
-face has its fluid area fraction (aperture), open area, and open-area centroid.
-The body's level-set gradient gives an outward unit normal on cut cells, and
-marker membership tells whether a point lies in fluid or body inside the
-domain. Mapped and cylindrical hierarchies are refused with a clear message.
+one) on a Cartesian or cylindrical `AMRHierarchy`: every leaf cell has its
+fluid volume fraction and volume, the centroid of its fluid part and its
+classification (full fluid, cut, full body); every face of `CompositeCells`
+(between two leaf cells, including coarse-fine faces and the periodic seam) and
+every boundary face has its fluid area fraction (aperture), open area, and
+open-area centroid. On a cylindrical (r-z) hierarchy the volumes, areas,
+fractions and centroids carry the axisymmetric measure ``2 pi r``, and the
+interface measure is ``2 pi r ds``. The body's level-set gradient gives an
+outward unit normal on cut cells, and marker membership tells whether a point
+lies in fluid or body inside the domain. Mapped hierarchies are refused with a
+clear message.
 
 The leaf cells and faces come from `patchwork.spaces.cells.CompositeCells`, so
 the measures stay consistent across patches, hanging coarse-fine faces,
@@ -35,12 +38,24 @@ from patchwork.spaces.cells import CompositeCells
 from patchwork.spaces.leaves import span_along
 
 
+def _radial_midpoint(first: np.ndarray, second: np.ndarray) -> np.ndarray:
+    """Centroid of a radial interval under the density ``r`` (2/3 of the quadratic mean)."""
+    total = first + second
+    return np.where(
+        total != 0.0,
+        (2.0 / 3.0)
+        * (first * first + first * second + second * second)
+        / np.where(total != 0.0, total, 1.0),
+        0.5 * total,
+    )
+
+
 class CutCellGeometry:
     """Cut-cell measures of one embedded body on a hierarchy's leaf cells.
 
     Parameters:
-        hierarchy: A 1D, 2D or 3D Cartesian `AMRHierarchy` (not mapped and not
-            cylindrical).
+        hierarchy: A 1D, 2D or 3D Cartesian or 2D cylindrical (r-z)
+            `AMRHierarchy` (not mapped).
         body: An `EmbeddedBody`, a simgeometry shape (adapted by
             `embedded_body` / `from_simgeometry`), or any object with a
             simgeometry shape interface.
@@ -129,12 +144,17 @@ class CutCellGeometry:
         """Integrate the body over every leaf cell and derive fluid measures."""
         lower, upper = self._cell_bounds()
         centre = 0.5 * (lower + upper)
+        measure_weight = 0 if self.radial else None
+        measure_centre = centre.copy()
+        if measure_weight is not None:
+            measure_centre[:, 0] = _radial_midpoint(lower[:, 0], upper[:, 0])
         body_fraction, body_centroid = measure_boxes(
             self.body,
             lower,
             upper,
             order=self.order,
             samples=self.samples,
+            weight_axis=measure_weight,
         )
         self.body_fraction = body_fraction
         self.volume_fraction = _clamp_inside_fraction(1.0 - body_fraction)
@@ -156,6 +176,8 @@ class CutCellGeometry:
             samples=self.samples,
             candidates=candidates,
         )
+        if self.radial and sample_weight.size:
+            sample_weight = sample_weight * (2.0 * np.pi * sample_point[:, 0])
         self.interface_sample_cell = sample_cell
         self.interface_sample_point = sample_point
         self.interface_sample_normal = sample_normal
@@ -181,7 +203,7 @@ class CutCellGeometry:
         fluid = self.volume_fraction > 0.0
         centroid = centre.copy()
         centroid[fluid] = (
-            centre[fluid] - body_fraction[fluid, None] * body_centroid[fluid]
+            measure_centre[fluid] - body_fraction[fluid, None] * body_centroid[fluid]
         ) / self.volume_fraction[fluid, None]
         bad = ~np.all(np.isfinite(centroid), axis=1)
         centroid[bad] = centre[bad]
@@ -240,6 +262,7 @@ class CutCellGeometry:
             area = np.ones(count, dtype=float)
             face_centre = points.T.copy()
             body_centroid = face_centre.copy()
+            face_measure_centre = face_centre.copy()
         else:
             start = np.asarray(data["start"], dtype=np.int64)
             extent = np.asarray(data["count"], dtype=np.int64)
@@ -260,18 +283,33 @@ class CutCellGeometry:
                 fixed={axis: plane_position},
                 order=self.order,
                 samples=self.samples,
+                weight_axis=0 if self.radial else None,
             )
-            area = np.prod(upper - lower, axis=1)
+            if self.radial:
+                area = self.cells.face_metric(
+                    axis,
+                    np.asarray(data["plane"], dtype=np.int64),
+                    np.asarray(data["start"], dtype=np.int64),
+                    np.asarray(data["count"], dtype=np.int64),
+                )[0]
+            else:
+                area = np.prod(upper - lower, axis=1)
             face_centre = np.empty((count, ndim), dtype=float)
             face_centre[:, axis] = plane_position
             for column, other in enumerate(others):
                 face_centre[:, other] = 0.5 * (lower[:, column] + upper[:, column])
+            face_measure_centre = face_centre.copy()
+            if self.radial and axis == 1:
+                radial_column = others.index(0)
+                face_measure_centre[:, 0] = _radial_midpoint(
+                    lower[:, radial_column], upper[:, radial_column]
+                )
         aperture = _clamp_inside_fraction(1.0 - body_fraction)
         open_area = aperture * area
         centroid = face_centre.copy()
         has_open = aperture > 0.0
         centroid[has_open] = (
-            face_centre[has_open]
+            face_measure_centre[has_open]
             - body_fraction[has_open, None] * body_centroid[has_open]
         ) / aperture[has_open, None]
         bad = ~np.all(np.isfinite(centroid), axis=1)
@@ -297,19 +335,15 @@ class CutCellGeometry:
         """Measure ``body`` on the leaf cells and faces of ``hierarchy``."""
         if hierarchy.mapped:
             raise ValueError(
-                "cut-cell geometry is defined on Cartesian hierarchies; a mapped "
-                "hierarchy is not supported"
-            )
-        if hierarchy.cylindrical:
-            raise ValueError(
-                "cut-cell geometry is defined on Cartesian hierarchies; a "
-                "cylindrical (r-z) hierarchy is not supported"
+                "cut-cell geometry is defined on Cartesian and cylindrical "
+                "hierarchies; a mapped hierarchy is not supported"
             )
         adapted = body if isinstance(body, EmbeddedBody) else embedded_body(body)
         if adapted.ndim != hierarchy.ndim:
             raise ValueError(
                 f"the body is {adapted.ndim}D but the hierarchy is {hierarchy.ndim}D"
             )
+        self.radial = bool(hierarchy.cylindrical)
         self.order = int(order)
         self.samples = int(samples)
         if not 1 <= self.order <= 12:
