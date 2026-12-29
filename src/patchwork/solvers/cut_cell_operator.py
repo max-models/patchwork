@@ -977,11 +977,16 @@ class CutCellOperator:
     def _set_reaction_values(self) -> None:
         count = self.num_groups
         values = self.reaction_cells
-        dtype = complex if np.iscomplexobj(values) else float
-        weights = np.zeros(count, dtype=dtype)
-        for g, cells in enumerate(self.groups):
-            weights[g] = np.sum(values[cells] * self.geometry.fluid_volume[cells])
-        self.reaction_weight = _real_if_possible(weights)
+        fluid = self.fluid
+        groups = self._group_of_cell[fluid]
+        weighted = values[fluid] * self.geometry.fluid_volume[fluid]
+        if np.iscomplexobj(weighted):
+            weights = np.bincount(
+                groups, weights=np.real(weighted), minlength=count
+            ) + 1j * np.bincount(groups, weights=np.imag(weighted), minlength=count)
+        else:
+            weights = np.bincount(groups, weights=weighted, minlength=count)
+        self.reaction_weight = _real_if_possible(np.asarray(weights))
 
     # Embedded interface records -----------------------------------------#
     def _condition_ids(self) -> np.ndarray:
@@ -1017,109 +1022,155 @@ class CutCellOperator:
         ndim = self._ndim
         S_cell = np.asarray(geom.interface_vector, dtype=float)
         A_cell = np.asarray(geom.interface_area, dtype=float)
-        if not self.geometry.body.has_level_set:
+        if not geom.body.has_level_set:
             A_cell = np.linalg.norm(S_cell, axis=1)
         centres = np.asarray(geom.interface_centroid, dtype=float)
         condition_cell = self._condition_ids()
+        largest_size = np.max(self.cells.sizes, axis=1)
         scales = np.where(
-            np.max(self.cells.sizes, axis=1) > 0.0,
-            self.cells.volumes / np.maximum(np.max(self.cells.sizes, axis=1), 1e-300),
+            largest_size > 0.0,
+            self.cells.volumes / np.maximum(largest_size, 1e-300),
             1.0,
         )
-        threshold = 1e-10 * scales
+        threshold = 1.0e-10 * scales
         S_norm = np.linalg.norm(S_cell, axis=1)
+        volume_fraction = self.geometry.volume_fraction
         has = self.fluid & (
             (A_cell > 0.0)
-            | ((self.geometry.volume_fraction < 1.0) & (S_norm > threshold))
-            | ((self.geometry.volume_fraction == 1.0) & (S_norm > 1e-4 * scales))
+            | ((volume_fraction < 1.0) & (S_norm > threshold))
+            | ((volume_fraction == 1.0) & (S_norm > 1.0e-4 * scales))
         )
-        buckets: dict[tuple[int, int], dict[str, Any]] = {}
-        for cell in np.flatnonzero(has):
-            g = int(self._group_of_cell[cell])
-            cid = int(condition_cell[cell])
-            key = (g, cid)
-            if key not in buckets:
-                buckets[key] = {
-                    "cells": [],
-                    "weights": [],
-                    "S": np.zeros(ndim),
-                    "area": 0.0,
-                    "moment": np.zeros(ndim),
-                }
-            record = buckets[key]
-            record["cells"].append(int(cell))
-            weight = float(A_cell[cell]) if A_cell[cell] > 0.0 else 1.0
-            record["weights"].append(weight)
-            record["S"] += S_cell[cell]
-            record["area"] += float(A_cell[cell])
-            record["moment"] += float(A_cell[cell]) * centres[cell]
-        # attach the surface quadrature samples of every (group, condition)
+
+        # Aggregate the cells with an interface per (group, condition).
+        cells_with = np.flatnonzero(has)
+        cell_index: dict[tuple[int, int], int] = {}
+        bucket_cells: list[np.ndarray] = []
+        bucket_weights: list[np.ndarray] = []
+        bucket_S: list[np.ndarray] = []
+        bucket_area: list[np.ndarray] = []
+        bucket_moment: list[np.ndarray] = []
+        if cells_with.size:
+            group_of = self._group_of_cell[cells_with]
+            cond_of = condition_cell[cells_with].astype(np.int64)
+            order = np.lexsort((cond_of, group_of))
+            sorted_cells = cells_with[order]
+            sorted_group = group_of[order]
+            sorted_cond = cond_of[order]
+            change = (sorted_group[1:] != sorted_group[:-1]) | (
+                sorted_cond[1:] != sorted_cond[:-1]
+            )
+            starts = np.concatenate(([0], np.flatnonzero(change) + 1))
+            ends = np.concatenate((starts[1:], [sorted_cells.size]))
+            cell_weights = np.where(A_cell > 0.0, A_cell, 1.0)
+            S_sorted = S_cell[sorted_cells]
+            A_sorted = A_cell[sorted_cells]
+            moment_sorted = A_sorted[:, None] * centres[sorted_cells]
+            sums_S = np.add.reduceat(S_sorted, starts, axis=0)
+            sums_area = np.add.reduceat(A_sorted, starts)
+            sums_moment = np.add.reduceat(moment_sorted, starts, axis=0)
+            weights_sorted = cell_weights[sorted_cells]
+            for number, (first, last) in enumerate(zip(starts, ends, strict=True)):
+                key = (int(sorted_group[first]), int(sorted_cond[first]))
+                cell_index[key] = number
+                bucket_cells.append(sorted_cells[first:last])
+                bucket_weights.append(weights_sorted[first:last])
+                bucket_S.append(sums_S[number])
+                bucket_area.append(sums_area[number])
+                bucket_moment.append(sums_moment[number])
+
+        # Attach the surface quadrature samples per (group, condition).
         sample_cell = np.asarray(geom.interface_sample_cell, dtype=np.int64)
         sample_points = np.asarray(geom.interface_sample_point, dtype=float)
         sample_normals = np.asarray(geom.interface_sample_normal, dtype=float)
         sample_weights = np.asarray(geom.interface_sample_weight, dtype=float)
-        sample_buckets: dict[tuple[int, int], dict[str, list[Any]]] = {}
+        sample_by_key: dict[
+            tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
         if sample_cell.size:
             keep_sample = self.fluid[sample_cell]
-            for cell, point, normal, weight in zip(
-                sample_cell[keep_sample],
-                sample_points[keep_sample],
-                sample_normals[keep_sample],
-                sample_weights[keep_sample],
-                strict=True,
-            ):
-                g = int(self._group_of_cell[cell])
-                cid = int(condition_cell[cell])
-                sample_record = sample_buckets.setdefault(
-                    (g, cid), {"points": [], "normals": [], "weights": []}
+            chosen_cells = sample_cell[keep_sample]
+            if chosen_cells.size:
+                sample_group = self._group_of_cell[chosen_cells]
+                sample_cond = condition_cell[chosen_cells].astype(np.int64)
+                sample_order = np.lexsort((sample_cond, sample_group))
+                ordered_group = sample_group[sample_order]
+                ordered_cond = sample_cond[sample_order]
+                sample_change = (ordered_group[1:] != ordered_group[:-1]) | (
+                    ordered_cond[1:] != ordered_cond[:-1]
                 )
-                sample_record["points"].append(point)
-                sample_record["normals"].append(normal)
-                sample_record["weights"].append(float(weight))
-        for key in sample_buckets:
-            if key not in buckets:
-                buckets[key] = {
-                    "cells": [],
-                    "weights": [],
-                    "S": np.zeros(ndim),
-                    "area": 0.0,
-                    "moment": np.zeros(ndim),
-                }
+                sample_starts = np.concatenate(([0], np.flatnonzero(sample_change) + 1))
+                sample_ends = np.concatenate((sample_starts[1:], [chosen_cells.size]))
+                ordered_points = sample_points[keep_sample][sample_order]
+                ordered_normals = sample_normals[keep_sample][sample_order]
+                ordered_weights = sample_weights[keep_sample][sample_order]
+                for first, last in zip(sample_starts, sample_ends, strict=True):
+                    key = (int(ordered_group[first]), int(ordered_cond[first]))
+                    sample_by_key[key] = (
+                        ordered_points[first:last],
+                        ordered_normals[first:last],
+                        ordered_weights[first:last],
+                    )
+
+        keys = sorted(set(cell_index) | set(sample_by_key))
         records: list[dict[str, Any]] = []
-        for (g, cid), record in sorted(buckets.items()):
-            area = float(record["area"])
-            S = record["S"]
+        for key in keys:
+            if key not in cell_index:
+                continue
+            number = cell_index[key]
+            g, cid = key
+            cells = bucket_cells[number]
+            if cells.size == 0:
+                continue
+            S = bucket_S[number]
+            area = float(bucket_area[number])
             Sn = float(np.linalg.norm(S))
             centroid = (
-                record["moment"] / area
+                bucket_moment[number] / area
                 if area > 0.0
                 else self.group_centroids[g].copy()
             )
             X = self.group_centroids[g]
-            cell_size = float(np.min(self.cells.sizes[record["cells"][0]]))
+            first_cell = int(cells[0])
+            cell_size = float(np.min(self.cells.sizes[first_cell]))
             max_distance = max(
                 4.0 * cell_size,
-                4.0 * float(np.linalg.norm(self._sizes[record["cells"][0]])),
+                4.0 * float(np.linalg.norm(self._sizes[first_cell])),
             )
+            condition = self._body_conditions[cid]
             cond_body = self._condition_bodies[cid]
+            cell_threshold = float(threshold[first_cell])
             normal = np.zeros(ndim)
             pb = centroid.copy()
             distance = 0.0
-            if Sn > threshold[record["cells"][0]]:
+            use_gradient_flux = bool(
+                ndim > 2
+                and Sn > cell_threshold
+                and not _condition_is_floating(condition)
+                and self.coarse_fine != "symmetric"
+            )
+            # The surface point and distance feed only the two-point flux of
+            # Dirichlet/floating bodies; the 3D gradient flux and Neumann
+            # bodies never read them, so skip their root search.
+            needs_surface = _condition_is_dirichlet(condition) and not use_gradient_flux
+
+            fallback = float(np.linalg.norm(X - centroid))
+            if fallback <= 1.0e-6 * max(cell_size, 1e-300):
+                fallback = 0.25 * cell_size
+            if Sn > cell_threshold:
                 normal = S / Sn
-                located = _locate_surface_point(cond_body, X, normal, max_distance)
-                if located is not None:
-                    pb, distance = located
+                if needs_surface:
+                    located = _locate_surface_point(cond_body, X, normal, max_distance)
+                    if located is not None:
+                        pb, distance = located
+                    else:
+                        distance = fallback
                 else:
-                    fallback_distance = float(np.linalg.norm(X - centroid))
-                    if fallback_distance <= 1e-6 * max(cell_size, 1e-300):
-                        fallback_distance = 0.25 * cell_size
-                    distance = fallback_distance
+                    distance = fallback
             else:
                 if cond_body.has_level_set:
                     phi = float(np.asarray(cond_body.level_set(X[:, None]))[0])
                     if phi > 0.0:
-                        step = 1e-4 * max(cell_size, 1e-14)
+                        step = 1.0e-4 * max(cell_size, 1.0e-14)
                         gradient = np.zeros(ndim)
                         for axis in range(ndim):
                             plus = X.copy()
@@ -1135,51 +1186,45 @@ class CutCellOperator:
                         glen = float(np.linalg.norm(gradient))
                         if glen > 0.0:
                             normal = gradient / glen
-                            located = _locate_surface_point(
-                                cond_body, X, normal, max_distance
-                            )
-                            if located is not None:
-                                pb, distance = located
-                if distance <= 0.0:
-                    fallback_distance = float(np.linalg.norm(X - centroid))
-                    if fallback_distance <= 1e-6 * max(cell_size, 1e-300):
-                        fallback_distance = 0.25 * cell_size
-                    distance = fallback_distance
+                            if needs_surface:
+                                located = _locate_surface_point(
+                                    cond_body, X, normal, max_distance
+                                )
+                                if located is not None:
+                                    pb, distance = located
+                if needs_surface and distance <= 0.0:
+                    distance = fallback
                     pb = centroid.copy()
-            if Sn > threshold[record["cells"][0]]:
-                k_geom = Sn / max(distance, 1e-14 * max(cell_size, 1e-300))
+                elif distance <= 0.0:
+                    distance = fallback
+            if needs_surface:
+                if Sn > cell_threshold:
+                    k_geom = Sn / max(distance, 1.0e-14 * max(cell_size, 1e-300))
+                else:
+                    k_geom = area / max(distance, 1.0e-14 * max(cell_size, 1e-300))
             else:
-                k_geom = area / max(distance, 1e-14 * max(cell_size, 1e-300))
-            record.update(
-                {
-                    "g": g,
-                    "cond_id": cid,
-                    "centroid": centroid,
-                    "normal": normal,
-                    "pb": pb,
-                    "distance": distance,
-                    "k_geom": float(k_geom),
-                    "use_gradient_flux": bool(
-                        self._ndim > 2
-                        and Sn > threshold[record["cells"][0]]
-                        and not _condition_is_floating(self._body_conditions[cid])
-                    )
-                    and self.coarse_fine != "symmetric",
-                }
-            )
-            record["cells"] = np.asarray(record["cells"], dtype=np.int64)
-            record["weights"] = np.asarray(record["weights"], dtype=float)
-            sample_record = sample_buckets.get((g, cid))
-            if sample_record is not None:
-                record["sample_points"] = np.asarray(
-                    sample_record["points"], dtype=float
-                )
-                record["sample_normals"] = np.asarray(
-                    sample_record["normals"], dtype=float
-                )
-                record["sample_weights"] = np.asarray(
-                    sample_record["weights"], dtype=float
-                )
+                k_geom = 0.0
+            record: dict[str, Any] = {
+                "g": g,
+                "cond_id": cid,
+                "cells": cells,
+                "weights": bucket_weights[number],
+                "S": S,
+                "area": area,
+                "centroid": centroid,
+                "normal": normal,
+                "pb": pb,
+                "distance": distance,
+                "k_geom": float(k_geom),
+                "use_gradient_flux": use_gradient_flux,
+            }
+            sample = sample_by_key.get(key)
+            if sample is not None:
+                (
+                    record["sample_points"],
+                    record["sample_normals"],
+                    record["sample_weights"],
+                ) = sample
             else:
                 record["sample_points"] = np.zeros((0, ndim))
                 record["sample_normals"] = np.zeros((0, ndim))
@@ -1273,184 +1318,307 @@ class CutCellOperator:
         ng = self.num_groups
         ndim = self._ndim
         X = self.group_centroids
-        chars = np.zeros(ng)
-        for g, cells in enumerate(self.groups):
-            chars[g] = float(np.min(self.cells.sizes[cells]))
-        dirichlet_points: list[list[tuple[np.ndarray, tuple[str, Any, str]]]] = [
-            [] for _ in range(ng)
-        ]
-        neumann_constraints: list[
-            list[tuple[np.ndarray, float, np.ndarray, tuple[str, Any, str], float]]
-        ] = [[] for _ in range(ng)]
-        for batch in self._domain_batches:
-            points = batch["points"]
-            groups = batch["groups"]
-            normals = batch["normals"]
-            face = batch["face"]
-            condition = batch["condition"]
-            for group, point, normal in zip(groups, points, normals, strict=True):
-                g = int(group)
-                if isinstance(condition, Dirichlet):
-                    dirichlet_points[g].append((point.copy(), ("face", face, "value")))
-                else:
-                    neumann_constraints[g].append(
-                        (
-                            normal.copy(),
-                            float(np.dot(point - X[g], normal)),
-                            point.copy(),
-                            ("face", face, "gradient"),
-                            1.0,
-                        )
+        chars = np.full(ng, np.inf)
+        fluid_cells = np.flatnonzero(self.fluid)
+        cell_char = np.min(self.cells.sizes, axis=1)
+        np.minimum.at(chars, self._group_of_cell[fluid_cells], cell_char[fluid_cells])
+        chars = np.where(np.isfinite(chars), chars, 0.0)
+
+        # neighbour observations: one row per (group, adjacent group)
+        adjacency = self._group_adjacency
+        counts = np.fromiter(
+            (len(entries) for entries in adjacency), dtype=np.int64, count=ng
+        )
+        src = np.repeat(np.arange(ng, dtype=np.int64), counts)
+        dst = np.fromiter(
+            (other for entries in adjacency for other in sorted(entries)),
+            dtype=np.int64,
+            count=int(counts.sum()),
+        )
+        delta = X[dst] - X[src]
+        distance = np.einsum("ij,ij->i", delta, delta)
+        near = distance > 0.0
+        src, dst, delta, distance = (
+            src[near],
+            dst[near],
+            delta[near],
+            distance[near],
+        )
+        weight = 1.0 / distance
+
+        # The normal matrix of every group, its neighbour right-hand side and
+        # the boundary observations, assembled in bulk.
+        others = np.zeros((ng, ndim, ndim))
+        sumd = np.zeros((ng, ndim))
+        if src.size:
+            for comp in range(ndim):
+                weighted = weight * delta[:, comp]
+                sumd[:, comp] = np.bincount(src, weights=weighted, minlength=ng)
+                for other in range(ndim):
+                    others[:, comp, other] = np.bincount(
+                        src, weights=weighted * delta[:, other], minlength=ng
                     )
+
+        def add_dirichlet(
+            groups: np.ndarray, points: np.ndarray, key: tuple[str, Any, str]
+        ) -> None:
+            if groups.size == 0:
+                return
+            direction = points - X[groups]
+            r2 = np.einsum("ij,ij->i", direction, direction)
+            keep = r2 > 0.0
+            if not np.any(keep):
+                return
+            g = groups[keep]
+            d = direction[keep]
+            w = 1.0 / r2[keep]
+            for comp in range(ndim):
+                weighted = w * d[:, comp]
+                sumd[:, comp] += np.bincount(g, weights=weighted, minlength=ng)
+                for other in range(ndim):
+                    others[:, comp, other] += np.bincount(
+                        g, weights=weighted * d[:, other], minlength=ng
+                    )
+            dir_groups.append(g)
+            dir_a.append(d)
+            dir_w.append(w)
+            obs_groups.append(g)
+            obs_a.append(d)
+            obs_w.append(w)
+            obs_points.append(points[keep])
+            code = key_codes.setdefault(key, len(key_codes))
+            obs_codes.append(np.full(g.size, code, dtype=np.int64))
+            obs_dirichlet.append(np.ones(g.size, dtype=bool))
+
+        def add_neumann(
+            groups: np.ndarray,
+            points: np.ndarray,
+            normals: np.ndarray,
+            factors: np.ndarray,
+            key: tuple[str, Any, str],
+        ) -> None:
+            if groups.size == 0:
+                return
+            direction = points - X[groups]
+            offset = np.einsum("ij,ij->i", direction, normals)
+            character = np.maximum(np.abs(offset), chars[groups])
+            w = factors / np.maximum(character * character, 1.0)
+            for comp in range(ndim):
+                weighted = w * normals[:, comp]
+                for other in range(ndim):
+                    others[:, comp, other] += np.bincount(
+                        groups, weights=weighted * normals[:, other], minlength=ng
+                    )
+            neu_groups.append(groups)
+            neu_a.append(normals)
+            neu_w.append(w)
+            obs_groups.append(groups)
+            obs_a.append(normals)
+            obs_w.append(w)
+            obs_points.append(points)
+            code = key_codes.setdefault(key, len(key_codes))
+            obs_codes.append(np.full(groups.size, code, dtype=np.int64))
+            obs_dirichlet.append(np.zeros(groups.size, dtype=bool))
+
+        dir_groups: list[np.ndarray] = []
+        dir_a: list[np.ndarray] = []
+        dir_w: list[np.ndarray] = []
+        neu_groups: list[np.ndarray] = []
+        neu_a: list[np.ndarray] = []
+        neu_w: list[np.ndarray] = []
+        obs_groups: list[np.ndarray] = []
+        obs_a: list[np.ndarray] = []
+        obs_w: list[np.ndarray] = []
+        obs_points: list[np.ndarray] = []
+        obs_codes: list[np.ndarray] = []
+        obs_dirichlet: list[np.ndarray] = []
+        key_codes: dict[tuple[str, Any, str], int] = {}
+        for batch in self._domain_batches:
+            groups = batch["groups"]
+            if groups.size == 0:
+                continue
+            condition = batch["condition"]
+            if isinstance(condition, Dirichlet):
+                add_dirichlet(groups, batch["points"], ("face", batch["face"], "value"))
+            else:
+                add_neumann(
+                    groups,
+                    batch["points"],
+                    batch["normals"],
+                    np.ones(groups.size),
+                    ("face", batch["face"], "gradient"),
+                )
         for record in self._interface_records:
             g = int(record["g"])
-            condition = self._body_conditions[record["cond_id"]]
+            cond_id = int(record["cond_id"])
+            condition = self._body_conditions[cond_id]
             if _condition_is_dirichlet(condition):
-                key = ("body", record["cond_id"], "value")
-                points = record["sample_points"]
-                if points.shape[0] and record.get("use_gradient_flux", False):
-                    for point in points:
-                        dirichlet_points[g].append((point.copy(), key))
+                key = ("body", cond_id, "value")
+                samples = record["sample_points"]
+                if samples.shape[0] and record.get("use_gradient_flux", False):
+                    points = samples
                 else:
-                    dirichlet_points[g].append((record["pb"].copy(), key))
+                    points = np.asarray(record["pb"], dtype=float)[None, :]
+                add_dirichlet(np.full(points.shape[0], g, dtype=np.int64), points, key)
             else:
-                key = ("body", record["cond_id"], "gradient")
-                sample_points = record["sample_points"]
-                sample_normals = record["sample_normals"]
-                sample_weights = record["sample_weights"]
+                key = ("body", cond_id, "gradient")
+                samples = record["sample_points"]
+                weights = record["sample_weights"]
                 area = float(record["area"])
-                if (
-                    sample_points.shape[0]
-                    and area > 0.0
-                    and sample_weights.size == sample_points.shape[0]
-                ):
-                    for point, normal, weight in zip(
-                        sample_points,
-                        sample_normals,
-                        sample_weights,
-                        strict=True,
-                    ):
-                        d = point - X[g]
-                        neumann_constraints[g].append(
-                            (
-                                normal.copy(),
-                                float(np.dot(d, normal)),
-                                point.copy(),
-                                key,
-                                float(weight) / area,
-                            )
-                        )
+                if samples.shape[0] and area > 0.0 and weights.size == samples.shape[0]:
+                    points = samples
+                    normals = record["sample_normals"]
+                    factors = weights / area
                 elif np.linalg.norm(record["normal"]) > 0.0:
-                    d = record["centroid"] - X[g]
-                    normal = record["normal"]
-                    neumann_constraints[g].append(
-                        (
-                            normal.copy(),
-                            float(np.dot(d, normal)),
-                            record["centroid"].copy(),
-                            key,
-                            1.0,
-                        )
-                    )
-        observations_by_key: dict[tuple[str, Any, str], dict[str, list[Any]]] = {}
+                    points = np.asarray(record["centroid"], dtype=float)[None, :]
+                    normals = np.asarray(record["normal"], dtype=float)[None, :]
+                    factors = np.ones(1)
+                else:
+                    continue
+                add_neumann(
+                    np.full(points.shape[0], g, dtype=np.int64),
+                    points,
+                    normals,
+                    factors,
+                    key,
+                )
 
-        def add_observation(
-            key: tuple[str, Any, str],
-            group: int,
-            coef: np.ndarray,
-            point: np.ndarray,
-        ) -> None:
-            bucket = observations_by_key.setdefault(
-                key, {"groups": [], "coef": [], "points": []}
+        # Invert the normal matrices in one batch.  Groups whose matrix is
+        # rank deficient or ill-conditioned fall back to the per-group loop
+        # below, which may widen the neighbourhood before inverting.
+        trace = np.einsum("gii->g", others)
+        positive = trace > 0.0
+        flagged = np.zeros(ng, dtype=bool)
+        positions = np.flatnonzero(positive)
+        if positions.size:
+            singular = np.linalg.svd(others[positions], compute_uv=False)
+            largest = singular[:, 0]
+            smallest = singular[:, -1]
+            tolerance = largest * ndim * np.finfo(float).eps
+            rank = np.sum(singular > tolerance[:, None], axis=1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                condition = np.where(smallest > 0.0, largest / smallest, np.inf)
+            bad = (rank < ndim) | (condition > 1.0e10)
+            flagged[positions[bad]] = True
+        minv = np.zeros((ng, ndim, ndim))
+        simple = np.flatnonzero(positive & ~flagged)
+        if simple.size:
+            regularized = others[simple] + (
+                1.0e-14 * trace[simple, None, None] * np.eye(ndim)
             )
-            bucket["groups"].append(group)
-            bucket["coef"].append(coef)
-            bucket["points"].append(point)
+            minv[simple] = np.linalg.inv(regularized)
 
-        rows: list[list[int]] = [[] for _ in range(ndim)]
-        cols: list[list[int]] = [[] for _ in range(ndim)]
-        values: list[list[float]] = [[] for _ in range(ndim)]
-        for g in range(ng):
-            candidate = set(self._group_adjacency[g])
+        rows: list[list[np.ndarray]] = [[] for _ in range(ndim)]
+        cols: list[list[np.ndarray]] = [[] for _ in range(ndim)]
+        values: list[list[np.ndarray]] = [[] for _ in range(ndim)]
+        if simple.size:
+            simple_mask = np.zeros(ng, dtype=bool)
+            simple_mask[simple] = True
+            keep = simple_mask[src]
+            if np.any(keep):
+                coefficient = np.einsum(
+                    "nij,nj->ni",
+                    minv[src[keep]],
+                    weight[keep, None] * delta[keep],
+                )
+                for comp in range(ndim):
+                    rows[comp].append(src[keep])
+                    cols[comp].append(dst[keep])
+                    values[comp].append(coefficient[:, comp])
+            own = -np.einsum("nij,nj->ni", minv[simple], sumd[simple])
+            for comp in range(ndim):
+                rows[comp].append(simple)
+                cols[comp].append(simple)
+                values[comp].append(own[:, comp])
+
+        if obs_groups:
+            obs_g = np.concatenate(obs_groups)
+            obs_a_all = np.concatenate(obs_a)
+            obs_w_all = np.concatenate(obs_w)
+            obs_p_all = np.concatenate(obs_points)
+            obs_code = np.concatenate(obs_codes)
+            obs_is_dirichlet = np.concatenate(obs_dirichlet)
+        else:
+            obs_g = np.zeros(0, dtype=np.int64)
+            obs_a_all = np.zeros((0, ndim))
+            obs_w_all = np.zeros(0)
+            obs_p_all = np.zeros((0, ndim))
+            obs_code = np.zeros(0, dtype=np.int64)
+            obs_is_dirichlet = np.zeros(0, dtype=bool)
+        order = np.argsort(obs_g, kind="stable")
+        sorted_g = obs_g[order]
+        for g in np.flatnonzero(flagged):
+            lo = int(np.searchsorted(sorted_g, g, side="left"))
+            hi = int(np.searchsorted(sorted_g, g, side="right"))
+            indices = order[lo:hi]
+            candidate = set(adjacency[g])
             rounds = 0
             while True:
                 neighbours = sorted(candidate)
-                neighbor_obs = []
-                for other in neighbours:
-                    d = X[other] - X[g]
-                    r2 = float(np.dot(d, d))
-                    if r2 > 0.0:
-                        neighbor_obs.append((d, 1.0 / r2, other))
-                boundary_obs = []
-                for point, key in dirichlet_points[g]:
-                    d = point - X[g]
-                    r2 = float(np.dot(d, d))
-                    if r2 > 0.0:
-                        boundary_obs.append((d, 1.0 / r2, point, key))
-                neumann_obs = []
-                for normal, offset, point, key, factor in neumann_constraints[g]:
-                    character = max(abs(offset), chars[g])
-                    weight = factor / max(character * character, 1.0)
-                    neumann_obs.append((normal, weight, point, key))
                 matrix = np.zeros((ndim, ndim))
-                coeffs: dict[int, np.ndarray] = {}
-                sumd = np.zeros(ndim)
-                for d, weight, other in neighbor_obs:
-                    matrix += weight * np.outer(d, d)
-                    contribution = weight * d
-                    sumd += contribution
-                    coeffs[other] = coeffs.get(other, np.zeros(ndim)) + contribution
-                for d, weight, _point, _key in boundary_obs:
-                    matrix += weight * np.outer(d, d)
-                    sumd += weight * d
-                for normal, weight, _point, _key in neumann_obs:
-                    matrix += weight * np.outer(normal, normal)
+                coefficients: dict[int, np.ndarray] = {}
+                local_sum = np.zeros(ndim)
+                for other in neighbours:
+                    step = X[other] - X[g]
+                    r2 = float(np.dot(step, step))
+                    if r2 > 0.0:
+                        w = 1.0 / r2
+                        matrix += w * np.outer(step, step)
+                        contribution = w * step
+                        local_sum += contribution
+                        coefficients[other] = (
+                            coefficients.get(other, np.zeros(ndim)) + contribution
+                        )
+                for index in indices:
+                    a = obs_a_all[index]
+                    w = float(obs_w_all[index])
+                    matrix += w * np.outer(a, a)
+                    if obs_is_dirichlet[index]:
+                        local_sum += w * a
                 if np.trace(matrix) <= 0.0:
-                    minv = np.zeros((ndim, ndim))
+                    inverse = np.zeros((ndim, ndim))
                 else:
                     rank = int(np.linalg.matrix_rank(matrix))
                     condition = (
                         float(np.linalg.cond(matrix)) if rank == ndim else np.inf
                     )
-                    if (rank < ndim or condition > 1e10) and rounds < 3:
+                    if (rank < ndim or condition > 1.0e10) and rounds < 3:
                         expanded = set(candidate)
                         for other in candidate:
-                            expanded.update(self._group_adjacency[other])
+                            expanded.update(adjacency[other])
                         expanded.discard(g)
                         if expanded != candidate:
                             candidate = expanded
                             rounds += 1
                             continue
-                    matrix += 1e-14 * np.trace(matrix) * np.eye(ndim)
-                    if np.linalg.cond(matrix) > 1e12:
-                        minv = np.linalg.pinv(matrix)
+                    matrix = matrix + 1.0e-14 * np.trace(matrix) * np.eye(ndim)
+                    if np.linalg.cond(matrix) > 1.0e12:
+                        inverse = np.linalg.pinv(matrix)
                     else:
-                        minv = np.linalg.inv(matrix)
-                for other, coefficient in coeffs.items():
-                    vector = minv @ coefficient
+                        inverse = np.linalg.inv(matrix)
+                minv[g] = inverse
+                for other, coefficient in coefficients.items():
+                    vector = inverse @ coefficient
                     for comp in range(ndim):
-                        rows[comp].append(g)
-                        cols[comp].append(other)
-                        values[comp].append(float(vector[comp]))
-                self_vector = minv @ (-sumd)
+                        rows[comp].append(np.asarray([g], dtype=np.int64))
+                        cols[comp].append(np.asarray([other], dtype=np.int64))
+                        values[comp].append(np.asarray([vector[comp]]))
+                own = inverse @ (-local_sum)
                 for comp in range(ndim):
-                    rows[comp].append(g)
-                    cols[comp].append(g)
-                    values[comp].append(float(self_vector[comp]))
-                for d, weight, point, key in boundary_obs:
-                    add_observation(key, g, minv @ (weight * d), point)
-                for normal, weight, point, key in neumann_obs:
-                    add_observation(key, g, minv @ (weight * normal), point=point)
+                    rows[comp].append(np.asarray([g], dtype=np.int64))
+                    cols[comp].append(np.asarray([g], dtype=np.int64))
+                    values[comp].append(np.asarray([own[comp]]))
                 break
+
         self._G_components = []
         for comp in range(ndim):
             if rows[comp]:
                 matrix = sparse.csr_matrix(
                     (
-                        np.asarray(values[comp], dtype=float),
+                        np.concatenate(values[comp]).astype(float),
                         (
-                            np.asarray(rows[comp], dtype=np.int64),
-                            np.asarray(cols[comp], dtype=np.int64),
+                            np.concatenate(rows[comp]).astype(np.int64),
+                            np.concatenate(cols[comp]).astype(np.int64),
                         ),
                     ),
                     shape=(ng, ng),
@@ -1460,6 +1628,18 @@ class CutCellOperator:
             else:
                 matrix = sparse.csr_matrix((ng, ng), dtype=float)
             self._G_components.append(matrix)
+        observations_by_key: dict[tuple[str, Any, str], dict[str, Any]] = {}
+        if obs_g.size:
+            obs_coef = np.einsum(
+                "nij,nj->ni", minv[obs_g], obs_w_all[:, None] * obs_a_all
+            )
+            for key, code in key_codes.items():
+                chosen = np.flatnonzero(obs_code == code)
+                observations_by_key[key] = {
+                    "groups": obs_g[chosen],
+                    "coef": obs_coef[chosen],
+                    "points": obs_p_all[chosen],
+                }
         self._ls_const_obs = observations_by_key
 
     # Values and constants ------------------------------------------------#
@@ -1469,7 +1649,7 @@ class CutCellOperator:
         gconst = np.zeros((ng, ndim), dtype=complex)
         for key, bucket in self._ls_const_obs.items():
             kind, ident, field = key
-            if not bucket["groups"]:
+            if len(bucket["groups"]) == 0:
                 continue
             condition: Condition = (
                 self._faces[ident]
@@ -1572,7 +1752,7 @@ class CutCellOperator:
         """Derivative of the reconstructed gradient constants wrt a body value."""
         gderiv = np.zeros((self.num_groups, self._ndim), dtype=float)
         bucket = self._ls_const_obs.get(("body", cond_id, "value"))
-        if bucket and bucket["groups"]:
+        if bucket and len(bucket["groups"]):
             groups = np.asarray(bucket["groups"], dtype=np.int64)
             coeff = np.asarray(bucket["coef"], dtype=float)
             np.add.at(gderiv, groups, coeff)
