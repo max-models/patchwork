@@ -18,6 +18,7 @@ from patchwork import (
     Extruded,
     FluxSurfaceMap,
     IdentityMap,
+    MillerMap,
     PolarSplineMap,
     Shaped,
     SquareRingMap,
@@ -79,6 +80,12 @@ def every_map():
         pytest.param(CoreDiscMap(3), id="core-disc-3d"),
         pytest.param(TokamakMap(2), id="tokamak-2d"),
         pytest.param(TokamakMap(3), id="tokamak-3d"),
+        pytest.param(MillerMap(2), id="miller-2d"),
+        pytest.param(MillerMap(3), id="miller-3d"),
+        pytest.param(
+            MillerMap(2, major_radius=1.7, minor_radius=0.5, inner=0.3),
+            id="miller-ring-2d",
+        ),
         pytest.param(Extruded(CoreDiscMap(2)), id="extruded-core-disc"),
         pytest.param(
             Shaped(CoreDiscMap(2), major_radius=1.7, minor_radius=0.5),
@@ -252,6 +259,7 @@ def test_the_contract_of_every_map(mapping) -> None:
         (pytest.param(ColellaMap(2), (4, 4), id="colella")),
         (pytest.param(CoreDiscMap(2), (12, 12), id="core-disc")),
         (pytest.param(TokamakMap(2), (12, 12), id="tokamak")),
+        (pytest.param(MillerMap(2), (8, 16), id="miller")),
         (pytest.param(SquareRingMap(), (8, 64), id="square-ring")),
         (pytest.param(flux_map(2), (8, 16), id="flux-surface")),
         (pytest.param(DShapedRing(), (4, 8), id="user-derived")),

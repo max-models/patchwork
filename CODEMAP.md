@@ -36,9 +36,11 @@ src/patchwork/
                          Extruded, Torus, Shaped (compose 2D maps by the chain rule), IdentityMap, AnnulusMap, ColellaMap,
                          CoreDiscMap, TokamakMap and SquareRingMap: F, DF, det, metric
     polar_map.py         PolarSplineMap: the disc, D, column or torus of the polar splines
+    miller_map.py        MillerMap: a Miller D-shaped ring from one formula, and its torus
     flux_surface_map.py  FluxSurfaceMap: nested flux surfaces from a table of points or a polarfeec equilibrium
     table.py             TableMap: one bicubic polynomial of F per cell from physical alone, with NumPy, C++ and CUDA
                          kernels and a Newton inverse from a lookup grid
+    fast_inverse.py      FastInverse: what a hierarchy inverts a map with, its table corrected by the map after table_after points
     table.hpp            the shared host/device table evaluation, DF^-1 and Newton inverse header
   time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
                          fill_patch, FluxRegister refluxing and a regrid hook

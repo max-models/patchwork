@@ -12,9 +12,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella
   domains (circle area and circumference to 1e-5 on the annulus and 1e-3 on Colella at 32
   cells). `CutCellOperator` and `CellOperator(cut_cells=...)` still refuse mapped hierarchies.
+- `MillerMap` (`map="miller"`): a Miller D-shaped ring in 2D and its torus in 3D, written as
+  one `physical` formula with the derived Jacobian and inverse, registered for files, with a
+  second-order Poisson solve and the tutorial "A Miller D-shaped domain".
 - CUDA versions of the matrix-free nodal multigrid kernels `stencil_apply`, `stencil_cg` and
   `stencil_cycle`, matching the C++ and NumPy ones to round-off in 2D and 3D (also with a reaction
   and in single precision); `kernels/stencil_levels.cuh` holds the shared device code.
+- A mapped hierarchy inverts physical positions by a compiled table on its own, in `deposit`, `interpolate`, `locate`, `owner`
+  and wherever else it takes them: 2.5 (`ColellaMap`) to 50 times (`TokamakMap`, `CoreDiscMap`) faster on one thread, 7 to 70 times on
+  eight. One Newton step with the map takes the table's error to rounding, and points on cell faces and walls keep the inverse
+  of the map, so cells and owners are the same as before. The table takes 30 to 80 ms and is built after `table_after` points,
+  a number of each map; `AnnulusMap` and other maps with a cheap inverse get none (`table_after = None`). The maps
+  inside `Shaped`, `Extruded` and `Torus` get it too.
 - `kernels/linear_cell.hpp` (the cell of a position on a uniform axis, without a branch, for vectorised loops in float or double)
   and `kernels/whitney_cell.hpp` (the edge weights of `whitney_cell.cuh` in C++), for C++ kernels of other packages.
 - `patchwork_open_cell` in `kernels/linear_cell.cuh`: the cell without a clamp of the fraction, which continues the field beyond the ends.
@@ -172,6 +181,22 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Mapped space assembly evaluates only the map derivatives a block needs, and building the
+  boundary nodes skips the empty boundary pieces instead of integrating them. On a refined 3D
+  annulus (568 cells) the consistent node mass falls from 4.1 to 0.66 ms (6 times), the face
+  mass from 6.0 to 2.2 ms (2.7 times), the edge mass from 6.9 to 6.0 ms (1.15 times), the
+  cell volumes from 3.7 to 0.27 ms (14 times) and `CompositeNodes` setup from 9.7 to 3.5 ms
+  (2.8 times); mapped `project` of the nodes falls from 10.7 to 7.7 ms and of the faces from
+  7.6 to 5.1 ms, and `CurlCurl` setup from 37.5 to 29.5 ms, with the same masses and
+  projections.
+- `project` solves the mass system with a Jacobi-preconditioned conjugate gradient and falls back
+  to the sparse LU. On the mapped annulus it is 1.2 to 1.5 times faster at 512 cells in 2D and
+  1.9 to 2.8 times faster at 1031 cells in 3D, where the edges go from 47 to 17 ms.
+- Geometric multigrid on mapped patches evaluates the coarse interpolant in the prolongation
+  at the fine nodes' logical lattice positions instead of inverting the map there: on the
+  tokamak and core-disc maps with one refined patch the setup falls from 0.85 to 0.26 s
+  (3.3 times) and from 0.73 to 0.18 s (4.1 times), with the same solves and iterations; on the
+  annulus the setup and the solve are unchanged.
 - `CutCellOperator` builds its least-squares gradients, interface records and reaction weights for all groups at once
   instead of looping over groups and quadrature samples in Python, and skips the surface root search where the recorded
   surface point and distance are not read. On a 2D 128 x 128 disk the operator setup falls from 760 to 205 ms and the
@@ -351,6 +376,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `Extruded`, `Torus` and `Shaped` of a map that leaves out its bounds, periodic axes or kinks have those of the unit box.
 - `PolarPoisson.solve(source)` with a natural wall refused neutral sources with a jump or a narrow peak, such as a uniform beam
   less its mean. The net charge is now taken on finer points, with a bound of its error at jumps (`PolarIntegrals.net_charge`).
   A net charge above about 2 % of the absolute one is still refused (a few percent on the coarsest meshes), and so is a source that

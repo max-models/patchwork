@@ -111,6 +111,27 @@ def interfaces() -> None:
                     np.testing.assert_allclose(found[0], fast[0], rtol=0, atol=1e-12)
 
 
+def table_on_one_rank() -> None:
+    """The owners of markers do not depend on which rank inverts the map by a table."""
+    mesh = hierarchy("tokamak", WORLD, boxed=True)
+    mesh._point_inverse().remaining = 0 if RANK == 0 else None
+    nodes = np.linspace(0.0, 1.0, 25)
+    faces = np.stack([v.ravel() for v in np.meshgrid(nodes, nodes)])
+    points = np.concatenate(
+        [faces, np.random.default_rng(8).uniform(size=(2, 900))], axis=1
+    )
+    physical = np.stack(mesh.physical_points(tuple(points)))
+    owners = np.stack(WORLD.allgather(mesh.owner(*physical, name="q")))
+    assert (mesh._inverse.table is not None) == (RANK == 0)
+    assert (owners == owners[0]).all()
+    here = mesh.migrate(*physical[:, slice(RANK, None, SIZE)], name="q")
+    assert WORLD.allreduce(here[0].size) == points.shape[1]
+    mesh.deposit(*here, np.ones(here[0].size), "q")  # raises for a misplaced marker
+    mesh.accumulate_halos("q")
+    total = CompositeNodes(mesh).from_patches("q").sum()
+    assert abs(total - points.shape[1]) < 1e-9 * points.shape[1]
+
+
 def main() -> None:
     """Compare every map and degree with a hierarchy on one rank alone."""
     for name in ("annulus", "tokamak", "torus"):
@@ -156,6 +177,7 @@ def main() -> None:
                     atol=1e-12,
                 )
     interfaces()
+    table_on_one_rank()
     WORLD.Barrier()
     if RANK == 0:
         print("MPI_JOB_OK", flush=True)

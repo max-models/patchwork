@@ -480,6 +480,79 @@ def test_a_non_orthogonal_cell_operator_takes_variable_diffusion_and_complex_rea
     assert errors[0] / errors[1] > 3.7
 
 
+def test_a_non_orthogonal_cell_operator_takes_periodic_axes() -> None:
+    """The square ring is non-orthogonal and periodic around its angle."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(0.7 * x + 0.3 * y)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return ((0.7**2 + 0.3**2) + 1.0) * exact(x, y)
+
+    errors = []
+    for n in (16, 32):
+        mesh = AMRHierarchy((n, 2 * n), periodic=(False, True), map="square_ring")
+        faces = {
+            "x_lower": Dirichlet(exact),
+            "x_upper": Dirichlet(exact),
+        }
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(points[:, 0], points[:, 1])
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.2
+
+
+def test_a_non_orthogonal_cell_operator_converges_on_coarse_fine_faces() -> None:
+    """A refined patch on the Colella map keeps second order."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(0.7 * x + 0.3 * y)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return ((0.7**2 + 0.3**2) + 1.0) * exact(x, y)
+
+    errors = []
+    for n in (8, 16):
+        mesh = AMRHierarchy((n, n), ((0.0, 1.0), (0.0, 1.0)), map="colella")
+        mesh.add_patch(level=1, box=((n // 2, 3 * n // 2), (n // 2, 3 * n // 2)))
+        faces = {f"{a}_{e}": Dirichlet(exact) for a in "xy" for e in ("lower", "upper")}
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(points[:, 0], points[:, 1])
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.5
+
+
+def test_a_non_orthogonal_cell_operator_takes_periodic_coarse_fine_faces() -> None:
+    """The periodic seam and the refined patch meet on the square ring."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(0.7 * x + 0.3 * y)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return ((0.7**2 + 0.3**2) + 1.0) * exact(x, y)
+
+    errors = []
+    for n in (16, 32):
+        mesh = AMRHierarchy((n, 2 * n), periodic=(False, True), map="square_ring")
+        mesh.add_patch(level=1, box=((n // 2, 3 * n // 2), (n, 3 * n)))
+        faces = {
+            "x_lower": Dirichlet(exact),
+            "x_upper": Dirichlet(exact),
+        }
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(points[:, 0], points[:, 1])
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.0
+
+
 def test_a_mapped_2d_curl_curl_uses_the_cell_areas() -> None:
     mesh = AMRHierarchy(
         (4, 8),

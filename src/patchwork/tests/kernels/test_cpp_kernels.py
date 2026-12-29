@@ -11,6 +11,7 @@ import importlib.util
 import itertools
 from pathlib import Path
 
+import cunumpy as xp
 import numpy as np
 import pytest
 import scipy.sparse as sparse
@@ -284,6 +285,27 @@ def _nodes_case(ndim, periodic, count):
 @pytest.mark.parametrize("count", [0, 1, 500, MANY])
 def test_deposit_nodes(count, periodic, ndim):
     _compare(f"deposit_nodes_{ndim}d", _nodes_case(ndim, periodic, count))
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("periodic", AXES)
+@pytest.mark.parametrize("count", [0, 1, 500, MANY])
+def test_deposit_nodes_fast(count, periodic, ndim):
+    """The fast deposit gives the field of the full kernel without the patches."""
+    name = "deposit_nodes_fast" if ndim == 2 else "deposit_nodes_3d_fast"
+    case = _nodes_case(ndim, periodic, count)
+    case[9] = 1.0 / case[9]  # the fast kernels take the inverse spans
+    _compare(name, [*case[:10], case[12]])
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_deposit_nodes_fast_without_a_compiler_uses_numpy(ndim):
+    name = "deposit_nodes_fast" if ndim == 2 else "deposit_nodes_3d_fast"
+    kernel = importlib.import_module(f"patchwork.kernels.{name}").kernel
+    host = kernel.host_kernel.kernel
+    assert host.available("numpy")
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        assert kernel.selected() == "numpy"
 
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])

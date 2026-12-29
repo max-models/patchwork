@@ -10,8 +10,8 @@ a non-orthogonal map (Colella, core-disc, tokamak) the face flux is the physical
 normal area vector dotted with a physical gradient reconstructed from the two
 cells across the face and the tangential differences of their neighbours, second
 order on smooth fields including at the kinks of the core-disc and tokamak maps;
-that path is 2D, one uniform level, on a rectangular domain without periodic
-axes. In r–z it also takes the curl-curl of an azimuthal vector component,
+that path is 2D, on uniform or symmetric coarse–fine hierarchies, with periodic
+and Dirichlet or Neumann sides. In r–z it also takes the curl-curl of an azimuthal vector component,
 $\nabla\times(a\nabla\times A_\phi\hat\phi) = -a(\nabla^2 - 1/r^2)A_\phi$ for
 constant ``a``, the operator of a magnetoquasistatic field driven by azimuthal
 currents (``component="azimuthal"``).
@@ -181,46 +181,6 @@ def _orthogonal_mapped(cells: CompositeCells) -> bool:
             if np.any(np.abs(metric[a, b]) > 1.0e-12 * scale):
                 return False
     return True
-
-
-def _mapped_cell_grid(
-    cells: CompositeCells,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """The logical cell grid of a uniform mapped hierarchy, and the inverse indices.
-
-    Every leaf cell must span the same logical box and the leaves must fill the
-    rectangle, so that a logical step along an axis is one cell and the cells
-    have face neighbours along both axes.
-    """
-    span = cells.span
-    if cells.num_cells == 0 or np.any(span != span[0]):
-        raise NotImplementedError(
-            "a non-orthogonal mapped CellOperator takes uniform leaf cells only: "
-            "coarse-fine patches are not built for it yet"
-        )
-    step = int(span[0])
-    xs = np.unique(cells.lattice[:, 0])
-    ys = np.unique(cells.lattice[:, 1])
-    if (
-        xs.size < 2
-        or ys.size < 2
-        or np.any(np.diff(xs) != step)
-        or np.any(np.diff(ys) != step)
-    ):
-        raise NotImplementedError(
-            "a non-orthogonal mapped CellOperator takes a full rectangular grid of "
-            "leaf cells, with at least two cells along every axis"
-        )
-    i = np.searchsorted(xs, cells.lattice[:, 0])
-    j = np.searchsorted(ys, cells.lattice[:, 1])
-    grid = np.full((xs.size, ys.size), -1, dtype=np.int64)
-    grid[i, j] = np.arange(cells.num_cells)
-    if np.any(grid < 0):
-        raise NotImplementedError(
-            "a non-orthogonal mapped CellOperator takes a full rectangular grid of "
-            "leaf cells"
-        )
-    return grid, i.astype(np.int64), j.astype(np.int64)
 
 
 def _face_points(
@@ -2216,15 +2176,22 @@ class CellOperator:
         Dirichlet face adds
         the prescribed value at the face midpoint as the normal equation and the
         values at the neighbouring boundary faces as the tangential one.
+
+        A coarse-fine face takes the coarse value interpolated along the face to
+        the fine face midpoint (the symmetric coarse-fine treatment), so its
+        normal equation is the difference of the fine cell and that interpolated
+        coarse value over the vector from the interpolated coarse centre to the
+        fine centre. Periodic axes wrap both the face and the tangential stencil.
         """
         cells = self.cells
         hierarchy = cells.hierarchy
         mapping = hierarchy.map
         assert mapping is not None
         n = cells.num_cells
-        grid, cell_i, cell_j = _mapped_cell_grid(cells)
         centers = cells.centers
-        logical_lower, logical_size = cells._logical(cells.lattice, cells.span)
+        owner = cells.owner
+        lower = np.asarray(hierarchy.lower_bound, dtype=float)
+        spacing = cells._spacing
         diffusion = self.diffusion
         self._wall_cells = []
         self._wall_strength = []
@@ -2250,132 +2217,209 @@ class CellOperator:
                 columns.append(column[keep])
                 values.append(value[keep])
 
-        def tangential(
-            plus_grid: np.ndarray,
-            minus_grid: np.ndarray,
+        def tangential_side(
+            cell: np.ndarray, other: int
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            """The tangential difference and its stencil at each cell's own level.
+
+            Returns the vector across the stencil, its two columns and weights of
+            the field difference, and which cells have no same-level neighbour
+            along ``other`` in either direction.
+            """
+            count = cell.size
+            tang_cells = np.repeat(cell[:, None], 2, axis=1)
+            tang_weights = np.zeros((count, 2))
+            difference = np.zeros((count, 2))
+            step = span_along(cells.span, other)[cell]
+            lattice = cells.lattice[cell]
+            size = owner.shape[other]
+            if np.any(step >= size):
+                raise NotImplementedError(
+                    "a non-orthogonal mapped CellOperator needs at least two "
+                    "cells along every axis"
+                )
+            found: list[np.ndarray] = []
+            valid: list[np.ndarray] = []
+            for sign in (-1, 1):
+                spot = lattice.copy()
+                spot[:, other] += sign * step
+                if hierarchy.periodic[other]:
+                    spot[:, other] %= size
+                    inside = np.ones(count, dtype=bool)
+                else:
+                    inside = (spot[:, other] >= 0) & (spot[:, other] < size)
+                neighbour = np.full(count, -1, dtype=np.int64)
+                neighbour[inside] = owner[tuple(spot[inside].T)]
+                ok = neighbour >= 0
+                ok[ok] &= (
+                    cells.level[neighbour[ok]] == cells.level[cell[ok]]
+                ) & np.all(cells.lattice[neighbour[ok]] == spot[ok], axis=1)
+                ok &= inside
+                found.append(neighbour)
+                valid.append(ok)
+            has_minus, has_plus = valid
+            minus, plus = found
+            both = has_plus & has_minus
+            plus_only = has_plus & ~has_minus
+            minus_only = has_minus & ~has_plus
+            missing = ~(has_plus | has_minus)
+            if both.any():
+                difference[both] = centers[plus[both]] - centers[minus[both]]
+                tang_cells[both, 0] = plus[both]
+                tang_weights[both, 0] = 1.0
+                tang_cells[both, 1] = minus[both]
+                tang_weights[both, 1] = -1.0
+            if plus_only.any():
+                difference[plus_only] = (
+                    centers[plus[plus_only]] - centers[cell[plus_only]]
+                )
+                tang_cells[plus_only, 0] = plus[plus_only]
+                tang_weights[plus_only, 0] = 1.0
+                tang_cells[plus_only, 1] = cell[plus_only]
+                tang_weights[plus_only, 1] = -1.0
+            if minus_only.any():
+                difference[minus_only] = (
+                    centers[cell[minus_only]] - centers[minus[minus_only]]
+                )
+                tang_cells[minus_only, 0] = cell[minus_only]
+                tang_weights[minus_only, 0] = 1.0
+                tang_cells[minus_only, 1] = minus[minus_only]
+                tang_weights[minus_only, 1] = -1.0
+            return difference, tang_cells, tang_weights, missing
+
+        def tangential_face(
+            low: np.ndarray, high: np.ndarray, other: int
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            """The averaged tangential equation of a face from its two cells."""
+            low_vec, low_cells, low_weights, low_missing = tangential_side(low, other)
+            high_vec, high_cells, high_weights, high_missing = tangential_side(
+                high, other
+            )
+            if np.any(low_missing & high_missing):
+                raise NotImplementedError(
+                    "a non-orthogonal mapped CellOperator needs at least two cells "
+                    "along every axis at each face"
+                )
+            both = ~low_missing & ~high_missing
+            share_low = np.where(both, 0.5, 1.0) * ~low_missing
+            share_high = np.where(both, 0.5, 1.0) * ~high_missing
+            vector = share_low[:, None] * low_vec + share_high[:, None] * high_vec
+            face_cells = np.concatenate((low_cells, high_cells), axis=1)
+            face_weights = np.concatenate(
+                (
+                    share_low[:, None] * low_weights,
+                    share_high[:, None] * high_weights,
+                ),
+                axis=1,
+            )
+            return vector, face_cells, face_weights
+
+        def flux_coefficients(
+            normal: np.ndarray,
             low: np.ndarray,
             high: np.ndarray,
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            """The tangential difference and its stencil around an interior face."""
-            count = low.size
-            tang_cells = np.full((count, 4), -1, dtype=np.int64)
-            tang_weights = np.zeros((count, 4))
-            difference = np.zeros((count, 2))
-            low_i, low_j = cell_i[low], cell_j[low]
-            high_i, high_j = cell_i[high], cell_j[high]
-            for side, (ci, cj, cell) in enumerate(
-                ((low_i, low_j, low), (high_i, high_j, high))
-            ):
-                plus = plus_grid[ci, cj]
-                minus = minus_grid[ci, cj]
-                both = (plus >= 0) & (minus >= 0)
-                plus_only = (plus >= 0) & (minus < 0)
-                minus_only = (plus < 0) & (minus >= 0)
-                if np.any(~(both | plus_only | minus_only)):
-                    raise NotImplementedError(
-                        "a non-orthogonal mapped CellOperator needs at least two "
-                        "cells along every axis"
-                    )
-                plus_safe = np.maximum(plus, 0)
-                minus_safe = np.maximum(minus, 0)
-                if both.any():
-                    difference[both] += (
-                        centers[plus_safe[both]] - centers[minus_safe[both]]
-                    )
-                if plus_only.any():
-                    difference[plus_only] += (
-                        centers[plus_safe[plus_only]] - centers[cell[plus_only]]
-                    )
-                if minus_only.any():
-                    difference[minus_only] += (
-                        centers[cell[minus_only]] - centers[minus_safe[minus_only]]
-                    )
-                base = 2 * side
-                if both.any():
-                    tang_cells[both, base] = plus[both]
-                    tang_weights[both, base] = 0.5
-                    tang_cells[both, base + 1] = minus[both]
-                    tang_weights[both, base + 1] = -0.5
-                if plus_only.any():
-                    tang_cells[plus_only, base] = plus[plus_only]
-                    tang_weights[plus_only, base] = 0.5
-                    tang_cells[plus_only, base + 1] = cell[plus_only]
-                    tang_weights[plus_only, base + 1] = -0.5
-                if minus_only.any():
-                    tang_cells[minus_only, base] = cell[minus_only]
-                    tang_weights[minus_only, base] = 0.5
-                    tang_cells[minus_only, base + 1] = minus[minus_only]
-                    tang_weights[minus_only, base + 1] = -0.5
-            return 0.5 * difference, tang_cells, tang_weights
+            other: int,
+            normal_vector: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            """Coefficients of the normal and tangential terms of the face flux."""
+            tangent_vector, tangent_cells, tangent_weights = tangential_face(
+                low, high, other
+            )
+            equations = np.empty((low.size, 2, 2))
+            equations[:, 0, :] = normal_vector
+            equations[:, 1, :] = tangent_vector
+            inverse = np.linalg.pinv(equations)
+            kappa = self._face_mean(diffusion[low], diffusion[high])
+            alpha = kappa * np.einsum("fc,fc->f", normal, inverse[:, :, 0])
+            beta = kappa * np.einsum("fc,fc->f", normal, inverse[:, :, 1])
+            return alpha, beta, tangent_cells, tangent_weights
 
         for axis in range(2):
             other = 1 - axis
-            plus_grid = np.full(grid.shape, -1, dtype=np.int64)
-            minus_grid = np.full(grid.shape, -1, dtype=np.int64)
-            if other == 0:
-                plus_grid[:-1, :] = grid[1:, :]
-                minus_grid[1:, :] = grid[:-1, :]
-            else:
-                plus_grid[:, :-1] = grid[:, 1:]
-                minus_grid[:, 1:] = grid[:, :-1]
+            faces = cells.faces(axis)
+            low_all, high_all = faces["low"], faces["high"]
+            if not low_all.size:
+                continue
+            plane = faces["plane"]
+            start, count = faces["start"], faces["count"]
+            axis_coordinate = lower[axis] + plane * spacing[axis]
+            first = lower[other] + start * spacing[other]
+            extent = count * spacing[other]
+            middle = first + 0.5 * extent
             if axis == 0:
-                low_grid, high_grid = grid[:-1, :], grid[1:, :]
+                xi, eta = axis_coordinate, middle
             else:
-                low_grid, high_grid = grid[:, :-1], grid[:, 1:]
-            low = low_grid.reshape(-1)
-            high = high_grid.reshape(-1)
-            if axis == 0:
-                xi = (logical_lower[low_grid, 0] + logical_size[low_grid, 0]).reshape(
-                    -1
-                )
-                eta = (
-                    logical_lower[low_grid, 1] + 0.5 * logical_size[low_grid, 1]
-                ).reshape(-1)
-                extent = logical_size[low_grid, 1].reshape(-1)
-            else:
-                xi = (
-                    logical_lower[low_grid, 0] + 0.5 * logical_size[low_grid, 0]
-                ).reshape(-1)
-                eta = (logical_lower[low_grid, 1] + logical_size[low_grid, 1]).reshape(
-                    -1
-                )
-                extent = logical_size[low_grid, 0].reshape(-1)
+                xi, eta = middle, axis_coordinate
             cofactor = mapping.cofactor((xi, eta))
             normal = (
                 np.stack(
-                    (cofactor[0, axis].reshape(-1), cofactor[1, axis].reshape(-1)),
+                    (
+                        np.asarray(cofactor[0, axis]).reshape(-1),
+                        np.asarray(cofactor[1, axis]).reshape(-1),
+                    ),
                     axis=1,
                 )
                 * extent[:, None]
             )
-            normal_difference = centers[high] - centers[low]
-            tang_difference, tang_cells, tang_weights = tangential(
-                plus_grid, minus_grid, low, high
-            )
-            equations = np.empty((low.size, 2, 2))
-            equations[:, 0, :] = normal_difference
-            equations[:, 1, :] = tang_difference
-            inverse = np.linalg.pinv(equations)
-            mean_diffusion = self._face_mean(diffusion[low], diffusion[high])
-            coefficient_zero = mean_diffusion * np.einsum(
-                "fc,fc->f", normal, inverse[:, :, 0]
-            )
-            coefficient_one = mean_diffusion * np.einsum(
-                "fc,fc->f", normal, inverse[:, :, 1]
-            )
-            flux_entries: list[tuple[np.ndarray, np.ndarray]] = [
-                (low, -coefficient_zero),
-                (high, coefficient_zero),
-            ]
-            for k in range(4):
-                cells_k = tang_cells[:, k]
-                valid = cells_k >= 0
-                weight = np.zeros(low.size)
-                weight[valid] = coefficient_one[valid] * tang_weights[valid, k]
-                flux_entries.append((np.where(valid, cells_k, low), weight))
-            for flux_cells, flux_weights in flux_entries:
-                add(low, flux_cells, -flux_weights)
-                add(high, flux_cells, flux_weights)
+            same = cells.level[low_all] == cells.level[high_all]
+
+            if same.any():
+                low, high = low_all[same], high_all[same]
+                normal_vector = centers[high] - centers[low]
+                normal_cells = np.stack((low, high), axis=1)
+                normal_weights = np.tile(np.array([-1.0, 1.0]), (low.size, 1))
+                alpha, beta, tang_cells, tang_weights = flux_coefficients(
+                    normal[same], low, high, other, normal_vector
+                )
+                for k in range(2):
+                    weight = alpha * normal_weights[:, k]
+                    add(high, normal_cells[:, k], weight)
+                    add(low, normal_cells[:, k], -weight)
+                for k in range(tang_cells.shape[1]):
+                    weight = beta * tang_weights[:, k]
+                    add(high, tang_cells[:, k], weight)
+                    add(low, tang_cells[:, k], -weight)
+
+            mixed = ~same
+            if mixed.any():
+                low, high = low_all[mixed], high_all[mixed]
+                low_fine = cells.level[low] > cells.level[high]
+                fine = np.where(low_fine, low, high)
+                coarse = np.where(low_fine, high, low)
+
+                def mixed_interpolation(
+                    a: int = axis,
+                    c: np.ndarray = coarse,
+                    s: np.ndarray = start[mixed],
+                    n: np.ndarray = count[mixed],
+                ) -> tuple[np.ndarray, np.ndarray]:
+                    return self._interpolation(a, c, s, n)
+
+                coarse_cells, coarse_weights = self._memo(
+                    ("nonorthogonal_interpolation", axis), mixed_interpolation
+                )
+                normal_cells = np.concatenate((fine[:, None], coarse_cells), axis=1)
+                normal_weights = np.zeros(normal_cells.shape)
+                normal_weights[:, 0] = np.where(low_fine, -1.0, 1.0)
+                normal_weights[:, 1:] = np.where(
+                    low_fine[:, None], coarse_weights, -coarse_weights
+                )
+                normal_vector = np.zeros((low.size, 2))
+                for k in range(normal_cells.shape[1]):
+                    normal_vector += (
+                        normal_weights[:, k, None] * centers[normal_cells[:, k]]
+                    )
+                alpha, beta, tang_cells, tang_weights = flux_coefficients(
+                    normal[mixed], low, high, other, normal_vector
+                )
+                for k in range(normal_cells.shape[1]):
+                    weight = alpha * normal_weights[:, k]
+                    add(high, normal_cells[:, k], weight)
+                    add(low, normal_cells[:, k], -weight)
+                for k in range(tang_cells.shape[1]):
+                    weight = beta * tang_weights[:, k]
+                    add(high, tang_cells[:, k], weight)
+                    add(low, tang_cells[:, k], -weight)
 
             boundary = cells.boundary(axis)
             if not boundary["cell"].size:
@@ -2392,45 +2436,80 @@ class CellOperator:
                     continue
                 bc = boundary["cell"][mine]
                 side = np.where(boundary["side"][mine] == 1, 1.0, -1.0)
-                area, position, middle = cells.face_metric(
-                    axis,
-                    boundary["plane"][mine],
-                    boundary["start"][mine],
-                    boundary["count"][mine],
-                )
+                plane_b = boundary["plane"][mine]
+                start_b, count_b = boundary["start"][mine], boundary["count"][mine]
+                axis_b = lower[axis] + plane_b * spacing[axis]
+                first_b = lower[other] + start_b * spacing[other]
+                extent_b = count_b * spacing[other]
+                middle_b = first_b + 0.5 * extent_b
                 if axis == 0:
-                    xi_b, eta_b = position, middle
+                    xi_b, eta_b = axis_b, middle_b
                 else:
-                    xi_b, eta_b = middle, position
+                    xi_b, eta_b = middle_b, axis_b
                 px, py = hierarchy.physical_points((xi_b, eta_b))
                 point_x = np.asarray(px, dtype=float)
                 point_y = np.asarray(py, dtype=float)
                 face_points = np.stack((point_x, point_y), axis=1)
                 cofactor = mapping.cofactor((xi_b, eta_b))
-                normal = np.stack((cofactor[0, axis], cofactor[1, axis]), axis=1)
-                normal = normal * logical_size[bc, other][:, None] * side[:, None]
+                normal = (
+                    np.stack(
+                        (
+                            np.asarray(cofactor[0, axis]).reshape(-1),
+                            np.asarray(cofactor[1, axis]).reshape(-1),
+                        ),
+                        axis=1,
+                    )
+                    * extent_b[:, None]
+                    * side[:, None]
+                )
                 normal_difference = face_points - centers[bc]
-                other_position = np.where(other == 0, cell_i[bc], cell_j[bc])
-                has_plus = other_position < grid.shape[other] - 1
-                has_minus = other_position > 0
+
+                step = span_along(cells.span, other)[bc] * spacing[other]
+                period = owner.shape[other] * spacing[other]
+                upper = lower[other] + period
+                if hierarchy.periodic[other]:
+                    if np.any(step >= period * (1.0 - 1.0e-12)):
+                        raise NotImplementedError(
+                            "a non-orthogonal mapped CellOperator needs at least "
+                            "two cells along every periodic axis"
+                        )
+                    plus_mid = lower[other] + np.mod(
+                        middle_b + step - lower[other], period
+                    )
+                    minus_mid = lower[other] + np.mod(
+                        middle_b - step - lower[other], period
+                    )
+                    has_plus = np.ones(bc.size, dtype=bool)
+                    has_minus = np.ones(bc.size, dtype=bool)
+                else:
+                    tolerance = 1.0e-12 * max(1.0, abs(upper))
+                    raw_plus = middle_b + step
+                    raw_minus = middle_b - step
+                    has_plus = raw_plus <= upper + tolerance
+                    has_minus = raw_minus >= lower[other] - tolerance
+                    plus_mid = np.where(has_plus, raw_plus, middle_b)
+                    minus_mid = np.where(has_minus, raw_minus, middle_b)
+                xi_plus, eta_plus = xi_b.copy(), eta_b.copy()
+                xi_minus, eta_minus = xi_b.copy(), eta_b.copy()
+                if other == 0:
+                    xi_plus, xi_minus = plus_mid, minus_mid
+                else:
+                    eta_plus, eta_minus = plus_mid, minus_mid
+                ppx, ppy = hierarchy.physical_points((xi_plus, eta_plus))
+                pmx, pmy = hierarchy.physical_points((xi_minus, eta_minus))
+                plus_points = np.stack(
+                    (np.asarray(ppx, dtype=float), np.asarray(ppy, dtype=float)),
+                    axis=1,
+                )
+                minus_points = np.stack(
+                    (np.asarray(pmx, dtype=float), np.asarray(pmy, dtype=float)),
+                    axis=1,
+                )
                 if not np.all(has_plus | has_minus):
                     raise NotImplementedError(
                         "a non-orthogonal mapped CellOperator needs at least two "
                         "cells along every axis"
                     )
-                step = logical_size[bc, other]
-                xi_plus, eta_plus = xi_b.copy(), eta_b.copy()
-                xi_minus, eta_minus = xi_b.copy(), eta_b.copy()
-                if other == 0:
-                    xi_plus[has_plus] += step[has_plus]
-                    xi_minus[has_minus] -= step[has_minus]
-                else:
-                    eta_plus[has_plus] += step[has_plus]
-                    eta_minus[has_minus] -= step[has_minus]
-                ppx, ppy = hierarchy.physical_points((xi_plus, eta_plus))
-                pmx, pmy = hierarchy.physical_points((xi_minus, eta_minus))
-                plus_points = np.stack((np.asarray(ppx), np.asarray(ppy)), axis=1)
-                minus_points = np.stack((np.asarray(pmx), np.asarray(pmy)), axis=1)
                 both = has_plus & has_minus
                 plus_only = has_plus & ~has_minus
                 minus_only = has_minus & ~has_plus
@@ -2506,6 +2585,7 @@ class CellOperator:
                             )
                         )
                 else:
+                    area, _, _ = cells.face_metric(axis, plane_b, start_b, count_b)
                     self._flux_cells.append(bc)
                     self._flux.append(
                         (face_name, (point_x, point_y), kappa, np.asarray(area))
@@ -2966,10 +3046,6 @@ class CellOperator:
             if hierarchy.ndim != 2:
                 raise NotImplementedError(
                     "a non-orthogonal mapped CellOperator is built in 2D only"
-                )
-            if any(bool(flag) for flag in hierarchy.periodic):
-                raise NotImplementedError(
-                    "a non-orthogonal mapped CellOperator takes no periodic axis yet"
                 )
         self._layout = (
             hierarchy_layout(hierarchy) if _moved is None else _moved[1].layouts[1]

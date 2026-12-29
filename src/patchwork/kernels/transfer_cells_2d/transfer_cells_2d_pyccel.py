@@ -16,7 +16,7 @@ def transfer_cells_2d(
     new_hy: int,
     base_x: int,
     base_y: int,
-    ratio: int,
+    ratios: "int[:,:]",
 ) -> None:
     """Move the field; see ``transfer_cells_2d_cpp.cpp``."""
     raise RuntimeError("the compiled C++ transfer_cells_2d kernel is unavailable")

@@ -26,6 +26,7 @@ from patchwork.maps.mapping import (
     register_map,
     torus_jacobian,
 )
+from patchwork.maps.miller_map import MillerMap
 from patchwork.maps.polar_map import PolarSplineMap
 from patchwork.maps.table import TableMap
 
@@ -38,6 +39,7 @@ __all__ = [
     "FluxSurfaceMap",
     "IdentityMap",
     "MAPS",
+    "MillerMap",
     "PolarSplineMap",
     "Shaped",
     "SquareRingMap",

@@ -62,7 +62,7 @@ def transfer_cells_2d(
     new_hy: int,
     base_x: int,
     base_y: int,
-    ratio: int,
+    ratios,
 ) -> None:
     """Move the field; see ``transfer_cells_2d_cpp.cpp``."""
     old_data = np.asarray(old_data)
@@ -75,7 +75,8 @@ def transfer_cells_2d(
     new_offsets = np.asarray(new_offsets, dtype=np.int64)
     old_hx, old_hy = int(old_hx), int(old_hy)
     new_hx, new_hy = int(new_hx), int(new_hy)
-    base_x, base_y, ratio = int(base_x), int(base_y), int(ratio)
+    base_x, base_y = int(base_x), int(base_y)
+    ratios = np.asarray(ratios, dtype=np.int64)
     if new_levels.shape[0] == 0:
         return
     top = int(new_levels.max())
@@ -84,8 +85,8 @@ def transfer_cells_2d(
     shape_x = [base_x] * (top + 1)
     shape_y = [base_y] * (top + 1)
     for level in range(1, top + 1):
-        shape_x[level] = shape_x[level - 1] * ratio
-        shape_y[level] = shape_y[level - 1] * ratio
+        shape_x[level] = shape_x[level - 1] * int(ratios[level, 0])
+        shape_y[level] = shape_y[level - 1] * int(ratios[level, 1])
 
     for level in range(top + 1):
         old_ids = old_by_level[level]
@@ -114,11 +115,12 @@ def transfer_cells_2d(
             if level == 0 or covered_area >= nx * ny:
                 continue
             # dense buffer of the coarse points around this new patch
+            rx, ry = int(ratios[level, 0]), int(ratios[level, 1])
             cx_count, cy_count = shape_x[level - 1], shape_y[level - 1]
-            tx0 = _floor_clamped((x0 + 0.5) / ratio - 0.5, cx_count)
-            tx1 = _floor_clamped((x1 - 0.5) / ratio - 0.5, cx_count) + 2
-            ty0 = _floor_clamped((y0 + 0.5) / ratio - 0.5, cy_count)
-            ty1 = _floor_clamped((y1 - 0.5) / ratio - 0.5, cy_count) + 2
+            tx0 = _floor_clamped((x0 + 0.5) / rx - 0.5, cx_count)
+            tx1 = _floor_clamped((x1 - 0.5) / rx - 0.5, cx_count) + 2
+            ty0 = _floor_clamped((y0 + 0.5) / ry - 0.5, cy_count)
+            ty1 = _floor_clamped((y1 - 0.5) / ry - 0.5, cy_count) + 2
             tw, th = tx1 - tx0, ty1 - ty0
             temp = np.zeros((tw, th), dtype=np.float64)
             valid = np.zeros((tw, th), dtype=bool)
@@ -137,8 +139,8 @@ def transfer_cells_2d(
                 ]
                 temp[px0 - tx0 : px1 - tx0, py0 - ty0 : py1 - ty0] = src
                 valid[px0 - tx0 : px1 - tx0, py0 - ty0 : py1 - ty0] = True
-            ix, wx0, wx1 = _coordinates(x0, nx, ratio, cx_count, tx0)
-            iy, wy0, wy1 = _coordinates(y0, ny, ratio, cy_count, ty0)
+            ix, wx0, wx1 = _coordinates(x0, nx, rx, cx_count, tx0)
+            iy, wy0, wy1 = _coordinates(y0, ny, ry, cy_count, ty0)
             ixj = ix[:, None]
             iyj = iy[None, :]
             t00 = temp[ixj, iyj]
