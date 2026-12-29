@@ -1,4 +1,6 @@
-"""Node-centered solve around a small electrode, with nested patches where it matters.
+"""Nodal electrode with patches.
+
+Node-centered solve around a small electrode, with nested patches where it matters.
 
 A disc of half a base cell's radius is held at 1 V in a box whose faces carry the
 exact logarithmic potential. The base mesh cannot resolve the disc; two nested

@@ -958,3 +958,162 @@ def test_a_source_that_is_not_finite_keeps_the_solver(
         operator.solve(broken)
     assert type(operator.solver) is kind
     np.testing.assert_array_equal(operator.solve(source), expected)
+
+
+def _disc(x, y):
+    """A jump of 100 in the coefficient: 25 to 30 iterations of the compiled solver."""
+    return np.where((x - 0.31) ** 2 + (y - 0.37) ** 2 < 0.15**2, 100.0, 1.0)
+
+
+def _solves_until_the_lu(operator: CellOperator, source: np.ndarray) -> int:
+    """The solves of the compiled solver before ``operator`` takes the LU."""
+    for count in range(60):
+        operator.solve(source)
+        if operator.last_solve == "direct":
+            return count
+    raise AssertionError("never the LU")
+
+
+@pytest.fixture
+def slow(monkeypatch: pytest.MonkeyPatch) -> tuple[CellOperator, np.ndarray]:
+    """An operator that is slow for the multigrid, and a source."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    operator = CellOperator(AMRHierarchy(base_shape=(96, 96)), diffusion=_disc)
+    assert operator._fast_mode
+    return operator, np.random.default_rng(1).random(96 * 96)
+
+
+def test_auto_takes_the_lu_once_the_solves_have_paid_for_it(slow) -> None:
+    operator, source = slow
+    first = operator.solve(source)
+    iterations = operator.iterations
+    gain = iterations / cell_operator.AUTO_LU_SOLVE - 1.0
+    assert iterations > cell_operator.AUTO_FAST_ITERATIONS
+    expected = int(np.ceil(cell_operator.AUTO_LU_SETUP / gain))
+    assert 1 + _solves_until_the_lu(operator, source) == expected
+    lu = CellOperator(operator.cells.hierarchy, diffusion=_disc, backend="lu")
+    np.testing.assert_array_equal(operator.solve(source), lu.solve(source))
+    np.testing.assert_allclose(first, lu.solve(source), rtol=1e-7)
+
+
+def test_the_count_of_the_lu_knows_the_threads(monkeypatch) -> None:
+    operator = CellOperator(AMRHierarchy(base_shape=(96, 96)), diffusion=_disc)
+    operator.iterations = 24
+    gains = []
+    for threads, most in (("1", 65000), ("4", 65000), ("4", 9000), ("1", 9000)):
+        monkeypatch.setenv("OMP_NUM_THREADS", threads)
+        monkeypatch.setattr(cell_operator, "AUTO_THREADED_CELLS", most)
+        operator._count_solve()
+        gains.append(operator._lu_gain)
+    assert gains == [3.0, 3.0, 0.5, 3.0]
+    operator.iterations = cell_operator.AUTO_FAST_ITERATIONS
+    operator._count_solve()
+    assert operator._lu_gain == 0.0 and operator._lu_saving == 9.5
+
+
+@pytest.mark.parametrize("backend", ["auto", "multigrid"])
+def test_auto_keeps_the_multigrid_where_the_lu_never_pays(backend, slow) -> None:
+    jump, source = slow
+    if (
+        backend == "auto"
+    ):  # a smooth coefficient, then a new one before every fourth solve
+        smooth = CellOperator(jump.cells.hierarchy, diffusion=_diffusion)
+        for _ in range(60):
+            smooth.solve(source)
+        assert smooth._fast_mode and smooth._lu_saving == 0.0
+    else:
+        jump = CellOperator(jump.cells.hierarchy, diffusion=_disc, backend=backend)
+    for step in range(60):
+        if backend == "auto" and step % 4 == 0:
+            jump.set_diffusion(jump.diffusion * 1.01)
+        jump.solve(source)
+        assert jump._fast_mode and jump.last_solve == "iterative"
+
+
+@pytest.mark.parametrize("change", ["diffusion", "reaction", "conditions"])
+@pytest.mark.parametrize("paid", [False, True])
+def test_a_new_coefficient_leaves_an_lu_that_did_not_pay(change, paid, slow) -> None:
+    operator, source = slow
+
+    def renew() -> dict:
+        given = {"diffusion": _disc, "reaction": 0.0, "faces": {}}
+        if change == "diffusion":
+            given["diffusion"] = 2.0 * operator.diffusion
+            operator.set_diffusion(given["diffusion"])
+        elif change == "reaction":
+            given["reaction"] = float(np.max(operator.reaction)) + 1.0
+            operator.set_reaction(given["reaction"])
+        else:
+            kind = operator._faces["x_lower"]
+            new = Neumann(0.5) if isinstance(kind, Dirichlet) else Dirichlet(0.0)
+            given["faces"] = {"x_lower": new}
+            operator.set_conditions(given["faces"])
+        return given
+
+    _solves_until_the_lu(operator, source)
+    general = set(operator.__dict__)
+    renew()  # as many solves as the LU needs: it stays
+    assert not operator._fast_mode
+    for _ in range(40 if paid else 3):
+        operator.solve(source)
+        assert operator.last_solve == "direct"
+    setups = operator.solver_setups
+    given = renew()
+    assert operator._fast_mode == (not paid)
+    lu = CellOperator(operator.cells.hierarchy, backend="lu", **given)
+    np.testing.assert_allclose(operator.solve(source), lu.solve(source), rtol=1e-7)
+    if not paid:
+        fresh = CellOperator(operator.cells.hierarchy, **given)
+        np.testing.assert_array_equal(operator.solve(source), fresh.solve(source))
+        assert operator.solver_setups == setups + 1
+        assert "matrix" in general and not hasattr(operator, "matrix")
+        assert set(operator.__dict__) == set(fresh.__dict__)
+        assert _solves_until_the_lu(operator, source) > 3  # and counts again
+
+
+def test_two_changes_without_a_solve_are_one_new_coefficient(slow) -> None:
+    operator, source = slow
+    _solves_until_the_lu(operator, source)
+    for _ in range(2):
+        operator.set_diffusion(1.1 * operator.diffusion)
+        operator.set_reaction(1.0)
+        assert not operator._fast_mode
+
+
+@pytest.mark.parametrize("error", [ValueError, RuntimeError, MemoryError])
+def test_an_lu_that_refuses_leaves_the_multigrid(error, slow, monkeypatch) -> None:
+    operator, source = slow
+    expected = operator.solve(source)
+
+    def refuse(self) -> None:
+        raise error("the operator is singular")
+
+    monkeypatch.setattr(CellOperator, "_factorize_matrix", refuse)
+    for _ in range(40):
+        np.testing.assert_array_equal(operator.solve(source), expected)
+    assert operator._fast_mode and operator._lu_only is None
+    monkeypatch.undo()
+    operator.set_reaction(1.0)
+    assert 3 < _solves_until_the_lu(operator, source) < 40
+
+
+def test_the_lu_of_the_count_keeps_to_its_size_and_survives(slow, monkeypatch) -> None:
+    operator, source = slow
+    monkeypatch.setattr(cell_operator, "AUTO_LU_UNKNOWNS", 9000)
+    for _ in range(40):
+        operator.solve(source)
+    assert operator._fast_mode
+    monkeypatch.setattr(cell_operator, "AUTO_LU_UNKNOWNS", 10000)
+    expected = operator.solve(source)
+    assert operator.last_solve == "direct"
+    with pytest.raises(ValueError, match="singular"):
+        operator.set_conditions({face: Neumann(0.0) for face in FACES})
+    np.testing.assert_array_equal(operator.solve(source), expected)
+    operator.close()
+    np.testing.assert_array_equal(operator.solve(source), expected)
+    rebuilt = operator.rebuild(AMRHierarchy(base_shape=(96, 96)))
+    np.testing.assert_array_equal(rebuilt.solve(source), expected)
+    operator.set_reaction(lambda x, y: 1.0 + x)  # nothing for the compiled solver
+    assert not operator._fast_mode
+    options = {"diffusion": _disc, "reaction": lambda x, y: 1.0 + x}
+    _matches(operator, source, **options)
