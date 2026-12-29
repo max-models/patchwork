@@ -297,7 +297,7 @@ def test_every_version_of_the_kernels_agrees(mapping, dtype, degree) -> None:
     charges = rng.normal(size=count).astype(dtype)
     charges[::7] = 0.0
     values = rng.normal(size=lines.shape)
-    last = (lines._twist, lines._lower, *lines.cell_size, degree)
+    last = lines.kernel_arguments(where)
 
     def run(kernel, version, *arguments):
         if version == "cuda":
