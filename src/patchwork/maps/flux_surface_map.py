@@ -16,7 +16,7 @@ import numpy as np
 import scipy
 from methodcard import method
 
-from patchwork.maps.mapping import CoordinateMap, torus_jacobian
+from patchwork.maps.mapping import CoordinateMap, register_map, torus_jacobian
 from patchwork.maps.polar_map import TURN, _in_turn, real_values
 
 __all__ = ["FluxSurfaceMap"]
@@ -43,6 +43,7 @@ def _cross(first: np.ndarray, second: np.ndarray) -> np.ndarray:
         "[D'haeseleer, Hitchon, Callen and Shohet, Flux Coordinates and Magnetic Field Structure, Springer (1991)](https://doi.org/10.1007/978-3-642-75595-8)",
     ),
 )
+@register_map("flux_surface")
 class FluxSurfaceMap(CoordinateMap):
     r"""Nested flux surfaces as a mapped mesh: angular logical lines lie on the surfaces.
 
@@ -107,6 +108,8 @@ class FluxSurfaceMap(CoordinateMap):
         self.periodic = (False, True, True)[: self.ndim]
         self.kinks = ((),) * self.ndim
         self.labels = labels
+        #: The table of points, $R(s_i, \theta_j)$ and $Z(s_i, \theta_j)$.
+        self.radius, self.height = points[..., 0].copy(), points[..., 1].copy()
         self._table = points.shape[:2]
         num_angle = points.shape[1]
         angles = TURN * np.arange(num_angle + 1) / num_angle

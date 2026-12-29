@@ -22,9 +22,15 @@ from patchwork import (
     AMRHierarchy,
     AnnulusMap,
     ColellaMap,
+    CoordinateMap,
     CoreDiscMap,
+    FluxSurfaceMap,
+    SquareRingMap,
+    TableMap,
     TokamakMap,
+    register_map,
 )
+from patchwork.maps import MAPS
 from patchwork.mesh import output
 from patchwork.tests.unit._mpi_output_job import FIELDS, build, differences
 
@@ -191,8 +197,135 @@ def test_every_geometry_comes_back(path, kind: str) -> None:
     )
 
 
+def flux_surfaces(ndim: int = 2) -> FluxSurfaceMap:
+    """Shifted ellipses, from a table with no round numbers in it."""
+    labels = np.linspace(0.1, 1.0, 7)[:, None]
+    angle = 2.0 * np.pi * np.arange(16) / 16
+    radius = 3.0 - 0.1 * labels**2 + labels * np.cos(angle) / 3.0
+    return FluxSurfaceMap(labels[:, 0], radius, 0.7 * labels * np.sin(angle), ndim)
+
+
+@register_map("test_miller")
+class Miller(CoordinateMap):
+    """A map of one formula, registered by its user."""
+
+    ndim, periodic = 2, (False, True)
+    bounds = ((0.3, 1.0), (0.0, 2.0 * np.pi))
+
+    def __init__(self, elongation: float = 1.6) -> None:
+        self.elongation = elongation
+
+    def physical(self, logical):
+        r, t = logical
+        return (
+            3.0 + r * np.cos(t + 0.4 * r * np.sin(t)),
+            self.elongation * r * np.sin(t),
+        )
+
+
+@register_map("test_moved")
+class Moved(CoordinateMap):
+    """A map inside a map, with a tuple and an array among its parameters."""
+
+    def __init__(self, inner: CoordinateMap, by: np.ndarray, names: tuple) -> None:
+        self.inner, self.by, self.names = inner, by, names
+        self.ndim, self.bounds, self.periodic = 2, inner.bounds, inner.periodic
+
+    def physical(self, logical):
+        x, y = self.inner.physical(logical)
+        return x + self.by[0], y + self.by[1]
+
+
+REGISTERED = {
+    "flux surfaces": flux_surfaces,
+    "torus of flux surfaces": lambda: flux_surfaces(3),
+    "square ring": lambda: SquareRingMap(center=(0.1, 1.0 / 3.0)),
+    "table of a map": lambda: TableMap(CoreDiscMap(2), (24, 24)),
+    "table of a function": lambda: TableMap(
+        Miller(1.7).physical, (12, 16), bounds=Miller.bounds, periodic=(False, True)
+    ),
+    "a formula": lambda: Miller(5.0 / 3.0),
+    "a map in a map": lambda: Moved(
+        TableMap(flux_surfaces(), 16), np.array([0.1, 0.2]), ("a", 1, (2.5, None))
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", REGISTERED)
+def test_every_registered_map_comes_back(path, kind: str) -> None:
+    """The map, its derivative and its inverse are the same to the last bit, without ``map=``."""
+    given = REGISTERED[kind]()
+    mesh = AMRHierarchy((12, 12, 4)[: given.ndim], map=given, comm=COMM)
+    mesh.save(path)
+    new = AMRHierarchy.load(path)
+    assert type(new.map) is type(given)
+    assert new.bounds == mesh.bounds and new.periodic == mesh.periodic
+    random = np.random.default_rng(3)
+    points = tuple(random.uniform(lo, hi, 50) for lo, hi in mesh.bounds)
+    there = given.physical(points)
+    np.testing.assert_array_equal(new.map.physical(points), there)
+    np.testing.assert_array_equal(new.map.jacobian(points), given.jacobian(points))
+    np.testing.assert_array_equal(new.map.inverse(there), given.inverse(there))
+    if kind == "a map in a map":
+        assert new.map.names == given.names
+
+
+def test_a_map_registered_only_where_it_was_saved(path, monkeypatch) -> None:
+    AMRHierarchy((8, 8), map=Miller(), comm=COMM).save(path)
+    monkeypatch.delitem(MAPS, "test_miller")
+    with pytest.raises(ValueError, match="'test_miller'.*import the module"):
+        AMRHierarchy.load(path)
+
+
 class OwnMap(AnnulusMap):
-    """A map that the file cannot hold."""
+    """A map that is not registered, so the file cannot hold it."""
+
+
+def raises_everywhere(mesh: AMRHierarchy, path: Path, message: str) -> None:
+    """The save raises on every rank: none ends the job or waits."""
+    with pytest.raises((OSError, RuntimeError, TypeError, ValueError), match=message):
+        mesh.save(path)
+    if SIZE > 1:
+        assert COMM.allgather(RANK) == list(range(SIZE))
+
+
+def test_a_map_that_the_file_cannot_hold(path) -> None:
+    """An unregistered map inside a registered one, an argument not kept, an odd array."""
+    odd = Moved(OwnMap(2), np.zeros(2), ())
+    odd.bounds = ((1.0, 2.0), (0.0, 2.0 * np.pi))
+    mesh = AMRHierarchy((8, 8), map=odd, comm=COMM)
+    raises_everywhere(mesh, path, "OwnMap inside another one")
+    lost = Miller()
+    del lost.elongation
+    with pytest.raises(
+        TypeError, match=r"does not keep its arguments \['elongation'\]"
+    ):
+        lost.parameters()
+    strange = Moved(Miller(), np.zeros(2), (np.array(["a"]),))
+    mesh = AMRHierarchy((8, 8), map=strange, comm=COMM)
+    raises_everywhere(mesh, path, "'names/0' of the map has the type")
+    assert not path.exists()
+
+
+def test_a_registered_map_by_its_name(monkeypatch) -> None:
+    assert isinstance(AMRHierarchy((8, 8), map="test_miller", comm=COMM).map, Miller)
+    with pytest.raises(ValueError, match="'flux_surface' has no default for"):
+        AMRHierarchy((8, 8), map="flux_surface", comm=COMM)
+    with pytest.raises(ValueError, match="'annulus' is taken by the map AnnulusMap"):
+        register_map("annulus")(Miller)
+    with pytest.raises(TypeError, match="only a CoordinateMap"):
+        register_map("number")(int)  # type: ignore[type-var]
+    with pytest.raises(ValueError, match="under a name"):
+        register_map("")
+    monkeypatch.setitem(MAPS, "test_miller", Miller)
+    assert register_map("test_miller")(Miller) is Miller  # a cell that runs again
+
+
+def test_a_table_with_missing_coefficients_is_refused() -> None:
+    parameters = TableMap(CoreDiscMap(2), 12).parameters()
+    parameters["table"] = parameters["table"][:-1]
+    with pytest.raises(ValueError, match="12 x 12 cells are incomplete"):
+        TableMap.from_parameters(parameters)
 
 
 def test_a_map_of_your_own_is_passed_again(path) -> None:
@@ -473,14 +606,6 @@ def test_a_failed_save_keeps_the_older_file(path, monkeypatch, ordinary) -> None
     assert [file.name for file in path.parent.iterdir()] == ["mesh.h5"]
     with pytest.raises((OSError, RuntimeError)):
         build(COMM).save(path.parent / "missing" / "mesh.h5")
-
-
-def raises_everywhere(mesh: AMRHierarchy, path: Path, message: str) -> None:
-    """The save raises on every rank: none ends the job or waits."""
-    with pytest.raises((OSError, RuntimeError, TypeError, ValueError), match=message):
-        mesh.save(path)
-    if SIZE > 1:
-        assert COMM.allgather(RANK) == list(range(SIZE))
 
 
 def older_file_stays(path: Path) -> None:

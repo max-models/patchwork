@@ -29,6 +29,7 @@ from patchwork.maps.mapping import (
     _declared_bounds,
     _declared_kinks,
     _declared_periodic,
+    register_map,
 )
 
 #: The nodes of the cubic interpolation inside each cell. They stay just inside
@@ -50,6 +51,7 @@ def _cells_of(cells: int | tuple[int, int]) -> tuple[int, int]:
     return first, second
 
 
+@register_map("table")
 class TableMap(CoordinateMap):
     r"""A 2D map stored as one bicubic polynomial of $F$ per cell.
 
@@ -274,6 +276,39 @@ class TableMap(CoordinateMap):
             physical
         )
         self._device_copies = xp.memory.DeviceCopies()
+
+    def parameters(self) -> dict[str, Any]:
+        """The table itself and its lookup grid: the source is not needed again."""
+        return {
+            "table": self._table,
+            "guess": self._guess,
+            "lookup_lower": self._lookup_lower,
+            "lookup_inverse": self._lookup_inverse,
+            "lookup_size": self._lookup_size,
+            "cells": self._cells,
+            "bounds": self._bounds,
+            "periodic": self._periodic,
+            "kinks": self._kinks,
+            "singular_corners": self._singular_corners,
+        }
+
+    @classmethod
+    def from_parameters(cls, parameters: dict[str, Any]) -> TableMap:
+        """The table with these `parameters`, without sampling a map again."""
+        new = cls.__new__(cls)
+        for name, value in parameters.items():
+            if name in ("table", "guess"):
+                value = np.ascontiguousarray(value, dtype=np.float64)
+                value.setflags(write=False)
+            setattr(new, f"_{name}", value)
+        nx, ny = new._cells
+        sizes = (new._table.size, new._guess.size)
+        if sizes != (32 * nx * ny, 2 * new._lookup_size**2):
+            raise ValueError(
+                f"the coefficients of a table of {nx} x {ny} cells are incomplete"
+            )
+        new._device_copies = xp.memory.DeviceCopies()
+        return new
 
     @property
     def bounds(self) -> tuple[tuple[float, float], ...]:  # type: ignore[override]

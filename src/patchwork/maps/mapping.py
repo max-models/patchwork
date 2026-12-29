@@ -18,7 +18,9 @@ Jacobian with two leading axes.
 
 from __future__ import annotations
 
-from typing import Any
+import inspect
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -289,6 +291,15 @@ def _derived_inverse(mapping: Any, physical: tuple[Any, ...]) -> tuple[Any, ...]
     return tuple(result[axis].reshape(shape) for axis in range(ndim))
 
 
+def _constructor_parameters(cls: type) -> dict[str, inspect.Parameter]:
+    """The named arguments of a map's constructor."""
+    if cls.__init__ is object.__init__:
+        return {}
+    given = inspect.signature(cls).parameters
+    variadic = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    return {name: p for name, p in given.items() if p.kind not in variadic}
+
+
 class CoordinateMap:
     """A smooth, right-handed map from logical to physical coordinates.
 
@@ -334,6 +345,28 @@ class CoordinateMap:
         iterations; a finite point that has not converged raises `RuntimeError`.
         """
         return _derived_inverse(self, physical)
+
+    # What a file keeps of a map ------------------------------------------------#
+    def parameters(self) -> dict[str, Any]:
+        """The arguments of `from_parameters` that build this map again.
+
+        They are numbers, strings, tuples of them, arrays, or maps. By default they are
+        the arguments of the constructor, read from the attributes of the same names; a
+        map that does not keep one of them overrides this.
+        """
+        names = _constructor_parameters(type(self))
+        missing = [name for name in names if not hasattr(self, name)]
+        if missing:
+            raise TypeError(
+                f"{type(self).__qualname__} does not keep its arguments {missing}: store "
+                "them as attributes of the same names, or override parameters()"
+            )
+        return {name: getattr(self, name) for name in names}
+
+    @classmethod
+    def from_parameters(cls, parameters: dict[str, Any]) -> CoordinateMap:
+        """The map with these `parameters`: by default the constructor called with them."""
+        return cls(**parameters)
 
     # Derivatives that follow from the Jacobian ---------------------------------#
     def inverse_jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
@@ -1132,8 +1165,8 @@ class SquareRingMap(CoordinateMap):
         )
 
 
-#: The maps a hierarchy accepts by name.
-MAPS = {
+#: The registered maps (`register_map`): a hierarchy takes them by name, a file keeps them.
+MAPS: dict[str, type[CoordinateMap]] = {
     "identity": IdentityMap,
     "annulus": AnnulusMap,
     "colella": ColellaMap,
@@ -1226,14 +1259,66 @@ def face_measures(
     return area
 
 
+_Map = TypeVar("_Map", bound=type[CoordinateMap])
+
+
+def register_map(name: str) -> Callable[[_Map], _Map]:
+    """A class decorator that registers a map under ``name``.
+
+    `AMRHierarchy` then takes the map by its name, and `AMRHierarchy.load` builds it again
+    from the `CoordinateMap.parameters` in the file:
+
+        @register_map("miller_ring")
+        class MillerRing(CoordinateMap): ...
+
+    The program that loads the file has to register the map too, for example by importing
+    the module that defines it. A class defined again (a notebook cell that runs twice)
+    replaces the one before; a name of another class is refused.
+    """
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"a map is registered under a name, got {name!r}")
+
+    def register(cls: _Map) -> _Map:
+        if not isinstance(cls, type) or not issubclass(cls, CoordinateMap):
+            raise TypeError(f"only a CoordinateMap can be registered, got {cls!r}")
+        there = MAPS.get(name)
+        if there is not None and (there.__module__, there.__qualname__) != (
+            cls.__module__,
+            cls.__qualname__,
+        ):
+            raise ValueError(
+                f"the name {name!r} is taken by the map {there.__qualname__}"
+            )
+        MAPS[name] = cls
+        return cls
+
+    return register
+
+
+def _map_by_name(name: str, ndim: int) -> CoordinateMap:
+    """The registered map ``name`` with its default parameters."""
+    if name not in MAPS:
+        raise ValueError(f"map must be one of {sorted(MAPS)}, got {name!r}")
+    accepted = _constructor_parameters(MAPS[name])
+    needed = [
+        key
+        for key, parameter in accepted.items()
+        if parameter.default is inspect.Parameter.empty and key != "ndim"
+    ]
+    if needed:
+        raise ValueError(
+            f"the map {name!r} has no default for {needed}: pass a "
+            f"{MAPS[name].__qualname__} instead of its name"
+        )
+    return MAPS[name](**({"ndim": ndim} if "ndim" in accepted else {}))
+
+
 def map_of(value: Any, ndim: int) -> CoordinateMap | None:
     """The map given by ``value``: ``None``, a `CoordinateMap`, or its name."""
     if value is None:
         return None
     if isinstance(value, str):
-        if value not in MAPS:
-            raise ValueError(f"map must be one of {sorted(MAPS)}, got {value!r}")
-        value = MAPS[value](ndim)
+        value = _map_by_name(value, ndim)
     if not isinstance(value, CoordinateMap):
         raise ValueError(f"map must be a CoordinateMap, got {type(value).__name__}")
     for name in ("physical", "jacobian", "inverse"):

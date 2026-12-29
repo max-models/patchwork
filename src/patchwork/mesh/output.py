@@ -13,6 +13,7 @@ The file::
     /levels, /boxes         level and box (cells of the level) of every patch
     /rank_groups            index of each patch's group of ranks in the JSON's "rank_groups"
     /axis_nodes/<axis>      base nodes of a graded axis
+    /map/<parameter>        arrays among the parameters of the coordinate map
     /fields/<field>         the values of a field on all patches, without halos, one patch
                             after another (each in C order)
     /offsets/<field>        where the values of every patch start in it
@@ -26,7 +27,6 @@ second.
 from __future__ import annotations
 
 import contextlib
-import inspect
 import itertools
 import json
 import math
@@ -39,7 +39,7 @@ import numpy as np
 import scope_profiler as sp
 
 from patchwork._profiling import PROFILE_TAGS
-from patchwork.maps.mapping import MAPS
+from patchwork.maps.mapping import MAPS, CoordinateMap
 from patchwork.mesh.hierarchy import (
     _GATHER_TAG,
     AMRHierarchy,
@@ -138,18 +138,50 @@ def _raise_together(comm: Any, error: Exception | None, action: str) -> None:
         raise error
 
 
-def _map_entry(mapping: Any) -> dict[str, Any] | None:
-    """What the file keeps of a coordinate map: its name and parameters, if it is ours."""
+def _parameter_entry(value: Any, key: str, arrays: dict[str, np.ndarray]) -> Any:
+    """A map's parameter as JSON; arrays go into ``arrays`` under ``key``."""
+    if isinstance(value, np.ndarray) and value.ndim:
+        if value.dtype.kind not in "biufc":
+            raise TypeError(f"the array {key!r} of the map has the type {value.dtype}")
+        arrays[key] = value
+        return {"array": key}
+    if isinstance(value, np.ndarray | np.generic):
+        return value.item()
+    if isinstance(value, CoordinateMap):
+        entry = _map_entry(value, arrays, f"{key}/")
+        if entry is not None and entry["name"] is None:
+            raise TypeError(
+                f"the map {entry['class']} inside another one is not registered: "
+                "register it with patchwork.maps.register_map"
+            )
+        return {"map": entry}
+    if isinstance(value, tuple | list):
+        return [
+            _parameter_entry(item, f"{key}/{number}", arrays)
+            for number, item in enumerate(value)
+        ]
+    return value
+
+
+def _map_entry(
+    mapping: Any, arrays: dict[str, np.ndarray], prefix: str = ""
+) -> dict[str, Any] | None:
+    """What the file keeps of a coordinate map: its name and parameters if registered.
+
+    Arrays among the parameters are added to ``arrays``, by the names of their datasets.
+    """
     if mapping is None:
         return None
+    entry: dict[str, Any] = {"name": None, "class": type(mapping).__qualname__}
     for name, cls in MAPS.items():
         if type(mapping) is cls:
-            parameters = inspect.signature(cls).parameters
-            return {
-                "name": name,
-                "parameters": {key: getattr(mapping, key) for key in parameters},
+            entry["name"] = name
+            entry["parameters"] = {
+                key: _parameter_entry(value, prefix + key, arrays)
+                for key, value in mapping.parameters().items()
             }
-    return {"name": None, "class": type(mapping).__qualname__}
+            break
+    return entry
 
 
 def _specs(hierarchy: AMRHierarchy, sources: Sources) -> dict[str, dict[str, Any]]:
@@ -163,7 +195,10 @@ def _dtype(spec: dict[str, Any]) -> np.dtype:
 
 
 def _header(
-    hierarchy: AMRHierarchy, groups: list[tuple[int, ...]], sources: Sources
+    hierarchy: AMRHierarchy,
+    groups: list[tuple[int, ...]],
+    sources: Sources,
+    map_entry: dict[str, Any] | None,
 ) -> str:
     """The JSON text of everything but the arrays."""
     placement = hierarchy.placement
@@ -178,7 +213,7 @@ def _header(
             "refinement_ratio": hierarchy.refinement_ratio,
             "periodic": hierarchy.periodic,
             "geometry": hierarchy.geometry,
-            "map": _map_entry(hierarchy.map),
+            "map": map_entry,
             # a function cannot be kept
             "placement": None if callable(placement) else placement,
             "max_cells_per_rank": hierarchy.max_cells_per_rank,
@@ -255,8 +290,12 @@ def _write_description(
     """Write everything but the fields."""
     handle.attrs["format"] = FORMAT
     handle.attrs["format_version"] = FORMAT_VERSION
-    header = _header(hierarchy, described.groups, sources).encode()
+    arrays: dict[str, np.ndarray] = {}
+    map_entry = _map_entry(hierarchy.map, arrays)
+    header = _header(hierarchy, described.groups, sources, map_entry).encode()
     handle["hierarchy"] = np.frombuffer(header, dtype=np.uint8)
+    for name, values in arrays.items():
+        handle[f"map/{name}"] = values
     handle["levels"] = described.levels
     handle["boxes"] = described.boxes
     handle["rank_groups"] = described.rank_groups
@@ -585,26 +624,43 @@ def _read_header(handle: Any, path: str) -> dict[str, Any]:
         raise ValueError(f"the header of {path} is damaged: {error}") from error
 
 
-def _parameters(entry: dict[str, Any]) -> dict[str, Any]:
-    """The arguments of a map's constructor."""
-    return {key: _tuples(value) for key, value in entry["parameters"].items()}
+def _parameter(value: Any, handle: Any) -> Any:
+    """A map's parameter of the file (see `_parameter_entry`)."""
+    if isinstance(value, dict):
+        if "array" in value:
+            return handle[f"map/{value['array']}"][()]
+        return _registered_map(value["map"], handle)
+    if isinstance(value, list):
+        return tuple(_parameter(item, handle) for item in value)
+    return value
 
 
-def _loaded_map(entry: dict[str, Any] | None, given: Any) -> Any:
+def _registered_map(entry: dict[str, Any], handle: Any) -> Any:
+    """The map of an entry, built again from its parameters."""
+    if entry["name"] not in MAPS:
+        raise ValueError(
+            f"the file holds the coordinate map {entry['name']!r} ({entry['class']}), "
+            "which is not registered here: import the module that registers it"
+        )
+    return MAPS[entry["name"]].from_parameters(
+        {key: _parameter(value, handle) for key, value in entry["parameters"].items()}
+    )
+
+
+def _loaded_map(entry: dict[str, Any] | None, given: Any, handle: Any) -> Any:
     """The coordinate map of the file, or the one ``given`` for a map it cannot keep."""
     if entry is None or entry["name"] is not None:
         if given is not None:
             raise ValueError(
                 "the file holds its own coordinate map (or none): map is only for a "
-                "hierarchy saved with a CoordinateMap of your own"
+                "hierarchy saved with a CoordinateMap that is not registered"
             )
-        if entry is None:
-            return None
-        return MAPS[entry["name"]](**_parameters(entry))
+        return None if entry is None else _registered_map(entry, handle)
     if given is None:
         raise ValueError(
             f"the hierarchy was saved with the coordinate map {entry['class']}, which "
-            "the file cannot hold: pass it as map"
+            "was not registered (patchwork.maps.register_map), so the file does not hold "
+            "it: pass it as map"
         )
     if type(given).__qualname__ != entry["class"]:
         raise ValueError(
@@ -758,7 +814,7 @@ def load(
                 "max_cells_per_rank": header["max_cells_per_rank"],
                 "geometry": header["geometry"],
                 "axis_nodes": _read_axis_nodes(handle, len(header["base_shape"])),
-                "map": _loaded_map(header["map"], map),
+                "map": _loaded_map(header["map"], map, handle),
             }
             patches = _read_patches(handle, header)
             stored = handle["attributes"].attrs

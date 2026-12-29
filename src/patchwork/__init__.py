@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         SquareRingMap,
         TableMap,
         TokamakMap,
+        register_map,
     )
     from patchwork.mesh import (
         AMRHierarchy,
@@ -201,6 +202,7 @@ _MODULES = {
     "Splines": "patchwork.fields.splines",
     "SquareRingMap": "patchwork.maps",
     "TableMap": "patchwork.maps",
+    "register_map": "patchwork.maps",
     "TokamakMap": "patchwork.maps",
     "UniformMesh": "patchwork.fields.uniform",
     "WHITNEY": "patchwork.fields.edges",
@@ -292,6 +294,7 @@ __all__ = [
     "Patch",
     "SquareRingMap",
     "TableMap",
+    "register_map",
     "TokamakMap",
     "PetscBackend",
     "PetscSystem",
