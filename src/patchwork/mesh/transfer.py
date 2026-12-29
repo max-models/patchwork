@@ -654,6 +654,7 @@ class _Transfer:
         """Move field ``name``; collective."""
         field = flat_field(self._new, name)
         source, target = flat_field(self._old, name).data, field.data
+        field.stale_halos = True
         components = field.components
         old, new = self._old.patches, self._new.patches
         for whole, plan, scratch, fill in self._steps:
@@ -757,6 +758,7 @@ def transfer_cells_2d(
         for name in names:
             old_flat = flat_field(old, name)
             new_flat = flat_field(new, name)
+            new_flat.stale_halos = True
             old_data, new_data = host_copies(old_flat.data, new_flat.data)
             old_halo = old_patches[0].field(name).layout.halo
             new_halo = new_patches[0].field(name).layout.halo

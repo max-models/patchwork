@@ -44,7 +44,7 @@ class _OwnNodes(NamedTuple):
     #: the number of the patch
     patch: np.ndarray
     #: the index of the node on the lattice of the patch's level, one array per axis
-    index: list[np.ndarray]
+    lattice: list[np.ndarray]
     #: the number of the point in the rank's flat array
     point: np.ndarray
     #: how far apart two neighbours along each axis are in the flat array
@@ -100,6 +100,12 @@ class NodeCopies:
         num_nodes: The distinct nodes on all ranks.
     """
 
+    def _sent(self, ranks: np.ndarray, *columns: np.ndarray) -> list[np.ndarray]:
+        """The rows sent to this rank, row ``i`` going to ``ranks[i]``. Collective."""
+        with xp.use_backend("numpy"):
+            found = mpa.migrate(ranks, *columns, comm=self._comm)
+        return [np.asarray(column) for column in found]
+
     def __init__(self, field: HierarchyStorage) -> None:
         """Find the owner of every node this rank stores. Collective."""
         mesh = field.mesh
@@ -117,7 +123,7 @@ class NodeCopies:
             )
         key = np.zeros(nodes.point.size, dtype=np.int64)
         for axis, (cells, wraps) in enumerate(zip(lattice, mesh.periodic, strict=True)):
-            at = nodes.index[axis] * span[nodes.patch]
+            at = nodes.lattice[axis] * span[nodes.patch]
             key = key * (int(cells) + 1) + (at % cells if wraps else at)
         # the points of a rank are in the order of the patches, C order in a patch: the
         # last copy on the rank comes before the others, as it does among the ranks
@@ -141,7 +147,7 @@ class NodeCopies:
         patch = nodes.patch[last]
         order = np.zeros(last.size, dtype=np.int64)
         for axis in range(ndim):
-            at = nodes.index[axis][last] - boxes[patch, axis, 0]
+            at = nodes.lattice[axis][last] - boxes[patch, axis, 0]
             order = order * shapes[patch, axis] + at
         order += ends[patch] - np.prod(shapes, axis=1)[patch]
         rank, size = comm.Get_rank(), comm.Get_size()
@@ -168,12 +174,6 @@ class NodeCopies:
         copies = target[target_rank == rank]
         self.owned = np.setdiff1d(self.owned, copies, assume_unique=True)
         self.num_nodes = int(comm.allreduce(int(self.owned.size)))
-
-    def _sent(self, ranks: np.ndarray, *columns: np.ndarray) -> list[np.ndarray]:
-        """The rows sent to this rank, row ``i`` going to ``ranks[i]``. Collective."""
-        with xp.use_backend("numpy"):
-            found = mpa.migrate(ranks, *columns, comm=self._comm)
-        return [np.asarray(column) for column in found]
 
     def _plan(self, components: int) -> Any:
         """The plan that sends the owners' values to the copies on other ranks. Collective."""
@@ -251,7 +251,7 @@ def node_volumes(field: HierarchyStorage) -> HierarchyStorage:
 
     Those of `patchwork.CompositeNodes.volumes`, without numbering the nodes on every rank;
     in r–z the volumes of the rings. Every copy of a node has the whole volume, the halos
-    are filled, and those outside the domain are zero. Collective; kept until a patch is
+    are filled, with one where no patch lies. Collective; kept until a patch is
     added, so do not write into it.
     """
     mesh = field.mesh
@@ -268,7 +268,7 @@ def node_volumes(field: HierarchyStorage) -> HierarchyStorage:
         # the cells around the nodes, one corner after the other
         for corner in range(2**ndim):
             above = [corner >> axis & 1 for axis in range(ndim)]
-            cell = [i - 1 + up for i, up in zip(nodes.index, above, strict=True)]
+            cell = [i - 1 + up for i, up in zip(nodes.lattice, above, strict=True)]
             inside = np.ones(total.size, dtype=bool)
             for axis, i in enumerate(cell):
                 inside &= (i >= boxes[:, axis, 0]) & (i < boxes[:, axis, 1])
@@ -297,6 +297,7 @@ def node_volumes(field: HierarchyStorage) -> HierarchyStorage:
         mesh.accumulate_halos(found)  # the parts of all patches, on the owner
         node_copies(found).spread(found)
         found.fill_halos()
+        found.data[found.data == 0.0] = 1.0  # else 0 / 0 there in a density
         return found
 
     return mesh._shared_schedule("node volumes", key, build)
@@ -322,44 +323,6 @@ class NodeGradient:
     ``csr_apply`` and `NodeCopies.spread`. The rows of the halo points are empty.
     """
 
-    def __init__(self, work: HierarchyStorage) -> None:
-        """Set up the differences for scalar fields like ``work``. Collective."""
-        mesh = work.mesh
-        ndim = mesh.ndim
-        nodes = _own_nodes(work)
-        # a halo point that no patch fills: an exchange leaves it, or what comes from it,
-        # not a number
-        probe = work.like(num_components=None, dtype=float)
-        probe.data[...] = np.nan
-        probe.data[xp.asarray(nodes.point)] = 0.0
-        mesh.exchange_halos(probe, interpolation="quadratic")
-        filled = np.isfinite(xp.to_numpy(probe.data))
-        levels = np.array([p.level for p in mesh.patches])[nodes.patch]
-        points, dtype = nodes.point, work.data.dtype
-        columns = np.empty((ndim, points.size, 3), dtype=np.int64)
-        values = np.zeros((ndim, points.size, 3))
-        for axis in range(ndim):
-            low, high = points - nodes.stride[axis], points + nodes.stride[axis]
-            below, above = self._widths(mesh, axis, levels, nodes.index[axis])
-            has_low, has_high = filled[low], filled[high]
-            both = has_low & has_high
-            # the weights of the two one-sided differences
-            left = np.where(both, above / (below + above), has_low) / below
-            right = np.where(both, below / (below + above), has_high) / above
-            columns[axis] = np.stack((low, points, high), axis=-1)
-            values[axis] = np.stack((-left, left - right, right), axis=-1)
-        rows = points[None, :] * ndim + np.arange(ndim)[:, None]
-        # in the order of the rows: the points are sorted
-        columns = columns.transpose(1, 0, 2).reshape(-1)
-        values = values.transpose(1, 0, 2).reshape(-1)
-        used = values != 0.0
-        counts = np.zeros(work.points * ndim + 1, dtype=np.int64)
-        counts[rows.T.reshape(-1) + 1] = used.reshape(-1, 3).sum(axis=1)
-        index = np.int32 if work.points * ndim * 3 < 2**31 else np.int64
-        self._pointers = xp.asarray(np.cumsum(counts).astype(index))
-        self._columns = xp.asarray(columns[used].astype(index))
-        self._values = xp.asarray(values[used].astype(dtype))
-
     @staticmethod
     def _widths(
         mesh: AMRHierarchy, axis: int, levels: np.ndarray, index: np.ndarray
@@ -380,6 +343,44 @@ class NodeGradient:
             after = index[at] % size.size if mesh.periodic[axis] else index[at]
             above[at] = size[np.clip(after, None, size.size - 1)]
         return below, above
+
+    def __init__(self, work: HierarchyStorage) -> None:
+        """Set up the differences for scalar fields like ``work``. Collective."""
+        mesh = work.mesh
+        ndim = mesh.ndim
+        nodes = _own_nodes(work)
+        # a halo point that no patch fills: an exchange leaves it, or what comes from it,
+        # not a number
+        probe = work.like(num_components=None, dtype=float)
+        probe.data[...] = np.nan
+        probe.data[xp.asarray(nodes.point)] = 0.0
+        mesh.exchange_halos(probe, interpolation="quadratic")
+        filled = np.isfinite(xp.to_numpy(probe.data))
+        levels = np.array([p.level for p in mesh.patches])[nodes.patch]
+        points, dtype = nodes.point, work.data.dtype
+        columns = np.empty((ndim, points.size, 3), dtype=np.int64)
+        values = np.zeros((ndim, points.size, 3))
+        for axis in range(ndim):
+            low, high = points - nodes.stride[axis], points + nodes.stride[axis]
+            below, above = self._widths(mesh, axis, levels, nodes.lattice[axis])
+            has_low, has_high = filled[low], filled[high]
+            both = has_low & has_high
+            # the weights of the two one-sided differences
+            left = np.where(both, above / (below + above), has_low) / below
+            right = np.where(both, below / (below + above), has_high) / above
+            columns[axis] = np.stack((low, points, high), axis=-1)
+            values[axis] = np.stack((-left, left - right, right), axis=-1)
+        rows = points[None, :] * ndim + np.arange(ndim)[:, None]
+        # in the order of the rows: the points are sorted
+        columns = columns.transpose(1, 0, 2).reshape(-1)
+        values = values.transpose(1, 0, 2).reshape(-1)
+        used = values != 0.0
+        counts = np.zeros(work.points * ndim + 1, dtype=np.int64)
+        counts[rows.T.reshape(-1) + 1] = used.reshape(-1, 3).sum(axis=1)
+        index = np.int32 if work.points * ndim * 3 < 2**31 else np.int64
+        self._pointers = xp.asarray(np.cumsum(counts).astype(index))
+        self._columns = xp.asarray(columns[used].astype(index))
+        self._values = xp.asarray(values[used].astype(dtype))
 
     def apply(self, work: HierarchyStorage) -> HierarchyStorage:
         """The gradient of ``work``, whose halos it fills. Collective."""

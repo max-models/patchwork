@@ -542,6 +542,18 @@ def save(
     _raise_together(comm, error, "saving the hierarchy")
 
 
+def _open(h5py: Any, path: str) -> Any:
+    """The file, open for reading."""
+    try:
+        return h5py.File(path, "r", locking=False)
+    except (FileNotFoundError, PermissionError):
+        raise
+    except OSError as error:  # HDF5 does not name the file
+        raise OSError(
+            f"{path} is not an HDF5 file, or it is damaged: {error}"
+        ) from error
+
+
 def is_hierarchy(path: str | os.PathLike[str]) -> bool:
     """Whether the file is one that `save` wrote, of any version."""
     path = os.fsdecode(path)
@@ -570,18 +582,6 @@ def _read_header(handle: Any, path: str) -> dict[str, Any]:
         return json.loads(handle["hierarchy"][()].tobytes().decode())
     except (KeyError, ValueError) as error:
         raise ValueError(f"the header of {path} is damaged: {error}") from error
-
-
-def _open(h5py: Any, path: str) -> Any:
-    """The file, open for reading."""
-    try:
-        return h5py.File(path, "r", locking=False)
-    except (FileNotFoundError, PermissionError):
-        raise
-    except OSError as error:  # HDF5 does not name the file
-        raise OSError(
-            f"{path} is not an HDF5 file, or it is damaged: {error}"
-        ) from error
 
 
 def _parameters(entry: dict[str, Any]) -> dict[str, Any]:
@@ -790,6 +790,7 @@ def load(
         try:
             for name in specs:
                 _read_field(handle, hierarchy, name, numbers)
+                hierarchy.storage(name).stale_halos = True
         except Exception as problem:
             error = problem
         _raise_together(comm, error, "loading the hierarchy")

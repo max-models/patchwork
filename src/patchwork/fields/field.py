@@ -1029,7 +1029,8 @@ class Field:
         the finest patch that holds it, with the ranks, edges and weightings of `gather`,
         and nothing outside the domain. The total is kept for every degree. The copies of
         a node in several patches have parts of its value until `exchange_halos`, on one
-        rank too: `gather`, `fill_halos`, `gradient` and the reductions call it first, the
+        rank too, so call it before the hierarchy is saved or regridded as well:
+        `gather`, `fill_halos`, `gradient` and the reductions call it first, the
         operators raise ``RuntimeError``.
         """
         if not (
@@ -1080,8 +1081,10 @@ class Field:
         result over the ranks.
 
         On a hierarchy (collective) every copy of a node gets its density. The volumes are
-        those of the linear weights, so with a higher degree the density next to the edge of a
-        patch, where the stencil folds, is off by a few percent; the total is exact.
+        those of the linear weights. A higher degree folds its stencil at the edge of a
+        patch, so there a uniform cloud does not get a uniform density: up to 16 %
+        too much for degree 2 and 33 % for degree 3 at the corner of a finer patch.
+        The total is exact.
         """
         deposit = self._like()
         deposit.scatter(positions, values, weighting)

@@ -390,6 +390,7 @@ def test_the_density_of_a_uniform_cloud_is_uniform(geometry: str) -> None:
     own = mine(density, x)
     density.deposit_density(x[:, own], 3.0 * q[own])
     assert (density.min(), density.max()) == pytest.approx((3.0, 3.0), abs=1e-12)
+    assert np.isfinite(xp.to_numpy(density.storage.values)).all()  # the halos too
     total = (density * density.node_volumes()).sum()
     assert total == pytest.approx(3.0 * q.sum(), rel=1e-13)
     assert density.node_volumes().sum() == pytest.approx(q.sum(), rel=1e-13)
@@ -675,6 +676,8 @@ def test_after_add_patch_and_regrid_the_nodes_are_counted_again() -> None:
     assert field.node_volumes().sum() == pytest.approx(1.0, rel=1e-13)
     new = mesh.regrid(tags_of(mesh)).field("E")
     assert new.sum() == CompositeNodes(new.mesh).num_nodes
+    x = markers(2)[0]
+    np.testing.assert_allclose(new.gather(x[:, mine(new, x)]), 1.0, atol=1e-13)
 
 
 def test_a_replicated_field_has_no_owners() -> None:
@@ -763,6 +766,7 @@ def test_export_and_load(tmp_path_factory: Any, placed: str, name: str | None) -
     x = markers(2)[0]
     x = x[:, mine(loaded, x)]
     np.testing.assert_allclose(loaded.gather(x), alone.gather(x), atol=1e-14)
+    np.testing.assert_allclose(alone.gather(x)[1], x[1], atol=1e-13)  # y, as written
     with pytest.raises(ValueError, match="neither num_ghost_points"):
         Field.load(path, comm=COMM, num_ghost_points=1)
     single = filled(Field(mesh), wave)  # one component is a scalar field again

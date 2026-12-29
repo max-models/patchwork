@@ -60,6 +60,61 @@ def _check_coordinate(
     return float(values) if np.ndim(values) == 0 else values
 
 
+def _on_patches(
+    field: Field,
+    axes: tuple[str, ...],
+    coordinates: dict[str, Any],
+    component: int | None,
+    name: str | None,
+    units: str | None,
+) -> xr.DataArray:
+    """`evaluate_field` on a hierarchy: the points are gathered as markers. Collective."""
+    import xarray as xr
+
+    mesh = field.mesh
+    chosen = {}
+    for dim, axis in enumerate(axes):
+        value = coordinates[axis]
+        if value is None:
+            nodes = np.array(mesh.node_positions(mesh.max_level, dim))
+            value = nodes[:-1] if mesh.periodic[dim] else nodes  # the seam once
+        else:
+            value = _check_coordinate(axis, value, *map(float, mesh.bounds[dim]))
+        if not isinstance(value, xr.DataArray):
+            value = xr.DataArray(value, dims=(axis,) if np.ndim(value) else ())
+        chosen[axis] = value
+    grids = xr.broadcast(*chosen.values())
+    size = grids[0].size
+    values = np.empty((field.num_components, size))
+    comm = mesh.comm
+    for start in range(0, size, CHUNK):
+        points = np.stack([g.data.flat[start : start + CHUNK] for g in grids])
+        owner = np.asarray(mesh.owner(*points, name=field.storage))
+        mine = owner == comm.Get_rank()
+        found = np.zeros((field.num_components, points.shape[1]))
+        found[:, mine] = xp.to_numpy(field.gather(points[:, mine]))
+        if comm.Get_size() > 1:
+            found = comm.allreduce(found, op=MPI.SUM)
+        found[:, owner < 0] = np.nan  # no patch there
+        values[:, start : start + CHUNK] = found
+    dims = grids[0].dims
+    coords: dict[Any, Any] = {}
+    for axis, value in chosen.items():
+        coords.update(value.coords)
+        coords[axis] = value.variable
+    shape = grids[0].shape
+    if component is None and field.num_components > 1:
+        data = values.T.reshape(*shape, field.num_components)
+        dims = (*dims, "component")
+        coords["component"] = np.arange(field.num_components)
+    else:
+        data = values[component or 0].reshape(shape)
+        if component is not None:
+            coords["component"] = component
+    attrs = {"units": units} if units is not None else {}
+    return xr.DataArray(data, dims=dims, coords=coords, name=name, attrs=attrs)
+
+
 @method(
     equations={
         r"linear": r"G(x) = (1 - t)\, G_k + t\, G_{k+1}, \qquad t = \frac{x - x_k}{h}, \quad x_k \le x \le x_{k+1}, \qquad \text{multilinear in several axes}",
@@ -144,61 +199,6 @@ def evaluate_field(
             nodes = xr.concat([nodes, seam], dim=axis)
 
     return nodes.interp(selection, method="linear", assume_sorted=True)
-
-
-def _on_patches(
-    field: Field,
-    axes: tuple[str, ...],
-    coordinates: dict[str, Any],
-    component: int | None,
-    name: str | None,
-    units: str | None,
-) -> xr.DataArray:
-    """`evaluate_field` on a hierarchy: the points are gathered as markers. Collective."""
-    import xarray as xr
-
-    mesh = field.mesh
-    chosen = {}
-    for dim, axis in enumerate(axes):
-        value = coordinates[axis]
-        if value is None:
-            nodes = np.array(mesh.node_positions(mesh.max_level, dim))
-            value = nodes[:-1] if mesh.periodic[dim] else nodes  # the seam once
-        else:
-            value = _check_coordinate(axis, value, *map(float, mesh.bounds[dim]))
-        if not isinstance(value, xr.DataArray):
-            value = xr.DataArray(value, dims=(axis,) if np.ndim(value) else ())
-        chosen[axis] = value
-    grids = xr.broadcast(*chosen.values())
-    size = grids[0].size
-    values = np.empty((field.num_components, size))
-    comm = mesh.comm
-    for start in range(0, size, CHUNK):
-        points = np.stack([g.data.flat[start : start + CHUNK] for g in grids])
-        owner = np.asarray(mesh.owner(*points, name=field.storage))
-        mine = owner == comm.Get_rank()
-        found = np.zeros((field.num_components, points.shape[1]))
-        found[:, mine] = xp.to_numpy(field.gather(points[:, mine]))
-        if comm.Get_size() > 1:
-            found = comm.allreduce(found, op=MPI.SUM)
-        found[:, owner < 0] = np.nan  # no patch there
-        values[:, start : start + CHUNK] = found
-    dims = grids[0].dims
-    coords: dict[Any, Any] = {}
-    for axis, value in chosen.items():
-        coords.update(value.coords)
-        coords[axis] = value.variable
-    shape = grids[0].shape
-    if component is None and field.num_components > 1:
-        data = values.T.reshape(*shape, field.num_components)
-        dims = (*dims, "component")
-        coords["component"] = np.arange(field.num_components)
-    else:
-        data = values[component or 0].reshape(shape)
-        if component is not None:
-            coords["component"] = component
-    attrs = {"units": units} if units is not None else {}
-    return xr.DataArray(data, dims=dims, coords=coords, name=name, attrs=attrs)
 
 
 def export_field(field: Field, path: Any) -> None:

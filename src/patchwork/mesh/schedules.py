@@ -193,6 +193,34 @@ def field_layout(
     return found
 
 
+def _reduced(name: str, values: np.ndarray) -> Any:
+    """``np.sum``, ``np.min`` or ``np.max`` of one rank's values, none included."""
+    if values.size or name == "sum":
+        return getattr(np, name)(values)
+    kind = values.dtype.kind  # what leaves the results of the other ranks as they are
+    if kind == "b":
+        return np.bool_(name == "min")
+    if kind in "iu":
+        limits = np.iinfo(values.dtype)
+        return values.dtype.type(limits.max if name == "min" else limits.min)
+    return values.dtype.type(np.inf if name == "min" else -np.inf)
+
+
+def _over_ranks(name: str, local: np.ndarray, comm: Any) -> np.ndarray:
+    """The reductions ``local`` of the ranks combined, the same on all."""
+    if comm.Get_size() == 1:
+        return local
+    kind = local.dtype
+    values = (
+        local.astype(np.int8) if kind.kind == "b" else local
+    )  # MPI has no min of a bool
+    found = np.empty_like(values)
+    comm.Allreduce(
+        values, found, op={"sum": MPI.SUM, "min": MPI.MIN, "max": MPI.MAX}[name]
+    )
+    return found.astype(kind)
+
+
 class HierarchyStorage:
     """The values of a field on this rank: one flat array over all its patches.
 
@@ -378,6 +406,14 @@ class HierarchyStorage:
         """The storage with the patches of now; ``RuntimeError`` if it has none."""
         return flat_field(self.mesh, self)
 
+    def _check_deposit(self) -> None:
+        """Raise if the values are the parts of a deposit, which no pointwise operation takes."""
+        if self.open_deposit:
+            raise RuntimeError(
+                "the deposit into this field is not complete, so its nodes have parts of "
+                "their values: call exchange_halos first"
+            )
+
     def mismatch(self, other: Any) -> str | None:
         """Say how the points of ``other`` differ from these, or None if they are the same."""
         if not isinstance(other, HierarchyStorage):
@@ -524,14 +560,6 @@ class HierarchyStorage:
         if self.open_deposit:
             self.accumulate_halos()
 
-    def _check_deposit(self) -> None:
-        """Raise if the values are the parts of a deposit, which no pointwise operation takes."""
-        if self.open_deposit:
-            raise RuntimeError(
-                "the deposit into this field is not complete, so its nodes have parts of "
-                "their values: call exchange_halos first"
-            )
-
     def fill_halos(self) -> None:
         """`AMRHierarchy.exchange_halos` (collective)."""
         self._finish_deposit()
@@ -658,34 +686,6 @@ class HierarchyStorage:
             f"HierarchyStorage({name}, points={self.points}, "
             f"num_components={self.num_components}, centering={self.spec['centering']!r})"
         )
-
-
-def _reduced(name: str, values: np.ndarray) -> Any:
-    """``np.sum``, ``np.min`` or ``np.max`` of one rank's values, none included."""
-    if values.size or name == "sum":
-        return getattr(np, name)(values)
-    kind = values.dtype.kind  # what leaves the results of the other ranks as they are
-    if kind == "b":
-        return np.bool_(name == "min")
-    if kind in "iu":
-        limits = np.iinfo(values.dtype)
-        return values.dtype.type(limits.max if name == "min" else limits.min)
-    return values.dtype.type(np.inf if name == "min" else -np.inf)
-
-
-def _over_ranks(name: str, local: np.ndarray, comm: Any) -> np.ndarray:
-    """The reductions ``local`` of the ranks combined, the same on all."""
-    if comm.Get_size() == 1:
-        return local
-    kind = local.dtype
-    values = (
-        local.astype(np.int8) if kind.kind == "b" else local
-    )  # MPI has no min of a bool
-    found = np.empty_like(values)
-    comm.Allreduce(
-        values, found, op={"sum": MPI.SUM, "min": MPI.MIN, "max": MPI.MAX}[name]
-    )
-    return found.astype(kind)
 
 
 #: What the operations of `AMRHierarchy` take as a field: its name or its storage.
