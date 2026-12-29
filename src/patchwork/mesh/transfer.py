@@ -37,7 +37,7 @@ from patchwork.mesh.hierarchy import (
     staggering,
     to_target,
 )
-from patchwork.mesh.schedules import Placement, component_rows, flat_field
+from patchwork.mesh.schedules import Placement, component_rows, flat_field, ratio_table
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -723,6 +723,11 @@ def transfer(old: AMRHierarchy, new: AMRHierarchy, names: Sequence[str]) -> None
 _TRANSFER_KERNEL: Any = None
 
 
+def transfer_ratios(hierarchy: AMRHierarchy, top: int) -> np.ndarray:
+    """The per-level, per-axis ratios of a 2D hierarchy up to ``top``, as a table."""
+    return np.ascontiguousarray(ratio_table(hierarchy, top)[:, :2])
+
+
 def transfer_cells_2d(
     old: AMRHierarchy, new: AMRHierarchy, names: Sequence[str]
 ) -> bool:
@@ -736,7 +741,6 @@ def transfer_cells_2d(
         or new.comm.Get_size() != 1
         or any(old.periodic)
         or any(new.periodic)
-        or not isinstance(new.refinement_ratio, int)
     ):
         return False
     for name in names:
@@ -763,7 +767,7 @@ def transfer_cells_2d(
         new_boxes, new_levels = _grid_meta(new)
         old_patches, new_patches = old.patches, new.patches
         base_x, base_y = int(new.base_shape[0]), int(new.base_shape[1])
-        ratio = new.uniform_ratio("the compiled transfer")
+        ratios = transfer_ratios(new, int(new_levels.max(initial=0)))
         for name in names:
             old_flat = flat_field(old, name)
             new_flat = flat_field(new, name)
@@ -784,7 +788,7 @@ def transfer_cells_2d(
                 int(new_halo[1]),
                 base_x,
                 base_y,
-                ratio,
+                ratios,
             )
             each_component(
                 old_data,

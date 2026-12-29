@@ -9,6 +9,25 @@ import numpy as np
 import pytest
 
 from patchwork.kernels import new_boxes_2d, transfer_cells_2d
+from patchwork.mesh.ratios import normalized_ratio, ratio_of_level
+
+
+def _ratio_table(ratio, levels: int) -> np.ndarray:
+    """The ratios of levels 1 to ``levels - 1`` per axis, as the kernel takes them."""
+    normalized = normalized_ratio(ratio, 2)
+    table = np.ones((levels, 2), dtype=np.int64)
+    for level in range(1, levels):
+        table[level] = ratio_of_level(normalized, 2, level)
+    return table
+
+
+def _shapes(base, ratio, levels: int) -> list[tuple[int, int]]:
+    """The ``(nx, ny)`` shape of every level."""
+    table = _ratio_table(ratio, levels)
+    shapes = [tuple(base)]
+    for level in range(1, levels):
+        shapes.append(tuple(shapes[-1][k] * int(table[level, k]) for k in range(2)))
+    return shapes  # type: ignore[return-value]
 
 
 def _compiled(module):
@@ -201,7 +220,7 @@ def test_clustering_needs_memory_for_the_tags_not_for_the_domain() -> None:
     assert made[3] == [[middle - 18, middle + 20] * 2]
 
 
-def _moved(old, new, old_values, shapes):
+def _moved(old, new, old_values, shapes, ratios):
     """The move by dense arrays: the values of the cells of each new level (NaN: none)."""
     levels = []
     for level, shape in enumerate(shapes):
@@ -215,8 +234,10 @@ def _moved(old, new, old_values, shapes):
         if level:
             total, value = np.zeros(shape), np.zeros(shape)
             axes = []
-            for count, coarse in zip(shape, shapes[level - 1], strict=True):
-                at = (np.arange(count) + 0.5) / 2 - 0.5
+            for axis, (count, coarse) in enumerate(
+                zip(shape, shapes[level - 1], strict=True)
+            ):
+                at = (np.arange(count) + 0.5) / ratios[level, axis] - 0.5
                 low = np.clip(np.floor(at).astype(int), 0, coarse - 2)
                 axes.append(((low, 1 - (at - low)), (low + 1, at - low)))
             below = levels[-1]
@@ -234,16 +255,18 @@ def _moved(old, new, old_values, shapes):
 
 @pytest.mark.parametrize("without", [None, 1, 2])
 @pytest.mark.parametrize("new_levels", [1, 2, 3])
+@pytest.mark.parametrize("ratio", [2, 3, (2, 3), [2, (3, 2)]])
 @pytest.mark.parametrize(
     ("largest", "keep"), [(5, 0.6), (60, 0.9), (60, 0.1), (400, 1)]
 )
-def test_move_finds_every_patch(largest, keep, without, new_levels) -> None:
+def test_move_finds_every_patch(largest, keep, without, new_levels, ratio) -> None:
     """Up to thousands of patches from 1 to 60 cells long, levels without old patches,
-    old levels that disappear, coarse points that no patch holds."""
+    old levels that disappear, coarse points that no patch holds, any ratio."""
     kernel = _compiled(transfer_cells_2d)
     rng = np.random.default_rng(int(largest + 10 * keep))
     base = (30, 47)
-    shapes = [(base[0] * 2**level, base[1] * 2**level) for level in range(3)]
+    shapes = _shapes(base, ratio, 3)
+    ratios = _ratio_table(ratio, 3)
     old = _mesh(rng, shapes, largest, keep, without)
     new = _mesh(rng, shapes[:new_levels], largest, keep)
     values = [rng.random(shape) for shape in shapes]
@@ -274,21 +297,22 @@ def test_move_finds_every_patch(largest, keep, without, new_levels) -> None:
         to[:-1],
         *halos[1],
         *base,
-        2,
+        ratios,
     )
-    expected = _moved(old, new, values, shapes)
+    expected = _moved(old, new, values, shapes, ratios)
     for p, ((x0, x1, y0, y1), level) in enumerate(zip(*new, strict=True)):
         np.testing.assert_allclose(
             inside(target, to, new[0], halos[1], p),
             expected[level][x0:x1, y0:y1],
-            rtol=0.0,
-            atol=1e-13,  # of values up to 1; an extrapolated one can be near zero
+            rtol=1e-12,
+            atol=1e-13,  # of values up to 1; a renormalised extrapolation can be huge
         )
 
 
 @pytest.mark.parametrize("without", [None, 1])
+@pytest.mark.parametrize("ratio", [2, 3, (2, 3), [2, (3, 2)]])
 @pytest.mark.parametrize(("largest", "keep"), [(5, 0.6), (60, 0.1)])
-def test_numpy_move_matches_the_cpp_version(largest, keep, without) -> None:
+def test_numpy_move_matches_the_cpp_version(largest, keep, without, ratio) -> None:
     """The NumPy transfer kernel gives the C++ one's field, patch by patch."""
     host = transfer_cells_2d.kernel.host_kernel.kernel
     if not host.available("cpp"):
@@ -296,7 +320,8 @@ def test_numpy_move_matches_the_cpp_version(largest, keep, without) -> None:
     assert host.available("numpy")
     rng = np.random.default_rng(int(largest + 10 * keep))
     base = (30, 47)
-    shapes = [(base[0] * 2**level, base[1] * 2**level) for level in range(3)]
+    shapes = _shapes(base, ratio, 3)
+    ratios = _ratio_table(ratio, 3)
     old = _mesh(rng, shapes, largest, keep, without)
     new = _mesh(rng, shapes[:2], largest, keep)
     values = [rng.random(shape) for shape in shapes]
@@ -331,9 +356,9 @@ def test_numpy_move_matches_the_cpp_version(largest, keep, without) -> None:
                 to[:-1],
                 *halos[1],
                 *base,
-                2,
+                ratios,
             )
         results[version] = target
     np.testing.assert_allclose(
-        results["numpy"], results["cpp"], rtol=0.0, atol=1e-13, equal_nan=True
+        results["numpy"], results["cpp"], rtol=1e-12, atol=1e-13, equal_nan=True
     )

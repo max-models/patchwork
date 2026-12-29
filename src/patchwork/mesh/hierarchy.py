@@ -405,8 +405,9 @@ def _transfer_distributed_2d(
     new_halos = new._fast_halos
     old_flats = old._flats
     new_flats = new._flats
+    from patchwork.mesh.transfer import transfer_ratios
+
     base_x, base_y = int(new.base_shape[0]), int(new.base_shape[1])
-    ratio = new.uniform_ratio("the compiled transfer")
     for name in names:
         old_flat = old_flats.get(name)
         if old_flat is None:
@@ -444,6 +445,7 @@ def _transfer_distributed_2d(
         ) -> None:
             old_boxes, old_levels, old_offsets, old_chunks, old_starts = old_meta
             new_boxes, new_levels, new_offsets, new_chunks, new_starts = new_meta
+            ratios = transfer_ratios(new, int(new_levels.max(initial=0)))
             total_old = int(sum(old_chunks))
             old_full = _transfer_scratch("old", total_old, zero=False)
             comm.Allgatherv(
@@ -467,7 +469,7 @@ def _transfer_distributed_2d(
                 new_halo[1],
                 base_x,
                 base_y,
-                ratio,
+                ratios,
             )
             begin = new_starts[rank]
             end = begin + new_chunks[rank]
@@ -2495,6 +2497,8 @@ class AMRHierarchy:
             return new
         try:
             global _FAST_TRANSFER_KERNEL
+            from patchwork.mesh.transfer import transfer_ratios
+
             raw = _FAST_TRANSFER_KERNEL
             if raw is None:
                 from patchwork.kernels.transfer_cells_2d import kernel
@@ -2504,7 +2508,7 @@ class AMRHierarchy:
             if serial:
                 old_boxes, old_levels = _grid_meta(self)
                 boxes_meta, levels_meta, _ = new._fast_transfer_meta
-                ratio = new.uniform_ratio("the compiled transfer")
+                ratios = transfer_ratios(new, int(levels_meta.max(initial=0)))
                 base_x, base_y = int(new.base_shape[0]), int(new.base_shape[1])
                 old_halos = getattr(self, "_fast_halos", None)
                 for name in names:
@@ -2528,7 +2532,7 @@ class AMRHierarchy:
                         halos[name][1],
                         base_x,
                         base_y,
-                        ratio,
+                        ratios,
                     )
                     if new_flat.components == 1:
                         raw(old_data, new_data, *tables)
@@ -2738,7 +2742,6 @@ class AMRHierarchy:
         if fast_ok is None:
             fast_ok = not (
                 self.ndim != 2
-                or not isinstance(self.refinement_ratio, int)
                 or self.mapped
                 or self.graded
                 or self.cylindrical

@@ -968,6 +968,44 @@ def test_regrid_fields_by_centering_match_the_reference(
         assert fast.integral("f") == pytest.approx(slow.integral("f"), rel=1e-13, abs=0)
 
 
+@pytest.mark.parametrize("ratio", [3, (2, 3), [2, (3, 2)]])
+def test_regrid_moves_cells_with_ratios_per_axis_and_per_level(ratio) -> None:
+    """The compiled transfer takes any ratio, also an anisotropic level above one."""
+
+    def build():
+        mesh = AMRHierarchy(
+            base_shape=(16, 16),
+            comm=WORLD,
+            placement="balanced",
+            refinement_ratio=ratio,
+        )
+        r1 = mesh.level_ratio(1)
+        mesh.add_patch(level=1, box=((3 * r1[0], 7 * r1[0]), (4 * r1[1], 8 * r1[1])))
+        mesh.allocate_field("f", halo=1, centering="cell", conservative=False)
+        for patch in mesh.local_patches:
+            coordinates = patch.local_coordinates(mesh, "f")
+            patch.field("f").local[...] = (
+                np.sin(2.0 * coordinates[0] + 0.3 * coordinates[1])
+                + 0.2 * coordinates[0] ** 2
+                + patch.level
+            )
+        return mesh
+
+    placeholder = build()
+    tags = function_tags(
+        placeholder,
+        lambda x, y: (x - 0.55) ** 2 + (y - 0.45) ** 2 < 0.06,
+        levels=3,
+    )
+    del placeholder
+    fast_mesh = build()
+    slow_mesh = build()
+    fast = fast_mesh.regrid(tags, max_patch_size=12)
+    assert getattr(fast, "_deferred_patches", None) is not None
+    slow = _slow_regrid(slow_mesh, tags, max_patch_size=12)
+    _assert_same_patches_and_fields(fast, slow, ("f",), rtol=1e-13, atol=1e-13)
+
+
 def test_regrid_uses_the_numpy_transfer_kernel_without_a_compiler() -> None:
     """The transfer calls the kernel dispatcher, which falls back to the NumPy version."""
     if SIZE != 1:
