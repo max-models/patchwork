@@ -11,6 +11,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   combination of the last `k` solutions with the smallest residual (`patchwork.solvers.warm_start`). A smooth source that
   moves 0.2 cells per step takes 2 iterations instead of 5 with `k=6`; the noise of particles gains 0 to 1. Off by default.
 - Showcase notebooks with particle beams: ion extraction from a plasma, an einzel lens, a virtual cathode, a Pierce gun and the field at an emitter tip.
+- Showcase notebooks of other fields and of the numerical methods: heat along magnetic field lines around an X-point
+  (`NodalPoisson(mass="centered")`), cut-cell heat around a cylinder, heat in a composite material with a refined patch
+  following the gradient, mantle convection with a refined patch at the plume, and two-slit wave interference. Each film
+  shows the grid and the outlines of the patches, and each notebook checks the result against theory or a convergence
+  order.
 - `AMRHierarchy.cell_share(level)`: the cells of all patches over those of a uniform grid at that level. The showcase
   notebooks collect their films with `plasma_plots.Movie` instead of a class of their own.
 - `nodes_of_patches(patches)` of `CompositeNodes` and `DistributedNodes`: the node numbers of any number of patches in one
