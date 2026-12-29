@@ -68,7 +68,7 @@ from patchwork.kernels.fast_restrict_plan import kernel as _fast_restrict_plan_k
 from patchwork.kernels.flat_rows import kernel as _flat_rows_kernel
 from patchwork.kernels.row_sum import kernel as _row_sum_kernel
 from patchwork.kernels.uniform_row_sum import kernel as _uniform_row_sum_kernel
-from patchwork.mesh.hierarchy import staggering
+from patchwork.mesh.hierarchy import _refine_box, staggering
 from patchwork.mesh.schedules import (
     _padded,
     _patch_meta,
@@ -79,6 +79,7 @@ from patchwork.mesh.schedules import (
     flat_field,
     geometry,
     placement,
+    sample_count,
 )
 
 # Load and warm the compiled row-sum kernel once, with the module, not in the first halo.
@@ -519,7 +520,6 @@ class _Points:
         if isinstance(nodal, bool):
             nodal = (nodal,) * hierarchy.ndim
         self.nodal = tuple(bool(on) for on in nodal)
-        self.ratio = hierarchy.refinement_ratio
         self.periodic = hierarchy.periodic
         self._domains: dict[int, np.ndarray] = {}
         self._wholes: dict[int, bool] = {}
@@ -542,12 +542,11 @@ class _Points:
     def _domain(self, level: int) -> np.ndarray:
         """Which cells of a level are in the domain."""
         if level not in self._domains:
-            scale = self.ratio**level
+            scale = self.hierarchy.level_scale(level)
             cells = np.zeros(self.hierarchy.level_shape(level), dtype=bool)
             for patch in self.hierarchy.patches_at_level(0):
-                cells[tuple(slice(lo * scale, hi * scale) for lo, hi in patch.box)] = (
-                    True
-                )
+                box = _refine_box(patch.box, scale)
+                cells[tuple(slice(lo, hi) for lo, hi in box)] = True
             self._domains[level] = cells
         return self._domains[level]
 
@@ -598,10 +597,11 @@ class _Points:
         one of the two would lie beyond it, the two points inside are taken and
         the value is extrapolated linearly (a weight outside [0, 1]).
         """
+        ratio = self.hierarchy.level_ratio(level + 1)[axis]
         if self.nodal[axis]:
-            position = fine / self.ratio
+            position = fine / ratio
         else:
-            position = (fine + 0.5) / self.ratio - 0.5
+            position = (fine + 0.5) / ratio - 0.5
         lower = np.floor(position).astype(np.int64)
         count = self.hierarchy.level_shape(level)[axis] + self.nodal[axis]
         if not self.periodic[axis] and count >= 2:
@@ -878,7 +878,7 @@ def _index_plan(
 @method(
     equations={
         "same_level": r"u_\mathrm{halo} = u \text{ of a patch of the same level (periodic images included)}",
-        "position": r"X = \frac{i_f + \frac12}{r} - \frac12 \ \text{(cells)}, \qquad X = \frac{i_f}{r} \ \text{(nodes)}",
+        "position": r"X = \frac{i_f + \frac12}{r_a} - \frac12 \ \text{(cells)}, \qquad X = \frac{i_f}{r_a} \ \text{(nodes)}, \quad r_a \text{ the ratio along axis } a",
         "bilinear": r"u_f = \sum_{c \in \{0,1\}^d} \frac{w_c\, u_c}{\sum_{c\ \text{available}} w_c}, \qquad w_c = \prod_a \big(c_a \lambda_a + (1 - c_a)(1 - \lambda_a)\big), \quad \lambda = X - \lfloor X \rfloor",
     },
     order=2,
@@ -2351,7 +2351,7 @@ def _gathered(
     equations={
         "cells": r"u_c = \frac{\sum_{f \subset c} V_f\, u_f}{\sum_{f \subset c} V_f}",
         "nodes": r"u_c = u_f \quad \text{at the coinciding fine node}",
-        "faces_and_edges": r"u_c = \frac{1}{r^{k}} \sum_{f} u_f \quad \text{over the } r^k \text{ fine points that tile it along its } k \text{ cell axes}",
+        "faces_and_edges": r"u_c = \frac{1}{n} \sum_{f} u_f \quad \text{over the } n = \prod_a r_a \text{ fine points that tile it along its cell axes } a",
     },
     assumptions=(
         "finest level first, or one level; volume-weighted in $(r, z)$, a plain mean in the plane",
@@ -2479,6 +2479,7 @@ class Restriction:
         sample_flat = np.empty((0, 0), dtype=np.int64)
         sample_rank = np.empty((0, 0), dtype=np.int64)
         width = 0
+        used: list[int] = []  # the samples of a coarse point, per fine level
         places: Any = None
         if use_fast:
             targets = rows["restrict_target"]
@@ -2501,8 +2502,17 @@ class Restriction:
             _, last = np.unique(key[::-1], return_index=True)
             keep = np.sort(key.size - 1 - last)
             targets, samples = targets[keep], samples[keep]
-            weights = np.full(samples.shape, 1.0 / max(samples.shape[1], 1))
             nodal = staggering(spec["centering"], hierarchy.ndim)
+            # the fine points of a coarse one, level by level: a level with fewer than
+            # another fills only the first columns
+            used = [1] + [
+                sample_count(hierarchy, nodal, level)
+                for level in range(1, max_level + 1)
+            ]
+            weights = np.zeros(samples.shape)
+            fine_levels = levels[targets[:, 2]]
+            for level in range(1, max_level + 1):
+                weights[fine_levels == level, : used[level]] = 1.0 / used[level]
             if hierarchy.cylindrical and not nodal[0] and samples.size:
                 fine = targets[:, 2]
                 shapes = geom["storage_shapes"][fine]
@@ -2514,11 +2524,15 @@ class Restriction:
                     + first[fine][:, None]
                 )
                 for level in np.unique(levels[fine]).tolist():
-                    chosen = levels[fine] == level
+                    chosen = np.flatnonzero(levels[fine] == level)
                     volumes = hierarchy.cell_volumes(
-                        level, radial[chosen], np.zeros(1, dtype=np.int64)
+                        level,
+                        radial[chosen, : used[level]],
+                        np.zeros(1, dtype=np.int64),
                     )
-                    weights[chosen] = volumes / volumes.sum(axis=1, keepdims=True)
+                    weights[chosen, : used[level]] = volumes / volumes.sum(
+                        axis=1, keepdims=True
+                    )
             elif hierarchy.mapped and not any(nodal) and samples.size:
                 fine = targets[:, 2]
                 halo = int(spec["halo"])
@@ -2528,19 +2542,21 @@ class Restriction:
                     shape = tuple(
                         geom["storage_shapes"][number][: hierarchy.ndim].tolist()
                     )
-                    at = np.unravel_index(samples[chosen], shape)
+                    columns = slice(0, used[patch.level])
+                    at = np.unravel_index(samples[chosen, columns], shape)
                     index = tuple(
                         values - halo + patch.box[axis][0]
                         for axis, values in enumerate(at)
                     )
                     volumes = hierarchy.cell_volumes(patch.level, *index)
-                    weights[chosen] = volumes / volumes.sum(axis=1, keepdims=True)
+                    weights[chosen, columns] = volumes / volumes.sum(
+                        axis=1, keepdims=True
+                    )
             places = placement(hierarchy, name)
         fast = use_fast
         if fast:
             target_levels = targets[:, 2]
         else:
-            width = samples.shape[1]
             target_levels = levels[targets[:, 2]]
         # one step per fine level, finest first: a level gets its finer values
         # before it gives them to the one below
@@ -2565,13 +2581,14 @@ class Restriction:
                     targets[chosen, 0], targets[chosen, 1], write=True
                 )
                 mine = rank == me
-                step_samples = samples[chosen][row]
+                width = used[level]
+                step_samples = samples[chosen, :width][row]
                 _, sample_rank, sample_flat_old = places.locate(
-                    np.repeat(targets[chosen, 2][row], samples.shape[1]),
+                    np.repeat(targets[chosen, 2][row], width),
                     step_samples.reshape(-1),
                     write=False,
                 )
-                weight = weights[chosen][row]
+                weight = weights[chosen, :width][row]
                 flats = sample_flat_old.reshape(-1, width)
                 ranks = sample_rank.reshape(-1, width)
             # a coarse point whose samples are on one rank is averaged there; the
@@ -2749,7 +2766,7 @@ class Restriction:
                 self._hierarchy.ndim,
                 levels,
                 boxes_flat,
-                self._hierarchy.refinement_ratio,
+                self._hierarchy.uniform_ratio("the structured restriction"),
                 int(self._spec["halo"]),
                 offsets,
                 data,
@@ -2819,7 +2836,7 @@ class Restriction:
                     self._hierarchy.ndim,
                     meta_levels,
                     meta_boxes.reshape(-1),
-                    self._hierarchy.refinement_ratio,
+                    self._hierarchy.uniform_ratio("the direct restriction"),
                     _padded(self._hierarchy.base_shape, 1),
                     _padded(
                         tuple(

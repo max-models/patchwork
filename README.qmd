@@ -179,7 +179,9 @@ solver = NodalPoisson(mesh, faces={"x_upper": Dirichlet(1.0), "inner": Neumann(0
 ![Potential on an L-shaped domain with nested patches at its inner corner](docs/public/figures/l_shaped_domain.png)
 
 Patch boxes use half-open integer cell bounds on their own refinement level.
-The default refinement ratio is two. For runnable layouts and a manufactured composite solve, see
+The default refinement ratio is two; `refinement_ratio=(2, 1)` refines only across the first
+axis, and `[2, (4, 1)]` gives the ratio of each level. For runnable layouts and a
+manufactured composite solve, see
 [`examples/two_level_mesh.py`](examples/two_level_mesh.py),
 [`examples/nested_patches.py`](examples/nested_patches.py),
 [`examples/composite_poisson.py`](examples/composite_poisson.py),

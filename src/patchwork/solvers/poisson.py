@@ -40,7 +40,7 @@ def _parents(
     The shared cells are a half-open box on the coarser level. A patch lies
     within the patches of the level below, over one of them or several.
     """
-    ratio = hierarchy.refinement_ratio
+    ratio = hierarchy.uniform_ratio("solve_poisson")
     coarse = tuple((lo // ratio, hi // ratio) for lo, hi in patch.box)
     parents = []
     for parent in hierarchy.patches_at_level(patch.level - 1):
@@ -101,6 +101,7 @@ def solve_poisson(
         raise NotImplementedError(
             "solve_poisson takes uniform axes only; use CellOperator on a graded axis"
         )
+    ratio = hierarchy.uniform_ratio("solve_poisson")
     if rhs not in hierarchy.field_names:
         raise KeyError(f"hierarchy has no right-hand-side field {rhs!r}")
     if potential not in hierarchy.field_names:
@@ -119,12 +120,12 @@ def solve_poisson(
                 (i, j) for i in range(i0, i1) for j in range(j0, j1)
             )
 
-    finest_scale = hierarchy.refinement_ratio**hierarchy.max_level
+    finest_scale = ratio**hierarchy.max_level
     dx0, dy0 = hierarchy.spacing(0)
     cells: list[_Cell] = []
     for patch in patches:
         dx, dy = hierarchy.spacing(patch.level)
-        scale = hierarchy.refinement_ratio ** (hierarchy.max_level - patch.level)
+        scale = ratio ** (hierarchy.max_level - patch.level)
         values = right_sides[id(patch)]
         (i0, i1), (j0, j1) = patch.box
         for i in range(i0, i1):
@@ -220,7 +221,7 @@ def solve_poisson(
     for cell, value in zip(cells, solution, strict=True):
         (i0, _), (j0, _) = cell.patch.box
         values_by_patch[id(cell.patch)][cell.i - i0, cell.j - j0] = value
-    ratio = hierarchy.refinement_ratio
+    ratio = hierarchy.uniform_ratio("solve_poisson")
     for level in range(hierarchy.max_level, 0, -1):
         for child in hierarchy.patches_at_level(level):
             child_values = values_by_patch[id(child)]

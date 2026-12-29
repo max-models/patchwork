@@ -121,7 +121,7 @@ class CompositeFaces:
         """Find the faces inside coarser cells' faces and their constraints."""
         nodes = self.nodes
         ndim = nodes.ndim
-        ratio = nodes.hierarchy.refinement_ratio
+        ratio = nodes.hierarchy.uniform_ratio("the face space")
         slaves, masters, weights, spans = [], [], [], []
         for coarse in np.unique(nodes.cell_span):
             coarse = int(coarse)

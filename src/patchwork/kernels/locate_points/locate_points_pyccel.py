@@ -7,8 +7,8 @@ next to this file is the NumPy version, with the same arguments. Loaded by
 Three axes: a 1D or 2D hierarchy is passed as 3D with one cell along each missing
 axis. ``points`` is ``(3, n)``. A point's cell on the finest lattice of the hierarchy is
 ``floor((x - lower) / finest_spacing)`` per axis (the upper face of the domain in the
-last cell), and its cell on level ``l`` that index divided by ``span[l]`` (the
-refinement ratio to the power of the levels between): the cells of
+last cell), and its cell on level ``l`` that index divided by ``span[l]`` (per axis, the
+product of the refinement ratios of the levels between): the cells of
 `CompositeNodes`, whatever the level. Every level has a table
 of which patch holds each of its cells over the bounding box of its patches (-1 where
 none does): all tables flattened (C order, 32-bit integers) one after the other into ``tables``, level
@@ -34,7 +34,7 @@ def locate_points(
     periodic: "int[:]",
     finest_spacing: "float[:]",
     finest_cells: "int[:]",
-    span: "int[:]",
+    span: "int[:,:]",
     table_corner: "int[:,:]",
     table_shape: "int[:,:]",
     table_offset: "int[:]",
@@ -96,13 +96,13 @@ def locate_points(
         if fine_z > finest_cells[2] - 1:
             fine_z = finest_cells[2] - 1
         for level in range(num_levels - 1, -1, -1):
-            # fine_x // span[level], in double precision: the indices are not negative
+            # fine_x // span[level, 0], in double precision: the indices are not negative
             # and far below 2**26, so the quotient truncates to the same integer, and a
             # floating-point division costs a few cycles where Pyccel's integer floor
             # division (py_floor_div_int64_t) takes tens; half the time of this kernel
-            index_x = int(fine_x / span[level])
-            index_y = int(fine_y / span[level])
-            index_z = int(fine_z / span[level])
+            index_x = int(fine_x / span[level, 0])
+            index_y = int(fine_y / span[level, 1])
+            index_z = int(fine_z / span[level, 2])
             offset_x = index_x - table_corner[level, 0]
             offset_y = index_y - table_corner[level, 1]
             offset_z = index_z - table_corner[level, 2]

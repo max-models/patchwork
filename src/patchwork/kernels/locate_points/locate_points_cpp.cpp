@@ -52,14 +52,16 @@ extern "C" void locate_points(double *points, const int64_t *points_shape, doubl
                      *__restrict wz = wrapped + 2 * count;
     int64_t *__restrict cx = cell, *__restrict cy = cell + count, *__restrict cz = cell + 2 * count;
     // a span that is a power of two (a refinement ratio of 2 or 4) divides by a shift
-    int shift[64];
+    int shift[64][3];
+    bool shifts[64];
     for (int level = 0; level < num_levels && level < 64; ++level) {
-        const int64_t value = span[level];
-        shift[level] = -1;
-        if (value > 0 && (value & (value - 1)) == 0) {
+        shifts[level] = true;
+        for (int axis = 0; axis < 3; ++axis) {
+            const int64_t value = span[3 * level + axis];
             int bits = 0;
-            while ((int64_t(1) << bits) < value) ++bits;
-            shift[level] = bits;
+            while (bits < 62 && (int64_t(1) << bits) < value) ++bits;
+            shift[level][axis] = bits;
+            shifts[level] = shifts[level] && (int64_t(1) << bits) == value;
         }
     }
 #pragma omp parallel for schedule(static)
@@ -83,14 +85,14 @@ extern "C" void locate_points(double *points, const int64_t *points_shape, doubl
             if (fine_z > last_z) fine_z = last_z;
             for (int level = num_levels - 1; level >= 0; --level) {
                 int64_t ix, iy, iz;
-                if (level < 64 && shift[level] >= 0) {
-                    ix = fine_x >> shift[level];
-                    iy = fine_y >> shift[level];
-                    iz = fine_z >> shift[level];
+                if (level < 64 && shifts[level]) {
+                    ix = fine_x >> shift[level][0];
+                    iy = fine_y >> shift[level][1];
+                    iz = fine_z >> shift[level][2];
                 } else {
-                    ix = fine_x / span[level];
-                    iy = fine_y / span[level];
-                    iz = fine_z / span[level];
+                    ix = fine_x / span[3 * level];
+                    iy = fine_y / span[3 * level + 1];
+                    iz = fine_z / span[3 * level + 2];
                 }
                 const int64_t *corner = table_corner + 3 * level;
                 const int64_t *shape = table_shape + 3 * level;

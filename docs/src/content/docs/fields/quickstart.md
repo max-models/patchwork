@@ -43,6 +43,22 @@ B.set_field_data(0.05, component=2)
 drift = E.cross(B) / B.dot(B)
 ```
 
+Markers, sums and derivatives work there too. A node that several patches share counts once, with its value on the finest patch:
+
+```python
+x = np.random.default_rng(0).random((2, 10_000))
+v = drift.gather(x)  # from the finest patch at each marker
+density = Field(mesh)
+density.deposit_density(x, np.full(10_000, 1e-4))
+print((density * density.node_volumes()).sum())  # 1.0, the total charge
+gradient = density.gradient()  # one component per axis
+drift.evaluate(y=0.5)  # xarray values, as below
+drift.export("drift.h5")  # Field.load reads the field with its hierarchy
+```
+
+A `scatter` ends with `exchange_halos`, as on a grid that is split over ranks. On several ranks each marker must be on the
+rank that `mesh.owner(*x, density.storage)` gives. `smooth` is only for uniform grids.
+
 `regrid` moves only the registered fields to the hierarchy it returns. See
 [Fields on patches](/patchwork/examples/fields-on-patches/).
 

@@ -28,11 +28,13 @@ from patchwork.mesh.schedules import HierarchyStorage
 from patchwork.tests.unit._components_job import (
     CASES,
     COMPONENTS,
+    RATIO_CASES,
     allocate,
     assert_same,
     compare,
     mesh_of,
     names,
+    ratio_mesh,
     storages,
 )
 
@@ -44,6 +46,13 @@ def test_components_are_scalar_fields_to_the_last_bit(
     operation: str, ndim: int, centering: str
 ) -> None:
     compare(operation, mesh_of(ndim), centering)
+
+
+@pytest.mark.parametrize(("operation", "ratio", "centering"), RATIO_CASES, ids=str)
+def test_components_with_a_ratio_per_axis_and_level(
+    operation: str, ratio: object, centering: str
+) -> None:
+    compare(operation, ratio_mesh(ratio), centering)
 
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])

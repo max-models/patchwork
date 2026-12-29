@@ -23,6 +23,13 @@ from patchwork.mesh.mapping import (
     face_measures,
     map_of,
 )
+from patchwork.mesh.ratios import (
+    Ratio,
+    normalized_ratio,
+    powers_of_two,
+    ratio_of_level,
+    scale_of_level,
+)
 
 if TYPE_CHECKING:
     import os
@@ -153,23 +160,23 @@ def _overlap(a: IndexBox, b: IndexBox) -> bool:
     )
 
 
-def _refine_box(box: IndexBox, ratio: int) -> IndexBox:
-    """The cells of ``box`` on the level above, ``ratio`` times finer per axis.
+def _refine_box(box: IndexBox, ratio: Sequence[int]) -> IndexBox:
+    """The cells of ``box`` on the level above, ``ratio`` (one per axis) times finer.
 
     Proved in ``verification/index_box.dfy`` (``Refine``): coarsening the result gives
-    ``box`` back, it is aligned to the level below, and it has ``ratio**ndim`` times
-    the cells.
+    ``box`` back, it is aligned to the level below, and it has the product of the
+    ratios times the cells.
     """
-    return tuple((lo * ratio, hi * ratio) for lo, hi in box)
+    return tuple((lo * r, hi * r) for (lo, hi), r in zip(box, ratio, strict=True))
 
 
-def _coarsen_box(box: IndexBox, ratio: int) -> IndexBox:
+def _coarsen_box(box: IndexBox, ratio: Sequence[int]) -> IndexBox:
     """The cells of the level below under ``box``, by floor division of its bounds.
 
     Exact for a box aligned to the level below, as every fine patch is: refining the
     result then gives ``box`` back (``Coarsen`` in ``verification/index_box.dfy``).
     """
-    return tuple((lo // ratio, hi // ratio) for lo, hi in box)
+    return tuple((lo // r, hi // r) for (lo, hi), r in zip(box, ratio, strict=True))
 
 
 def _device_rows(flat: Sequence[Any]) -> Any:
@@ -399,7 +406,7 @@ def _transfer_distributed_2d(
     old_flats = old._flats
     new_flats = new._flats
     base_x, base_y = int(new.base_shape[0]), int(new.base_shape[1])
-    ratio = int(new.refinement_ratio)
+    ratio = new.uniform_ratio("the compiled transfer")
     for name in names:
         old_flat = old_flats.get(name)
         if old_flat is None:
@@ -753,15 +760,15 @@ def _metric_rules() -> dict:
 
 @method(
     equations={
-        "levels": r"h_L = \frac{h_0}{r^L}, \qquad r \ge 2 \text{ on every axis and level}",
-        "nesting": r"\mathrm{lo}_L \equiv \mathrm{hi}_L \equiv 0 \pmod r, \qquad \Big[\tfrac{\mathrm{lo}_L}{r}, \tfrac{\mathrm{hi}_L}{r}\Big) \subset \bigcup_{\text{patches of } L-1} \text{box}",
+        "levels": r"h_{L,a} = \frac{h_{0,a}}{\prod_{l \le L} r_{l,a}}, \qquad r_{l,a} \ge 1, \quad \max_a r_{l,a} \ge 2",
+        "nesting": r"\mathrm{lo}_{L,a} \equiv \mathrm{hi}_{L,a} \equiv 0 \pmod{r_{L,a}}, \qquad \prod_a \Big[\tfrac{\mathrm{lo}_{L,a}}{r_{L,a}}, \tfrac{\mathrm{hi}_{L,a}}{r_{L,a}}\Big) \subset \bigcup_{\text{patches of } L-1} \text{box}",
         "ring_volume": r"V = 2\pi r_c\,\Delta r\,\Delta z, \qquad r_c = \tfrac12 (r_0 + r_1)",
         "radial_face": r"A_r = 2\pi r_f\,\Delta z",
         "axial_face": r"A_z = \pi (r_1^2 - r_0^2) = 2\pi r_c\,\Delta r",
         "plane": r"V = \Delta x\,\Delta y, \quad A = \Delta y \text{ or } \Delta x \ \text{(2D)}; \qquad V = \Delta x, \quad A = 1 \ \text{(1D)}",
     },
     assumptions=(
-        r"one refinement ratio $r$ for all axes and levels; patch boxes half open, in cells of their level",
+        r"one refinement ratio per axis and level, 1 along an axis that is not refined; patch boxes half open, in cells of their level",
         r"proper nesting by a margin is not required by `add_patch`; `regrid` enforces it",
         r"in $(r, z)$: 2D, $r_0 \ge 0$, the radius not periodic; the ring volumes and areas are exact, so the faces of a cell close it and fine faces add up to the coarse one",
     ),
@@ -778,7 +785,8 @@ class AMRHierarchy:
 
     Patch coordinates are integer cell bounds on their own refinement level.
     A child patch's bounds must align with the parent level and lie within the
-    patches of that level. The refinement ratio is two by default. Fields
+    patches of that level. The refinement ratio is two by default; it can differ
+    per axis (1 along an axis that is not refined) and per level. Fields
     are cell-centered, node-centered (one value per cell corner), or on the
     faces or edges (see `allocate_field`). ``periodic`` flags the axes on which the last
     cell neighbours the first; the node-centered solver
@@ -962,7 +970,7 @@ class AMRHierarchy:
         base_shape: tuple[int, ...],
         bounds: Sequence[Sequence[float] | None] | None = None,
         *,
-        refinement_ratio: int = 2,
+        refinement_ratio: int | Sequence[Any] = 2,
         periodic: Sequence[bool] | None = None,
         base_boxes: Sequence[Sequence[Sequence[int]]] | None = None,
         placement: str | Callable[[int, IndexBox], Any] = "all",
@@ -978,6 +986,10 @@ class AMRHierarchy:
         ``bounds`` is ``((x_lower, x_upper),)`` in 1D and ``((x_lower,
         x_upper), (y_lower, y_upper))`` in 2D, the unit interval or square by
         default; ``periodic`` has one flag per axis, none periodic by default.
+        ``refinement_ratio`` is an integer for all axes and levels, a tuple with one
+        integer per axis (``(2, 1)`` refines only across the first axis: a ratio of 1 is
+        allowed as long as another axis refines), or a list with one of these per level
+        (``[2, (4, 1)]``), whose last entry holds for all finer levels.
         ``base_boxes`` are half-open boxes of base cells that do not overlap;
         their union is the domain. By default it is the whole rectangle.
         ``base_ranks`` gives the ranks of each base box, as ``ranks`` of
@@ -1000,8 +1012,6 @@ class AMRHierarchy:
             raise ValueError(
                 "base_shape must contain one to three positive integer cell counts"
             )
-        if int(refinement_ratio) != refinement_ratio or refinement_ratio < 2:
-            raise ValueError("refinement_ratio must be an integer of at least 2")
         if axis_nodes is None:
             axis_nodes = (None,) * ndim
         if len(axis_nodes) != ndim:
@@ -1050,7 +1060,9 @@ class AMRHierarchy:
         self.axis_nodes: tuple[Any, ...] = tuple(graded)
         # physical node positions by (level, axis), see node_positions
         self._positions: dict[tuple[int, int], Any] = {}
-        self.refinement_ratio = int(refinement_ratio)
+        #: The ratio in its shortest form (`patchwork.mesh.ratios`): an integer where all
+        #: axes and levels have the same; see `level_ratio` and `level_scale`.
+        self.refinement_ratio: Ratio = normalized_ratio(refinement_ratio, ndim)
         if periodic is None:
             periodic = (False,) * ndim
         if len(periodic) != ndim:
@@ -1356,10 +1368,35 @@ class AMRHierarchy:
 
     def spacing(self, level: int = 0) -> tuple[float, ...]:
         """Cell spacing at a refinement level, per axis."""
-        scale = self.refinement_ratio**level
         return tuple(
             (hi - lo) / (n * scale)
-            for (lo, hi), n in zip(self.bounds, self.base_shape, strict=True)
+            for (lo, hi), n, scale in zip(
+                self.bounds, self.base_shape, self.level_scale(level), strict=True
+            )
+        )
+
+    def level_ratio(self, level: int) -> tuple[int, ...]:
+        """Cells of ``level`` (1 and up) along one cell of the level below, per axis."""
+        return ratio_of_level(self.refinement_ratio, self.ndim, level)
+
+    def level_scale(self, level: int, below: int = 0) -> tuple[int, ...]:
+        """Cells of ``level`` along one cell of level ``below`` (the base), per axis."""
+        return scale_of_level(self.refinement_ratio, self.ndim, level, below)
+
+    def uniform_ratio(self, what: str) -> int:
+        """The one refinement ratio of all axes and levels, which ``what`` needs.
+
+        Raises:
+        ------
+        NotImplementedError
+            If the ratio differs between axes or levels.
+        """
+        ratio = self.refinement_ratio
+        if isinstance(ratio, int):
+            return ratio
+        raise NotImplementedError(
+            f"{what} needs one refinement ratio for all axes and levels, "
+            f"the hierarchy has {ratio}"
         )
 
     @property
@@ -1394,7 +1431,7 @@ class AMRHierarchy:
         )
         if not self.mapped and self.axis_nodes[axis] is not None:
             # the base nodes to the last bit: the end nodes lie on the bounds
-            ratio = self.refinement_ratio**level
+            ratio = self.level_scale(level)[axis]
             base = index % ratio == 0
             nodes[base] = np.asarray(self.axis_nodes[axis])[index[base] // ratio]
         return nodes
@@ -1701,8 +1738,10 @@ class AMRHierarchy:
 
     def level_shape(self, level: int) -> tuple[int, ...]:
         """Number of cells in the full domain at a refinement level."""
-        scale = self.refinement_ratio**level
-        return tuple(n * scale for n in self.base_shape)
+        return tuple(
+            n * scale
+            for n, scale in zip(self.base_shape, self.level_scale(level), strict=True)
+        )
 
     def cell_share(self, level: int) -> float:
         """The cells of all patches over those of a uniform grid at a refinement level.
@@ -1875,8 +1914,8 @@ class AMRHierarchy:
             raise ValueError(
                 f"patch {normalized} exceeds level-{level} domain shape {shape}"
             )
-        ratio = self.refinement_ratio
-        if any(lo % ratio or hi % ratio for lo, hi in normalized):
+        ratio = self.level_ratio(level)
+        if any(lo % r or hi % r for (lo, hi), r in zip(normalized, ratio, strict=True)):
             raise ValueError(
                 f"level-{level} patch bounds must align to level-{level - 1} cells"
             )
@@ -2443,7 +2482,7 @@ class AMRHierarchy:
             if serial:
                 old_boxes, old_levels = _grid_meta(self)
                 boxes_meta, levels_meta, _ = new._fast_transfer_meta
-                ratio = int(new.refinement_ratio)
+                ratio = new.uniform_ratio("the compiled transfer")
                 base_x, base_y = int(new.base_shape[0]), int(new.base_shape[1])
                 old_halos = getattr(self, "_fast_halos", None)
                 for name in names:
@@ -2677,6 +2716,7 @@ class AMRHierarchy:
         if fast_ok is None:
             fast_ok = not (
                 self.ndim != 2
+                or not isinstance(self.refinement_ratio, int)
                 or self.mapped
                 or self.graded
                 or self.cylindrical
@@ -3350,7 +3390,6 @@ class AMRHierarchy:
                 return float(nodes.volumes @ values)
             columns = (values[:, c].copy() for c in range(count))
             return np.array([float(nodes.volumes @ column) for column in columns])
-        ratio = self.refinement_ratio
         total = np.zeros(count or 1)
         for patch in self.local_patches:
             array = self._array(patch, name)
@@ -3366,7 +3405,7 @@ class AMRHierarchy:
             )
             leaf = np.ones([hi - lo for lo, hi in block], dtype=bool)
             for finer in self.patches_at_level(patch.level + 1):
-                under = _coarsen_box(finer.box, ratio)
+                under = _coarsen_box(finer.box, self.level_ratio(finer.level))
                 lo = [max(a[0], b[0]) for a, b in zip(under, block, strict=True)]
                 hi = [min(a[1], b[1]) for a, b in zip(under, block, strict=True)]
                 if all(a < b for a, b in zip(lo, hi, strict=True)):
@@ -3394,7 +3433,7 @@ class AMRHierarchy:
         none. Returns the arguments of the ``locate_points`` kernel that describe
         the hierarchy, always for three axes (a 1D or 2D hierarchy gets one cell
         along each missing axis): the domain's bounds and periodic axes, the spacing and cell count
-        of the finest level, the span of a cell of each level on the finest one,
+        of the finest level, the span of a cell of each level on the finest one per axis,
         each table's lower corner and shape, where it starts in the flat array of
         all tables, and that array. Built at the first call, kept until a patch is
         added.
@@ -3434,7 +3473,6 @@ class AMRHierarchy:
                 flat.append(table.reshape(-1))
             offsets = np.zeros(len(flat) + 1, dtype=np.int64)
             np.cumsum([table.size for table in flat], out=offsets[1:])
-            ratio = self.refinement_ratio
             self._locators = (
                 np.asarray(list(self.lower_bound) + [0.0] * pad, dtype=float),
                 np.asarray(list(self.upper_bound) + [1.0] * pad, dtype=float),
@@ -3442,7 +3480,10 @@ class AMRHierarchy:
                 np.asarray(list(self.spacing(finest)) + [1.0] * pad, dtype=float),
                 np.asarray(list(self.level_shape(finest)) + [1] * pad, dtype=np.int64),
                 np.asarray(
-                    [ratio ** (finest - level) for level in range(finest + 1)],
+                    [
+                        list(self.level_scale(finest, level)) + [1] * pad
+                        for level in range(finest + 1)
+                    ],
                     dtype=np.int64,
                 ),
                 np.asarray(corners, dtype=np.int64),
@@ -3562,11 +3603,10 @@ class AMRHierarchy:
         spacing = np.concatenate(
             [spacing, 1.0 / spacing]
         )  # the CUDA version multiplies
-        ratio = self.refinement_ratio
         edges = [int(cells[axis]) for axis in range(self.ndim)]
-        spans = [ratio ** (finest - patch.level) for patch in self.patches]
-        for patch, span in zip(self.patches, spans, strict=True):
-            for lo, hi in patch.box:
+        spans = [self.level_scale(finest, patch.level) for patch in self.patches]
+        for patch, spread in zip(self.patches, spans, strict=True):
+            for (lo, hi), span in zip(patch.box, spread, strict=True):
                 edges.extend((int(lo * span), int(hi * span)))
         common = 0
         for value in edges:
@@ -3580,10 +3620,9 @@ class AMRHierarchy:
         order = sorted(range(len(self.patches)), key=lambda n: self.patches[n].level)
         for number in order:
             patch = self.patches[number]
-            span = ratio ** (finest - patch.level)
             box = tuple(
                 slice(int(lo * span) >> shift, int(hi * span) >> shift)
-                for lo, hi in patch.box
+                for (lo, hi), span in zip(patch.box, spans[number], strict=True)
             )
             key_map[box] = number
         result = (
@@ -3800,16 +3839,14 @@ class AMRHierarchy:
             [spacing, 1.0 / spacing]
         )  # the CUDA version multiplies
         finest = self.max_level
-        ratio = self.refinement_ratio
-        spans = [ratio ** (finest - patch.level) for patch in self.patches]
+        spans = [self.level_scale(finest, patch.level) for patch in self.patches]
         edges = [int(cells[axis]) for axis in range(self.ndim)]
         for number, patch in enumerate(self.patches):
-            span = spans[number]
-            for lo, hi in patch.box:
+            for (lo, hi), span in zip(patch.box, spans[number], strict=True):
                 edges.extend((int(lo * span), int(hi * span)))
             for _, bounds in blocks[number][0]:
                 for axis, (a0, a1) in enumerate(bounds):
-                    lo = patch.box[axis][0]
+                    lo, span = patch.box[axis][0], spans[number][axis]
                     size = patch.shape[axis]
                     a0 = max(0, min(size, a0))
                     a1 = max(0, min(size, a1))
@@ -3826,15 +3863,14 @@ class AMRHierarchy:
         order = sorted(range(len(self.patches)), key=lambda n: self.patches[n].level)
         for number in order:
             patch = self.patches[number]
-            span = spans[number]
             for holder, bounds in blocks[number][0]:
                 box = tuple(
                     slice(
                         int((lo + max(0, min(size, a0))) * span) >> shift,
                         int((lo + max(0, min(size, a1))) * span) >> shift,
                     )
-                    for (lo, _), (a0, a1), size in zip(
-                        patch.box, bounds, patch.shape, strict=True
+                    for (lo, _), (a0, a1), size, span in zip(
+                        patch.box, bounds, patch.shape, spans[number], strict=True
                     )
                 )
                 owner_map[box] = holder
@@ -4142,8 +4178,8 @@ class AMRHierarchy:
         span. ``patch_map`` covers blocks of ``2**block_shift`` finest cells,
         as large as all patch and rank-block boundaries allow, so a marker's
         patch is one lookup; its cell and corner are computed in the kernel.
-        None when the fast path does not apply: a
-        refinement ratio that is not a power of two, too many local patches,
+        None when the fast path does not apply: a refinement ratio that is not a power
+        of two, the same along all axes of a level, too many local patches,
         another field dtype, or a replicated field over several ranks. Cached
         until a patch is added.
         """
@@ -4156,10 +4192,10 @@ class AMRHierarchy:
         cached = self._marker_cache.get(key)
         if cached is not None:
             return (*cached, flat) if cached != () else None
-        ratio = int(self.refinement_ratio)
+        finest = self.max_level
+        level_spans = [self.level_scale(finest, k) for k in range(finest + 1)]
         if (
-            ratio < 2
-            or ratio & (ratio - 1)
+            not powers_of_two(self.level_ratio(k) for k in range(1, max(finest, 1) + 1))
             or self.comm.Get_size() > 1
             and any(replicated for _, replicated in self._field_blocks(name).values())
         ):
@@ -4178,11 +4214,9 @@ class AMRHierarchy:
         if len(local) > np.iinfo(np.int32).max:
             self._marker_cache[key] = ()
             return None
-        finest = self.max_level
-        level_shift = ratio.bit_length() - 1
         cells = np.asarray(self.level_shape(finest), dtype=np.int64)
         spans = {
-            number: ratio ** (finest - patch.level)
+            number: level_spans[patch.level][0]
             for number, patch in enumerate(self.patches)
         }
         # the map's blocks are as large as all patch and block boundaries allow
@@ -4224,7 +4258,7 @@ class AMRHierarchy:
             patch_base[lid] = int(flat.offsets[number]) - int(
                 (origin_node * patch_strides[lid]).sum()
             )
-            shift = (finest - patch.level) * level_shift
+            shift = spans[number].bit_length() - 1
             patch_shift[lid] = shift
             patch_inv_span[lid] = 1.0 / float(1 << shift)
         for number, patch in enumerate(self.patches):
@@ -4766,11 +4800,13 @@ class AMRHierarchy:
         `patchwork.Field` does: each row is deposited as on a scalar field.
         """
         coordinates, (charge,), name = self._split(arguments, name, 1, "deposit")
-        self.storage(name).stale_halos = True
+        field = self.storage(name)
+        field.stale_halos = True
         options = (reset, splines, times, logical)
         count = self.num_components(name)
         if count is None:
             self._deposit(coordinates, charge, name, *options)
+            field.open_deposit = True
             return
         module = xp.get_array_module(charge)
         size = module.asarray(coordinates[0]).size
@@ -4782,11 +4818,11 @@ class AMRHierarchy:
                 f"the field has {count} components: the charges of {size} points must "
                 f"have shape ({count}, {size}), got {rows.shape}"
             )
-        field = self.storage(name)
         for c in range(count):
             part = field.like(num_components=None) if reset else field.component(c)
             self._deposit(coordinates, rows[c], part, *options)
             field.set_component(c, part)
+        field.open_deposit = True
 
     def _interpolate(
         self,
@@ -5013,7 +5049,8 @@ class AMRHierarchy:
             )
         from patchwork.mesh.accumulate import Accumulation
 
-        self.storage(name).stale_halos = True
+        field = self.storage(name)
+        field.stale_halos, field.open_deposit = True, False
         if not isinstance(name, str) and name.name is not None:
             name = name.name
         if isinstance(name, str):

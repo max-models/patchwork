@@ -21,6 +21,7 @@ src/patchwork/
     box_index.py         BoxIndex: which boxes of a set may overlap a box, in bins
     halos.py             HaloExchange, Restriction, coarse-to-fine interpolation
     schedules.py         HierarchyStorage, flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
+    node_fields.py       NodeCopies (the owner of a node that patches share), node_volumes, NodeGradient: for Field on patches
     output.py            save and load (one HDF5 file, restart on any number of ranks), to_xarray
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
@@ -63,6 +64,7 @@ src/patchwork/
     backends.py          LinearSystem and backends: LU, PETSc, FFT, AMG, auto
     reuse.py             hierarchy layout signatures, cache invalidation, coefficient shapes
     multigrid.py         CompositeMultigrid, MultigridBackend (geometric MG over patches)
+    stencil_multigrid.py StencilMultigrid: the nodal multigrid without matrices (plain Cartesian cases)
     warm_start.py        SolutionHistory: a starting guess from the last solutions (warm_start= of the multigrids)
     device_cycle.py      DeviceCycle: the Chebyshev V-cycle on the GPU, a list of bound launches
     device_krylov.py     gmres_cycle: GMRES on the device with one read per iteration (CellMultigrid)
@@ -75,6 +77,8 @@ src/patchwork/
     locate_points/  cell_keys/  owner_points/  owner_masks/  deposit_nodes/
     deposit_nodes_1d/  deposit_nodes_3d/  scatter_blocks/  gather_blocks/  multigrid_vcycle/  csr_cg_step/
     csr_apply/  csr_relax/  csr_smooth/  cg_update/  (the multigrid split over the ranks)
+    stencil_nodes/  stencil_apply/  stencil_cycle/  stencil_cg/  (the nodal multigrid without matrices; shared code
+                         in stencil_levels.hpp and _stencil_numpy.py, which documents the arrays)
     gather_linear_*  scatter_linear_*  gather_quadratic_* ...  scatter_patches_*  gather_patches_*
                          (catalog.py lists the field kernels)
   tests/unit/            pytest suite (plus _mpi_*_job.py scripts run under mpirun)
@@ -105,6 +109,10 @@ Mesh (`src/patchwork/mesh/`):
   `to_physical`, `to_logical`, `node_positions`), markers (`locate`, `owner`,
   `migrate`, `deposit`, `interpolate`, `accumulate_halos`, `wrap`; physical positions, or
   logical ones of a mapped hierarchy with `logical=True`).
+- The refinement ratio (`mesh/ratios.py`: `normalized_ratio`): an integer, a tuple per axis or
+  either per level. Code asks for `level_ratio(level)` (to the level below) and
+  `level_scale(level, below)`, both per axis; `uniform_ratio(what)` gives the one integer or
+  refuses (the composite spaces, the solvers and the compiled 2D fast paths need it).
 - `Patch` (`mesh/hierarchy.py`): dataclass with `level`, `box`, `ranks`, `comm`;
   `field(name)` gives the patch's mpiarray array (only where `is_local`).
 - `IndexBox`: type alias, half-open integer cell bounds per axis on the patch's level.
@@ -297,6 +305,12 @@ persistent messages in `_Halo`; kernels on each rank's threads: `csr_smooth`, si
 default or `csr_relax` for Gauss--Seidel, `csr_apply` for products and transfers, `cg_update`) and runs the levels below on every rank
 (`VCycle`).
 
+`NodalPoisson(backend="multigrid")` takes `StencilMultigrid` (`solvers/stencil_multigrid.py`) instead where `why_assembled`
+returns `None`: lumped, Cartesian, 2D or 3D, ratio 2, one coefficient, a reaction that is not negative, no bodies, Chebyshev
+smoothing, and a compiler (`matrix_free=True` forces the NumPy kernels). Its vectors hold every node of every patch, its operators are stencils on the patches plus lists of the other nodes
+(`StencilLevels`), and `stiffness`, `matrix` and `system` of the solver are assembled when first read (`NodalPoisson.__getattr__`).
+`MultigridBackend(matrix_free=False)` always assembles.
+
 Kernels (`src/patchwork/kernels/`): each folder has `__init__.py` defining
 `kernel = KERNEL_PACKAGE.from_folder(__name__, n_threads_from=...)`, plus
 `<name>_cpp.cpp`, `<name>_pyccel.py`, `<name>_numpy.py` and `<name>_cuda.cu`. cunumpy picks CUDA for CuPy
@@ -423,9 +437,9 @@ into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `
 
 | Object | File | What it is | Key members |
 |---|---|---|---|
-| `Field` | `field.py` | A `mesh`, which fields share, and a `FieldStorage` the mesh creates. On an `AMRHierarchy` a `HierarchyStorage`: the algebra, `on_patch`, `storage`, `name`; the rest raises `NotImplementedError`. On a `UniformMesh` an `mpiarray.DistributedArray` of shape `num_gridpoints + (num_components,)` (`field_data`); component axis never split | `__init__(mesh, num_components, dtype)`, `mesh`, `on_grid`, `from_array`, `set_field_data`, `get_field_data`, `local`, `local_with_halos`, `to_numpy`, `fill_halos`, `exchange_halos`, `gather`, `scatter`, `deposit_density`, `node_volumes`, `gradient`, `cross`/`dot`/`magnitude`, `smooth*`, `sum/mean/min/max`, `set_inside`, `evaluate`, `plot`, `export`/`load` |
+| `Field` | `field.py` | A `mesh`, which fields share, and a `FieldStorage` the mesh creates. On an `AMRHierarchy` a `HierarchyStorage`: also `on_patch`, `storage`, `name`; what needs one array (`set_inside`, `to_numpy`, `smooth*`, ...) raises `NotImplementedError`. On a `UniformMesh` an `mpiarray.DistributedArray` of shape `num_gridpoints + (num_components,)` (`field_data`); component axis never split | `__init__(mesh, num_components, dtype)`, `mesh`, `on_grid`, `from_array`, `set_field_data`, `get_field_data`, `local`, `local_with_halos`, `to_numpy`, `fill_halos`, `exchange_halos`, `gather`, `scatter`, `deposit_density`, `node_volumes`, `gradient`, `cross`/`dot`/`magnitude`, `smooth*`, `sum/mean/min/max`, `set_inside`, `evaluate`, `plot`, `export`/`load` |
 | `UniformMesh` | `uniform.py` | An `mpiarray.grid.Grid` with `num_ghost_points` halos that does not change (`with_node_cuts` makes another); equal meshes combine | `on_grid`, `layout`, `block_grid`, `node_cuts`, `with_node_cuts`, `distributed`, and the `Mesh` interface `create_storage`; `node_volumes`, `mismatch` |
-| `Mesh`, `FieldStorage` | `mesh.py` | Protocols: all that `Field` asks of a mesh and of its values, for another mesh to implement. Implemented by `UniformMesh` with `UniformStorage`, `AMRHierarchy` with `HierarchyStorage` | `current`, `mismatch`, `like`, `block`, `on_patch`, `values`, `with_values`, `elementwise`, `update`, `copy`, `astype`, `gather`, `scatter`, `fill_halos`, `accumulate_halos`, `gradient` |
+| `Mesh`, `FieldStorage` | `mesh.py` | Protocols: all that `Field` asks of a mesh and of its values, for another mesh to implement. Implemented by `UniformMesh` with `UniformStorage`, `AMRHierarchy` with `HierarchyStorage` | `current`, `mismatch`, `like`, `block`, `on_patch`, `values`, `with_values`, `elementwise`, `update`, `copy`, `astype`, `gather`, `scatter`, `fill_halos`, `accumulate_halos`, `reduce`, `gradient`, `export` |
 | `Weighting` | `weighting.py` | Frozen dataclass: `scatter` and `gather` dicts `{ndim: kernel}`, `halo`, `degree`, `clamps` | `scatter_block`, `gather_block`, `scatter_kernel`, `gather_kernel` |
 | `LINEAR`, `QUADRATIC`, `CUBIC` | `weighting.py` | Built-in node weightings, degree 1/2/3, halo 1/2/2. CUBIC runs the `*_spline_*` kernels with degree 3 (`_WithDegree`) | |
 | `EdgeWeighting` | `edges.py` | Edge gather and path deposit on edge fields `num_nodes + (ndim,)` (line integrals) | `gather_block`, `deposit_paths_block`, `gradient_block` (discrete G), `divergence_block` (G^T) |
@@ -520,7 +534,10 @@ into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `
   `Field._elementwise` and below in `field.py`. Fields on another mesh: implement `Mesh` and `FieldStorage` (`mesh.py`).
 - `Field` on patches: `HierarchyStorage.elementwise`, `mismatch`, `current` in `mesh/schedules.py`, `AMRHierarchy.field` and
   `create_storage`; tests in `tests/fields/parallel/test_field_algebra.py` (both meshes) and `test_field_hierarchy.py`.
-- xarray output, plotting: `evaluate.py`; NetCDF: `Field.export`, `Field.load`.
+  `gather`, `scatter`, `reduce` there go through `AMRHierarchy.interpolate`, `deposit` and `NodeCopies`; gradient and node volumes
+  in `mesh/node_fields.py`, `evaluate.py: _on_patches`; tests in `test_field_on_patches.py`. `stale_halos` and `open_deposit` of
+  the storage say what an exchange or a deposit still has to do.
+- xarray output, plotting: `evaluate.py`; files: `Field.export`, `Field.load` (NetCDF, or HDF5 of `mesh/output.py` on patches).
 - Prescribed potentials: `prescribed.py`.
 - Metal kernels: `kernels/<name>/<name>_metal.py`, `kernels/_metal_grid.py`.
 - Method cards (equations, assumptions, references attached with `@method`): decorators in

@@ -344,7 +344,7 @@ class CompositeEdges:
         """
         nodes = self.nodes
         ndim = nodes.ndim
-        ratio = nodes.hierarchy.refinement_ratio
+        ratio = nodes.hierarchy.uniform_ratio("the edge space")
         bits = corner_bits(ndim)
         slaves, masters, weights, spans = [], [], [], []
         for coarse in np.unique(nodes.cell_span):
@@ -856,7 +856,7 @@ class CompositeEdges:
         nodes = self.nodes
         ndim = nodes.ndim
         hierarchy = nodes.hierarchy
-        ratio = hierarchy.refinement_ratio
+        ratio = hierarchy.uniform_ratio("the edge space")
         finest = hierarchy.max_level
         bits = corner_bits(ndim)
         blocks = []

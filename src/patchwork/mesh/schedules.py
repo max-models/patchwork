@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 import cunumpy as xp
 import mpiarray as mpa
 import numpy as np
+from maybempi import MPI
 
 from patchwork.kernels import fast_restrict as _fast_restrict
 from patchwork.kernels import fast_restrict_plan as _fast_restrict_plan
@@ -105,10 +106,13 @@ except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy/Python fallba
     pass
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from types import EllipsisType
 
     from mpiarray import DistributedArray
 
+    from patchwork.fields.splines import Splines
+    from patchwork.fields.weighting import Weighting
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
 
 # A pre-faulted workspace for the first fast schedule build, so the measured
@@ -190,6 +194,34 @@ def field_layout(
     return found
 
 
+def _reduced(name: str, values: np.ndarray) -> Any:
+    """``np.sum``, ``np.min`` or ``np.max`` of one rank's values, none included."""
+    if values.size or name == "sum":
+        return getattr(np, name)(values)
+    kind = values.dtype.kind  # what leaves the results of the other ranks as they are
+    if kind == "b":
+        return np.bool_(name == "min")
+    if kind in "iu":
+        limits = np.iinfo(values.dtype)
+        return values.dtype.type(limits.max if name == "min" else limits.min)
+    return values.dtype.type(np.inf if name == "min" else -np.inf)
+
+
+def _over_ranks(name: str, local: np.ndarray, comm: Any) -> np.ndarray:
+    """The reductions ``local`` of the ranks combined, the same on all."""
+    if comm.Get_size() == 1:
+        return local
+    kind = local.dtype
+    values = (
+        local.astype(np.int8) if kind.kind == "b" else local
+    )  # MPI has no min of a bool
+    found = np.empty_like(values)
+    comm.Allreduce(
+        values, found, op={"sum": MPI.SUM, "min": MPI.MIN, "max": MPI.MAX}[name]
+    )
+    return found.astype(kind)
+
+
 class HierarchyStorage:
     """The values of a field on this rank: one flat array over all its patches.
 
@@ -214,6 +246,8 @@ class HierarchyStorage:
     ``stale_halos`` says that the points have changed since `AMRHierarchy.exchange_halos`
     last filled the halos: by a method of the hierarchy or of `patchwork.Field`, which every
     rank calls, so that it is the same on all. A write into the arrays is not seen.
+    ``open_deposit`` says that the copies of a node, in several patches or halos, hold parts
+    of its value since `AMRHierarchy.deposit`, until they are added up.
     """
 
     __slots__ = (
@@ -224,6 +258,7 @@ class HierarchyStorage:
         "data",
         "name",
         "offsets",
+        "open_deposit",
         "spec",
         "stale_halos",
     )
@@ -247,6 +282,7 @@ class HierarchyStorage:
         self.components = int(spec.get("num_components") or 1)
         self._arrays: dict[int, DistributedArray] | None = None
         self.stale_halos = True
+        self.open_deposit = False
 
     @property
     def mesh(self) -> AMRHierarchy:
@@ -371,10 +407,20 @@ class HierarchyStorage:
         """The storage with the patches of now; ``RuntimeError`` if it has none."""
         return flat_field(self.mesh, self)
 
+    def _check_deposit(self) -> None:
+        """Raise if the values are the parts of a deposit, which no pointwise operation takes."""
+        if self.open_deposit:
+            raise RuntimeError(
+                "the deposit into this field is not complete, so its nodes have parts of "
+                "their values: call exchange_halos first"
+            )
+
     def mismatch(self, other: Any) -> str | None:
         """Say how the points of ``other`` differ from these, or None if they are the same."""
         if not isinstance(other, HierarchyStorage):
             return f"AMRHierarchy and {type(other.mesh).__name__}"
+        self._check_deposit()
+        other._check_deposit()
         if other.mesh is not self.mesh:
             name = self.name or other.name or "name"
             return (
@@ -395,6 +441,7 @@ class HierarchyStorage:
 
     def with_values(self, values: Any) -> HierarchyStorage:
         """An unregistered storage holding ``values``; its halos are stale."""
+        self._check_deposit()
         count = values.shape[-1] if values.ndim else 0
         same = count == self.components
         scalar = self.num_components if same else None
@@ -403,6 +450,7 @@ class HierarchyStorage:
     def _operand(self, operand: Any) -> Any:
         """An operand as an array that broadcasts against `values`."""
         if isinstance(operand, HierarchyStorage):
+            operand._check_deposit()
             return operand.values
         if xp.isscalar(operand):
             return operand
@@ -461,6 +509,7 @@ class HierarchyStorage:
 
     def update(self, op: Callable[..., Any], operand: Any) -> None:
         """Write ``op(values, operand)`` into `values`; the halos are stale then."""
+        self._check_deposit()
         values = self.values
         if op in (xp.add, xp.subtract, xp.multiply):  # no error from an unfilled halo
             op(values, self._operand(operand), out=values)
@@ -473,6 +522,7 @@ class HierarchyStorage:
         """An unregistered storage with a copy of the values, halos included."""
         made = self.like(self.values.copy())
         made.stale_halos = self.stale_halos
+        made.open_deposit = self.open_deposit
         return made
 
     def astype(self, dtype: Any, copy: bool = True) -> HierarchyStorage:
@@ -481,6 +531,7 @@ class HierarchyStorage:
             return self
         made = self.like(self.values.astype(dtype))
         made.stale_halos = self.stale_halos
+        made.open_deposit = self.open_deposit
         return made
 
     def on_patch(self, patch: Patch) -> DistributedArray:
@@ -505,38 +556,129 @@ class HierarchyStorage:
             )
         return self.on_patch(mesh.local_patches[0])
 
+    def _finish_deposit(self) -> None:
+        """Bring a deposit that was left in the copies of the nodes together (collective)."""
+        if self.open_deposit:
+            self.accumulate_halos()
+
     def fill_halos(self) -> None:
         """`AMRHierarchy.exchange_halos` (collective)."""
+        self._finish_deposit()
         self.mesh.exchange_halos(self.name or self)
 
     def accumulate_halos(self) -> None:
-        """`AMRHierarchy.accumulate_halos` (collective)."""
+        """Complete a deposit (collective): `AMRHierarchy.accumulate_halos`, for all copies.
+
+        Afterwards every copy of a node has its whole value, not only the owner. Without a
+        deposit since the last call there is nothing to add, and nothing is done.
+        """
+        if not self.open_deposit:
+            return
+        from patchwork.mesh.node_fields import node_copies
+
         self.mesh.accumulate_halos(self.name or self)
+        node_copies(self).spread(self)
 
-    def gather(self, positions: Any, weighting: Any) -> Any:
-        """Not there yet: `AMRHierarchy.interpolate` takes the storage."""
-        raise NotImplementedError(
-            "a field on an AMRHierarchy has no gather yet: use "
-            "mesh.interpolate(*positions, field.storage)"
+    def _splines(self, weighting: Weighting) -> Splines:
+        """The `patchwork.Splines` with the nodes of ``weighting``: a built-in one if it is."""
+        from patchwork.fields.splines import SPLINES, Splines
+
+        for built in SPLINES.values():
+            if built.nodes is weighting:
+                return built
+        # the degree is only a label here: the weighting runs its own kernels
+        return Splines(weighting.degree, weighting)  # pyright: ignore[reportArgumentType]
+
+    def _coordinates(self, positions: Any) -> Any:
+        """The marker positions on the side, host or device, where the values are."""
+        if xp.is_gpu(self.data) == xp.is_gpu(positions):
+            return positions
+        return xp.to_cupy(positions) if xp.is_gpu(self.data) else xp.to_numpy(positions)
+
+    def gather(self, positions: Any, weighting: Weighting) -> Any:
+        """`AMRHierarchy.interpolate` (collective); fills the halos first if they are stale."""
+        shape = self._splines(weighting)
+        self._finish_deposit()
+        if self.stale_halos:
+            self.fill_halos()
+        field = self.name or self
+        found = self.mesh.interpolate(
+            *self._coordinates(positions), name=field, splines=shape
+        )
+        return found[None] if self.num_components is None else found
+
+    def scatter(self, positions: Any, values: Any, weighting: Weighting) -> None:
+        """`AMRHierarchy.deposit` on top of the present values (collective)."""
+        shape = self._splines(weighting)
+        self.mesh._shape(self, shape, "scatter")  # raises before anything has changed
+        if not self.open_deposit:
+            from patchwork.mesh.node_fields import node_copies
+
+            # the copies of a node are added up later: only one may have its value
+            node_copies(self).keep_owners(self)
+            self.open_deposit = True
+        charge = self._coordinates(values)
+        self.mesh.deposit(
+            *self._coordinates(positions),
+            charge[0] if self.num_components is None else charge,
+            name=self.name or self,
+            reset=False,
+            splines=shape,
         )
 
-    def scatter(self, positions: Any, values: Any, weighting: Any) -> None:
-        """Not there yet: `AMRHierarchy.deposit` takes the storage."""
-        raise NotImplementedError(
-            "a field on an AMRHierarchy has no scatter yet: use "
-            "mesh.deposit(*positions, values, field.storage)"
-        )
+    def reduce(self, name: str, axis: Any, component: int | None) -> Any:
+        """``"sum"``, ``"mean"``, ``"min"`` or ``"max"`` over the distinct nodes (collective).
+
+        A node counts once, with the value on the finest patch. ``axis`` may name all axes
+        of the mesh together: then the result has a value per component.
+        """
+        from patchwork.mesh.node_fields import node_copies
+
+        ndim = self.mesh.ndim
+        if axis is not None:
+            axes = (axis,) if isinstance(axis, int) else tuple(axis)
+            if sorted(axes) != list(range(ndim)):
+                raise NotImplementedError(
+                    f"{name} over axis={axis!r}: the nodes of an AMRHierarchy form no "
+                    f"array, so it takes all its axes together, {tuple(range(ndim))}, or "
+                    "none"
+                )
+        self._finish_deposit()
+        copies = node_copies(self)
+        columns = range(self.components) if component is None else [component]
+        parts = [copies.owners(self, c) for c in columns]
+        kind = "sum" if name == "mean" else name
+        local = np.stack([_reduced(kind, xp.to_numpy(part)) for part in parts])
+        total = _over_ranks(kind, local, self.mesh.comm)
+        if axis is None:
+            total = getattr(np, kind)(total)
+        elif component is not None:
+            total = total[0]
+        if name == "mean":
+            count = copies.num_nodes * (len(columns) if axis is None else 1)
+            total = total / count
+        return total
 
     def gradient(self) -> HierarchyStorage:
-        """Not there yet."""
-        raise NotImplementedError("a field on an AMRHierarchy has no gradient yet")
+        """The central differences of a scalar: `patchwork.mesh.node_fields.NodeGradient`."""
+        from patchwork.mesh.node_fields import node_gradient
+
+        self._finish_deposit()
+        return node_gradient(self)
 
     def node_volumes(self) -> HierarchyStorage:
-        """Not there yet: `CompositeNodes.volumes` are those of the composite nodes."""
-        raise NotImplementedError(
-            "a field on an AMRHierarchy has no node volumes yet: use "
-            "CompositeNodes(mesh).volumes"
-        )
+        """A copy of `patchwork.mesh.node_fields.node_volumes` in this field's dtype."""
+        from patchwork.mesh.node_fields import node_volumes
+
+        dtype = self.data.dtype if self.data.dtype.kind in "fc" else float
+        return node_volumes(self).astype(dtype)
+
+    def export(self, path: Any) -> None:
+        """Write the field and its hierarchy to an HDF5 file (collective)."""
+        from patchwork.mesh.output import save
+
+        self._finish_deposit()
+        save(self.mesh, path, fields={self.name or "field": self})
 
     def __repr__(self) -> str:
         """The name, the points on this rank and the options of the field."""
@@ -747,6 +889,15 @@ def _select_geometry(
     return result
 
 
+def sample_count(hierarchy: AMRHierarchy, nodal: Sequence[bool], level: int) -> int:
+    """How many points of ``level`` a point below them is the mean of (`Restriction`)."""
+    return prod(
+        ratio
+        for ratio, on_nodes in zip(hierarchy.level_ratio(level), nodal, strict=True)
+        if not on_nodes
+    )
+
+
 def geometry(
     hierarchy: AMRHierarchy,
     centering: str,
@@ -769,8 +920,12 @@ def geometry(
     ndim = hierarchy.ndim
     nodal = staggering(centering, ndim)
     columns = (3 if quadratic else 2) ** ndim
-    ratio = hierarchy.refinement_ratio
-    samples = ratio ** (ndim - sum(nodal))
+    # the most fine points of a coarse one: a level with fewer leaves the last columns
+    per_level = [
+        sample_count(hierarchy, nodal, fine)
+        for fine in range(1, max(hierarchy.max_level, 1) + 1)
+    ]
+    samples = max(per_level)
     if not halos and not restriction:
         return _empty_geometry(columns, samples)
     key = (
@@ -798,7 +953,14 @@ def geometry(
     chosen = np.ones(len(patches), dtype=bool) if level is None else levels == level
     halo_points = int(np.sum((np.prod(store, axis=1) - np.prod(own, axis=1))[chosen]))
     nodal_axes = sum(nodal)
-    under = np.prod(boxes[:, :, 1] - boxes[:, :, 0], axis=1) // ratio**ndim
+    # row l: the ratio of level l to the one below (level 0 has none), three axes
+    ratios = np.ones((int(levels.max(initial=0)) + 1, 3), dtype=np.int64)
+    for fine in range(1, ratios.shape[0]):
+        ratios[fine, :ndim] = hierarchy.level_ratio(fine)
+    under = (
+        np.prod(boxes[:, :, 1] - boxes[:, :, 0], axis=1)
+        // (np.prod(ratios, axis=1)[levels])
+    )
     restricted = int(np.sum(under[levels > 0])) * 2 ** (nodal_axes + 1) + 1
     capacity = [halo_points, halo_points, halo_points * columns, restricted]
     arguments = (
@@ -806,7 +968,7 @@ def geometry(
         ndim,
         levels,
         boxes,
-        ratio,
+        ratios,
         _padded(hierarchy.base_shape, 1),
         _padded(tuple(int(p) for p in hierarchy.periodic), 0),
         _padded(tuple(int(n) for n in nodal), 0),
@@ -829,6 +991,9 @@ def geometry(
                 (max(capacity[3], 1), samples), dtype=np.int64
             ),
         }
+        if min(per_level) < samples:
+            # the columns that a level with fewer samples leaves
+            outputs["restrict_samples"].fill(-1)
         kernel(*arguments, counts, *outputs.values())
         if all(int(c) <= max(k, 1) for c, k in zip(counts, capacity, strict=True)):
             break
@@ -1056,7 +1221,8 @@ def fast_capable(hierarchy: AMRHierarchy) -> bool:
         return cached[1]
     result = True
     if (
-        any(hierarchy.periodic)
+        not isinstance(hierarchy.refinement_ratio, int)
+        or any(hierarchy.periodic)
         or hierarchy.cylindrical
         or hierarchy.mapped
         or hierarchy.graded
@@ -1110,7 +1276,7 @@ def fast_geometry(
         raise LookupError("the fast schedules kernel is unavailable")
     patches, boxes, levels_per_patch, first_ranks, _, _ = _patch_meta(hierarchy)
     ndim = hierarchy.ndim
-    ratio = hierarchy.refinement_ratio
+    ratio = hierarchy.uniform_ratio("the fast schedule")
     nodal_tuple = staggering(spec["centering"], ndim)
     source_nodal_tuple = (
         nodal_tuple if below == name else staggering(source["centering"], ndim)

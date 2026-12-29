@@ -22,7 +22,7 @@ extern "C" __global__ void locate_points(
     Array1D<long long> periodic,
     Array1D<double> finest_spacing,
     Array1D<long long> finest_cells,
-    Array1D<long long> span,
+    Array2D<long long> span,
     Array2D<long long> table_corner,
     Array2D<long long> table_shape,
     Array1D<long long> table_offset,
@@ -64,7 +64,7 @@ extern "C" __global__ void locate_points(
         bool inside = true;
         for (int axis = 0; axis < 3; ++axis) {
             // the indices are not negative: a division truncates as a floor
-            index[axis] = fine[axis] / span(level);
+            index[axis] = fine[axis] / span(level, axis);
             offset[axis] = index[axis] - table_corner(level, axis);
             if (offset[axis] < 0 || offset[axis] >= table_shape(level, axis)) {
                 inside = false;

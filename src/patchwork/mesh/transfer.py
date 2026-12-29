@@ -293,24 +293,28 @@ def conservative_from_below(values: Any, offsets: Any) -> Any:
 
 def _offsets(hierarchy: AMRHierarchy, level: int, index: Index) -> np.ndarray:
     """The offsets of fine cells of ``level`` from their coarse cells' volume-weighted centres."""
-    ratio = hierarchy.refinement_ratio
+    ratio = hierarchy.level_ratio(level)
     offsets = np.stack(
-        [((values % ratio) + 0.5) / ratio - 0.5 for values in index], axis=1
+        [
+            ((values % r) + 0.5) / r - 0.5
+            for values, r in zip(index, ratio, strict=True)
+        ],
+        axis=1,
     )
-    parent = [values // ratio for values in index]
+    parent = [values // r for values, r in zip(index, ratio, strict=True)]
     if hierarchy.cylindrical:
         spacing = hierarchy.cell_sizes(level - 1, 0, parent[0])
         radius = hierarchy._mid_radius(level - 1, parent[0])
-        squares = np.sum((((np.arange(ratio) + 0.5) / ratio) - 0.5) ** 2)
-        offsets[:, 0] -= spacing * squares / (ratio * radius)
+        squares = np.sum((((np.arange(ratio[0]) + 0.5) / ratio[0]) - 0.5) ** 2)
+        offsets[:, 0] -= spacing * squares / (ratio[0] * radius)
     elif hierarchy.mapped:
         local = np.stack(
-            np.meshgrid(*(np.arange(ratio),) * len(index), indexing="ij"), axis=-1
+            np.meshgrid(*(np.arange(r) for r in ratio), indexing="ij"), axis=-1
         ).reshape(-1, len(index))
         volumes = hierarchy.cell_volumes(
             level,
             *(
-                values[:, None] * ratio + local[None, :, axis]
+                values[:, None] * ratio[axis] + local[None, :, axis]
                 for axis, values in enumerate(parent)
             ),
         )
@@ -328,7 +332,12 @@ def _stencil(
     axis (no weights), else the two coarse points per axis around the fine one.
     """
     if conservative:
-        centre = tuple(values // points.ratio for values in index)
+        centre = tuple(
+            values // r
+            for values, r in zip(
+                index, points.hierarchy.level_ratio(below + 1), strict=True
+            )
+        )
         stencil = [centre]
         for axis in range(len(index)):
             for step in (-1, 1):
@@ -654,6 +663,7 @@ class _Transfer:
         """Move field ``name``; collective."""
         field = flat_field(self._new, name)
         source, target = flat_field(self._old, name).data, field.data
+        field.stale_halos = True
         components = field.components
         old, new = self._old.patches, self._new.patches
         for whole, plan, scratch, fill in self._steps:
@@ -726,6 +736,7 @@ def transfer_cells_2d(
         or new.comm.Get_size() != 1
         or any(old.periodic)
         or any(new.periodic)
+        or not isinstance(new.refinement_ratio, int)
     ):
         return False
     for name in names:
@@ -753,10 +764,11 @@ def transfer_cells_2d(
         new_boxes, new_levels = _grid_meta(new)
         old_patches, new_patches = old.patches, new.patches
         base_x, base_y = int(new.base_shape[0]), int(new.base_shape[1])
-        ratio = int(new.refinement_ratio)
+        ratio = new.uniform_ratio("the compiled transfer")
         for name in names:
             old_flat = flat_field(old, name)
             new_flat = flat_field(new, name)
+            new_flat.stale_halos = True
             old_data, new_data = host_copies(old_flat.data, new_flat.data)
             old_halo = old_patches[0].field(name).layout.halo
             new_halo = new_patches[0].field(name).layout.halo

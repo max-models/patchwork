@@ -81,7 +81,10 @@ class Accumulation:
     """
 
     def _owner_table(self, boxes: np.ndarray, span: np.ndarray) -> np.ndarray:
-        """The patch that owns every node of the finest lattice, -1 where there is no node."""
+        """The patch that owns every node of the finest lattice, -1 where there is no node.
+
+        ``span`` holds the lattice cells per cell of each patch, along every axis.
+        """
         hierarchy = self._hierarchy
         periodic = hierarchy.periodic
         lattice = hierarchy.level_shape(hierarchy.max_level)
@@ -90,11 +93,13 @@ class Accumulation:
             -1,
             dtype=np.int32,
         )
-        ends = (boxes * span[:, None, None]).tolist()
+        ends = (boxes * span[:, :, None]).tolist()
         # coarse to fine, so that the finest patch paints last
-        for number, (box, step) in enumerate(zip(ends, span.tolist(), strict=True)):
+        for number, (box, steps) in enumerate(zip(ends, span.tolist(), strict=True)):
             axes = []
-            for (lo, hi), n, wrap in zip(box, lattice, periodic, strict=True):
+            for (lo, hi), step, n, wrap in zip(
+                box, steps, lattice, periodic, strict=True
+            ):
                 if wrap and hi == n:  # the last node of the axis is the first
                     axes.append((slice(lo, hi, step), slice(0, 1)))
                 else:
@@ -125,13 +130,15 @@ class Accumulation:
         that holds it (`_ranks`).
         """
         hierarchy, ndim = self._hierarchy, self._hierarchy.ndim
-        ratio, finest = hierarchy.refinement_ratio, hierarchy.max_level
+        finest = hierarchy.max_level
         periodic = hierarchy.periodic
         lattice = hierarchy.level_shape(finest)
         _, boxes, levels, *_ = _patch_meta(hierarchy)
         boxes = boxes[:, :ndim]
         lower, extent = boxes[:, :, 0], boxes[:, :, 1] - boxes[:, :, 0]
-        span = ratio ** (finest - levels)
+        span = np.array([hierarchy.level_scale(finest, n) for n in range(finest + 1)])[
+            levels
+        ]
         cells = np.array([hierarchy.level_shape(n) for n in range(finest + 1)])[levels]
         table = self._owner_table(boxes, span)
         self._placement = placement(hierarchy, name)
@@ -165,14 +172,14 @@ class Accumulation:
 
         key = []
         for axis in range(ndim):
-            value = (lower[number, axis] + node[axis]) * span[number]
+            value = (lower[number, axis] + node[axis]) * span[:, axis][number]
             key.append(value % lattice[axis] if periodic[axis] else value)
         owner = table[tuple(key)].astype(np.int64)
         if (owner < 0).any():
             raise RuntimeError("a node of a patch is not a node of the composite mesh")
         target = []
         for axis in range(ndim):
-            at = key[axis] // span[owner]
+            at = key[axis] // span[:, axis][owner]
             if periodic[axis]:
                 # a node on the seam has two copies in a patch that spans it, at
                 # the start and at the end of the axis: the upper one is the owner
