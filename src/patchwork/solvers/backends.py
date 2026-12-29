@@ -139,6 +139,8 @@ class LinearSystem:
         anisotropy: The largest ratio of a cell's largest to its smallest eigenvalue of the
             coefficient, with ``mass="centered"`` (from above in 3D, within a factor of 2);
             1 with the other two.
+        coefficient: The number the Laplacian is multiplied with: 1 without a coefficient,
+            ``None`` if it varies over the cells or is not the same along every axis.
     """
 
     matrix: sparse.csr_matrix
@@ -153,6 +155,7 @@ class LinearSystem:
     mass: str = "lumped"
     reaction: bool = False
     anisotropy: float = 1.0
+    coefficient: float | None = 1.0
 
 
 class Backend:
@@ -394,7 +397,8 @@ class LUBackend(Backend):
 
     def setup(self, system: LinearSystem) -> Solver:
         """Factorize the matrix."""
-        if _tridiagonal(system.matrix):
+        # SciPy's wrapper of LAPACK's pivoted LU refuses fewer than three unknowns
+        if _tridiagonal(system.matrix) and system.unknowns.size > 2:
             return TridiagonalLU(system.matrix)
         return LaggedLU(system.matrix)
 
@@ -1088,7 +1092,8 @@ class FFTBackend(Backend):
     that is not periodic, both faces are Dirichlet or both are Neumann (any
     values). The singular operators (every axis periodic or Neumann) are
     solved too, for the solution of zero mean. The cost of a solve is
-    ``O(N log N)`` and there is no factorization. Embedded bodies (Dirichlet
+    ``O(N log N)`` and there is no factorization. A coefficient must be one
+    number everywhere. Embedded bodies (Dirichlet
     or Neumann, in 2D and 3D, on one rank, with a Dirichlet axis) are taken by
     `CapacitanceSolver`: the box's FFT solve corrected on the rows next to the
     bodies, two solves each time (a 513^2 box with a disc: 15 ms against the
@@ -1108,7 +1113,7 @@ class FFTBackend(Backend):
         self.workers = workers
 
     def unsupported(self, system: LinearSystem) -> str | None:
-        """A non-uniform mesh, a body, mixed faces or a distributed system."""
+        """A non-uniform mesh, a varying coefficient, a body, mixed faces or a distributed system."""
         nodes = system.nodes
         hierarchy = nodes.hierarchy
         if system.bodies:
@@ -1122,6 +1127,8 @@ class FFTBackend(Backend):
             return (
                 "the 'fft' backend diagonalizes the Laplacian alone: no reaction term"
             )
+        if system.coefficient is None:
+            return "the 'fft' backend needs a coefficient that is one number everywhere"
         if system.mass != "lumped" and nodes.ndim > 1:
             return (
                 "the 'fft' backend diagonalizes the lumped (finite-difference) stencil"
@@ -1179,7 +1186,8 @@ class FFTBackend(Backend):
             kinds=kinds,
             cells=cells,
             spacing=tuple(float(h) for h in hierarchy.spacing(0)),
-            volumes=nodes.volumes[system.unknowns],
+            # a constant coefficient multiplies the operator as the volumes do
+            volumes=nodes.volumes[system.unknowns] * system.coefficient,
             spectral=self.spectral,
             workers=self.workers,
         )

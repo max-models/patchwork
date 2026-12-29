@@ -224,6 +224,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `NodalPoisson(coefficient=...)` with `backend="fft"`, and with `"auto"` on a uniform 2D or 3D box, solved without the coefficient: the
+  potential was wrong by its size. The FFT now takes a coefficient that is one number everywhere and refuses any other, for which `"auto"` takes the LU or the multigrid.
+- `NodalPoisson` with a body and only two unknowns raised `unexpected array size` with the LU.
 - `CellOperator` with `backend="auto"` solves strongly indefinite operators (a large negative reaction, such as -1000 on 100 x 100
   cells): once its multigrid does not converge it goes on with the LU, also for CuPy sources, where it raised. A source with NaN
   or infinity still raises and no longer replaces the compiled solver on one rank.
