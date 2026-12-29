@@ -376,6 +376,13 @@ class UniformStorage:
             "a field on a UniformMesh has no patches: field.local is this rank's block"
         )
 
+    def export(self, path: Any) -> None:
+        """Write the NetCDF file of `patchwork.Field.export`."""
+        from patchwork.fields.evaluate import export_field
+        from patchwork.fields.field import Field
+
+        export_field(Field._of(self), path)
+
     def current(self) -> Self:
         """Return this storage: the mesh does not change."""
         return self
@@ -491,7 +498,16 @@ class UniformStorage:
         """Add the halo nodes to their owners and clear them."""
         self.array.accumulate_halos()
 
-    # Derivatives and volumes --------------------------------------------------#
+    # Reductions, derivatives and volumes --------------------------------------#
+
+    def reduce(self, name: str, axis: Any, component: int | None) -> Any:
+        """Reduce the array over all ranks; gathered as an array for an ``axis``."""
+        data = self.array
+        if component is not None:
+            one = self.values[..., component : component + 1]
+            data = DistributedArray(self.mesh.layout(1), one)
+        result = getattr(data, name)(axis=axis)
+        return result.gather() if isinstance(result, DistributedArray) else result
 
     def node_volumes(self) -> Self:
         """Return `UniformMesh.node_volumes` in this field's dtype."""
