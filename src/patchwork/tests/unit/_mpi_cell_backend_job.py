@@ -205,14 +205,14 @@ def failures() -> None:
 
 
 def handovers() -> None:
-    """``auto`` leaves a slow multigrid for the LU, ``multigrid`` keeps it."""
+    """``auto`` leaves a slow multigrid once the LU pays off, ``multigrid`` keeps it."""
 
     def jump(x: np.ndarray, y: np.ndarray) -> np.ndarray:
         return np.where((x - 0.31) ** 2 + (y - 0.37) ** 2 < 0.15**2, 100.0, 1.0)
 
     sides = ("x_lower", "x_upper", "y_lower", "y_upper")
     closed = {side: Neumann(0.0) for side in sides}
-    most = cell_operator.AUTO_ITERATIONS_ON_RANKS
+    most = cell_operator.AUTO_FAST_ITERATIONS
     kept = cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS
     cell_operator.AUTO_LU_UNKNOWNS_ON_RANKS = 5000
     try:
@@ -224,9 +224,25 @@ def handovers() -> None:
             lu = CellOperator(mesh, backend="lu", **options)
             automatic = CellOperator(mesh, **options)
             check(on_first_rank(automatic), f"{what}: not the compiled solver")
-            same(automatic.solve(source), lu.solve(source), what)
-            check(automatic.last_solve == "direct", f"{what}: not the LU")
-            same(automatic.solve(1.0), lu.solve(1.0), f"{what}, the next solve")
+            expected = lu.solve(source)
+            if "faces" in options:  # does not converge: the LU at once, and for good
+                same(automatic.solve(source), expected, what)
+                check(automatic.last_solve == "direct", f"{what}: not the LU")
+                automatic.set_reaction(2.0e-6)
+                check(not on_first_rank(automatic), f"{what}: back again")
+                continue
+            for _ in range(2):  # a new coefficient early: back to the multigrid
+                count = 0
+                while on_first_rank(automatic) and count < 40:
+                    same(automatic.solve(source), expected, what)
+                    count += 1
+                counts = WORLD.allgather((count, automatic._lu_saving))
+                check(3 < count < 40, f"{what}: the LU after {count} solves")
+                check(len(set(counts)) == 1, f"{what}: {counts} on the ranks")
+                check(automatic.last_solve == "direct", f"{what}: not the LU")
+                automatic._lu_saving = 0.0  # as if the LU had not paid
+                automatic.set_reaction(options["reaction"])
+                check(on_first_rank(automatic), f"{what}: not back")
         mesh = centred()
         slow = CellOperator(mesh, diffusion=jump, backend="multigrid")
         lu = CellOperator(mesh, diffusion=jump, backend="lu")
