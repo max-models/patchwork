@@ -424,9 +424,10 @@ class NodalPoisson:
     `DistributedMultigridBackend`). ``"auto"`` takes the tridiagonal LU on a
     line, the FFT where it applies, the LU on a refined mesh up to
     `AUTO_LU_UNKNOWNS` unknowns, else ``"distributed-multigrid"``; on several
-    ranks it takes the distributed path (PETSc only for mapped patches, and
-    when PETSc or pyamg is missing `AutoBackend.resolve` falls back with its
-    `reason`; CuPy arrays with ``"auto"`` solve on the host with a warning).
+    ranks it takes the distributed path (mapped patches keep the whole numbering
+    on every rank; PETSc only where geometric multigrid cannot solve, and when
+    it or pyamg is missing `AutoBackend.resolve` falls back with its `reason`;
+    CuPy arrays with ``"auto"`` solve on the host with a warning).
     All give the potential on all nodes on every rank.
 
     With a distributed backend (``"petsc"``, ``"distributed-multigrid"``, ``"auto"``) on

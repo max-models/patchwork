@@ -377,7 +377,15 @@ def cases() -> None:
     compare("gathered", rectangle, faces=faces, gathered=10**6)
     # more ranks than fit: some hold no unknowns
     compare("tiny", lambda c: rectangle(c, base=(4, 2)), gathered=1)
+
+    def mapped(comm) -> AMRHierarchy:
+        return rectangle(
+            comm, base=(24, 24), patches=((1, ((8, 16), (8, 16))),), map="core_disc"
+        )
+
+    compare("mapped", mapped, gathered=60, steps=1)
     # the default smoother (Chebyshev in single precision, FMG initial guess)
+    check_default_smoother("default mapped", mapped, gathered=60)
     check_default_smoother("default rectangle", rectangle, faces=faces)
     check_default_smoother(
         "default periodic",

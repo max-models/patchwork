@@ -890,8 +890,8 @@ def test_moved_patches_give_the_operator_of_a_fresh_solver(
     shape, levels, mesh_options, options = (
         NODAL_MOVES if kind == "nodal" else CELL_MOVES
     )[case]
-    if case == "mapped" and backend == "multigrid":
-        pytest.skip("geometric multigrid takes no mapped mesh")
+    if case == "mapped" and backend == "multigrid" and kind == "cells":
+        pytest.skip("the cell multigrid takes no mapped mesh yet")
     if case == "singular" and backend == "lu":
         pytest.skip("the LU takes no singular operator")
     rng = np.random.default_rng(len(case))

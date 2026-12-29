@@ -128,6 +128,98 @@ def test_conditions_layouts_and_masses_match_the_lu() -> None:
         assert multigrid.solver.iterations <= 20, (options, mesh_options)
 
 
+def test_mapped_coarse_hierarchies_keep_the_map_and_its_kinks() -> None:
+    cases = {
+        "annulus": ((32, 32), (2, 2)),
+        "tokamak": ((24, 24), (3, 3)),
+        "square_ring": ((24, 16), (6, 4)),
+    }
+    for name, (shape, last) in cases.items():
+        mesh = AMRHierarchy(base_shape=shape, map=name)
+        hierarchies = coarser_hierarchies(mesh, unknowns=1)
+        assert hierarchies
+        assert all(hierarchy.map is mesh.map for hierarchy in hierarchies)
+        assert all(hierarchy.mapped for hierarchy in hierarchies)
+        assert hierarchies[-1].base_shape == last
+
+
+def test_mapped_hierarchies_match_the_lu() -> None:
+    cases = [
+        ("annulus", 32, 1, {}),
+        ("annulus", 32, 2, {"reaction": 2.0}),
+        ("annulus", 32, 1, {"coefficient": 2.5}),
+        (
+            "annulus",
+            32,
+            1,
+            {"faces": {"x_lower": Neumann(0.0), "x_upper": Dirichlet(1.0)}},
+        ),
+        ("tokamak", 24, 1, {}),
+        ("core_disc", 24, 1, {}),
+        ("colella", 16, 1, {}),
+        ("square_ring", 16, 1, {}),
+    ]
+    for name, n, levels, options in cases:
+        mesh = _nested(n, levels, map=name)
+        direct = NodalPoisson(mesh, **options)
+        source = _source(direct)
+        exact = direct.solve(source)
+        multigrid = NodalPoisson(
+            mesh, nodes=direct.nodes, backend="multigrid", **options
+        )
+        potential = multigrid.solve(source)
+        assert np.allclose(potential, exact, atol=1e-8 * abs(exact).max()), name
+        assert multigrid.solver.iterations <= 50, (name, multigrid.solver.iterations)
+        assert multigrid.solver.num_levels >= 2, name
+
+
+@pytest.mark.parametrize(
+    ("name", "center"),
+    [("annulus", (1.5, 0.0)), ("tokamak", (3.0, 0.0))],
+)
+def test_a_body_on_a_mapped_mesh_matches_the_lu(name, center) -> None:
+    mesh = _nested(24 if name == "tokamak" else 32, 1, map=name)
+    body = EmbeddedDirichlet(
+        lambda points: (
+            (points[0] - center[0]) ** 2 + (points[1] - center[1]) ** 2 < 0.25**2
+        ),
+        1.0,
+    )
+    direct = NodalPoisson(mesh, embedded=[body])
+    exact = direct.solve(np.ones(direct.nodes.num_nodes))
+    multigrid = NodalPoisson(
+        mesh, nodes=direct.nodes, backend="multigrid", embedded=[body]
+    )
+    potential = multigrid.solve(np.ones(direct.nodes.num_nodes))
+    assert np.allclose(potential, exact, atol=1e-8 * abs(exact).max())
+    assert multigrid.solver.iterations <= 50
+
+
+def test_a_mapped_base_coarsens_on_its_lattice() -> None:
+    mesh = AMRHierarchy(base_shape=(25, 25), map="colella")
+    multigrid = NodalPoisson(mesh, backend=MultigridBackend(coarsest_unknowns=100))
+    assert multigrid.solver.num_levels >= 2
+    direct = NodalPoisson(mesh)
+    source = _source(direct)
+    exact = direct.solve(source)
+    assert np.allclose(multigrid.solve(source), exact, atol=1e-9 * abs(exact).max())
+    assert multigrid.solver.iterations <= 12
+
+
+@pytest.mark.parametrize(
+    ("name", "shape", "coarsest"),
+    [("annulus", (8, 8, 4), 50), ("tokamak", (12, 12, 4), 100)],
+)
+def test_mapped_3d_multigrid_matches_the_lu(name, shape, coarsest) -> None:
+    mesh = AMRHierarchy(base_shape=shape, map=name)
+    multigrid = NodalPoisson(mesh, backend=MultigridBackend(coarsest_unknowns=coarsest))
+    assert multigrid.solver.num_levels >= 2
+    direct = NodalPoisson(mesh)
+    source = np.cos(3.0 * direct.nodes.coordinates[:, 0])
+    exact = direct.solve(source)
+    assert np.allclose(multigrid.solve(source), exact, atol=1e-8 * abs(exact).max())
+
+
 def test_a_line_and_a_box() -> None:
     line = AMRHierarchy(base_shape=(64,))
     line.add_patch(level=1, box=((40, 80),))
