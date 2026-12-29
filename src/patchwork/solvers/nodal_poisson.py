@@ -344,6 +344,7 @@ def _node_box(
         "neumann": r"b_{N,p} \mathrel{+}= \tfrac12 |e|\, g \quad \text{for each end } p \text{ of a boundary edge } e",
         "cut_edge": r"A_{pp} \mathrel{+}= \frac{g}{\theta}, \qquad b_p \mathrel{+}= \frac{g}{\theta}\, U_k, \qquad \theta = \max(\theta_\mathrm{found}, \theta_\mathrm{min})",
         "ghost": r"\phi_g = 2U_k - \phi_h(2\mathbf{s} - \mathbf{x}_g) \ \text{(on a map or centered: every node } g \text{ in body } k \text{ that shares a cell with one outside, } \mathbf{s} \text{ the nearest surface point)}",
+        "surface_penalty": r"A \mathrel{+}= E^\top \sum_e w_e\, m_e m_e^\top E, \qquad m_e\cdot\phi = (1-\theta)\,\phi_p + \theta\,\phi_g, \qquad w_e = \sum_{K \ni e} \frac{5\, |K|\,(\mathbf{n}\cdot\mathsf{K}\mathbf{n} - k_\perp)}{2^{d-1} h_n^2} \ \text{(centered, a tensor: every edge } e = pg \text{ through a surface; } b \text{ with } w_e U_k \text{)}",
         "neumann_body": r"\partial_a\phi(\mathbf{s}) \approx g_k\,\mathbf{n}\cdot\mathbf{e}_a: \quad A_{pp} = V_p\frac{2}{a_o(a_o + 2d)}, \ A_{p,o} = -A_{pp}, \ b_p \mathrel{+}= V_p\frac{2\,g_k\,\mathbf{n}\cdot\mathbf{e}_a}{a_o + 2d} \text{ (the quadratic through } \phi_o, \phi_p, \partial_a\phi(\mathbf{s})\text{)}",
         "shortley_weller": r"A_{pp} = h_x h_y \sum_\mathrm{axes} \Big(\frac{2}{a_-(a_- + a_+)} + \frac{2}{a_+(a_- + a_+)}\Big), \qquad A_{p,\pm} = -\,h_x h_y\,\frac{2}{a_\pm(a_- + a_+)}",
         "cylindrical": r"g = 2\pi\,\bar r\,\frac{h_\perp}{2 h_a}, \quad \bar r = \tfrac12(r_e + r_K), \qquad V_p = \sum_{K \ni p} 2\pi\,\tfrac12(r_p + r_K)\,\frac{|K|}{4}, \qquad A_{p,r\pm} = -V_p\Big(\frac{2}{a_\pm(a_- + a_+)} \pm \frac{1}{r_p (a_- + a_+)}\Big)",
@@ -370,6 +371,7 @@ def _node_box(
         "patchwork.spaces.mass.centered_stiffness_blocks",
         "patchwork.spaces.nodes.CompositeNodes.mass",
         "patchwork.spaces.ghosts.ghost_extension",
+        "patchwork.spaces.ghosts.CutEdges",
     ),
     symbolic=_nodal_rules,
     problem=_nodal_problem,
@@ -391,7 +393,7 @@ class NodalPoisson:
     hierarchy and with ``mass="centered"`` they are bodies at fixed potentials, whose
     nodes next to the surface get values extrapolated through it
     (`patchwork.spaces.ghosts`) in place of the cut edges: second order also with a
-    tensor.
+    tensor, whose rows get a penalty for the misfit at the surface.
 
     ``backend`` solves the assembled operator (`patchwork.solvers.backends`): a
     `Backend` or its name. ``"lu"`` (the default)
@@ -507,13 +509,40 @@ class NodalPoisson:
         """The node values the cells see, from the unknowns and from the bodies' potentials."""
         nodes = cast(CompositeNodes, self.nodes)
         self._extension, self._extension_walls = nodes.reduction, None
+        self._cut_edges = None
         if not self._extrapolates:
             return
         assert self._owner is not None
-        self._extension, self._extension_walls = ghost_extension(
+        self._extension, self._extension_walls, self._cut_edges = ghost_extension(
             nodes,
             self._owner,
             cast("tuple[EmbeddedDirichlet, ...]", self._embedded),
+        )
+
+    def _add_penalty(
+        self, reduced: sparse.csr_matrix, wall: sparse.csr_matrix, mine: np.ndarray
+    ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+        """The rows ``mine`` and their wall couplings with the penalty of the surfaces (`CutEdges`).
+
+        For the centered scheme with an anisotropic coefficient; else as they are.
+        """
+        cut = self._cut_edges
+        if cut is None or self.mass != "centered" or self._tensor is None:
+            return reduced, wall
+        weight = cut.penalty(self.nodes, self._tensor)
+        if not weight.any():
+            return reduced, wall
+        # the interpolant at the crossings less the potential there, from the node values
+        misfit = sparse.csr_matrix(cut.values @ self._extension)
+        potential = sparse.csr_matrix(
+            (np.ones(cut.body.size), (np.arange(cut.body.size), cut.body)),
+            shape=(cut.body.size, len(self._embedded)),
+        )
+        tested = transposed_rows(misfit, mine) @ sparse.diags(weight)
+        rest = potential - cut.values @ self._extension_walls
+        return (
+            sparse.csr_matrix(reduced + tested @ misfit),
+            sparse.csr_matrix(wall + tested @ rest),
         )
 
     def _fractions(self, outside: np.ndarray, inside: np.ndarray) -> np.ndarray:
@@ -1242,10 +1271,12 @@ class NodalPoisson:
             if self._extension_walls is not None:
                 wall = -(operator @ self._extension_walls)
             del operator
+            wall = sparse.csr_matrix(pick @ wall)
+            reduced, wall = self._add_penalty(reduced, wall, mine)
+            self._wall = wall
             self.stiffness = reduced[:, self._unknowns].tocsr()
             self._stiffness_lift = reduced[:, fixed].tocsr()
             del reduced
-            self._wall = sparse.csr_matrix(pick @ wall)
             self.assembled_rows = int(self.rows.size)
         # a source already integrated over the control volumes (a deposited charge)
         self._integral_load = pick
