@@ -1,9 +1,10 @@
 // The boxes of the refined levels of a 2D full rectangular non-periodic hierarchy:
-// the Berger-Rigoutsos clustering of patchwork.mesh.regrid.new_boxes, for ratio 2,
-// min_size 1 and no forbidden cells. The tags of the levels are packed in one flat
-// boolean buffer. Masks are kept as row bitsets, so dilations, erosions and block
-// coarsening touch a few words per row instead of every cell. The masks of a level cover a
-// window around its tags, as deep levels are refined in a small part of the domain.
+// the Berger-Rigoutsos clustering of patchwork.mesh.regrid.new_boxes, with any
+// per-level and per-axis ratios, min_size 1 and no forbidden cells. The tags of the levels
+// are packed in one flat boolean buffer. Masks are kept as row bitsets, so dilations,
+// erosions and block coarsening touch a few words per row instead of every cell. The
+// masks of a level cover a window around its tags, as deep levels are refined in a small
+// part of the domain.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -320,6 +321,36 @@ void coarsen2_into(const BitMat& mask, BitMat& result) {
     result.trim();
 }
 
+void coarsen_into(const BitMat& mask, i64 rx, i64 ry, BitMat& result) {
+    if (rx == 2 && ry == 2) {
+        coarsen2_into(mask, result);
+        return;
+    }
+    const i64 nx = mask.nx / rx, ny = mask.ny / ry;
+    result.reset(nx, ny);
+    if (nx <= 0 || ny <= 0) return;
+    const i64 inW = mask.words;
+    thread_local std::vector<u64> or_row;
+    or_row.assign((size_t)inW, 0);
+    for (i64 i = 0; i < nx; ++i) {
+        std::fill(or_row.begin(), or_row.end(), 0);
+        for (i64 r = 0; r < rx; ++r) {
+            const u64* src = mask.row(i * rx + r);
+            for (i64 w = 0; w < inW; ++w) or_row[(size_t)w] |= src[w];
+        }
+        u64* out = result.row(i);
+        for (i64 j = 0; j < ny; ++j) {
+            const i64 y0 = j * ry, y1 = y0 + ry;
+            const i64 w0 = y0 >> 6, w1 = (y1 - 1) >> 6;
+            bool any = false;
+            for (i64 w = w0; w <= w1 && !any; ++w)
+                any = (or_row[(size_t)w] & range_mask(w, y0, y1)) != 0;
+            if (any) out[j >> 6] |= u64(1) << (j & 63);
+        }
+    }
+    result.trim();
+}
+
 struct Box2 {
     i64 x0, x1, y0, y1;
 };
@@ -444,11 +475,11 @@ void cut_sums(const i64* row_sum, const i64* col_sum, i64 w, i64 h,
     else { axis = 1; offset = h / 2; }
 }
 
-void chop(const Box2& box, i64 max_size, std::vector<Box2>& out) {
-    if (max_size <= 0) { out.push_back(box); return; }
+void chop(const Box2& box, i64 max_x, i64 max_y, std::vector<Box2>& out) {
+    if (max_x <= 0 && max_y <= 0) { out.push_back(box); return; }
     const i64 ex = box.x1 - box.x0, ey = box.y1 - box.y0;
-    const i64 px = (ex + max_size - 1) / max_size;
-    const i64 py = (ey + max_size - 1) / max_size;
+    const i64 px = max_x > 0 ? (ex + max_x - 1) / max_x : 1;
+    const i64 py = max_y > 0 ? (ey + max_y - 1) / max_y : 1;
     for (i64 i = 0; i < px; ++i) {
         const i64 x0 = box.x0 + ex * i / px;
         const i64 x1 = box.x0 + ex * (i + 1) / px;
@@ -460,8 +491,8 @@ void chop(const Box2& box, i64 max_size, std::vector<Box2>& out) {
     }
 }
 
-void cluster(const BitMat& tags, const BitMat& allowed, double efficiency, i64 max_size,
-             std::vector<Box2>& out) {
+void cluster(const BitMat& tags, const BitMat& allowed, double efficiency, i64 max_x,
+             i64 max_y, std::vector<Box2>& out) {
     bool allowed_full = true;
     for (i64 i = 0; i < allowed.nx && allowed_full; ++i) {
         const u64* row = allowed.row(i);
@@ -492,7 +523,7 @@ void cluster(const BitMat& tags, const BitMat& allowed, double efficiency, i64 m
             fits = allowed_count == w * h;
         }
         if ((double)tagged / (double)(w * h) >= efficiency && fits) {
-            chop(shrunk, max_size, found);
+            chop(shrunk, max_x, max_y, found);
             continue;
         }
         fill_sums(tags, shrunk, row_sum, col_sum);
@@ -543,25 +574,40 @@ struct Window {
 // by `buffer`, stay `nesting` cells away from an edge that is not one of the domain: there
 // `grow` loses nothing, and `shrink`, for which all outside is covered, is wrong only
 // where no cell is tagged.
+inline i64 align_down(i64 value, i64 step) {
+    return (value / step) * step;
+}
+
+inline i64 align_up(i64 value, i64 step) {
+    return ((value + step - 1) / step) * step;
+}
+
 std::vector<Window> windows(std::vector<Window> bounds, const std::vector<i64>& sx,
-                            const std::vector<i64>& sy, i64 buffer, i64 nesting) {
+                            const std::vector<i64>& sy, const i64* ratios, i64 buffer,
+                            i64 nesting) {
     std::vector<Window> result(bounds.size());
     for (size_t level = bounds.size(); level-- > 0;) {
         Window& grown = bounds[level];
         if (level + 1 < bounds.size()) {
+            const i64 rx = ratios[2 * (level + 1)];
+            const i64 ry = ratios[2 * (level + 1) + 1];
             Window finer = bounds[level + 1];
             finer.widen(nesting);
             finer.clip(sx[level + 1], sy[level + 1]);
-            grown.include({finer.x0 / 2, (finer.x1 + 1) / 2, finer.y0 / 2, (finer.y1 + 1) / 2});
+            grown.include({finer.x0 / rx, (finer.x1 + rx - 1) / rx, finer.y0 / ry,
+                           (finer.y1 + ry - 1) / ry});
         }
         grown.widen(buffer);
         grown.clip(sx[level], sy[level]);
         Window& window = result[level] = grown;
         window.widen(nesting);
         window.clip(sx[level], sy[level]);
-        // two words of a row become one of the level below
-        window = {window.x0 & ~i64(1), (window.x1 + 1) & ~i64(1), window.y0 & ~i64(127),
-                  (window.y1 + 127) & ~i64(127)};
+        // Keep the window aligned so that coarsening a finer window starts on a word
+        // and covers whole coarse cells.
+        const i64 ax = level ? ratios[2 * level] : 1;
+        const i64 ay = level ? 64 * ratios[2 * level + 1] : 64;
+        window = {align_down(window.x0, ax), align_up(window.x1, ax),
+                  align_down(window.y0, ay), align_up(window.y1, ay)};
         window.clip(sx[level], sy[level]);
     }
     return result;
@@ -575,14 +621,14 @@ extern "C" void new_boxes_2d(
     int64_t* boxes, const int64_t* boxes_shape,
     int64_t* levels, const int64_t* levels_shape,
     int64_t* shapes, const int64_t* shapes_shape,
-    int64_t nlevels, int64_t ratio, double efficiency,
-    int64_t buffer, int64_t nesting, int64_t max_size,
+    int64_t nlevels, int64_t* ratios, const int64_t* ratios_shape,
+    double efficiency, int64_t buffer, int64_t nesting, int64_t max_size,
     int64_t* boxes_out, const int64_t* boxes_out_shape,
     int64_t* counts_out, const int64_t* counts_out_shape,
     int64_t capacity) {
     (void)tag_words_shape; (void)patch_word_offsets_shape; (void)boxes_shape;
     (void)levels_shape; (void)shapes_shape;
-    (void)boxes_out_shape; (void)counts_out_shape; (void)ratio;
+    (void)boxes_out_shape; (void)counts_out_shape; (void)ratios_shape;
     for (int64_t i = 0; i < nlevels + 1; ++i) counts_out[i] = 0;
     const uint64_t* word_data = reinterpret_cast<const uint64_t*>(tag_words);
     const i64 npatches = levels_shape[0];
@@ -608,11 +654,11 @@ extern "C" void new_boxes_2d(
     sx[0] = shapes[0];
     sy[0] = shapes[1];
     for (i64 level = 1; level <= top; ++level) {
-        sx[(size_t)level] = sx[(size_t)(level - 1)] * 2;
-        sy[(size_t)level] = sy[(size_t)(level - 1)] * 2;
+        sx[(size_t)level] = sx[(size_t)(level - 1)] * ratios[2 * level];
+        sy[(size_t)level] = sy[(size_t)(level - 1)] * ratios[2 * level + 1];
     }
     bounds.resize((size_t)top);
-    const std::vector<Window> window = windows(bounds, sx, sy, buffer, nesting);
+    const std::vector<Window> window = windows(bounds, sx, sy, ratios, buffer, nesting);
     std::vector<BitMat> grown((size_t)top);
     BitMat current, finer, coarse;
     for (i64 level = top - 1; level >= 0; --level) {
@@ -654,11 +700,14 @@ extern "C" void new_boxes_2d(
             current.trim();
         }
         if (level + 1 < top) {
+            const i64 rx = ratios[2 * (level + 1)];
+            const i64 ry = ratios[2 * (level + 1) + 1];
             grow_into(grown[(size_t)(level + 1)], nesting, finer);
-            coarsen2_into(finer, coarse);
+            coarsen_into(finer, rx, ry, coarse);
             // the finer window can reach beyond this one, by its alignment, without tags
             const Window& above = window[(size_t)(level + 1)];
-            const i64 dx = above.x0 / 2 - here.x0, dw = (above.y0 / 2 - here.y0) / 64;
+            const i64 dx = above.x0 / rx - here.x0,
+                      dw = (above.y0 / ry - here.y0) / 64;
             const i64 i0 = std::max<i64>(0, -dx), i1 = std::min(coarse.nx, current.nx - dx);
             const i64 w0 = std::max<i64>(0, -dw), w1 = std::min(coarse.words, current.words - dw);
             for (i64 i = i0; i < i1; ++i) {
@@ -683,8 +732,15 @@ extern "C" void new_boxes_2d(
         const std::vector<u64>& fine = grown[(size_t)level].bits;
         for (size_t q = 0; q < tagged.bits.size(); ++q)
             tagged.bits[q] = allowed.bits[q] & fine[q];
+        const i64 rx = ratios[2 * (level + 1)];
+        const i64 ry = ratios[2 * (level + 1) + 1];
+        i64 mx = -1, my = -1;
+        if (max_size > 0) {
+            mx = std::max<i64>(1, max_size / rx);
+            my = std::max<i64>(1, max_size / ry);
+        }
         std::vector<Box2> coarse_boxes;
-        cluster(tagged, allowed, efficiency, max_size, coarse_boxes);
+        cluster(tagged, allowed, efficiency, mx, my, coarse_boxes);
         for (Box2& b : coarse_boxes)
             b = {b.x0 + here.x0, b.x1 + here.x0, b.y0 + here.y0, b.y1 + here.y0};
         const i64 out_level = level + 1;
@@ -694,18 +750,18 @@ extern "C" void new_boxes_2d(
         for (i64 k = 0; k < cap; ++k) {
             const Box2 b = coarse_boxes[(size_t)k];
             int64_t* row = boxes_out + (out_level * capacity + k) * 4;
-            row[0] = b.x0 * 2;
-            row[1] = b.x1 * 2;
-            row[2] = b.y0 * 2;
-            row[3] = b.y1 * 2;
+            row[0] = b.x0 * rx;
+            row[1] = b.x1 * rx;
+            row[2] = b.y0 * ry;
+            row[3] = b.y1 * ry;
         }
         if (count == 0) break;
         if (level + 1 < top) {
             const Window& above = window[(size_t)(level + 1)];
             next.reset(above.x1 - above.x0, above.y1 - above.y0);
             for (const Box2& b : coarse_boxes) {
-                Window box{b.x0 * 2 - above.x0, b.x1 * 2 - above.x0, b.y0 * 2 - above.y0,
-                           b.y1 * 2 - above.y0};
+                Window box{b.x0 * rx - above.x0, b.x1 * rx - above.x0,
+                           b.y0 * ry - above.y0, b.y1 * ry - above.y0};
                 box.clip(next.nx, next.ny);
                 for (i64 i = box.x0; i < box.x1; ++i) next.set_range(i, box.y0, box.y1);
             }

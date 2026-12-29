@@ -3298,15 +3298,19 @@ class AMRHierarchy:
             )
         word_tags = None
         fast_cluster = False
+        tag_offsets = getattr(tags, "offsets", None)
+        tag_levels = len(tag_offsets) if tag_offsets is not None else 1
+        largest_ratio = max(
+            max(self.level_ratio(level)) for level in range(1, max(tag_levels, 1) + 1)
+        )
         if (
             method == "cluster"
             and self.ndim == 2
-            and self.refinement_ratio == 2
             and min_patch_size == 1
             and forbid is None
             and buffer >= 0
             and nesting >= 0
-            and (max_patch_size is None or max_patch_size >= 2)
+            and (max_patch_size is None or max_patch_size >= largest_ratio)
             and not any(self.periodic)
             and 0.0 < efficiency <= 1.0
             and getattr(tags, "words", None) is not None

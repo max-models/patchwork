@@ -894,6 +894,77 @@ def test_fast_new_boxes_match_python_for_masks_and_options(options) -> None:
         mesh.regrid(plain, efficiency=1.1)
 
 
+@pytest.mark.parametrize("ratio", [3, 4, (2, 3), (2, 4), [2, 3], [(2, 3), (3, 2)]])
+@pytest.mark.parametrize("max_patch_size", [None, 12, 6])
+def test_fast_clustering_takes_ratios_per_axis_and_per_level(
+    ratio, max_patch_size
+) -> None:
+    """The compiled clustering runs for any ratio and matches the general path."""
+    from patchwork.mesh import regrid as regrid_module
+    from patchwork.mesh.regrid import new_boxes
+
+    r1 = AMRHierarchy((16, 12), refinement_ratio=ratio).level_ratio(1)
+    r2 = AMRHierarchy((16, 12), refinement_ratio=ratio).level_ratio(2)
+    mesh = AMRHierarchy(
+        base_shape=(16, 12),
+        refinement_ratio=ratio,
+        comm=WORLD,
+        placement="balanced",
+    )
+    mesh.add_patch(
+        level=1,
+        box=((2 * r1[0], 9 * r1[0]), (3 * r1[1], 7 * r1[1])),
+    )
+    mesh.add_patch(
+        level=2,
+        box=(
+            (3 * r1[0] * r2[0], 6 * r1[0] * r2[0]),
+            (4 * r1[1] * r2[1], 6 * r1[1] * r2[1]),
+        ),
+    )
+    mesh.allocate_field("rho")
+
+    def blobs(level, shape):
+        mask = np.zeros(shape, dtype=bool)
+        n, m = shape
+        mask[n // 4 : n // 2, m // 4 : m // 2] = True
+        mask[(2 * n) // 3 : min(n, (2 * n) // 3 + 3), 1 : max(2, m // 6)] = True
+        return mask
+
+    packed, plain = _packed_masks(mesh, blobs)
+    assert (
+        regrid_module._new_boxes_2d(
+            mesh,
+            packed,
+            efficiency=0.7,
+            buffer=1,
+            nesting=1,
+            max_patch_size=max_patch_size,
+            min_patch_size=1,
+            forbid=None,
+        )
+        is not None
+    )
+    fast = new_boxes(
+        mesh,
+        packed,
+        efficiency=0.7,
+        buffer=1,
+        nesting=1,
+        max_patch_size=max_patch_size,
+    )
+    slow = new_boxes(
+        mesh,
+        plain,
+        efficiency=0.7,
+        buffer=1,
+        nesting=1,
+        max_patch_size=max_patch_size,
+    )
+    assert fast == slow
+    assert fast
+
+
 def test_fast_regrid_matches_the_old_path_on_the_moving_charge(monkeypatch) -> None:
     from patchwork.mesh import regrid as regrid_module
 
