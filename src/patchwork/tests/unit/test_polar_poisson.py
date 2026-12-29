@@ -99,8 +99,7 @@ def test_the_masses_measure_the_volume_and_a_field(name) -> None:
     """The integrals of 1 and of the energy of the potential x, against the exact ones."""
     splines = space(name, (6, 24, 24))
     integrals = PolarIntegrals(splines)
-    given = splines.map
-    area = np.pi * given.minor_radius**2 * given.elongation
+    area = np.pi * splines.minor_radius**2 * splines.elongation
     volume = {
         "disc": area,
         "section": area,

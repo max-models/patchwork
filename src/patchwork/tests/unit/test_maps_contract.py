@@ -103,6 +103,10 @@ def every_map():
             PolarSplineMap(3, 8, major_radius=3.0, toroidal=True),
             id="polar-spline-torus",
         ),
+        pytest.param(
+            PolarSplineMap(3, 8, minor_radius=0.7, major_radius=3.0),
+            id="polar-spline-column",
+        ),
         pytest.param(flux_map(2), id="flux-surface-2d"),
         pytest.param(flux_map(3), id="flux-surface-3d"),
         pytest.param(DShapedRing(), id="user-derived"),
