@@ -190,7 +190,7 @@ def save(fig: Any, name: str) -> None:
 def figure_ranks() -> None:
     """Who holds what: the blocks of three patches by rank, and the communicators."""
     fig, (left, right) = plt.subplots(
-        1, 2, figsize=(10.5, 4.6), gridspec_kw={"width_ratios": [1, 1.25]}
+        2, 1, figsize=(6.5, 11.0), gridspec_kw={"height_ratios": [1, 1.25]}
     )
     base = ((0, 16), (0, 16))
     p1 = ((8, 24), (4, 20))  # level 1, ranks 1 and 2
@@ -283,7 +283,7 @@ def figure_ranks() -> None:
 def figure_blocks() -> None:
     """One patch on three ranks: its blocks, the two kinds of halo, one rank's storage."""
     fig, (left, right) = plt.subplots(
-        1, 2, figsize=(10.5, 4.4), gridspec_kw={"width_ratios": [1.5, 1]}
+        2, 1, figsize=(6.5, 14.0), gridspec_kw={"height_ratios": [1, 1.6]}
     )
     nx, ny, h = 12, 8, 1
     blocks = chunks(nx, 3)
@@ -753,7 +753,7 @@ def figure_restriction() -> None:
 def figure_deposit() -> None:
     """Migration of markers, the deposit into block and halo, and the owner copies."""
     fig, axes = plt.subplots(
-        1, 3, figsize=(12.0, 4.6), gridspec_kw={"width_ratios": [1.1, 1, 1]}
+        3, 1, figsize=(5.8, 17.0), gridspec_kw={"height_ratios": [1.1, 1, 1]}
     )
     left, middle, right = axes
 
