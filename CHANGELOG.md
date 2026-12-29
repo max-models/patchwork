@@ -15,7 +15,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `AMRHierarchy` takes its bounds and periodic axes from the map when they are not given; a map
   that gives only `physical` gets its Jacobian by 6th-order differences (respecting bounds, kinks
   and periods) and its inverse by Newton's method; `CoreDiscMap` and `TokamakMap` take scalar
-  points.
+  points. `Extruded`, `Torus` and `Shaped` compose maps by the chain rule: the 3D annulus,
+  Colella, core disc and tokamak are the extrusion or torus of their 2D map, and the tokamak is
+  the shaped core disc; every map takes its geometry from the map it wraps.
 - `TableMap`: one bicubic polynomial of any 2D map's `physical` per cell, rebuilt deterministically,
   with `F`, `DF`, `DF^-1` (also applied to vectors) and Newton inverse from a lookup grid in
   NumPy, C++ and CUDA (`patchwork/maps/table.hpp` is the shared device header that other packages

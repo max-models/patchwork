@@ -32,8 +32,9 @@ src/patchwork/
     line.py              Line: a 1D mesh of sorted nodes; graded_toward, from_tags
     plotting.py          plot_patches (matplotlib)
   maps/                  coordinate maps and their compiled tables (imports nothing from mesh or solvers)
-    mapping.py           CoordinateMap (bounds, periodic, kinks, singular_corners; derived DF and inverse; parameters), register_map, IdentityMap,
-                         AnnulusMap, ColellaMap, CoreDiscMap, TokamakMap and SquareRingMap: F, DF, det, metric
+    mapping.py           CoordinateMap (bounds, periodic, kinks, singular_corners; derived DF and inverse; parameters), register_map,
+                         Extruded, Torus, Shaped (compose 2D maps by the chain rule), IdentityMap, AnnulusMap, ColellaMap,
+                         CoreDiscMap, TokamakMap and SquareRingMap: F, DF, det, metric
     polar_map.py         PolarSplineMap: the disc, D, column or torus of the polar splines
     flux_surface_map.py  FluxSurfaceMap: nested flux surfaces from a table of points or a polarfeec equilibrium
     table.py             TableMap: one bicubic polynomial of F per cell from physical alone, with NumPy, C++ and CUDA
