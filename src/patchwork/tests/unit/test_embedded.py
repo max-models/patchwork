@@ -17,6 +17,7 @@ from simgeometry import (
     Line as Segment1D,
 )
 
+from patchwork.maps import AnnulusMap, ColellaMap
 from patchwork.mesh.embedded import (
     EmbeddedBody,
     embedded_body,
@@ -461,7 +462,7 @@ def test_markers_cut_faces_normals_and_cell_order() -> None:
     assert order3.cell_centres[expected_cell[0]] == pytest.approx([0.25, 0.75, 0.25])
 
 
-def test_mapped_is_refused_and_cylindrical_uses_ring_measure() -> None:
+def test_cylindrical_uses_ring_measure() -> None:
     cylindrical = AMRHierarchy(
         (16, 16), bounds=((0.5, 1.0), (0.0, 1.0)), geometry="cylindrical"
     )
@@ -472,14 +473,6 @@ def test_mapped_is_refused_and_cylindrical_uses_ring_measure() -> None:
     assert geometry.total_body_volume == pytest.approx(
         2.0 * np.pi**2 * 0.7 * 0.1**2, rel=2e-2
     )
-    annular = AMRHierarchy(
-        (8, 16),
-        bounds=((1.0, 2.0), (0.0, 2.0 * np.pi)),
-        periodic=(False, True),
-        map="annulus",
-    )
-    with pytest.raises(ValueError, match="mapped"):
-        CutCellGeometry(annular, Circle((0.5, 0.5), 0.2))
     periodic = AMRHierarchy(base_shape=(8, 8), periodic=(True, True))
     with pytest.raises(ValueError, match="inverted"):
         CutCellGeometry(periodic, Circle((0.5, 0.5), 0.2, inverted=True))
@@ -503,6 +496,92 @@ def test_mapped_is_refused_and_cylindrical_uses_ring_measure() -> None:
         measure_boxes(
             body, np.array([[0.1, 0.1]]), np.array([[0.9, 0.9]]), weight_axis=0.5
         )
+
+
+def test_mapped_cut_cells_measures_and_markers() -> None:
+    n = 32
+    radius = 0.2
+    centre = (0.75, 0.0)
+    annulus = AMRHierarchy(
+        (n, 2 * n),
+        bounds=((0.5, 1.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map=AnnulusMap(2),
+    )
+    geometry = CutCellGeometry(annulus, Circle(centre, radius))
+    assert geometry.total_body_volume == pytest.approx(np.pi * radius**2, rel=1.0e-3)
+    assert geometry.interface_area.sum() == pytest.approx(
+        2.0 * np.pi * radius, rel=1.0e-3
+    )
+    assert geometry.total_fluid_volume + geometry.total_body_volume == pytest.approx(
+        0.75 * np.pi, rel=1.0e-12
+    )
+    assert np.all(np.abs(geometry.interface_vector.sum(axis=0)) < 1.0e-12)
+    cut = np.flatnonzero(geometry.cut_cells)
+    assert cut.size > 0
+    assert np.allclose(np.linalg.norm(geometry.normals[cut], axis=1), 1.0, atol=1.0e-12)
+    samples = geometry.interface_sample_point - np.array(centre)
+    outward = np.sum(samples * geometry.interface_sample_normal, axis=1)
+    assert np.all(outward > 0.0)
+    for axis in range(2):
+        for face in (geometry.faces(axis), geometry.boundary(axis)):
+            assert np.all(face["aperture"] >= 0.0)
+            assert np.all(face["aperture"] <= 1.0)
+            assert np.all(face["open_area"] <= face["area"] + 1.0e-12)
+            assert np.all(np.isfinite(face["centroid"]))
+        assert np.all(geometry.boundary(axis)["aperture"] == 1.0)
+
+    points = np.array([[0.75, 0.98, 0.2], [0.0, 0.0, 0.0]])
+    assert geometry.in_body(points).tolist() == [True, False, False]
+    assert geometry.in_fluid(points).tolist() == [False, True, False]
+    charges = geometry.deposit(points, np.array([1.0, 2.0, 3.0]))
+    assert charges.sum() == pytest.approx(2.0)
+    values = np.arange(geometry.cells.num_cells, dtype=float)
+    gathered = geometry.gather(points, values)
+    assert gathered[0] == 0.0 and gathered[2] == 0.0
+    assert gathered[1] == values[geometry.locate(points[:, 1:2])[0]]
+
+    # A non-orthogonal map uses the full cofactor in cells, faces and interface.
+    colella = AMRHierarchy(
+        (n, n),
+        bounds=((0.0, 1.0), (0.0, 1.0)),
+        map=ColellaMap(2, amplitude=0.05),
+    )
+    mapped = CutCellGeometry(colella, Circle((0.52, 0.48), radius))
+    assert mapped.total_body_volume == pytest.approx(np.pi * radius**2, rel=2.0e-3)
+    assert mapped.interface_area.sum() == pytest.approx(
+        2.0 * np.pi * radius, rel=1.0e-3
+    )
+    assert mapped.total_fluid_volume + mapped.total_body_volume == pytest.approx(
+        1.0, rel=1.0e-12
+    )
+    assert np.all(np.abs(mapped.interface_vector.sum(axis=0)) < 1.0e-12)
+    for axis in range(2):
+        assert np.all(
+            mapped.faces(axis)["open_area"] <= mapped.faces(axis)["area"] + 1.0e-12
+        )
+
+    # Three dimensions on the extruded annulus: a sphere inside the ring.
+    spatial = AMRHierarchy(
+        (8, 16, 8),
+        bounds=((0.5, 1.0), (0.0, 2.0 * np.pi), (0.0, 1.0)),
+        periodic=(False, True, False),
+        map=AnnulusMap(3),
+    )
+    sphere = CutCellGeometry(spatial, Sphere((0.75, 0.0, 0.5), 0.15))
+    assert sphere.total_body_volume == pytest.approx(
+        4.0 / 3.0 * np.pi * 0.15**3, rel=2.0e-2
+    )
+    assert sphere.interface_area.sum() == pytest.approx(
+        4.0 * np.pi * 0.15**2, rel=2.0e-2
+    )
+    assert sphere.total_fluid_volume + sphere.total_body_volume == pytest.approx(
+        0.75 * np.pi, rel=1.0e-12
+    )
+    assert np.all(np.abs(sphere.interface_vector.sum(axis=0)) < 1.0e-12)
+    for axis in range(3):
+        faces = sphere.faces(axis)
+        assert np.all(faces["open_area"] <= faces["area"] + 1.0e-12)
 
 
 def test_measure_boxes_api_and_validation() -> None:

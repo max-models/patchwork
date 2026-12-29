@@ -7,6 +7,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `CutCellGeometry` on mapped hierarchies: body fractions, face apertures, centroids,
+  interface measures and marker membership are integrated in the map's logical coordinates
+  weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella
+  domains (circle area and circumference to 1e-5 on the annulus and 1e-3 on Colella at 32
+  cells). `CutCellOperator` and `CellOperator(cut_cells=...)` still refuse mapped hierarchies.
 - `MillerMap` (`map="miller"`): a Miller D-shaped ring in 2D and its torus in 3D, written as
   one `physical` formula with the derived Jacobian and inverse, registered for files, with a
   second-order Poisson solve and the tutorial "A Miller D-shaped domain".
