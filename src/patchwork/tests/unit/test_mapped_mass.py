@@ -466,15 +466,19 @@ def test_the_mapped_edges_and_faces_have_their_physical_measure() -> None:
     np.testing.assert_allclose(faces.area[faces.normal == 1], 0.25 / 3.0)
 
 
-def test_mapped_fft_multigrid_and_cylindrical_are_refused() -> None:
+def test_mapped_fft_and_cylindrical_are_refused_but_multigrid_runs() -> None:
     mesh = annulus()
     nodes = CompositeNodes(mesh)
     with pytest.raises(ValueError, match="fft"):
         NodalPoisson(mesh, backend="fft")
-    with pytest.raises(ValueError, match="multigrid"):
-        NodalPoisson(mesh, backend="multigrid")
     with pytest.raises(ValueError, match="cylindrical"):
         nodes.mass(metric="cylindrical")
+    solver = NodalPoisson(mesh, backend="multigrid")
+    source = np.cos(3.0 * solver.nodes.coordinates[:, 0])
+    exact = NodalPoisson(mesh).solve(source)
+    np.testing.assert_allclose(
+        solver.solve(source), exact, atol=1e-8 * np.abs(exact).max()
+    )
 
 
 def test_mapped_edge_and_face_fields_go_to_the_patches() -> None:
