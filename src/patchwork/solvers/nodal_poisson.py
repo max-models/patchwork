@@ -47,6 +47,7 @@ from patchwork.solvers.backends import (
     LinearSystem,
     backend_of,
 )
+from patchwork.solvers.multigrid import MultigridBackend
 from patchwork.solvers.reuse import (
     SystemChange,
     coefficient_shape_key,
@@ -55,6 +56,7 @@ from patchwork.solvers.reuse import (
     require_layout,
     require_scalars,
 )
+from patchwork.solvers.stencil_multigrid import StencilMultigrid, why_assembled
 from patchwork.spaces.boundaries import (
     INNER,
     Dirichlet,
@@ -109,6 +111,17 @@ MASSES = ("lumped", "consistent", "centered")
 
 #: The metrics of `NodalPoisson`: the plane, or the rings of an r–z hierarchy.
 METRICS = ("cartesian", "cylindrical")
+
+#: What `NodalPoisson` assembles only when asked for with the matrix-free multigrid.
+_MATRICES = (
+    "stiffness",
+    "matrix",
+    "system",
+    "_integral_load",
+    "_stiffness_lift",
+    "_lift",
+    "_wall",
+)
 
 
 def _collective_error(comm: Any, error: str | None) -> None:
@@ -403,7 +416,10 @@ class NodalPoisson:
     PETSc options) solves it with a PETSc Krylov method and an algebraic
     multigrid preconditioner (see `PetscSystem`). ``"fft"`` solves a uniform mesh without bodies
     with fast transforms, also when nothing fixes the potential (every axis
-    periodic or Neumann: the solution of zero mean); ``"distributed-multigrid"``
+    periodic or Neumann: the solution of zero mean); ``"multigrid"`` is the geometric
+    multigrid on every rank, without a matrix for the lumped scheme on a Cartesian mesh
+    with one coefficient and no bodies (`patchwork.solvers.stencil_multigrid`; `matrix` and
+    `stiffness` are then assembled when first read); ``"distributed-multigrid"``
     is the geometric multigrid with its rows split over the ranks (Chebyshev
     in single precision with an FMG starting guess by default, or
     ``smoother="gauss-seidel"``/``initial_guess="zero"`` through
@@ -508,7 +524,8 @@ class NodalPoisson:
     def _extend(self) -> None:
         """The node values the cells see, from the unknowns and from the bodies' potentials."""
         nodes = cast(CompositeNodes, self.nodes)
-        self._extension, self._extension_walls = nodes.reduction, None
+        # without bodies the interpolation of the hanging nodes (`CompositeNodes.reduction`)
+        self._extension, self._extension_walls = None, None
         self._cut_edges = None
         if not self._extrapolates:
             return
@@ -1092,7 +1109,6 @@ class NodalPoisson:
             old = self._moved[0]
             from_old = getattr(self.backend, "setup_moved", None)
             if callable(from_old) and old.solver is not None:
-                change = replace(change, rows=self._reaction_rows(change))
                 solver = from_old(self.system, old.solver, old.system, change)
                 if solver is not None:
                     return solver
@@ -1125,16 +1141,57 @@ class NodalPoisson:
             value *= root**2
         return value
 
-    def _react(self, change: SystemChange | None = None) -> None:
-        """`matrix` and the lift: `stiffness` plus the reaction, if any; set up the backend.
+    def _react_matrix_free(self) -> None:
+        """Give the coefficient and the reaction to the matrix-free multigrid, or set it up."""
+        for name in ("matrix", "_lift", "system"):  # of the operator before
+            self.__dict__.pop(name, None)
+        if not self.free.size:
+            self.solver = None
+        elif isinstance(self.solver, StencilMultigrid):
+            self.solver.take(self)
+            self.solver_updates += 1
+        else:
+            options = cast(MultigridBackend, self.backend).options
+            self.solver = StencilMultigrid(self, options)
+            self.solver_setups += 1
 
-        ``change`` relates the rows of `stiffness` to those of the solver this one follows.
+    def _splice_reaction(self, change: SystemChange) -> None:
+        """Set `matrix` and the lift after a move: the old rows but for ``change.rows``."""
+        assert self._moved is not None
+        old = self._moved[0]
+        rows = np.flatnonzero(change.rows)
+        reaction = sparse.csr_matrix(
+            self._integral_load[rows]
+            @ sparse.diags(self.volumes * self._reaction)
+            @ self.nodes.reduction
+        )
+        source = np.where(change.rows, -1, change.source)
+        fixed = self._fixed_nodes
+        self.matrix = spliced(
+            old.matrix,
+            sparse.csr_matrix(self.stiffness[rows] + reaction[:, self._unknowns]),
+            source,
+            change.unknowns,
+        )
+        self._lift = spliced(
+            old._lift,
+            sparse.csr_matrix(self._stiffness_lift[rows] + reaction[:, fixed]),
+            source,
+            renumbering(old._fixed_nodes, fixed, change.nodes.to_new),
+        )
+
+    def _take_reaction(self, change: SystemChange | None = None) -> None:
+        """Set `matrix`, the lift and `system`: `stiffness` plus the reaction, if any.
+
+        ``change`` has the rows of `matrix` that differ from those before a move.
         """
         fixed = self._fixed_nodes
         if self._reaction is None:
             # the same matrices: no copy
             self.matrix = self.stiffness
             self._lift = self._stiffness_lift
+        elif change is not None and not change.rows.all():
+            self._splice_reaction(change)
         else:
             reaction = sparse.csr_matrix(
                 self._integral_load
@@ -1161,6 +1218,21 @@ class NodalPoisson:
             anisotropy=self._anisotropy(),
             coefficient=self._uniform_coefficient(),
         )
+
+    def _react(self, change: SystemChange | None = None) -> None:
+        """`matrix` and the lift: `stiffness` plus the reaction, if any; set up the backend.
+
+        ``change`` relates the rows of `stiffness` to those of the solver this one follows.
+        """
+        if self._matrix_free:
+            if why_assembled(self) is not None:  # a negative reaction
+                self._reduce()
+            else:
+                self._react_matrix_free()
+            return
+        if change is not None:
+            change = replace(change, rows=self._reaction_rows(change))
+        self._take_reaction(change)
         reason = self.backend.unsupported(self.system)
         if reason is not None:
             raise ValueError(reason)
@@ -1251,6 +1323,29 @@ class NodalPoisson:
         self.assembled_rows = int(rows.sum())
         return SystemChange(unknowns, before, rows, nodes_change)
 
+    def _rows_of_unknowns(self) -> tuple[np.ndarray, sparse.csr_matrix]:
+        """Which nodes are this rank's unknowns, and the rows of the transposed interpolation."""
+        mine = np.zeros(self.nodes.num_nodes, dtype=bool)
+        mine[self.rows] = True
+        return mine, transposed_rows(self.nodes.reduction, mine)
+
+    def _assemble_rows(
+        self, rows: tuple[np.ndarray, sparse.csr_matrix] | None = None
+    ) -> None:
+        """Set the rows ``T^T A T`` of the unknowns that this rank holds, and their walls."""
+        mine, pick = self._rows_of_unknowns() if rows is None else rows
+        operator, wall = self._operator(self._cells)
+        extension = self.nodes.reduction if self._extension is None else self._extension
+        reduced = sparse.csr_matrix(pick @ operator @ extension)
+        if self._extension_walls is not None:
+            wall = -(operator @ self._extension_walls)
+        del operator
+        wall = sparse.csr_matrix(pick @ wall)
+        reduced, wall = self._add_penalty(reduced, wall, mine)
+        self._wall = wall
+        self.stiffness = reduced[:, self._unknowns].tocsr()
+        self._stiffness_lift = reduced[:, self._fixed_nodes].tocsr()
+
     def _reduce(self) -> None:
         """Reduce the assembled operator to this rank's rows; add the reaction, set up the backend.
 
@@ -1258,31 +1353,28 @@ class NodalPoisson:
         (`set_reaction`) is added to the reduced `stiffness` instead.
         """
         nodes = self.nodes
-        fixed = self._fixed_nodes
-        reduction = nodes.reduction
-        # rows of T^T A T for the unknowns this rank holds
-        mine = np.zeros(nodes.num_nodes, dtype=bool)
-        mine[self.rows] = True
-        pick = transposed_rows(reduction, mine)
-        change = None if self._moved is None else self._splice_rows(pick)
+        # the matrix from a source on the nodes, made when asked for
+        self._load = None
+        self._reduction_rows = cast(CompositeNodes, nodes).hanging_rows
+        was_matrix_free = self._matrix_free
+        self._matrix_free = why_assembled(self) is None
+        if self._matrix_free or was_matrix_free:
+            for name in _MATRICES:  # of the operator before
+                self.__dict__.pop(name, None)
+        if self._matrix_free is not was_matrix_free:
+            self.solver = None
+        if self._matrix_free:
+            self._react()
+            return
+        mine, pick = self._rows_of_unknowns()
+        change = None
+        if self._moved is not None and not self._moved[0]._matrix_free:
+            change = self._splice_rows(pick)
         if change is None:
-            operator, wall = self._operator(self._cells)
-            reduced = sparse.csr_matrix(pick @ operator @ self._extension)
-            if self._extension_walls is not None:
-                wall = -(operator @ self._extension_walls)
-            del operator
-            wall = sparse.csr_matrix(pick @ wall)
-            reduced, wall = self._add_penalty(reduced, wall, mine)
-            self._wall = wall
-            self.stiffness = reduced[:, self._unknowns].tocsr()
-            self._stiffness_lift = reduced[:, fixed].tocsr()
-            del reduced
+            self._assemble_rows((mine, pick))
             self.assembled_rows = int(self.rows.size)
         # a source already integrated over the control volumes (a deposited charge)
         self._integral_load = pick
-        # the matrix from a source on the nodes, made when asked for
-        self._load = None
-        self._reduction_rows = reduction[np.nonzero(nodes.hanging)[0]].tocsr()
         self._react(change)
 
     def _assemble_matrix(self) -> None:
@@ -1323,7 +1415,6 @@ class NodalPoisson:
         fixed = np.nonzero(self.fixed)[0]
         self._fixed_nodes = fixed
 
-        reduction = nodes.reduction
         if self.backend.distributed:
             # the unknowns by owner: every rank's rows are contiguous
             comm = nodes.hierarchy.comm
@@ -1334,7 +1425,7 @@ class NodalPoisson:
             # of the nodes that hang from them too, which need every leaf cell
             # around those nodes
             support = np.zeros(n, dtype=bool)
-            support[sparse.csc_matrix(reduction[:, self.rows]).indices] = True
+            support[sparse.csc_matrix(nodes.reduction[:, self.rows]).indices] = True
             cells = np.nonzero(support[nodes.cell_corners].any(axis=1))[0]
         else:
             self._unknowns = self.free
@@ -1408,9 +1499,16 @@ class NodalPoisson:
             solid = self._owner >= 0
             values[solid] = potentials[self._owner[solid]]
         self._values = values
-        constant = self._wall @ terms
-        constant += self._integral_load @ flux
-        constant -= self._lift @ values[self._fixed_nodes]
+        # zeros that nothing writes to take no memory
+        constant = self.integrated(flux) if flux.any() else np.zeros(self.rows.size)
+        if not self._matrix_free:
+            constant += self._wall @ terms
+            constant -= self._lift @ values[self._fixed_nodes]
+        elif values.any() and self.free.size:
+            if self.solver is None:  # released by `close`
+                self._react()
+            levels = cast(StencilMultigrid, self.solver).levels_of_nodes
+            constant -= levels.apply(values)[self._unknowns]
         self._constant = constant
 
     def _coefficients(
@@ -2213,6 +2311,7 @@ class NodalPoisson:
                 self._moved = (_moved[0], change)
             self.nodes = CompositeNodes(hierarchy) if nodes is None else nodes
             self._pinned = _pinned_nodes(self.nodes, pinned)
+        self._matrix_free = False
         self._layout = (
             hierarchy_layout(hierarchy) if _moved is None else _moved[1].layouts[1]
         )
@@ -2267,6 +2366,19 @@ class NodalPoisson:
             self._assemble()
             self._moved = None
             self._update_values()
+
+    def integrated(self, values: np.ndarray) -> np.ndarray:
+        """``integral_load @ values``: the hanging nodes' values go to those they hang from.
+
+        Without the matrix where the solver has none.
+        """
+        if not self._matrix_free:
+            return self._integral_load @ values
+        if self._has_hanging:
+            assert self._reduction_rows is not None
+            hanging = self.nodes.hanging
+            values = values + self._reduction_rows.T @ values[hanging]
+        return values[self.rows]
 
     def _check_layout(self) -> None:
         """Raise if the hierarchy changed since the solver was built."""
@@ -2668,9 +2780,9 @@ class NodalPoisson:
         _collective_error(nodes.hierarchy.comm, error)
         if xp.is_gpu(right_hand_side):
             return self._solve_on_device(right_hand_side)
+        solution = None if self.solver is None else self.solver.solve(right_hand_side)
         potential = self._values.copy()
-        if self.solver is not None:
-            solution = self.solver.solve(right_hand_side)
+        if solution is not None:
             if self._unknown_box is not None:
                 # a box of a lattice-numbered mesh: a strided copy, not a scatter
                 node_shape, box = self._unknown_box
@@ -2812,8 +2924,6 @@ class NodalPoisson:
         comm = nodes.hierarchy.comm
         error = None
         values = None
-        name = ""
-        load: Any = None
         what = "charge" if charge is not None else "source"
         if (source is None) == (charge is None):
             error = "give either a source or a charge"
@@ -2834,23 +2944,26 @@ class NodalPoisson:
                     )
         _collective_error(comm, error)
         assert values is not None
-        if charge is None and self.mass != "consistent":
+        weighted = charge is None and self.mass != "consistent"
+        if xp.is_gpu(values):
+            if weighted:
+                values = values * self._device.array("volumes", self.volumes)
+            if charge is None and not weighted:
+                right_hand_side = self._device.product("load", self.load, values)
+            else:
+                right_hand_side = self._device.product(
+                    "integral_load", self._integral_load, values
+                )
+            right_hand_side += self._device.array("constant", self._constant)
+        elif charge is None and not weighted:
+            right_hand_side = self.load @ values + self._constant
+        else:
             # load == integral_load @ diag(volumes): multiply the source instead
             # of keeping a second sparse matrix of the same pattern
-            if xp.is_gpu(values):
-                values = values * self._device.array("volumes", self.volumes)
-            else:
+            if weighted:
                 values = values * self.volumes
-            name, load = "integral_load", self._integral_load
-        elif charge is None:
-            name, load = "load", self.load
-        else:
-            name, load = "integral_load", self._integral_load
-        if xp.is_gpu(values):
-            right_hand_side = self._device.product(name, load, values)
-            right_hand_side += self._device.array("constant", self._constant)
-        else:
-            right_hand_side = load @ values + self._constant
+            right_hand_side = self.integrated(values) + self._constant
+        del values  # as large as a vector of the solve
         result = self.solve_reduced(right_hand_side)
         if potential is not None:
             hierarchy = nodes.hierarchy
@@ -2858,6 +2971,20 @@ class NodalPoisson:
                 hierarchy.allocate_field(potential, centering="node")
             nodes.to_patches(result, potential)
         return result
+
+    def __getattr__(self, name: str) -> Any:
+        """The matrices that the matrix-free multigrid leaves out, assembled when asked for."""
+        if name not in _MATRICES or not self.__dict__.get("_matrix_free"):
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}"
+            )
+        if name == "_integral_load":
+            self._integral_load = self._rows_of_unknowns()[1]
+        elif name in ("stiffness", "_stiffness_lift", "_wall"):
+            self._assemble_rows()
+        else:
+            self._take_reaction()
+        return self.__dict__[name]
 
 
 def solve_nodal_poisson(

@@ -14,10 +14,17 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   unknowns. The backend `distributed-multigrid` and `solve_poisson` still need one ratio for all axes and levels and
   refuse others when they are built. `cell_span`, `CompositeCells.span` and `CompositeFaces.span` have one column per
   axis where a level is refined unlike along the axes (`AMRHierarchy.isotropic` is false).
+- `FluxSurfacePoisson`: `-div(eps grad phi) + kappa (phi - <phi>) = rho` on a mesh along flux surfaces (`FluxSurfaceMap`), with
+  `<phi>` the average over a surface and the volume of the torus. This is the gyrokinetic field equation of long waves with
+  adiabatic electrons on a poloidal plane. The averages are unknowns of one sparse LU. New tutorial `Flux surface averages`.
 - `Field` on an `AMRHierarchy`: `Field(mesh, 3, name="E")` registers a node field, `mesh.field("E")` returns it, and `E.cross(B)`,
   `E.dot(B)`, the operators and NumPy ufuncs run on the nodes of all patches of a rank at once. Results are temporary fields
   without a name. `field.on_patch(patch)` gives the array of a patch, `field.storage` what the methods of the hierarchy take in
   the place of a name.
+- `gather`, `scatter`, `deposit_density`, `node_volumes`, `sum`, `mean`, `min`, `max`, `gradient`, `evaluate`, `plot`, `export` and
+  `load` of a `Field` on an `AMRHierarchy`, on any number of ranks. A node that several patches share counts once, with the
+  value of the finest patch. The gradient is second order, at coarse-fine edges too. `gather` fills stale halos first.
+  `gather` and `scatter` take a `Splines` too, and `evaluate` and `plot` the axis `r`.
 - `allocate_field(name, num_components=3)` on an `AMRHierarchy`: vectors and tensors on a last axis that is never split. Halo
   exchange, restriction, accumulation, regridding, rebalancing, deposit, interpolation, integrals, files and `to_xarray` treat
   each component as a scalar field, to the last bit, and one exchange sends as many messages as for a scalar field.
@@ -105,6 +112,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `NodalPoisson(backend="multigrid")` assembles no matrix for the lumped scheme of a Cartesian hierarchy in 2D or 3D with one
+  coefficient and no bodies: the operator and the coarse ones are stencils on the patches (`patchwork.solvers.stencil_multigrid`,
+  the compiled kernels `stencil_*`), equal to the assembled operator to round-off. On three levels of 512² cells the setup is
+  seven times faster and so is a solve, with half the peak memory. `stiffness` and `matrix` are assembled when first read;
+  `MultigridBackend(matrix_free=False)` keeps the matrices, and so does an installation without a compiler by default.
+- `CompositeNodes` numbers its nodes one cell corner at a time, with a lower peak of the memory; `reduction` is built when first
+  read, and `hanging_rows` has the rows of the hanging nodes alone.
 - `AMRHierarchy.accumulate_halos` and `CompositeNodes.from_patches` find their index arrays for all patches at once and run on
   one rank without a loop over the patches, with the same values bit for bit. On a quadtree of 3438 patches the first call after a
   regrid takes 48 instead of 298 ms and 33 instead of 139 ms, later calls 1.2 instead of 9.5 ms and 0.4 instead of 12.8 ms.

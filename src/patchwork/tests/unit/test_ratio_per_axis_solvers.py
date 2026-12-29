@@ -18,6 +18,8 @@ from patchwork import (
     EmbeddedDirichlet,
     NodalPoisson,
 )
+from patchwork.solvers.multigrid import MultigridBackend
+from patchwork.solvers.stencil_multigrid import why_assembled
 from patchwork.tests.unit.test_mapped_bodies import UNIT, Round, rms, solved
 from patchwork.tests.unit.test_ratio_per_axis import (
     CASES,
@@ -174,6 +176,9 @@ def test_the_nodal_backends_agree(shape, ratio) -> None:
         )
     with pytest.raises(ValueError, match="one refinement ratio"):
         NodalPoisson(mesh, backend="distributed-multigrid")
+    # the matrix-free multigrid is for levels refined by two along every axis
+    solver = NodalPoisson(mesh, backend=MultigridBackend(matrix_free=True))
+    assert why_assembled(solver) == "the levels are not refined by two"
 
 
 @pytest.mark.parametrize("coarse_fine", ["conservative", "symmetric"])

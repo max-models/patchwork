@@ -13,6 +13,7 @@ from patchwork import (
     Dirichlet,
     NodalPoisson,
 )
+from patchwork.solvers.multigrid import MultigridBackend
 from patchwork.spaces.boundaries import INNER, faces_of
 
 FACES = ("x_lower", "x_upper", "y_lower", "y_upper")
@@ -66,7 +67,8 @@ def test_a_coarse_node_space_has_the_same_nodes_and_boundary_nodes() -> None:
 
 def test_the_multigrid_setup_leaves_the_optional_arrays_unbuilt() -> None:
     mesh = _nested(12)
-    solver = NodalPoisson(mesh, backend="multigrid")
+    backend = MultigridBackend(matrix_free=False)
+    solver = NodalPoisson(mesh, backend=backend)
     nodes = solver.nodes
     assert nodes._cell_size is None and nodes._cell_centers is None
     assert nodes._cell_ranks is None and nodes._node_ranks is None
