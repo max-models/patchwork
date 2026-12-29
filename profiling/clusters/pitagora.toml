@@ -1,0 +1,19 @@
+# Pitagora (CINECA), CPU partition: nodes of 2 x 128 cores (AMD EPYC 9745) and 768 GB.
+# https://docs.hpc.cineca.it/hpc/pitagora.html
+#
+#   export SBATCH_ACCOUNT=<account with a DCGP budget>     # sbatch reads it; not kept here
+#   scope-profiler jobs run <case>.toml --cluster-config profiling/clusters/pitagora.toml
+#
+# Whole nodes, so that no other job shares the memory bandwidth, and all their memory: the
+# large runs on one rank need more than one core's share. For a run of at most 2 nodes and
+# 30 minutes the partition dcgp_fua_dbg starts sooner.
+
+[clusters.pitagora]
+description = "Pitagora DCGP: 2 x 128 cores, 768 GB per node"
+cpus_per_node = 256
+detect = { HPC_SYSTEM = "pitagora" }
+setup = [
+  "module purge",
+  "module load openmpi/4.1.6--gcc--12.3.0-ucx1.20",
+]
+sbatch = { partition = "dcgp_fua_prod", qos = "normal", exclusive = true, mem = "0", time = "00:15:00" }

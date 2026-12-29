@@ -247,6 +247,15 @@ def test_curve_ranks_follow_the_z_curve_with_equal_cells() -> None:
         curve_ranks({1: boxes}, 2, load=[1.0])
 
 
+@pytest.mark.parametrize("curve", ["morton", "hilbert"])
+def test_many_curve_ranks_leave_no_rest_to_the_last_rank(curve) -> None:
+    # 81 blocks on 32 ranks: 2.53 each, so every rank misses its share by a part of a block
+    boxes = [((i, i + 1), (j, j + 1)) for i in range(9) for j in range(9)]
+    ranks = curve_ranks({1: boxes}, 32, curve=curve)[1]
+    held = np.bincount(ranks, minlength=32)
+    assert held.min() == 2 and held.max() == 3
+
+
 def test_regrid_places_the_blocks_along_the_morton_curve() -> None:
     mesh = AMRHierarchy(base_shape=(16, 16), placement="morton")
     mesh.allocate_field("u", centering="node")

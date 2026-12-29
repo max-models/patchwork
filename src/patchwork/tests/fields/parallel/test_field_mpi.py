@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from maybempi import MPI
 
-from patchwork import CUBIC, LINEAR, QUADRATIC, Field
+from patchwork import CUBIC, LINEAR, QUADRATIC, Field, UniformMesh
 
 # mpirun -n 2 python src/patchwork/tests/fields/parallel/test_field_mpi.py
 # mpirun -n 2 pytest src/patchwork/tests/fields/parallel/test_field_mpi.py --with-mpi
@@ -19,14 +19,16 @@ def test_initialize_field_mpi(num_ghost_points: int, verbose: bool = False) -> N
     """Verify MPI field initialization."""
     comm = MPI.COMM_WORLD
     field1 = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        # every rank needs at least ``num_ghost_points`` cells
-        num_gridpoints=max(10, 4 * comm.Get_size()),
+        UniformMesh(
+            ndim=1,
+            lower_bound=(0.0,),
+            upper_bound=(1.0,),
+            # every rank needs at least ``num_ghost_points`` cells
+            num_gridpoints=max(10, 4 * comm.Get_size()),
+            num_ghost_points=num_ghost_points,
+            comm=comm,
+        ),
         num_components=1,
-        num_ghost_points=num_ghost_points,
-        comm=comm,
     )
 
     field1.set_value(1, 1.0, 0)
@@ -52,13 +54,15 @@ def test_whole_data_goes_into_small_blocks(
 ) -> None:
     """A small block and its halo nodes can have the shape of the whole grid."""
     field = Field(
-        ndim=ndim,
-        lower_bound=(0.0,) * ndim,
-        upper_bound=(1.0,) * ndim,
-        num_gridpoints=(nodes,) * ndim,
+        UniformMesh(
+            ndim=ndim,
+            lower_bound=(0.0,) * ndim,
+            upper_bound=(1.0,) * ndim,
+            num_gridpoints=(nodes,) * ndim,
+            num_ghost_points=1,
+            comm=MPI.COMM_WORLD,
+        ),
         num_components=2,
-        num_ghost_points=1,
-        comm=MPI.COMM_WORLD,
     )
     data = np.arange(1.0, 1.0 + 2 * nodes**ndim).reshape(*(nodes,) * ndim, 2)
     if by_component:
@@ -106,14 +110,16 @@ def test_ghost_regions(verbose: bool = False) -> None:
     """Verify field ghost-region exchange."""
     comm = MPI.COMM_WORLD
     field1 = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(1.0,),
-        num_gridpoints=10,
+        UniformMesh(
+            ndim=1,
+            lower_bound=(0.0,),
+            upper_bound=(1.0,),
+            num_gridpoints=10,
+            num_ghost_points=1,
+            comm=comm,
+            domain_decomposition=[True],
+        ),
         num_components=1,
-        num_ghost_points=1,
-        comm=comm,
-        domain_decomposition=[True],
     )
 
     field1.set_value(1, 1.0, 0)
@@ -371,15 +377,17 @@ def test_set_inside_marks_the_same_nodes_on_any_split() -> None:
 
     kwargs = {"ndim": 2, "lower_bound": (-1.0, -1.0), "upper_bound": (1.0, 1.0)}
     circle = Circle(midpoint=(0.2, -0.1), radius=0.55)
-    reference = Field(num_gridpoints=(17, 13), **kwargs)
+    reference = Field(UniformMesh(num_gridpoints=(17, 13), **kwargs))
     reference.set_inside(circle, 1.0)
 
     decomposed = Field(
-        num_gridpoints=(17, 13),
-        comm=MPI.COMM_WORLD,
-        domain_decomposition=[True, True],
-        num_ghost_points=1,
-        **kwargs,
+        UniformMesh(
+            num_gridpoints=(17, 13),
+            comm=MPI.COMM_WORLD,
+            domain_decomposition=[True, True],
+            num_ghost_points=1,
+            **kwargs,
+        )
     )
     decomposed.set_inside(circle, 1.0)
 
@@ -394,22 +402,24 @@ def test_deposit_then_exchange_halos_equals_the_serial_deposit() -> None:
     positions = rng.uniform(0.0, 1.0, (2, 2000))
     values = rng.uniform(0.5, 1.5, 2000)
     kwargs = {"ndim": 2, "lower_bound": (0.0, 0.0), "upper_bound": (1.0, 1.0)}
-    serial = Field(num_gridpoints=(21, 17), **kwargs)
+    serial = Field(UniformMesh(num_gridpoints=(21, 17), **kwargs))
     serial.scatter(positions, values)
 
     field = Field(
-        num_gridpoints=(21, 17),
-        comm=comm,
-        domain_decomposition=[True, False],
-        num_ghost_points=1,
-        **kwargs,
+        UniformMesh(
+            num_gridpoints=(21, 17),
+            comm=comm,
+            domain_decomposition=[True, False],
+            num_ghost_points=1,
+            **kwargs,
+        )
     )
     # the markers of this rank: those in its block of nodes (the last cell
     # of a block reaches into the halo)
-    grid = field.block_grid(cpu=True)
+    grid = field.mesh.block_grid(cpu=True)
     lower = grid.bounds.lower_bound[0] + grid.grid_spacing[0]  # first own node
     upper = lower + (field.local.shape[0]) * grid.grid_spacing[0]
-    is_last = field.proc_index_bounds[0][1] == field.num_gridpoints[0]
+    is_last = field.mesh.proc_index_bounds[0][1] == field.mesh.num_gridpoints[0]
     mine = (positions[0] >= lower) & (
         (positions[0] <= upper) if is_last else (positions[0] < upper)
     )
@@ -427,17 +437,21 @@ def _own_markers(field: Field, positions: np.ndarray) -> np.ndarray:
     domain edge, which deposit on the edge nodes as on an unsplit field.
     """
     mine = np.ones(positions.shape[1], dtype=bool)
-    spacing = np.asarray(xp.to_numpy(field.grid_spacing))
-    lower_bound = np.asarray(xp.to_numpy(field.lower_bound))
-    periodic = field.periodic if field.periodic is not None else (False,) * field.ndim
+    spacing = np.asarray(xp.to_numpy(field.mesh.grid_spacing))
+    lower_bound = np.asarray(xp.to_numpy(field.mesh.lower_bound))
+    periodic = (
+        field.mesh.periodic
+        if field.mesh.periodic is not None
+        else (False,) * field.ndim
+    )
     for axis in range(field.ndim):
-        start, stop = field.proc_index_bounds[axis]
+        start, stop = field.mesh.proc_index_bounds[axis]
         x = positions[axis]
         lower = lower_bound[axis] + start * spacing[axis]
         upper = lower_bound[axis] + stop * spacing[axis]
         bounded = not periodic[axis]
         above = (x >= lower) | (bounded and start == 0)
-        last = stop == field.num_gridpoints[axis]
+        last = stop == field.mesh.num_gridpoints[axis]
         below = (x < upper) | (bounded and last)
         mine &= above & below
     return mine
@@ -475,17 +489,19 @@ def test_split_deposit_and_gather_equal_the_serial_ones(
         "lower_bound": (0.0, 0.0),
         "upper_bound": (1.0, 1.0),
         "num_gridpoints": (24, 20),
-        "num_components": 2,
         "periodic": periodic,
     }
-    serial = Field(**kwargs)
+    serial = Field(UniformMesh(**kwargs), num_components=2)
     serial.scatter(positions, values, weighting)
 
     field = Field(
-        comm=comm,
-        domain_decomposition=decomposition,
-        num_ghost_points=weighting.halo,
-        **kwargs,
+        UniformMesh(
+            comm=comm,
+            domain_decomposition=decomposition,
+            num_ghost_points=weighting.halo,
+            **kwargs,
+        ),
+        num_components=2,
     )
     mine = _own_markers(field, positions)
     assert comm.allreduce(int(mine.sum())) == positions.shape[1]
@@ -511,13 +527,15 @@ def test_split_deposit_and_gather_equal_the_serial_ones(
 @pytest.mark.mpi(min_size=2)
 def test_a_weighting_wider_than_the_halo_raises() -> None:
     field = Field(
-        ndim=2,
-        lower_bound=(0.0, 0.0),
-        upper_bound=(1.0, 1.0),
-        num_gridpoints=(24, 20),
-        comm=MPI.COMM_WORLD,
-        domain_decomposition=[True, False],
-        num_ghost_points=1,
+        UniformMesh(
+            ndim=2,
+            lower_bound=(0.0, 0.0),
+            upper_bound=(1.0, 1.0),
+            num_gridpoints=(24, 20),
+            comm=MPI.COMM_WORLD,
+            domain_decomposition=[True, False],
+            num_ghost_points=1,
+        )
     )
     positions = np.full((2, 1), 0.5)
     field.scatter(positions, 1.0)  # linear needs one halo node
@@ -571,12 +589,11 @@ def test_split_density_equals_the_serial_one(
         "lower_bound": (0.0, 0.0),
         "upper_bound": (1.0, 1.0),
         "num_gridpoints": (24, 20),
-        "num_components": 3,
         "periodic": periodic,
     }
-    serial = Field(**kwargs)
+    serial = Field(UniformMesh(**kwargs), num_components=3)
     serial.deposit_density(positions, values, weighting)
-    grid = Field(comm=comm, domain_decomposition=decomposition, **kwargs)
+    grid = UniformMesh(comm=comm, domain_decomposition=decomposition, **kwargs)
     field = Field.on_grid(grid, num_components=3, num_ghost_points=weighting.halo)
     assert field.distributed == (comm.Get_size() > 1)
     mine = _own_markers(field, positions)
@@ -612,17 +629,17 @@ def test_moving_the_cuts_keeps_the_values_and_the_gather() -> None:
     def exact(p: np.ndarray) -> np.ndarray:
         return 9 * p[0] * (shape[0] - 1) + p[1] * (shape[1] - 1)
 
-    owners = field.domain_decomposition_class.position_decomposition(
-        (0.0, 0.0), (1.0, 1.0), shape
-    )
     # the first block takes two nodes, the others share the rest
     rest = [2 + (shape[0] - 2) * k // (size - 1) for k in range(size)]
     cuts = ((0, *rest[:-1], shape[0]), None)
     for setting in (None, cuts, None):
         field.set_node_cuts(setting)
+        owners = field.mesh.domain_decomposition_class.position_decomposition(
+            (0.0, 0.0), (1.0, 1.0), shape
+        )
         rank = comm.Get_rank()
         if setting is not None:
-            assert field.proc_index_bounds[0] == cuts[0][rank : rank + 2]
+            assert field.mesh.proc_index_bounds[0] == cuts[0][rank : rank + 2]
         assert np.array_equal(xp.to_numpy(field.to_ndarray()).squeeze(), data)
         mine = points[:, owners.owned_mask(points)]
         found = xp.to_numpy(field.gather(mine)).ravel()
@@ -648,7 +665,7 @@ def test_a_field_on_a_cut_grid_takes_its_blocks() -> None:
     cuts = ((0, 2, *range(6, shape[0], 4)[: size - 2], shape[0]), None)
     grid.set_node_cuts(cuts)
     field = Field.on_grid(grid, num_components=2)
-    assert field.proc_index_bounds == grid.proc_index_bounds
+    assert field.mesh.proc_index_bounds == grid.proc_index_bounds
     assert tuple(field.field_data.layout.index_bounds[0]) == grid.proc_index_bounds[0]
 
 
@@ -659,13 +676,15 @@ def test_ranks_without_markers_gather_and_deposit_nothing(weighting) -> None:
     comm = MPI.COMM_WORLD
     size = comm.Get_size()
     field = Field(
-        ndim=2,
-        lower_bound=(0.0, 0.0),
-        upper_bound=(1.0, 1.0),
-        num_gridpoints=(8 * size + 1, 9),
-        num_ghost_points=2,
-        comm=comm,
-        domain_decomposition=(True, False),
+        UniformMesh(
+            ndim=2,
+            lower_bound=(0.0, 0.0),
+            upper_bound=(1.0, 1.0),
+            num_gridpoints=(8 * size + 1, 9),
+            num_ghost_points=2,
+            comm=comm,
+            domain_decomposition=(True, False),
+        )
     )
     count = 5 if comm.Get_rank() == 0 else 0
     # inside the first block of every decomposition, away from its edges

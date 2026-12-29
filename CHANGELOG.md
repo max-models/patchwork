@@ -7,6 +7,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `allocate_field(name, num_components=3)` on an `AMRHierarchy`: vectors and tensors on a last axis that is never split. Halo
+  exchange, restriction, accumulation, regridding, rebalancing, deposit, interpolation, integrals, files and `to_xarray` treat
+  each component as a scalar field, to the last bit, and one exchange sends as many messages as for a scalar field.
+- `AMRHierarchy.storage(name)`: a field's values on a rank as one array over all its patches (`FieldStorage`). The methods of the
+  hierarchy take a storage instead of a name, also one that is registered nowhere (`FieldStorage.like`).
+- `UniformMesh`: the uniform grid of a `Field`, which several fields share. It is an mpiarray `Grid` that does not change.
+  `patchwork.fields.mesh` has the interfaces `Mesh` and `FieldStorage` with all that `Field` asks of a mesh.
+- The scaling campaign is ready for a cluster: a SLURM preset for Pitagora (`profiling/clusters/`), a smoke test of every kind
+  of run (`benchmarks/scaling/smoke.toml`), runs with 4 threads per rank, and `benchmarks/scaling/report.py` with time,
+  efficiency, ratio to AMReX and peak memory of a rank. The Poisson case runs the multigrid split over the ranks instead of PETSc.
 - `warm_start=k` of `MultigridBackend`, `DistributedMultigridBackend` and `CellMultigridBackend`: each solve starts from the
   combination of the last `k` solutions with the smallest residual (`patchwork.solvers.warm_start`). A smooth source that
   moves 0.2 cells per step takes 2 iterations instead of 5 with `k=6`; the noise of particles gains 0 to 1. Off by default.
@@ -84,6 +94,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `Field` has a mesh instead of being a grid: `Field(UniformMesh(ndim, lower_bound, ...), num_components=3)`, and
+  `field.mesh.grid_spacing`, `field.mesh.get_grid_points()`, `field.mesh.block_grid()`, `field.mesh.comm`, ... for what was on the field.
+  `Field.on_grid` and `Field.from_array` take the same arguments as before. `Field.set_node_cuts` gives the field a new mesh.
+- Every operation on fields checks that their meshes are equal and names the difference: arithmetic between fields with other bounds or periodic
+  axes raises, where it went through before. Bounds are equal within 1e-6 of the side length, no longer within an absolute 1e-8.
+- `Field.gradient` of a split field exchanges one layer of halo nodes instead of gathering the whole field on every rank, with the
+  same bits. `gradient` and `magnitude` of a float32 field are float32.
+- NumPy ufuncs broadcast a scalar field over a vector field, as the operators do.
+- `Field.deposit_density` and `node_volumes` also exchange the halo nodes of an undivided periodic grid that has them; the charge in
+  them was lost.
 - `CellOperator(backend="auto")` counts the iterations of the compiled multigrid for each coefficient and goes on with the LU
   once its setup would have been paid for, on one rank and on several; at a new coefficient it goes back if the last one had too few solves for that.
   Before, it stayed with the multigrid on one rank and, on several, with the LU from the first solve of more than 11 iterations on.
@@ -227,6 +247,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `curve_ranks` (`placement="morton"` and `"hilbert"`) no longer leaves the rest of the curve to the last rank, which on
+  512 ranks held up to 3.3 times the mean number of cells. Every rank now takes an equal share of what is left.
 - Kernels built without OpenMP (Apple clang on macOS) skipped their loops when more than one thread was asked for: the multigrid of
   `NodalPoisson` returned a wrong potential without an error, or did not converge. They now run on one thread.
 - The halo fill gives the same bits at every number of threads also with GCC 15 for Haswell and Sapphire Rapids processors,

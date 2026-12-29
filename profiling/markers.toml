@@ -5,6 +5,7 @@
 #   scope-profiler jobs run profiling/markers.toml --variant weak --upload
 #
 # Weak scaling grows the cells per axis by sqrt(ranks) and the markers by ranks (--weak).
+# The strong case has 3072 patches for 16M markers, the weak one 48 patches and 1M markers per rank.
 # Needs mpiparticles.
 #
 # Every rank count runs patchwork and AMReX (benchmarks/amrex/cpp, with the same regions), as
@@ -18,29 +19,40 @@ name = "Markers"
 description = "mpiparticles markers on patchwork: migrate to the patches' ranks, cloud-in-cell deposit and accumulation, gather and a sort by patch and cell."
 command = ["python", "{case_dir}/run_code.py", "--profile-out", "{profile}", "{args}"]
 # the AMReX runs write one trace per rank: merged into the profile after each run
-postprocess = ["python", "{case_dir}/run_code.py", "--merge", "{run_dir}", "{profile}"]
+postprocess = ["python", "{case_dir}/run_code.py", "--merge", "{run_dir}", "{profile}", "{args}"]
 inputs = ["../benchmarks/amrex/bench_particles.py", "../benchmarks/amrex/profiled.py", "../benchmarks/amrex/run_code.py"]
 env = { OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" }
 metadata = { benchmark = "B6" }
 
 [variants.strong]
 name = "Markers, strong scaling"
-args = []
+args = ["--n", "512", "--box", "16", "--count", "16000000"]
 [variants.weak]
 name = "Markers, weak scaling"
-args = ["--weak"]
+args = ["--n", "128", "--box", "32", "--count", "1000000", "--weak"]
 
 [[launch]]
 ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
 args = ["--code", "patchwork", "--driver", "bench_particles",
-        "--ndim", "2", "--nlevels", "3", "--n", "128", "--count", "1000000", "--repeats", "5"]
+        "--ndim", "2", "--nlevels", "3", "--placement", "hilbert", "--repeats", "5"]
 sbatch = { time = "00:15:00" }
 metadata = { code = "patchwork" }
+
+# the same cores with 4 threads per rank: at most 64 ranks, so one node of 256 cores holds them
+# (the preset's node count is worked out from the ranks alone)
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64]
+args = ["--code", "patchwork", "--driver", "bench_particles",
+        "--ndim", "2", "--nlevels", "3", "--placement", "hilbert", "--repeats", "5"]
+sbatch = { time = "00:15:00", cpus_per_task = 4 }
+# srun does not pass on the job's cpus-per-task, and Open MPI's mpirun binds a rank to one core
+env = { OMP_NUM_THREADS = "4", SRUN_CPUS_PER_TASK = "4", OMPI_MCA_hwloc_base_binding_policy = "none", PRTE_MCA_hwloc_default_binding_policy = "none" }
+metadata = { code = "patchwork", threads = "4 threads" }
 
 [[launch]]
 ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
 args = ["--code", "amrex", "--driver", "bench_particles",
-        "--ndim", "2", "--nlevels", "3", "--n", "128", "--count", "1000000", "--repeats", "5"]
+        "--ndim", "2", "--nlevels", "3", "--placement", "hilbert", "--repeats", "5"]
 sbatch = { time = "00:15:00" }
 metadata = { code = "amrex" }
 

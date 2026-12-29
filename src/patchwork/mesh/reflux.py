@@ -273,6 +273,7 @@ class FluxRegister:
         for field in names:
             if hierarchy.centering(field) != "cell":
                 raise ValueError(f"field {field!r} is not cell-centered")
+            hierarchy._needs_scalar(field, "a flux register")
         records = [self._record(field) for field in names]
         weight = dt if scale is None else scale
         ndim = hierarchy.ndim

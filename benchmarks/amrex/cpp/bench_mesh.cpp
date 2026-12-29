@@ -1,6 +1,7 @@
 // AMReX side of the patchwork vs AMReX mesh benchmarks (B4, B5).
 //
-// mode=halo (B4): two levels, the base of n_cell cells per axis (boxes of at most 64),
+// mode=halo (B4): two levels, the base of n_cell cells per axis (boxes of at most
+//   `max_grid_size`, 64),
 //   the fine level over the middle half, cut into boxes of `tile` fine cells per axis.
 //   A cell field with one ghost cell; times (median of `repeats`) of filling the ghosts
 //   (FillBoundary on the base, FillPatchTwoLevels with bilinear interpolation on the
@@ -104,13 +105,13 @@ class Moving : public AmrMesh {
 
 PhysBCFunctNoOp noop;
 
-int halo_mode(int n_cell, int tile, int repeats) {
+int halo_mode(int n_cell, int tile, int repeats, int max_grid_size) {
     RealBox rb({AMREX_D_DECL(0., 0., 0.)}, {AMREX_D_DECL(1., 1., 1.)});
     Array<int, AMREX_SPACEDIM> periodic{AMREX_D_DECL(0, 0, 0)};
     Box domain(IntVect(0), IntVect(n_cell - 1));
     Geometry g0(domain, rb, 0, periodic), g1(amrex::refine(domain, 2), rb, 0, periodic);
     BoxArray b0(domain);
-    b0.maxSize(64);
+    b0.maxSize(max_grid_size);
     Box fine = amrex::refine(amrex::grow(domain, -n_cell / 4), 2);
     BoxArray b1(fine);
     b1.maxSize(tile);
@@ -128,14 +129,18 @@ int halo_mode(int n_cell, int tile, int repeats) {
     const double cells = bench::local_cells(b0, d0) + bench::local_cells(b1, d1);
     bench::Phases phases;
     for (int r = 0; r <= repeats; ++r) {
+        // between barriers, as the patchwork driver: the time of the slowest rank
+        ParallelDescriptor::Barrier();
         double t0 = now();
         phases.next(r ? "b4.fill" : "b4.first_fill", cells);
         u0.FillBoundary(g0.periodicity());
         amrex::FillPatchTwoLevels(u1, 0.0, {&u0}, {0.0}, {&u1}, {0.0}, 0, 0, 1, g0, g1,
                                   noop, 0, noop, 0, IntVect(2), interp, bcs, 0);
+        if (r) ParallelDescriptor::Barrier();
         double t1 = now();
         if (r) phases.next("b4.restrict", cells);
         amrex::average_down(u1, u0, g1, g0, 0, 1, 2);
+        ParallelDescriptor::Barrier();
         phases.stop();
         double t2 = now();
         if (r) {
@@ -143,12 +148,14 @@ int halo_mode(int n_cell, int tile, int repeats) {
             restrict.push_back(t2 - t1);
         }
     }
-    amrex::Print() << "{\"code\": \"amrex\", \"mode\": \"halo\", \"ndim\": " << AMREX_SPACEDIM
+    const double peak = bench::peak_mb();
+    amrex::Print() << "{\"code\": \"amrex\", \"mode\": \"halo\", \"ranks\": "
+                   << ParallelDescriptor::NProcs() << ", \"ndim\": " << AMREX_SPACEDIM
                    << ", \"n_cell\": " << n_cell << ", \"tile\": " << tile
                    << ", \"patches\": " << b0.size() + b1.size()
                    << ", \"fine_patches\": " << b1.size() << ", \"cells\": "
                    << b0.numPts() + b1.numPts() << ", \"fill_s\": " << median(fill)
-                   << ", \"restrict_s\": " << median(restrict) << "}\n";
+                   << ", \"restrict_s\": " << median(restrict) << ", \"peak_mb\": " << peak << "}\n";
     return 0;
 }
 
@@ -260,11 +267,12 @@ int main(int argc, char* argv[]) {
         ParmParse pp;
         std::string mode = "halo";
         int n_cell = 128, tile = 32, repeats = 20, steps = 20, max_level = 4,
-            blocking_factor = 2;
+            blocking_factor = 2, max_grid_size = 64;
         Real threshold = 10.0;
         pp.query("mode", mode);
         pp.query("n_cell", n_cell);
         pp.query("tile", tile);
+        pp.query("max_grid_size", max_grid_size);
         pp.query("repeats", repeats);
         pp.query("steps", steps);
         pp.query("max_level", max_level);
@@ -272,7 +280,7 @@ int main(int argc, char* argv[]) {
         pp.query("blocking_factor", blocking_factor);
         bench::Profile profile(pp);
         if (mode == "halo") {
-            halo_mode(n_cell, tile, repeats);
+            halo_mode(n_cell, tile, repeats, max_grid_size);
         } else {
             regrid_mode(steps, max_level, threshold, blocking_factor);
         }

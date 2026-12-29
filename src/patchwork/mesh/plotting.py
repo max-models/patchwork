@@ -138,6 +138,7 @@ def plot_patches(
     rank = hierarchy.comm.Get_rank()
     gathered: dict[int, Any] = {}
     if field is not None:
+        hierarchy._needs_scalar(field, "plot_patches")
         for patch in hierarchy:
             gathered[id(patch)] = hierarchy.gather(patch, field, root=root)
     if rank != root:
