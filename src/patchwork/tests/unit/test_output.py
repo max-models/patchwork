@@ -26,7 +26,7 @@ from patchwork import (
     TokamakMap,
 )
 from patchwork.mesh import output
-from patchwork.tests.unit._mpi_output_job import build, differences
+from patchwork.tests.unit._mpi_output_job import FIELDS, build, differences
 
 COMM = mpa.default_comm()
 SIZE = COMM.Get_size()
@@ -419,7 +419,8 @@ def test_the_file_read_without_patchwork(path) -> None:
     mesh.save(path)
     with h5py.File(path, "r", locking=False) as handle:
         boxes = handle["boxes"][()]
-        for name, stored in (("n", "n"), ("phi", "phi"), ("flux/x", "flux%2Fx")):
+        stored_names = {"n": "n", "phi": "phi", "flux/x": "flux%2Fx", "e": "e"}
+        for name, stored in stored_names.items():
             assert handle[f"fields/{stored}"].ndim == 1
             for number, start in enumerate(handle[f"offsets/{stored}"][()]):
                 patch = next(
@@ -760,11 +761,13 @@ def test_a_patch_as_a_dataset() -> None:
     mesh = build(COMM)
     patch = mesh.patches_at_level(2)[0]
     data = mesh.to_xarray(patch=patch, length_units="m")
-    assert set(data.data_vars) == {"n", "phi", "flux/x", "a", "count"}
+    assert set(data.data_vars) == set(FIELDS)
     assert data["n"].dims == ("x", "y")
     assert data["phi"].dims == ("x_node", "y_node")
     assert data["flux/x"].dims == ("x_node", "y")
     assert data["a"].dims == ("x", "y_node")
+    assert data["velocity"].dims == ("x", "y", "component_3")
+    assert data["e"].dims == ("x_node", "y_node", "component_2")
     for name in data.data_vars:
         np.testing.assert_array_equal(data[name], mesh.gather(patch, name))
         assert data[name].dtype == mesh.gather(patch, name).dtype

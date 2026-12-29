@@ -159,6 +159,7 @@ class StaggeredTransfer:
                 raise ValueError(
                     f"field {name!r} is {centering}-centered, expected {wanted}"
                 )
+            self.hierarchy._needs_scalar(name, f"the transfer of {self.kind} values")
         return tuple(names)
 
     # Transfers -----------------------------------------------------------------#

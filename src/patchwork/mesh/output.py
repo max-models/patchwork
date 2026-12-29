@@ -177,9 +177,11 @@ def _header(hierarchy: AMRHierarchy, groups: list[tuple[int, ...]]) -> str:
     )
 
 
-def _point_shape(patch: Patch, nodal: Sequence[bool]) -> tuple[int, ...]:
-    """The number of values of a field on a patch, by axis."""
-    return tuple(n + on for n, on in zip(patch.shape, nodal, strict=True))
+def _size(patch: Patch, spec: dict[str, Any]) -> int:
+    """The number of values of a field on a patch."""
+    nodal = staggering(spec["centering"], len(patch.shape))
+    points = math.prod(n + on for n, on in zip(patch.shape, nodal, strict=True))
+    return points * (spec["num_components"] or 1)
 
 
 class _Description(NamedTuple):
@@ -215,14 +217,15 @@ def _describe(patches: Sequence[Patch], ndim: int) -> _Description:
     )
 
 
-def _starts(described: _Description, centering: str) -> tuple[np.ndarray, int]:
+def _starts(described: _Description, spec: dict[str, Any]) -> tuple[np.ndarray, int]:
     """Where the values of every patch start in a field's dataset, and its length.
 
     The patches are in the order of the first rank that holds them, then of their numbers.
     """
     boxes = described.boxes
-    nodal = np.array(staggering(centering, boxes.shape[1]), dtype=np.int64)
-    sizes = np.prod(boxes[:, :, 1] - boxes[:, :, 0] + nodal, axis=1)
+    nodal = np.array(staggering(spec["centering"], boxes.shape[1]), dtype=np.int64)
+    points = np.prod(boxes[:, :, 1] - boxes[:, :, 0] + nodal, axis=1)
+    sizes = points * (spec["num_components"] or 1)
     order = np.argsort(described.owners, kind="stable")
     starts = np.empty_like(sizes)
     starts[order] = np.cumsum(sizes[order]) - sizes[order]
@@ -247,7 +250,7 @@ def _write_description(
         if nodes is not None:
             handle[f"axis_nodes/{axis}"] = nodes
     for name, spec in hierarchy._field_specs.items():
-        starts, _ = _starts(described, spec["centering"])
+        starts, _ = _starts(described, spec)
         handle[f"offsets/{_dataset_name(name)}"] = starts
     group = handle.create_group("attributes")
     for key, value in attrs.items():
@@ -367,7 +370,7 @@ def _save_parallel(
         # no `with`: after an error it would close the file, and wait for the other ranks
         handle = h5py.File(path, "r+", driver="mpio", comm=comm)
         for name, spec in hierarchy._field_specs.items():
-            starts, length = _starts(described, spec["centering"])
+            starts, length = _starts(described, spec)
             # creating a dataset is collective, writing a run is not
             dataset = handle.create_dataset(
                 f"fields/{_dataset_name(name)}", shape=(length,), dtype=_dtype(spec)
@@ -449,7 +452,7 @@ def _save_gathered(
         for name, spec in hierarchy._field_specs.items():
             dataset = None
             try:
-                starts, length = _starts(described, spec["centering"])
+                starts, length = _starts(described, spec)
                 for start, run in _received_runs(hierarchy, name, starts):
                     if error is not None:
                         continue  # the ranks go on sending: none waits
@@ -631,12 +634,8 @@ def _read_field(
     if dataset is None or starts is None:
         raise KeyError(f"{handle.filename} has no values of field {name!r}")
     starts = starts[()]
-    length = sum(
-        math.prod(
-            _point_shape(p, staggering(hierarchy.centering(name), hierarchy.ndim))
-        )
-        for p in hierarchy._patches
-    )
+    spec = hierarchy._field_specs[name]
+    length = sum(_size(patch, spec) for patch in hierarchy._patches)
     if dataset.shape != (length,) or starts.shape != (len(numbers),):
         raise ValueError(
             f"{handle.filename} has {dataset.shape} values of field {name!r} and "
@@ -807,8 +806,9 @@ def _joined(
     blocks: Sequence[np.ndarray], patches: Sequence[Patch], box: IndexBox
 ) -> np.ndarray:
     """The values of several patches in one array over ``box``, NaN where no patch is."""
-    # one more point than cells along a node axis
-    extra = tuple(n - m for n, m in zip(blocks[0].shape, patches[0].shape, strict=True))
+    # one more point than cells along a node axis; a component axis follows
+    points, components = blocks[0].shape[: len(box)], blocks[0].shape[len(box) :]
+    extra = tuple(n - m for n, m in zip(points, patches[0].shape, strict=True))
     shape = tuple(hi - lo + e for (lo, hi), e in zip(box, extra, strict=True))
     places = [
         tuple(
@@ -823,7 +823,7 @@ def _joined(
     dtype = blocks[0].dtype
     if not covered.all() and dtype.kind not in "fc":
         dtype = np.dtype(float)  # integers have no NaN
-    joined = np.zeros(shape, dtype=dtype)
+    joined = np.zeros(shape + components, dtype=dtype)
     # patches that touch share nodes: the value is that of the first of them
     for place, block in reversed(list(zip(places, blocks, strict=True))):
         joined[place] = block
@@ -852,9 +852,9 @@ def _composite(
     dtype = blocks[0].dtype
     if not covered.all() and dtype.kind not in "fc":
         dtype = np.dtype(float)  # integers have no NaN
-    joined = np.zeros(shape, dtype=dtype)
+    joined = np.zeros(shape + blocks[0].shape[len(shape) :], dtype=dtype)
     for place, block, ratio in zip(places, blocks, ratios, strict=True):
-        for axis in range(block.ndim):
+        for axis in range(len(shape)):
             block = np.repeat(block, ratio, axis=axis)
         joined[place] = block
     if not covered.all():
@@ -916,6 +916,7 @@ def to_xarray(
         )
     wanted = root is None or hierarchy.comm.Get_rank() == root
     variables, coords = {}, {}
+    counts = {hierarchy.num_components(name) for name in names} - {None}
     for name in names:
         spec_centering = hierarchy.centering(name)
         blocks = [hierarchy.gather(p, name, root=root) for p in patches]
@@ -932,6 +933,10 @@ def to_xarray(
             values = _composite(blocks, patches, hierarchy.level_shape(level), ratios)
         else:
             values = _joined(blocks, patches, box) if len(patches) > 1 else blocks[0]
+        count = spec["num_components"]
+        if count is not None:
+            # by its length: fields with different numbers of components share a dataset
+            dims = (*dims, "component" if len(counts) == 1 else f"component_{count}")
         variables[name] = (dims, np.array(values), attrs)
     taken = [name for name in variables if name in coords]
     if not wanted:

@@ -630,7 +630,8 @@ def test_a_regridded_hierarchy_uses_fresh_halo_schedules_and_plans():
         assert new_halo._plan is not halo._plan
     if halo._grouped_fill is not None:
         assert new_halo._grouped_fill is not halo._grouped_fill
-    assert new_halo._local_plans is not halo._local_plans
+    if halo._local_plan is not None:
+        assert new_halo._local_plan is not halo._local_plan
     assert new_restrict._steps is not restrict._steps
     fine.exchange_halos("u")
     fine.restrict("u")

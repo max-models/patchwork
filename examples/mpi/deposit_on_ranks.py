@@ -10,7 +10,7 @@ filled from the neighbours first, so markers in a block's last cell see the next
 import numpy as np
 from maybempi import MPI
 
-from patchwork import Field
+from patchwork import Field, UniformMesh
 
 comm = MPI.COMM_WORLD
 rank, size = comm.Get_rank(), comm.Get_size()
@@ -21,17 +21,20 @@ rng = np.random.default_rng(0)
 positions = rng.random((2, 100_000))
 
 density = Field(
-    num_gridpoints=(129, 129),
-    comm=comm,
-    domain_decomposition=[True, True],
-    num_ghost_points=1,
-    **kwargs,
+    UniformMesh(
+        num_gridpoints=(129, 129),
+        comm=comm,
+        domain_decomposition=[True, True],
+        num_ghost_points=1,
+        **kwargs,
+    )
 )
-grid = density.block_grid(cpu=True)
+grid = density.mesh.block_grid(cpu=True)
 first = grid.bounds.lower_bound + grid.grid_spacing  # the first own node, per axis
 end = first + np.array(density.local.shape[:2]) * grid.grid_spacing
 last_block = [
-    density.proc_index_bounds[d][1] == density.num_gridpoints[d] for d in range(2)
+    density.mesh.proc_index_bounds[d][1] == density.mesh.num_gridpoints[d]
+    for d in range(2)
 ]
 mine = np.ones(positions.shape[1], dtype=bool)
 for d in range(2):
@@ -46,7 +49,7 @@ total = density.sum()
 density.fill_halos()
 gathered = density.gather(local)
 
-serial = Field(num_gridpoints=(129, 129), **kwargs)
+serial = Field(UniformMesh(num_gridpoints=(129, 129), **kwargs))
 serial.scatter(positions, np.ones((1, positions.shape[1])))
 error = np.abs(density.to_numpy() - serial.to_numpy()).max()
 if rank == 0:

@@ -91,10 +91,10 @@ def evaluate_field(
     data = np.asarray(field.to_numpy())
     grid_points = [
         np.asarray(xp.to_numpy(points), dtype=float)
-        for points in field.get_grid_points()
+        for points in field.mesh.get_grid_points()
     ]
-    lower = [float(bound) for bound in field.lower_bound]
-    upper = [float(bound) for bound in field.upper_bound]
+    lower = [float(bound) for bound in field.mesh.lower_bound]
+    upper = [float(bound) for bound in field.mesh.upper_bound]
 
     if component is not None:
         data = data[..., component]
@@ -121,11 +121,8 @@ def evaluate_field(
 
     # A periodic axis stores n nodes over its length; repeat the first node at
     # the upper bound so that interpolation across the seam wraps around.
-    periodic = field.periodic or (False,) * field.ndim
-    if isinstance(periodic, bool):
-        periodic = (periodic,) * field.ndim
     for dim, axis in enumerate(axes):
-        if periodic[dim] and axis in selection:
+        if field.mesh.periodic[dim] and axis in selection:
             seam = nodes.isel({axis: [0]}).assign_coords({axis: [upper[dim]]})
             nodes = xr.concat([nodes, seam], dim=axis)
 
@@ -175,7 +172,7 @@ def plot_field(
     )
     if array.ndim == 3:
         # Default to the midplane of the domain in z.
-        midplane = 0.5 * (float(field.lower_bound[2]) + float(field.upper_bound[2]))
+        midplane = float(field.mesh.midpoint[2])
         array = evaluate_field(
             field,
             {**coordinates, "z": midplane},

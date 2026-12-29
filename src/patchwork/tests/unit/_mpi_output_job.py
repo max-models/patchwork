@@ -24,13 +24,15 @@ WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
 RANK = WORLD.Get_rank()
 
-#: Fields of every kind of centering, type, halo and split.
+#: Fields of every kind of centering, type, halo, split and number of components.
 FIELDS = {
     "n": {"conservative": True, "units": "m^-3", "long_name": "Density"},
     "phi": {"centering": "node", "halo": 2, "dtype": np.float32},
     "flux/x": {"centering": "x-face", "split": 1},
     "a": {"centering": "x-edge", "dtype": complex, "split": None},
     "count": {"dtype": np.int64, "halo": 0},
+    "velocity": {"num_components": 3},
+    "e": {"centering": "node", "num_components": 2, "split": 1},
 }
 #: Level, box and ranks (one, some or all) of the fine patches.
 PATCHES = (
@@ -55,6 +57,8 @@ def values(patch, name: str) -> np.ndarray:
             strict=True,
         )
     )
+    if "num_components" in kind:
+        shape += (kind["num_components"],)
     dtype = np.dtype(kind.get("dtype", float))
     if dtype.kind == "i":
         return random.integers(-(2**62), 2**62, shape)
