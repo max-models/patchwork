@@ -198,6 +198,24 @@ def test_a_restart_on_another_number_of_ranks(
         assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr
 
 
+@pytest.mark.parametrize("ranks", [pytest.param(2, marks=pytest.mark.slow), 3])
+def test_ratios_per_axis_and_level_on_several_ranks(ranks: int) -> None:
+    """Halos, restriction, regrid and markers as on one rank (see the job)."""
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    job = Path(__file__).with_name("_mpi_ratio_job.py")
+    result = subprocess.run(
+        [MPIRUN, "-n", str(ranks), "--oversubscribe", sys.executable, str(job)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=env,
+    )
+    assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
+
+
 @pytest.mark.parametrize(
     ("place", "rank"),
     [
