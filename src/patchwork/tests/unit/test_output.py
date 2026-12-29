@@ -25,6 +25,7 @@ from patchwork import (
     CoordinateMap,
     CoreDiscMap,
     FluxSurfaceMap,
+    MillerMap,
     SquareRingMap,
     TableMap,
     TokamakMap,
@@ -240,6 +241,12 @@ REGISTERED = {
     "flux surfaces": flux_surfaces,
     "torus of flux surfaces": lambda: flux_surfaces(3),
     "square ring": lambda: SquareRingMap(center=(0.1, 1.0 / 3.0)),
+    "miller ring": lambda: MillerMap(
+        2, major_radius=1.7, minor_radius=0.5, elongation=1.6, inner=0.3
+    ),
+    "miller torus": lambda: MillerMap(
+        3, major_radius=1.7, minor_radius=0.5, triangularity=0.4, inner=0.3
+    ),
     "table of a map": lambda: TableMap(CoreDiscMap(2), (24, 24)),
     "table of a function": lambda: TableMap(
         Miller(1.7).physical, (12, 16), bounds=Miller.bounds, periodic=(False, True)

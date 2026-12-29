@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `MillerMap` (`map="miller"`): a Miller D-shaped ring in 2D and its torus in 3D, written as
+  one `physical` formula with the derived Jacobian and inverse, registered for files, with a
+  second-order Poisson solve and the tutorial "A Miller D-shaped domain".
 - `kernels/linear_cell.hpp` (the cell of a position on a uniform axis, without a branch, for vectorised loops in float or double)
   and `kernels/whitney_cell.hpp` (the edge weights of `whitney_cell.cuh` in C++), for C++ kernels of other packages.
 - `patchwork_open_cell` in `kernels/linear_cell.cuh`: the cell without a clamp of the fraction, which continues the field beyond the ends.
