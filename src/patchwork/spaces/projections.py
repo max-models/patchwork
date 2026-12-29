@@ -18,9 +18,10 @@ conforming field.
 
 `project` gives the L² projection instead: the conforming field (hanging
 entities constrained) closest to the given one in the norm of the space's
-mass matrix, lumped or consistent, Cartesian or over the rings of an r–z
-hierarchy. It reproduces a field of the space exactly with the consistent
-mass.
+mass matrix, lumped or consistent, Cartesian, over the rings of an r–z
+hierarchy, or on a mapped hierarchy. It reproduces a field of the space
+exactly with the consistent mass (up to the mapped mass' three-point
+quadrature: pass ``order=3`` to match it and reproduce exactly).
 
 The degrees of freedom do not depend on the metric (they are integrals in the
 plane of the coordinates); the metric enters through the mass matrices only.
@@ -40,7 +41,7 @@ from patchwork.spaces.cells import CompositeCells
 from patchwork.spaces.edges import CompositeEdges
 from patchwork.spaces.faces import CompositeFaces
 from patchwork.spaces.leaves import span_along, span_rows
-from patchwork.spaces.mass import cylindrical
+from patchwork.spaces.mass import corner_bits, cylindrical, edge_corners
 from patchwork.spaces.nodes import CompositeNodes
 
 #: A scalar field ``f(x, y, ...)`` or a vector one returning a component per axis.
@@ -89,6 +90,182 @@ def _vector(function: Field, points: np.ndarray) -> list[np.ndarray]:
         np.broadcast_to(np.asarray(part, dtype=float), (points.shape[0],))
         for part in value
     ]
+
+
+#: How far inside a cell the map is evaluated on a map with kinks, relative
+#: to the cell; the same margin as the mapped masses take for a vertex rule.
+_MAPPED_KINK_MARGIN = 1.0e-6
+
+
+def _is_mapped(space: Space) -> bool:
+    """Whether the space lives on a mapped hierarchy."""
+    if isinstance(space, CompositeCells | CompositeNodes):
+        return space.mapped
+    return space.nodes.mapped
+
+
+def _node_basis(ndim: int, points: np.ndarray) -> np.ndarray:
+    """The node basis at the unit-box points, ``(q, 2**ndim)``."""
+    bits = corner_bits(ndim)
+    return np.prod(
+        np.where(bits[None, :, :] == 1, points[:, None, :], 1.0 - points[:, None, :]),
+        axis=2,
+    )
+
+
+def _edge_basis(ndim: int, axis: int, points: np.ndarray) -> np.ndarray:
+    """The edge basis along ``axis``: a constant along it, hats across, ``(q, 2**(d-1))``."""
+    bits = corner_bits(ndim)[[start for start, _ in edge_corners(ndim, axis)]]
+    others = [other for other in range(ndim) if other != axis]
+    return np.prod(
+        np.where(
+            bits[None, :, others] == 1,
+            points[:, None, others],
+            1.0 - points[:, None, others],
+        ),
+        axis=2,
+    )
+
+
+def _face_basis(points: np.ndarray, axis: int) -> np.ndarray:
+    """The face basis normal to ``axis``: a hat along it, constant across, ``(q, 2)``."""
+    return np.stack((1.0 - points[:, axis], points[:, axis]), axis=1)
+
+
+def _jacobian_det(jacobian: np.ndarray) -> np.ndarray:
+    """The determinant of a Jacobian ``(d, d, ...)``, elementwise by dimension."""
+    ndim = jacobian.shape[0]
+    if ndim == 1:
+        return jacobian[0, 0]
+    if ndim == 2:
+        return jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
+    a, b, c = jacobian[0]
+    d, e, f = jacobian[1]
+    g, h, i = jacobian[2]
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+
+
+def _jacobian_inverse(jacobian: np.ndarray, determinant: np.ndarray) -> np.ndarray:
+    """The inverse of a Jacobian ``(d, d, ...)``, elementwise by dimension."""
+    ndim = jacobian.shape[0]
+    inverse = np.empty_like(jacobian)
+    if ndim == 1:
+        inverse[0, 0] = 1.0 / determinant
+        return inverse
+    if ndim == 2:
+        a, b = jacobian[0, 0], jacobian[0, 1]
+        c, d = jacobian[1, 0], jacobian[1, 1]
+        inverse[0, 0] = d / determinant
+        inverse[0, 1] = -b / determinant
+        inverse[1, 0] = -c / determinant
+        inverse[1, 1] = a / determinant
+        return inverse
+    a, b, c = jacobian[0]
+    d, e, f = jacobian[1]
+    g, h, i = jacobian[2]
+    inverse[0, 0] = (e * i - f * h) / determinant
+    inverse[0, 1] = (c * h - b * i) / determinant
+    inverse[0, 2] = (b * f - c * e) / determinant
+    inverse[1, 0] = (f * g - d * i) / determinant
+    inverse[1, 1] = (a * i - c * g) / determinant
+    inverse[1, 2] = (c * d - a * f) / determinant
+    inverse[2, 0] = (d * h - e * g) / determinant
+    inverse[2, 1] = (b * g - a * h) / determinant
+    inverse[2, 2] = (a * e - b * d) / determinant
+    return inverse
+
+
+def _add_load(load: np.ndarray, columns: np.ndarray, contribution: np.ndarray) -> None:
+    """Add per-cell, per-quadrature-point contributions ``(m, q, k)`` to ``load``."""
+    points = contribution.shape[1]
+    rows = np.repeat(columns, points, axis=0)
+    flat = contribution.reshape(-1, columns.shape[1])
+    for j in range(columns.shape[1]):
+        load += np.bincount(rows[:, j], weights=flat[:, j], minlength=load.size)
+
+
+def _mapped_quadrature(
+    space: Space, order: int
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """The Gauss rule and map data of every mapped leaf cell.
+
+    Returns ``points`` ``(q, d)``, ``weights`` ``(q,)``, ``measure`` ``(m, q)``
+    (including the quadrature weights and the logical cell volume), ``where``
+    physical points ``(m q, d)``, ``jacobian`` ``(d, d, m, q)``,
+    ``determinant`` ``(m, q)`` and ``span`` ``(m, d)``.
+    """
+    if isinstance(space, CompositeCells | CompositeNodes):
+        hierarchy = space.hierarchy
+        lower, span = space.logical_lower, space.logical_span
+    else:
+        nodes = space.nodes
+        hierarchy = nodes.hierarchy
+        lower, span = nodes.logical_lower, nodes.logical_span
+    mapping = hierarchy.map
+    assert mapping is not None
+    ndim = lower.shape[1]
+    count = lower.shape[0]
+    points, weights = _tensor(order, ndim)
+    if any(len(lines) for lines in getattr(mapping, "kinks", ())):
+        points = np.clip(points, _MAPPED_KINK_MARGIN, 1.0 - _MAPPED_KINK_MARGIN)
+    logical = lower[:, None, :] + span[:, None, :] * points[None, :, :]
+    flat = logical.reshape(-1, ndim)
+    coordinates = tuple(flat[:, axis] for axis in range(ndim))
+    where = np.column_stack(hierarchy.physical_points(coordinates))
+    jacobian = np.asarray(mapping.jacobian(coordinates), dtype=float).reshape(
+        ndim, ndim, count, -1
+    )
+    determinant = _jacobian_det(jacobian)
+    measure = determinant * np.prod(span, axis=1)[:, None] * weights[None, :]
+    return points, weights, measure, where, jacobian, determinant, span
+
+
+def _mapped_load(space: Space, function: Field, metric: str, order: int) -> np.ndarray:
+    """The load ``b_i = int f . Lambda_i dV`` of the mapped spaces."""
+    if isinstance(space, CompositeCells):
+        raise TypeError("mapped cells are projected by their integrals")
+    hierarchy = (
+        space.hierarchy if isinstance(space, CompositeNodes) else space.nodes.hierarchy
+    )
+    cylindrical(hierarchy, metric)
+    points, weights, measure, where, jacobian, determinant, span = _mapped_quadrature(
+        space, order
+    )
+    ndim = span.shape[1]
+    count, q = measure.shape
+    if isinstance(space, CompositeNodes):
+        values = _scalar(function, where).reshape(count, q)
+        basis = _node_basis(ndim, points)
+        contribution = (values * measure)[:, :, None] * basis[None, :, :]
+        load = np.zeros(space.num_nodes)
+        _add_load(load, space.cell_corners, contribution)
+        return load
+    components = np.stack([part.reshape(count, q) for part in _vector(function, where)])
+    if isinstance(space, CompositeEdges):
+        inverse = _jacobian_inverse(jacobian, determinant)
+        # J^-1 f: the physical vector in logical components of the 1-form
+        covector = np.einsum("aimq,imq->amq", inverse, components)
+        load = np.zeros(space.num_edges)
+        per_axis = 2 ** (ndim - 1)
+        for axis in range(ndim):
+            weight = covector[axis] * measure / span[:, axis, None]
+            basis = _edge_basis(ndim, axis, points)
+            contribution = weight[:, :, None] * basis[None, :, :]
+            columns = space.cell_edges[:, axis * per_axis : (axis + 1) * per_axis]
+            _add_load(load, columns, contribution)
+        return load
+    # faces: the flux of J^T f through each logical face, times its span
+    flux = np.einsum("iamq,imq->amq", jacobian, components)
+    load = np.zeros(space.num_faces)
+    for axis in range(ndim):
+        weight = flux[axis] * span[:, axis, None] * weights[None, :]
+        basis = _face_basis(points, axis)
+        contribution = weight[:, :, None] * basis[None, :, :]
+        columns = space.cell_faces[:, [2 * axis, 2 * axis + 1]]
+        _add_load(load, columns, contribution)
+    return load
 
 
 def _space_kind(space: Any) -> str:
@@ -349,7 +526,7 @@ def _ring_weights(
         "conforming": r"P = T_{:, \mathrm{free}}: \text{ the hanging entities constrained}",
     },
     assumptions=(
-        "the load by Gauss quadrature in every leaf cell, `order` points per axis; the measure the plane's or the rings' ($2\\pi r\\,dr\\,dz$)",
+        "the load by Gauss quadrature in every leaf cell, `order` points per axis; the measure the plane's, the rings' ($2\\pi r\\,dr\\,dz$), or the map's ($\\det DF$ with its metric weights)",
         "the consistent mass reproduces a field of the space; the lumped one gives the diagonal (finite-difference) approximation",
     ),
 )
@@ -365,47 +542,58 @@ def project(
 
     ``function`` as for `interpolate`. Solves the mass system of the space
     (``lumped`` or consistent, ``metric`` ``"cartesian"`` or ``"cylindrical"``)
-    on the entities that do not hang and fills the hanging ones (``T``). The
-    lumped ring mass is refused on a mesh that touches the axis, where the
-    vertex quadrature of ``2 pi r`` vanishes. On cells, the mean of the field over every leaf cell times its (Cartesian)
-    volume, in the metric's measure.
+    on the entities that do not hang and fills the hanging ones (``T``).
+    On a mapped hierarchy the load and the mass carry the map's Jacobian and
+    metric weights; the mapped mass uses three points per axis, so pass
+    ``order=3`` to reproduce a field of the space exactly there. The lumped
+    ring mass is refused on a mesh that touches the axis, where the vertex
+    quadrature of ``2 pi r`` vanishes. On cells, the mean of the field over
+    every leaf cell times its volume, in the metric's measure.
     """
     _space_kind(space)
-    from patchwork.spaces.mass import require_unmapped
-
-    require_unmapped(space, "the L2 projection")
     hierarchy = (
         space.hierarchy
         if isinstance(space, CompositeNodes | CompositeCells)
         else space.nodes.hierarchy
     )
-    if (
-        lumped
-        and not isinstance(space, CompositeCells)
-        and cylindrical(hierarchy, metric)
-        and hierarchy.on_axis
-    ):
-        raise ValueError(
-            "the lumped ring mass gives the entities on the axis no mass (2 pi r = 0 "
-            "there): project with lumped=False on a mesh that touches the axis"
-        )
-    centers, sizes = _cells_of(space)
-    points, cells, weights = _cell_points(centers, sizes, order)
-    weights = _ring_weights(space, points, weights, metric)
-    if isinstance(space, CompositeCells):
-        measure = np.bincount(cells, weights, minlength=space.num_cells)
-        integral = np.bincount(
-            cells, weights * _scalar(function, points), minlength=measure.size
-        )
-        return integral / measure * np.prod(sizes, axis=1)
-    if isinstance(space, CompositeNodes):
-        load = space.evaluation(points.T).T @ (weights * _scalar(function, points))
+    if _is_mapped(space):
+        if isinstance(space, CompositeCells):
+            cylindrical(hierarchy, metric)
+            return _mapped_cell_integrals(space, function, order)
+        load = _mapped_load(space, function, metric, order)
     else:
-        components = _vector(function, points)
-        load = sum(
-            matrix.T @ (weights * part)
-            for matrix, part in zip(space.evaluation(points.T), components, strict=True)
-        )
+        from patchwork.spaces.mass import require_unmapped
+
+        require_unmapped(space, "the L2 projection")
+        if (
+            lumped
+            and not isinstance(space, CompositeCells)
+            and cylindrical(hierarchy, metric)
+            and hierarchy.on_axis
+        ):
+            raise ValueError(
+                "the lumped ring mass gives the entities on the axis no mass (2 pi r = 0 "
+                "there): project with lumped=False on a mesh that touches the axis"
+            )
+        centers, sizes = _cells_of(space)
+        points, cells, weights = _cell_points(centers, sizes, order)
+        weights = _ring_weights(space, points, weights, metric)
+        if isinstance(space, CompositeCells):
+            measure = np.bincount(cells, weights, minlength=space.num_cells)
+            integral = np.bincount(
+                cells, weights * _scalar(function, points), minlength=measure.size
+            )
+            return integral / measure * np.prod(sizes, axis=1)
+        if isinstance(space, CompositeNodes):
+            load = space.evaluation(points.T).T @ (weights * _scalar(function, points))
+        else:
+            components = _vector(function, points)
+            load = sum(
+                matrix.T @ (weights * part)
+                for matrix, part in zip(
+                    space.evaluation(points.T), components, strict=True
+                )
+            )
     mass = space.mass(lumped=lumped, metric=metric)
     reduction = sparse.csr_matrix(space.reduction)
     free = np.nonzero(~np.asarray(space.hanging))[0]

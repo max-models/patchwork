@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `project` on a mapped hierarchy: the L2 projection of nodes, edges and faces with the mapped
+  mass, consistent or lumped, and of cells by their mapped integrals, in 2D and 3D and on refined
+  patches. It reproduces a field of the space to the mapped mass' three-point quadrature.
 - `kernels/patch_markers.hpp` and `.cuh`: the patch of one marker, the linear gather and the deposit there, for kernels of
   other packages that do several things with a marker in one pass; `AMRHierarchy.kernel_arguments` gives them the patches.
   New tutorial `Your own marker kernel`. The gather on 2D and 3D meshes with a periodic axis takes less than half the time.
