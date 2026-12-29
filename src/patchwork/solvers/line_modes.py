@@ -186,7 +186,7 @@ class LineModes:
         box = np.empty(values.size)
         box[self._place] = values
         axes = tuple(range(1, len(self._shape)))
-        modes = scipy.fft.rfftn(box.reshape(self._shape), axes=axes)
+        modes = np.asarray(scipy.fft.rfftn(box.reshape(self._shape), axes=axes))
         # per mode, the real and the imaginary part as two right-hand sides
         parts = np.ascontiguousarray(modes.reshape(layers, -1).T).view(float)
         parts = np.matmul(matrices, parts.reshape(self.num_modes, layers, 2))
