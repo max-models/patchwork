@@ -167,6 +167,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Geometric multigrid on mapped patches evaluates the coarse interpolant in the prolongation
+  at the fine nodes' logical lattice positions instead of inverting the map there: on the
+  tokamak and core-disc maps with one refined patch the setup falls from 0.85 to 0.26 s
+  (3.3 times) and from 0.73 to 0.18 s (4.1 times), with the same solves and iterations; on the
+  annulus the setup and the solve are unchanged.
 - `CutCellOperator` builds its least-squares gradients, interface records and reaction weights for all groups at once
   instead of looping over groups and quadrature samples in Python, and skips the surface root search where the recorded
   surface point and distance are not read. On a 2D 128 x 128 disk the operator setup falls from 760 to 205 ms and the
