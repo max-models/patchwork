@@ -473,6 +473,9 @@ class CellMultigrid:
     (the default, fast in NumPy) or multicolour Gauss--Seidel. Symmetric
     operators use CG, unsymmetric ones GMRES, both from zero to ``rtol``.
 
+    The base level is coarsened until it has at most ``coarsest_unknowns`` cells, which
+    are solved directly. A large limit is slow in 3D: the LU of 32768 cells takes 20 s.
+
     A CuPy right-hand side is solved on the device by the same iterations. The levels
     go on there until the coarsest has a dense inverse (`COARSEST_UNKNOWNS`), however
     large ``coarsest_unknowns`` is: its LU would run on the host in every cycle.
@@ -631,7 +634,7 @@ class CellMultigrid:
         rtol: float = 1.0e-10,
         max_iterations: int = 200,
         smoothing_steps: int = 1,
-        coarsest_unknowns: int = 65536,
+        coarsest_unknowns: int = COARSEST_UNKNOWNS,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
         warm_start: int = 0,
@@ -968,7 +971,7 @@ class CellMultigridBackend:
         rtol: float = 1.0e-10,
         max_iterations: int = 200,
         smoothing_steps: int = 1,
-        coarsest_unknowns: int = 65536,
+        coarsest_unknowns: int = COARSEST_UNKNOWNS,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
         warm_start: int = 0,
@@ -2306,7 +2309,7 @@ class CellOperator:
                 return None
             if (
                 backend.smoother != "chebyshev"
-                or backend.coarsest_unknowns != 65536
+                or backend.coarsest_unknowns != COARSEST_UNKNOWNS
                 or backend.num_threads is not None
             ):
                 return None
@@ -3646,9 +3649,7 @@ class CellOperator:
             coarse_fine=self.coarse_fine,
             cells=self.cells,
             rtol=self.rtol,
-            backend=CellMultigridBackend(
-                **options, coarsest_unknowns=COARSEST_UNKNOWNS
-            ),
+            backend=CellMultigridBackend(**options),
         )
         self._beside = (general, current)
         return general

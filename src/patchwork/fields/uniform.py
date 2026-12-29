@@ -273,10 +273,17 @@ class UniformMesh(Grid):
             grid = self._block_grids[key] = self._make_block_grid(cpu, inside_domain)
         return grid
 
-    # The interface `Mesh` -----------------------------------------------------#
+    # For `Field` --------------------------------------------------------------#
 
-    def create_storage(self, num_components: int, dtype: Any) -> UniformStorage:
+    def create_storage(
+        self, num_components: int, dtype: Any, name: str | None = None
+    ) -> UniformStorage:
         """Return zeros on the nodes, ``num_components`` values on each."""
+        if name is not None:
+            raise ValueError(
+                f"a UniformMesh keeps no fields by name, got name={name!r}: only an "
+                "AMRHierarchy does, to move them in a regrid"
+            )
         layout = self.layout(num_components)
         return UniformStorage(self, mpa.zeros(dtype=dtype, layout=layout))
 
@@ -307,7 +314,7 @@ class UniformMesh(Grid):
         if other is self:
             return None
         if not isinstance(other, UniformMesh):
-            return f"a uniform grid and a {type(other).__name__}"
+            return f"UniformMesh and {type(other).__name__}"
         if self.ndim != other.ndim:
             return f"ndim {self.ndim} and {other.ndim}"
         for name in ("lower_bound", "upper_bound"):
@@ -353,6 +360,35 @@ class UniformStorage:
         """This rank's stored block, halo nodes included."""
         return self.array.local_with_halos
 
+    @property
+    def name(self) -> None:
+        """None: the mesh keeps no fields."""
+        return None
+
+    @property
+    def block(self) -> DistributedArray:
+        """The distributed array: every rank holds one block of the grid."""
+        return self.array
+
+    def on_patch(self, patch: Any) -> DistributedArray:
+        """Raise: a uniform grid has no patches."""
+        raise TypeError(
+            "a field on a UniformMesh has no patches: field.local is this rank's block"
+        )
+
+    def current(self) -> Self:
+        """Return this storage: the mesh does not change."""
+        return self
+
+    def mismatch(self, other: Any) -> str | None:
+        """Say how the mesh of ``other`` differs; see `UniformMesh.mismatch`."""
+        return None if other.mesh is self.mesh else self.mesh.mismatch(other.mesh)
+
+    def like(self, *, num_components: int, dtype: Any) -> Self:
+        """Return zeros on the same mesh."""
+        layout = self.mesh.layout(num_components)
+        return type(self)(self.mesh, mpa.zeros(dtype=dtype, layout=layout))
+
     def with_values(self, values: Array) -> Self:
         """Return a storage holding the stored block ``values``, halo nodes included."""
         layout = self.mesh.layout(int(values.shape[-1]))
@@ -361,7 +397,12 @@ class UniformStorage:
     def _operand(self, operand: Any) -> Any:
         """Return an operand as `DistributedArray` takes it."""
         if isinstance(operand, UniformStorage):
-            return operand.array
+            count = self.array.shape[-1]
+            if operand.array.shape[-1] == count:
+                return operand.array
+            block = operand.values  # one component, for each of this field's
+            block = xp.broadcast_to(block, (*block.shape[:-1], count))
+            return DistributedArray(operand.mesh.layout(count), block)
         if xp.isscalar(operand):
             return operand
         operand = xp.asarray(operand)
@@ -450,7 +491,11 @@ class UniformStorage:
         """Add the halo nodes to their owners and clear them."""
         self.array.accumulate_halos()
 
-    # Derivatives --------------------------------------------------------------#
+    # Derivatives and volumes --------------------------------------------------#
+
+    def node_volumes(self) -> Self:
+        """Return `UniformMesh.node_volumes` in this field's dtype."""
+        return type(self)(self.mesh, self.mesh.node_volumes(self.array.dtype).array)
 
     def gradient(self) -> Self:
         """Return the central differences of a scalar, with zeros in the halo nodes.

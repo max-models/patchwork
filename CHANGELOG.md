@@ -7,11 +7,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `Field` on an `AMRHierarchy`: `Field(mesh, 3, name="E")` registers a node field, `mesh.field("E")` returns it, and `E.cross(B)`,
+  `E.dot(B)`, the operators and NumPy ufuncs run on the nodes of all patches of a rank at once. Results are temporary fields
+  without a name. `field.on_patch(patch)` gives the array of a patch, `field.storage` what the methods of the hierarchy take in
+  the place of a name.
 - `allocate_field(name, num_components=3)` on an `AMRHierarchy`: vectors and tensors on a last axis that is never split. Halo
   exchange, restriction, accumulation, regridding, rebalancing, deposit, interpolation, integrals, files and `to_xarray` treat
   each component as a scalar field, to the last bit, and one exchange sends as many messages as for a scalar field.
-- `AMRHierarchy.storage(name)`: a field's values on a rank as one array over all its patches (`FieldStorage`). The methods of the
-  hierarchy take a storage instead of a name, also one that is registered nowhere (`FieldStorage.like`).
+- `AMRHierarchy.storage(name)`: a field's values on a rank as one array over all its patches (`HierarchyStorage`). The methods of the
+  hierarchy take a storage instead of a name, also one that is registered nowhere (`HierarchyStorage.like`).
 - `UniformMesh`: the uniform grid of a `Field`, which several fields share. It is an mpiarray `Grid` that does not change.
   `patchwork.fields.mesh` has the interfaces `Mesh` and `FieldStorage` with all that `Field` asks of a mesh.
 - The scaling campaign is ready for a cluster: a SLURM preset for Pitagora (`profiling/clusters/`), a smoke test of every kind
@@ -101,6 +105,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `MultigridBackend(matrix_free=False)` keeps the matrices.
 - `CompositeNodes` numbers its nodes one cell corner at a time, with a lower peak of the memory; `reduction` is built when first
   read, and `hanging_rows` has the rows of the hanging nodes alone.
+- `AMRHierarchy.accumulate_halos` and `CompositeNodes.from_patches` find their index arrays for all patches at once and run on
+  one rank without a loop over the patches, with the same values bit for bit. On a quadtree of 3438 patches the first call after a
+  regrid takes 48 instead of 298 ms and 33 instead of 139 ms, later calls 1.2 instead of 9.5 ms and 0.4 instead of 12.8 ms.
+  `CompositeNodes.nodes_of_patches` looks up the patches of one level and shape together. `from_patches` raises when patches were
+  added since the nodes were numbered.
 - `AMRHierarchy.save` with an h5py built for MPI writes the description of the patches once, on rank 0, before the ranks open the
   file together; it wrote it twice, first into a trial file and then on every rank. A full disk at that
   point raises on every rank and no longer ends the job. The arrays of the description come from NumPy and not from a loop over
@@ -255,6 +264,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The eight remaining C host kernels (`cell_keys`, `deposit_nodes`, `diagonal_solve`, `locate_points`,
   `owner_masks`, `owner_points`, `scatter_linear_1d`, `scatter_rows_2d`) are C++, with the same results to the
   last bit.
+- The multigrid of `CellOperator` coarsens the base level down to 1000 instead of 65536 cells by default (`coarsest_unknowns`).
+  The LU of a 3D base level took nearly all of the first solve: with 90112 cells that one takes 0.45 instead of 23 s, the next 0.44
+  instead of 1.5 s. 2D solves with smooth coefficients keep their structured multigrid.
 
 ### Fixed
 

@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import importlib
 import shutil
+import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from unittest import mock
 
 import cunumpy as xp
 import numpy as np
 import pytest
 from cunumpy import kernel_testing
+from maybempi import MPI
 
 from patchwork import AMRHierarchy
 from patchwork.kernels.locate_points import kernel as locate_points
 from patchwork.spaces.nodes import CompositeNodes, _deposit_kernel
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 ELL = [((0, 8), (0, 16)), ((8, 16), (8, 16))]
 
@@ -1134,3 +1142,134 @@ def test_the_point_kernels_wrap_the_multiples_of_the_period_alike(
 
     for ours, wanted in zip(got, expected, strict=True):
         assert np.array_equal(ours, wanted)
+
+
+def _scattered(seed: int) -> AMRHierarchy:
+    """Random patches on two levels, in 1D, 2D and 3D, with random periodic axes."""
+    rng = np.random.default_rng(seed)
+    ndim = 1 + seed % 3
+    ratio = 3 if seed % 5 == 0 and ndim < 3 else 2
+    n = (24, 12, 8)[ndim - 1]
+    halves = None
+    if seed % 4 == 1 and ndim > 1:  # a base of two patches that touch
+        rest = ((0, n),) * (ndim - 1)
+        halves = [((0, n // 2), *rest), ((n // 2, n), *rest)]
+    mesh = AMRHierarchy(
+        base_shape=(n,) * ndim,
+        periodic=tuple(rng.random(ndim) < 0.5),
+        refinement_ratio=ratio,
+        base_boxes=halves,
+    )
+    width = 2 * ratio
+    for level in (1, 2):
+        for corner in np.ndindex(*(m // width for m in mesh.level_shape(level))):
+            box = tuple((c * width, (c + 1) * width) for c in corner)
+            if rng.random() < (0.5, 0.4, 0.15)[ndim - 1]:
+                with contextlib.suppress(ValueError):  # not inside the level below
+                    mesh.add_patch(level, box)
+    return mesh
+
+
+@pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1, reason="reads whole patches")
+@pytest.mark.parametrize("halo", [0, 1, 2])
+@pytest.mark.parametrize("seed", range(12))
+def test_accumulate_moves_every_copy_to_the_node_read(seed: int, halo: int) -> None:
+    """Against a loop over all nodes: the owner has the sum, the other copies nothing."""
+    mesh = _scattered(seed)
+    mesh.allocate_field("u", centering="node", halo=halo)
+    lattice = mesh.level_shape(mesh.max_level)
+    rng = np.random.default_rng(seed)
+    copies: dict[tuple, list[tuple[int, tuple]]] = {}
+    given = []
+    for number, patch in enumerate(mesh.patches):  # coarse to fine
+        patch.field("u").local_with_halos[...] = 100.0  # dropped in the halo
+        given.append(rng.integers(-9, 9, patch.node_shape).astype(float))
+        patch.field("u").local[...] = given[-1]
+        span = mesh.refinement_ratio ** (mesh.max_level - patch.level)
+        for index in np.ndindex(patch.node_shape):
+            key = tuple(
+                (lo + i) * span % n if wrap else (lo + i) * span
+                for (lo, _), i, n, wrap in zip(
+                    patch.box, index, lattice, mesh.periodic, strict=True
+                )
+            )
+            copies.setdefault(key, []).append((number, index))
+    expected = [np.zeros(patch.node_shape) for patch in mesh.patches]
+    for held in copies.values():  # the last copy: of the finest patch, the upper one
+        owner, index = held[-1]
+        expected[owner][index] = sum(given[number][at] for number, at in held)
+
+    mesh.accumulate_halos("u")
+
+    for patch, values in zip(mesh.patches, expected, strict=True):
+        assert np.array_equal(patch.field("u").local, values)
+    nodes = CompositeNodes(mesh)
+    assert nodes.num_nodes == len(copies)
+    found = nodes.from_patches("u")
+    for (number, index), value in zip(
+        (copies[key][-1] for key in sorted(copies)), found, strict=True
+    ):  # the nodes are numbered in the order of the lattice
+        assert value == expected[number][index]
+
+
+def test_from_patches_refuses_a_hierarchy_with_a_new_patch() -> None:
+    mesh = _meshes()["nested"]
+    mesh.allocate_field("u", centering="node")
+    nodes = CompositeNodes(mesh)
+    nodes.from_patches("u")
+    mesh.add_patch(level=1, box=((4, 8), (20, 24)))
+    with pytest.raises(ValueError, match="other patches"):
+        nodes.from_patches("u")
+
+
+def test_from_patches_keeps_the_views_of_a_field_without_halos() -> None:
+    mesh = _meshes()["nested"]
+    mesh.allocate_field("u", centering="node", halo=0)
+    held = [patch.field("u").local for patch in mesh.patches]
+    nodes = CompositeNodes(mesh)
+    nodes.from_patches("u")
+    for values in held:
+        values[...] = 2.0
+    assert np.array_equal(nodes.from_patches("u"), np.full(nodes.num_nodes, 2.0))
+
+
+def _calls(work: Callable[[], object]) -> int:
+    """The Python and C functions that ``work`` calls."""
+    count = [0]
+
+    def counted(frame: object, event: str, argument: object) -> None:
+        count[0] += event in ("call", "c_call")
+
+    before = sys.getprofile()
+    sys.setprofile(counted)
+    try:
+        work()
+    finally:
+        sys.setprofile(before)
+    return count[0]
+
+
+@pytest.mark.skipif(MPI.COMM_WORLD.Get_size() > 1, reason="the plans of one rank")
+def test_node_transfers_do_not_loop_over_the_patches() -> None:
+    """64 patches instead of 16: as many calls, and a few more per patch for the plans."""
+    counts, lookups = [], []
+    for blocks in (4, 8):
+        mesh = AMRHierarchy(base_shape=(16, 16), periodic=(True, False))
+        for i, j in np.ndindex(blocks, blocks):
+            mesh.add_patch(1, ((4 * i, 4 * i + 4), (4 * j, 4 * j + 4)))
+        mesh.allocate_field("u", centering="node")
+        nodes = CompositeNodes(mesh)
+        with mock.patch.object(nodes, "_lookup", wraps=nodes._lookup) as lookup:
+            read = functools.partial(nodes.from_patches, "u")
+            add = functools.partial(mesh.accumulate_halos, "u")
+            mesh.accumulate_halos("u")  # what all fields share is made
+            mesh._schedules.pop(("accumulate", "u"))
+            counts.append([_calls(work) for work in (read, read, add, add)])
+        lookups.append(lookup.call_count)
+    (_, few_read, _, few_add), (_, many_read, _, many_add) = counts
+    assert lookups == [2, 2]  # the base patch, and all fine patches together
+    assert few_read == many_read
+    assert few_add == many_add
+    # the loop over the patches made 83 calls per patch for the reads, 127 for the moves
+    assert counts[1][0] - counts[0][0] <= 12 * 48
+    assert counts[1][2] - counts[0][2] <= 20 * 48
