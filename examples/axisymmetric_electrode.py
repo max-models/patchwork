@@ -1,6 +1,7 @@
-"""Axisymmetric potential around a rod, on the r–z plane with the cylindrical metric.
+"""Axisymmetric electrode potential.
 
-A rod of radius 0.23 on the axis is held at 1 V inside a grounded tube of radius 1; the
+The potential around a rod on the r–z plane is solved with the cylindrical metric. A rod
+of radius 0.23 on the axis is held at 1 V inside a grounded tube of radius 1; the
 ends are Neumann faces, so the potential is the coaxial line's,
 ``ln(1 / r) / ln(1 / 0.23)``. ``NodalPoisson(metric="cylindrical")`` weights the control
 volumes and the couplings by the rings' radii, so the axis needs no condition; the error
