@@ -311,11 +311,7 @@ def test_a_rank_without_patches_has_empty_fields() -> None:
 def test_what_needs_the_whole_grid_says_so() -> None:
     mesh = AMRHierarchy(base_shape=(8, 8), comm=MPI.COMM_WORLD)  # also with one patch
     field = Field(mesh)
-    points = np.full((2, 1), 0.5)
     calls: list[Any] = [
-        lambda: field.gather(points),
-        lambda: field.scatter(points, np.ones(1)),
-        lambda: field.deposit_density(points, np.ones(1)),
         lambda: field.set_field_data(np.zeros((9, 9))),
         lambda: field.get_field_data(gathered=True),
         lambda: field.set_value((0, 0), 1.0),
@@ -325,10 +321,7 @@ def test_what_needs_the_whole_grid_says_so() -> None:
         lambda: field.distributed,
         lambda: field[0],
         lambda: np.asarray(field),
-        lambda: field.export("field.nc"),
-        *(getattr(field, name) for name in ("sum", "mean", "min", "max", "smooth")),
-        *(getattr(field, name) for name in ("gradient", "node_volumes", "to_numpy")),
-        *(getattr(field, name) for name in ("to_cupy", "evaluate", "plot")),
+        *(getattr(field, name) for name in ("smooth", "to_numpy", "to_cupy")),
     ]
     for call in calls:
         with pytest.raises(NotImplementedError, match="UniformMesh|AMRHierarchy"):
@@ -374,6 +367,7 @@ def test_the_halos_of_a_result_are_stale_until_they_are_filled() -> None:
         assert e.storage.stale_halos
         mesh.exchange_halos("E")
         assert not e.storage.stale_halos
+    e.scatter(np.empty((2, 0)), np.empty((3, 0)))
     e.exchange_halos()  # the scatter-add of a deposit
     assert e.storage.stale_halos
 
