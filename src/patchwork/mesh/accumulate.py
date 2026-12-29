@@ -42,7 +42,7 @@ from patchwork.mesh.schedules import (
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
-    from patchwork.mesh.schedules import FieldLike, FieldStorage
+    from patchwork.mesh.schedules import FieldLike, HierarchyStorage
 
 
 def _remote_rows(count: int, width: int) -> Any:
@@ -233,13 +233,13 @@ class Accumulation:
         self._distributed_plan: tuple[Any, ...] | None = None
         self._device_plan: tuple[Any, Any] | None = None
 
-    def _values(self, field: FieldStorage) -> Any:
+    def _values(self, field: HierarchyStorage) -> Any:
         """The values of ``field``, with a row per point if it has several components."""
         if self._components == 1:
             return field.data
         return field.data.reshape(-1, self._components)
 
-    def _drop_halos(self, field: FieldStorage) -> None:
+    def _drop_halos(self, field: HierarchyStorage) -> None:
         """Empty the halo of every local patch."""
         for patch in self._hierarchy.local_patches:
             array = field.array(patch)
@@ -281,7 +281,7 @@ class Accumulation:
             self._flat_plan = (src, dest)
         return self._flat_plan
 
-    def _execute_serial_flat(self, field: FieldStorage) -> None:
+    def _execute_serial_flat(self, field: HierarchyStorage) -> None:
         """The serial accumulate on the flat field of one rank, in three array passes.
 
         The sources, their owner copies and the halo cells are flat indices in
@@ -296,7 +296,7 @@ class Accumulation:
         data[src] = 0.0
         np.add.at(data, dest, values)
 
-    def _drop_halos_device(self, field: FieldStorage) -> None:
+    def _drop_halos_device(self, field: HierarchyStorage) -> None:
         """Empty the halos of all local patches in one assignment to the flat field."""
         data = self._values(field)
         if self._halo_index is None:
@@ -408,7 +408,7 @@ class Accumulation:
             self._device_plan = (plan, xp.asarray(source.astype(np.intp)))
         return self._device_plan
 
-    def _execute_device(self, field: FieldStorage) -> None:
+    def _execute_device(self, field: HierarchyStorage) -> None:
         """Add the copies on the device; only the values for other ranks go to MPI."""
         plan, sources = self._gpu_plan()
         plan.execute([field.data], [field.data])
@@ -416,7 +416,7 @@ class Accumulation:
         if sources.size:
             self._values(field)[sources] = 0.0
 
-    def _execute_serial(self, field: FieldStorage) -> None:
+    def _execute_serial(self, field: HierarchyStorage) -> None:
         """`execute` on one rank: every patch is one block, nothing to send.
 
         The halos of a block that is a whole patch are dropped (as mpiarray's
@@ -515,7 +515,7 @@ class Accumulation:
             )
         return self._distributed_plan
 
-    def _execute_distributed_host(self, field: FieldStorage) -> None:
+    def _execute_distributed_host(self, field: HierarchyStorage) -> None:
         """Add the copies on the host: local moves in the flat field, remote by neighbours."""
         (
             sources,
@@ -567,7 +567,7 @@ class Accumulation:
                 values[chosen] if data.ndim > 1 else values[chosen, 0],
             )
 
-    def _execute(self, field: FieldStorage) -> None:
+    def _execute(self, field: HierarchyStorage) -> None:
         if self._hierarchy.comm.Get_size() == 1:
             self._execute_serial(field)
             return

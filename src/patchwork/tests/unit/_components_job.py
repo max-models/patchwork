@@ -147,7 +147,7 @@ def assert_same(mesh: AMRHierarchy, name: str = "v") -> None:
     values = xp.to_numpy(mesh.storage(name).values)
     assert values.ndim == 2 and values.shape[1] == COMPONENTS
     for c, scalar in enumerate(names(name)):
-        expected = xp.to_numpy(mesh.storage(scalar).values)
+        expected = xp.to_numpy(mesh.storage(scalar).values)[:, 0]
         np.testing.assert_array_equal(values[:, c], expected, err_msg=scalar)
         assert values.dtype == expected.dtype
     if MPI.COMM_WORLD.Get_size() == 1:
