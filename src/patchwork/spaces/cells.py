@@ -286,9 +286,11 @@ class CompositeCells:
                 if level:
                     for axis, ratio in enumerate(hierarchy.level_ratio(level)):
                         owner = np.repeat(owner, ratio, axis=axis)
-                span = np.array(hierarchy.level_scale(finest, level))
+                spans = hierarchy.level_scale(finest, level)
                 mine = np.flatnonzero(self.level == level)
-                owner[tuple((self.lattice[mine] // span).T)] = mine
+                # one number at a time: an array of them would widen the 32-bit lattice
+                corner = self.lattice[mine].T
+                owner[tuple(x // s for x, s in zip(corner, spans, strict=True))] = mine
             self._cache["owner"] = owner
         return self._cache["owner"]
 

@@ -60,6 +60,7 @@ inline void each_point(const Box& b, F&& visit) {
 struct Level {
     i64 first = 0, count = 0;  // the level's patches: first .. first + count
     i64 shape[D3] = {1, 1, 1};  // cells of the level
+    i64 scale[D3] = {1, 1, 1};  // cells of the level in one of the base
     i64 size[D3] = {1, 1, 1};   // bin extent per axis
     i64 nbins[D3] = {1, 1, 1};
     std::vector<i64> start, members;  // the bins as CSR: patch positions in the level
@@ -126,7 +127,8 @@ struct Mesh {
             Level& L = level[l];
             i64 total = 1;
             for (int k = 0; k < D3; ++k) {
-                L.shape[k] = k >= ndim ? 1 : l == 0 ? base[k] : level[l - 1].shape[k] * ratio(l)[k];
+                if (l > 0 && k < ndim) L.scale[k] = level[l - 1].scale[k] * ratio(l)[k];
+                L.shape[k] = k < ndim ? base[k] * L.scale[k] : 1;
                 i64 extent = 0;  // the mean extent of the level's patches, rounded up
                 for (i64 m = 0; m < L.count; ++m) {
                     Box b = own(L.first + m);
@@ -231,7 +233,7 @@ struct Mesh {
                     valid = false;
                     break;
                 }
-                cell[k] = floordiv(v, L.shape[k] / base[k]);
+                cell[k] = floordiv(v, L.scale[k]);
                 if (k >= ndim) cell[k] = 0;
             }
             if (valid && domain[index_in(whole_box, cell)]) return true;
@@ -288,7 +290,7 @@ bool in_domain_dim(const Mesh& mesh, i64 l, const i64* x) {
                 valid = false;
                 break;
             }
-            cell[k] = k < D ? floordiv(v, L.shape[k] / mesh.base[k]) : 0;
+            cell[k] = k < D ? floordiv(v, L.scale[k]) : 0;
         }
         if (valid && mesh.domain[index_in(whole_box, cell)]) return true;
     }
