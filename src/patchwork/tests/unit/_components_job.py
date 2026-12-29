@@ -58,14 +58,13 @@ RATIOS: tuple[Any, ...] = (
     (2, 1, 1),
     [(1, 2, 4), (2, 1, 1)],
 )
-#: The operations with these ratios; the integral over the nodes needs a composite space.
+#: The operations with these ratios.
 RATIO_CASES = [
     (operation, ratio, centering)
     for ratio in RATIOS
     for operation, ndim, centering in CASES
     if ndim
     == (1 if ratio == [4, 2] else len(ratio if isinstance(ratio, tuple) else ratio[1]))
-    and (operation, centering) != ("integral", "node")
 ]
 
 
