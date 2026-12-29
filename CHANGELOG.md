@@ -94,6 +94,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `NodalPoisson(backend="multigrid")` assembles no matrix for the lumped scheme of a Cartesian hierarchy in 2D or 3D with one
+  coefficient and no bodies: the operator and the coarse ones are stencils on the patches (`patchwork.solvers.stencil_multigrid`,
+  the compiled kernels `stencil_*`), equal to the assembled operator to round-off. On three levels of 512² cells the setup is
+  @2 times faster, a solve @3 times, with half the peak memory. `stiffness` and `matrix` are assembled when first read;
+  `MultigridBackend(matrix_free=False)` keeps the matrices.
+- `CompositeNodes` numbers its nodes one cell corner at a time, with a lower peak of the memory; `reduction` is built when first
+  read, and `hanging_rows` has the rows of the hanging nodes alone.
 - `AMRHierarchy.save` with an h5py built for MPI writes the description of the patches once, on rank 0, before the ranks open the
   file together; it wrote it twice, first into a trial file and then on every rank. A full disk at that
   point raises on every rank and no longer ends the job. The arrays of the description come from NumPy and not from a loop over
