@@ -2385,9 +2385,9 @@ class AMRHierarchy:
         the ranks it was on; on another number, the saved ``placement`` rule places the
         patches again, as does ``placement`` if it is given. A patch that is too narrow to
         split over all ranks (``placement="all"``) raises as it does in `allocate_field`:
-        load it with ``placement="balanced"`` or another rule of one rank per patch. A placement function and a
-        coordinate map of your own are not in the file: pass them again as ``placement``
-        (not needed on one rank) and ``map``. ``fields`` are the fields to read, by default
+        load it with ``placement="balanced"`` or another rule of one rank per patch. A placement function and
+        a coordinate map that is not registered (`patchwork.maps.register_map`) are not in
+        the file: pass them again as ``placement`` (not needed on one rank) and ``map``. ``fields`` are the fields to read, by default
         all of them. The halos are zero, as after `regrid`, unless ``fill_halos``.
         """
         from patchwork.mesh.output import load

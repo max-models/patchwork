@@ -23,6 +23,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   analytic maps to 1e-7 in `DF^-1 v` and to the printed digits of the Poisson errors; `DF^-1 v` is
   10.3 to 10.6 ns per sorted marker on one CPU core (0.33 ns double on the RTX PRO 4000 GPU) and
   the inverse 102 to 134 ns (2.3 to 2.6 ns on the GPU).
+- `register_map`: a file written by `AMRHierarchy.save` keeps every registered map, with arrays and maps among its parameters,
+  and `load` builds it again without `map=`. `FluxSurfaceMap` and `TableMap` are registered; a table comes back from its
+  coefficients, also when it was made from a plain function. A map says what is kept in `parameters()`.
 - `FluxSurfacePoisson.solve` keeps CuPy charges on the device, by a block LU with a dense block per flux surface, and takes
   the charges of several planes at once, `(planes, nodes)`. The factors of the host and of the device are made at the first solve.
 - `kernels/field_line_markers.hpp` and `.cuh`: the gradient and the deposit at one point on a field line, for kernels with

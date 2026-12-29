@@ -20,6 +20,7 @@ from patchwork.maps.mapping import (
     face_measures,
     map_of,
     quadrature,
+    register_map,
     torus_jacobian,
 )
 from patchwork.maps.polar_map import PolarSplineMap
@@ -41,5 +42,6 @@ __all__ = [
     "face_measures",
     "map_of",
     "quadrature",
+    "register_map",
     "torus_jacobian",
 ]
