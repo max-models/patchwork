@@ -23,10 +23,10 @@ give the same answer to round-off (or to the tolerance of an iterative one).
 - ``"auto"`` (`AutoBackend`): the tridiagonal LU on a line, the FFT
   where it applies (with bodies on boxes of more than `AUTO_LU_UNKNOWNS`
   unknowns), the LU on a refined mesh up to `AUTO_LU_UNKNOWNS` unknowns, else
-  ``"distributed-multigrid"`` (PETSc only for mapped patches, where geometric
-  multigrid cannot go). With ``mass="centered"`` it is the LU for a strongly
-  anisotropic coefficient, else PETSc; on several ranks in 2D PETSc with an LU of the
-  whole matrix on every rank, and in 3D PETSc's algebraic multigrid at any ratio.
+  ``"distributed-multigrid"``, on mapped patches too. With ``mass="centered"`` it is
+  the LU for a strongly anisotropic coefficient, else PETSc; on several ranks in 2D
+  PETSc with an LU of the whole matrix on every rank, and in 3D PETSc's algebraic
+  multigrid at any ratio.
 - ``"amg"`` (`AMGBackend`): algebraic multigrid (pyamg's classical Ruge--Stueben
   hierarchy) preconditioning CG for a symmetric operator and GMRES otherwise, on every
   rank; the preconditioner can be kept and reused for nearby operators (`AMGSolver`).
@@ -1288,7 +1288,7 @@ class AutoBackend(Backend):
     an LU of the whole matrix on every rank (``pc_type="redundant"``). On several ranks the
     operator is assembled in the distributed numbering, so it only takes a
     distributed backend: `"distributed-multigrid"` for every system the
-    geometric multigrid supports, else PETSc (mapped patches). When PETSc or
+    geometric multigrid supports, mapped patches included, else PETSc. When PETSc or
     pyamg is missing, `resolve` falls back to the available distributed path
     and its reason says so.
     """
@@ -1370,7 +1370,7 @@ class AutoBackend(Backend):
 
         if not self.distributed and MultigridBackend().unsupported(system) is None:
             return MultigridBackend(), f"multigrid: {reason}"
-        # geometric multigrid refuses it (mapped patches): PETSc on several ranks
+        # geometric multigrid refuses it (mass='centered'): PETSc on several ranks
         from patchwork.solvers.distributed import has_petsc  # noqa: PLC0415
 
         if has_petsc() and size == ranks:
@@ -1398,7 +1398,8 @@ class AutoBackend(Backend):
                 return AMGBackend(), f"{reason}; auto falls back to AMG (pyamg)"
         raise ValueError(
             f"{reason}; auto falls back to PETSc, which is not available "
-            "(install petsc4py for backend='petsc' or 'auto' on mapped patches)"
+            "(install petsc4py for backend='petsc' or 'auto' where geometric "
+            "multigrid cannot solve)"
         )
 
     def choose(self, system: LinearSystem) -> Backend:

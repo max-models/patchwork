@@ -413,6 +413,34 @@ def test_the_threads_of_a_rank(monkeypatch) -> None:
         assert threads_per_rank(Node(list(cores))) == 3
 
 
+@pytest.mark.parametrize(
+    ("name", "shape", "box"),
+    [
+        ("annulus", (32, 32), ((16, 32), (16, 32))),
+        ("tokamak", (24, 24), ((12, 24), (12, 24))),
+        ("core_disc", (24, 24), ((12, 24), (12, 24))),
+        ("colella", (16, 16), ((8, 16), (8, 16))),
+        ("square_ring", (16, 16), ((8, 16), (8, 16))),
+    ],
+)
+def test_mapped_meshes_match_the_lu(name, shape, box) -> None:
+    mesh = AMRHierarchy(base_shape=shape, map=name)
+    mesh.add_patch(level=1, box=box)
+    solver = NodalPoisson(mesh, backend=DistributedMultigridBackend())
+    source = np.cos(3.0 * solver.nodes.coordinates[:, 0])
+    exact = NodalPoisson(mesh).solve(source)
+    assert np.allclose(solver.solve(source), exact, atol=1e-8 * abs(exact).max())
+    assert solver.solver.iterations <= 50
+
+
+def test_auto_takes_the_distributed_multigrid_on_a_mapped_mesh() -> None:
+    mesh = AMRHierarchy(base_shape=(48, 48), map="annulus")
+    mesh.add_patch(level=1, box=((24, 48), (24, 48)))
+    solver = NodalPoisson(mesh, backend="auto")
+    assert solver.backend.choose(solver.system).name == "distributed-multigrid"
+    assert "distributed-multigrid" in solver.backend.reason
+
+
 def test_errors_and_options() -> None:
     backend = DistributedMultigridBackend(rtol=1e-6)
     assert "rtol=1e-06" in repr(backend)

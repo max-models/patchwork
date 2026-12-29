@@ -45,6 +45,10 @@ step: `NodalPoisson.set_reaction`, `CompositeMultigrid.update_diagonal`) gets it
 coarse operator from a precomputed linear map of the diagonal change, not from a
 new Galerkin product.
 
+Mapped patches are supported too: the coarse spaces keep their map, so the
+prolongation between levels is the mapped linear interpolation, and a coarse
+base level is halved only while the map's kinks remain cell faces.
+
 A refined patch is a level of the multigrid: the refinement is what the
 coarse levels remove first, so the number of iterations does not grow with
 the number of refinement levels or with the cell count (`test_multigrid.py`).
@@ -212,6 +216,7 @@ def _rebuilt(
         comm=hierarchy.comm,
         geometry=hierarchy.geometry,
         axis_nodes=hierarchy.axis_nodes if axis_nodes is None else axis_nodes,
+        map=hierarchy.map if hierarchy.mapped else None,
     )
     for level, box, ranks in patches:
         new.add_patch(level, box, ranks=ranks)
@@ -243,7 +248,17 @@ def _halved(hierarchy: AMRHierarchy) -> AMRHierarchy | None:
     axis_nodes = tuple(
         None if nodes is None else nodes[::2] for nodes in hierarchy.axis_nodes
     )
-    return _rebuilt(hierarchy, tuple(n // 2 for n in shape), base, [], axis_nodes)
+    coarse_shape = tuple(n // 2 for n in shape)
+    if hierarchy.mapped:
+        # every kink of the map must still be a cell face of the coarser lattice
+        kinks: tuple = getattr(hierarchy.map, "kinks", ())
+        for axis, lines in enumerate(kinks):
+            lower, upper = hierarchy.bounds[axis]
+            for position in lines:
+                index = (position - lower) / (upper - lower) * coarse_shape[axis]
+                if abs(index - round(index)) > 1.0e-9:
+                    return None
+    return _rebuilt(hierarchy, coarse_shape, base, [], axis_nodes)
 
 
 def without_finest(hierarchy: AMRHierarchy, top: int) -> AMRHierarchy:
@@ -1855,12 +1870,6 @@ class MultigridBackend(Backend):
 
     def unsupported(self, system: LinearSystem) -> str | None:
         """Every system: also the singular ones."""
-        hierarchy = system.nodes.hierarchy
-        if getattr(hierarchy, "mapped", False):
-            return (
-                "geometric multigrid on mapped patches is not built yet: "
-                "use backend='lu', 'petsc' or 'amg'"
-            )
         if system.mass == "centered":
             return (
                 "geometric multigrid with point smoothing does not converge for the "

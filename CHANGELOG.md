@@ -13,6 +13,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `project` on a mapped hierarchy: the L2 projection of nodes, edges and faces with the mapped
   mass, consistent or lumped, and of cells by their mapped integrals, in 2D and 3D and on refined
   patches. It reproduces a field of the space to the mapped mass' three-point quadrature.
+- Geometric multigrid on mapped patches: `"multigrid"` and `"distributed-multigrid"` keep the
+  coordinate map in their coarse spaces, and `"auto"` now uses them on mapped meshes instead of
+  pyamg. On the annulus, tokamak and core-disc maps with one refined patch, solves are 1.7 to
+  8.8 times faster than AMG (0.10 s against 0.038 s at 65k nodes), with setup 0.7 to 1.0
+  times AMG's.
 - `kernels/patch_markers.hpp` and `.cuh`: the patch of one marker, the linear gather and the deposit there, for kernels of
   other packages that do several things with a marker in one pass; `AMRHierarchy.kernel_arguments` gives them the patches.
   New tutorial `Your own marker kernel`. The gather on 2D and 3D meshes with a periodic axis takes less than half the time.

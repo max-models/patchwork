@@ -799,12 +799,7 @@ def choices() -> None:
     mapped = AMRHierarchy(
         (16, 16), ((1.0, 2.0), (0.0, 0.25)), periodic=(False, False), map="annulus"
     )
-    raises(
-        "mapped patches",
-        ValueError,
-        lambda: NodalPoisson(mapped, backend=backend()),
-        "mapped patches",
-    )
+    whole("mapped", mapped)
     whole("r-z", plane(WORLD, geometry="cylindrical"), metric="cylindrical")
 
 
