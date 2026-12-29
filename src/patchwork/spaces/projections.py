@@ -39,6 +39,7 @@ from methodcard import method
 from patchwork.spaces.cells import CompositeCells
 from patchwork.spaces.edges import CompositeEdges
 from patchwork.spaces.faces import CompositeFaces
+from patchwork.spaces.leaves import span_along, span_rows
 from patchwork.spaces.mass import cylindrical
 from patchwork.spaces.nodes import CompositeNodes
 
@@ -178,7 +179,7 @@ def _mapped_face_integrals(
         faces.lattice, dtype=float
     ) * np.asarray(nodes._spacing, dtype=float)
     extents = (
-        np.asarray(faces.span, dtype=float)[:, None]
+        span_rows(np.asarray(faces.span, dtype=float))
         * np.asarray(nodes._spacing, dtype=float)[None, :]
     )
     x, w = _gauss(order)
@@ -222,7 +223,7 @@ def _face_integrals(faces: CompositeFaces, function: Field, order: int) -> np.nd
     for axis in range(ndim):
         across = faces.normal != axis
         sizes[across, axis] = nodes.arm_lengths(
-            corner[across], axis, faces.span[across]
+            corner[across], axis, span_along(faces.span, axis)[across]
         )
     unit, weights = _tensor(order, ndim - 1)
     total = np.zeros(faces.num_faces)

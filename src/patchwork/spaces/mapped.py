@@ -330,7 +330,7 @@ def face_areas(
     spacing = np.asarray(nodes._spacing, dtype=float)
     origin = np.asarray(hierarchy.lower_bound, dtype=float)
     position = origin + np.asarray(lattice, dtype=float) * spacing
-    extent = np.asarray(span, dtype=float)[:, None] * spacing[None, :]
+    extent = span_rows(np.asarray(span, dtype=float)) * spacing[None, :]
     total = np.zeros(lattice.shape[0])
     for axis in range(ndim):
         mine = np.nonzero(normal == axis)[0]

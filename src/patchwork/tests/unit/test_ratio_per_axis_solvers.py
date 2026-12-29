@@ -12,7 +12,6 @@ from patchwork import (
     AMRHierarchy,
     CellOperator,
     CompositeCells,
-    CompositeEdges,
     CompositeNodes,
     CutCellOperator,
     Dirichlet,
@@ -410,15 +409,3 @@ def test_advection_conserves_the_integral(ratio, steps, subcycle) -> None:
         # a level takes as many steps as its largest ratio
         assert stepper.level(1).step_count == 10 * steps[0]
         assert stepper.level(2).step_count == 10 * steps[0] * steps[1]
-
-
-# What still needs one ratio ---------------------------------------------------------------- #
-
-
-@pytest.mark.parametrize("ratio", [(2, 1), [2, 4]], ids=str)
-def test_the_edge_space_refuses_other_ratios(ratio) -> None:
-    nodes = CompositeNodes(refined((16, 12), ratio))
-    with pytest.raises(
-        NotImplementedError, match="CompositeEdges needs one refinement"
-    ):
-        CompositeEdges(nodes)

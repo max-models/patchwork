@@ -284,7 +284,7 @@ class CurlCurl:
     def _cells(self, value: Coefficient) -> np.ndarray:
         """A coefficient on the leaf cells, ``(m,)``."""
         nodes = self.nodes
-        count = nodes.cell_span.size
+        count = nodes.cell_patch.size
         if callable(value):
             value = value(*nodes.cell_centers.T)
         array = np.asarray(value)
