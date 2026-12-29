@@ -379,11 +379,105 @@ def test_a_mapped_cell_operator_takes_symmetric_coarse_fine_faces_only() -> None
 
 
 @pytest.mark.parametrize("name", ["colella", "core_disc", "tokamak"])
-def test_the_cell_operator_refuses_a_non_orthogonal_map(name: str) -> None:
-    """A two-point face flux is inconsistent where the coordinate lines are skewed."""
-    mesh = AMRHierarchy((12, 12), ((0.0, 1.0), (0.0, 1.0)), map=name)
-    with pytest.raises(NotImplementedError, match="orthogonal"):
-        CellOperator(mesh)
+def test_the_cell_operator_converges_on_linear_fields_on_non_orthogonal_maps(
+    name: str,
+) -> None:
+    """The reconstructed physical gradient is consistent across kinks and curved faces."""
+    errors = []
+    for n in (12, 24):
+        mesh = AMRHierarchy((n, n), ((0.0, 1.0), (0.0, 1.0)), map=name)
+        faces = {
+            f"{a}_{e}": Dirichlet(lambda x, y: x + 2.0 * y)
+            for a in "xy"
+            for e in ("lower", "upper")
+        }
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        points = solver.cells.centers
+        difference = solver.solve(lambda x, y: x + 2.0 * y) - (
+            points[:, 0] + 2.0 * points[:, 1]
+        )
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] < 1.0e-12 or errors[0] / errors[1] > 3.7
+
+
+def test_the_cell_operator_mixed_faces_on_a_non_orthogonal_map_are_exact_for_linear_fields() -> (
+    None
+):
+    """Dirichlet on x and Neumann outward gradients on y reproduce a linear field."""
+    mesh = AMRHierarchy((12, 12), ((0.0, 1.0), (0.0, 1.0)), map="colella")
+    faces = {
+        "x_lower": Dirichlet(lambda x, y: x + 2.0 * y),
+        "x_upper": Dirichlet(lambda x, y: x + 2.0 * y),
+        "y_lower": Neumann(-2.0),
+        "y_upper": Neumann(2.0),
+    }
+    solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+    points = solver.cells.centers
+    difference = solver.solve(lambda x, y: x + 2.0 * y) - (
+        points[:, 0] + 2.0 * points[:, 1]
+    )
+    assert np.max(np.abs(difference)) < 1.0e-10
+
+
+@pytest.mark.parametrize("name", ["colella", "core_disc", "tokamak"])
+def test_the_cell_operator_converges_at_second_order_on_non_orthogonal_maps(
+    name: str,
+) -> None:
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(0.7 * x + 0.3 * y)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return (0.7**2 + 0.3**2) * np.sin(0.7 * x + 0.3 * y)
+
+    errors = []
+    for n in (12, 24):
+        mesh = AMRHierarchy((n, n), ((0.0, 1.0), (0.0, 1.0)), map=name)
+        faces = {f"{a}_{e}": Dirichlet(exact) for a in "xy" for e in ("lower", "upper")}
+        solver = CellOperator(mesh, faces=faces, backend="lu")
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(points[:, 0], points[:, 1])
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.7
+
+
+def test_a_non_orthogonal_cell_operator_takes_variable_diffusion_and_complex_reaction() -> (
+    None
+):
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(np.pi * x) * np.sin(np.pi * y)
+
+    def diffusion(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return 1.0 + 0.5 * x
+
+    reaction = 1j + 0.5
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return (
+            -0.5 * np.pi * np.cos(np.pi * x) * np.sin(np.pi * y)
+            + diffusion(x, y) * 2.0 * np.pi**2 * exact(x, y)
+            + reaction * exact(x, y)
+        )
+
+    errors = []
+    for n in (16, 32):
+        mesh = AMRHierarchy((n, n), ((0.0, 1.0), (0.0, 1.0)), map="colella")
+        faces = {f"{a}_{e}": Dirichlet(exact) for a in "xy" for e in ("lower", "upper")}
+        solver = CellOperator(
+            mesh,
+            diffusion=diffusion,
+            reaction=reaction,
+            faces=faces,
+            backend="lu",
+        )
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(points[:, 0], points[:, 1])
+        volumes = solver.cells.volumes
+        errors.append(
+            np.sqrt(np.sum(np.abs(difference) ** 2 * volumes) / volumes.sum())
+        )
+    assert errors[0] / errors[1] > 3.7
 
 
 def test_a_mapped_2d_curl_curl_uses_the_cell_areas() -> None:
