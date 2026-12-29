@@ -48,9 +48,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
   `mass="centered"` on any, together with a tensor coefficient. The nodes behind the surface get mirrored
   values (`patchwork.spaces.ghosts`). It is second order in `TokamakMap`, also where a patch ends on the
-  surface (volume-weighted L2 error). At a conductivity ratio of 1e3, for 100 random places of a circle, the error was at
-  most 1.7 times that of the mesh without a body in `TokamakMap` and 3.1 times on a Cartesian mesh. From about 1e4 a few
-  percent of the places have errors 5 to 100 times larger.
+  surface (volume-weighted L2 error). With a tensor coefficient a penalty for the
+  misfit at the surface (`CutEdges`) keeps the scheme stable: at a conductivity ratio of 1e6, for 200 random places of a
+  circle and 48, 96 and 144 cells, the error was at most 1.8 times that of the mesh without a body in `TokamakMap` and 1.5 times
+  on a Cartesian mesh. Without it a few percent of the places had errors 5 to 100 times larger.
 - `PolarPoisson`: a direct solver of $-\nabla\cdot(\varepsilon\nabla\phi) = \rho$ on `PolarSplines`, 4th order with cubic
   splines, with a given potential or no flux at the wall. On a column or a torus it solves mode by mode along the
   third axis. It solves on the host, the whole system on every rank. `PolarIntegrals` has the mass matrices of the 0- and
@@ -253,6 +254,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `PolarPoisson.solve(source)` with a natural wall refused neutral sources with a jump or a narrow peak, such as a uniform beam
+  less its mean. The net charge is now taken on finer points, with a bound of its error at jumps (`PolarIntegrals.net_charge`).
+  A net charge above about 2 % of the absolute one is still refused (a few percent on the coarsest meshes), and so is a source that
+  the mesh does not resolve; the messages say what to do.
 - `curve_ranks` (`placement="morton"` and `"hilbert"`) no longer leaves the rest of the curve to the last rank, which on
   512 ranks held up to 3.3 times the mean number of cells. Every rank now takes an equal share of what is left.
 - Kernels built without OpenMP (Apple clang on macOS) skipped their loops when more than one thread was asked for: the multigrid of
