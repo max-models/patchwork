@@ -220,6 +220,9 @@ Solvers (`src/patchwork/solvers/`):
 - `JoinedPoisson` (`solvers/joined_poisson.py`): one 2D problem on several hierarchies, each a `NodalPoisson`
   that only assembles; `joins` are pairs of `(block, face or faces)`; a sparse LU of the joint matrix; `solve`,
   `set_coefficient`, `flux`.
+- `FluxSurfacePoisson` (`solvers/flux_surface_poisson.py`): `-div(eps grad phi) + kappa (phi - <phi>) = rho` on one level whose
+  second axis runs along the flux surfaces (the gyrokinetic field equation of a plane); a `NodalPoisson` with the averages
+  as extra unknowns of its LU; `toroidal` rings; `solve(source | charge=)`, `surface_average`, `response`.
 - `PolarPoisson` (`solvers/polar_poisson.py`): `-div(eps grad phi) = rho` on `PolarSplines`, a sparse LU per
   mode of the third axis; `wall` a `Dirichlet` or `Neumann()` (a neutral source only); `solve(source | charge=)`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
