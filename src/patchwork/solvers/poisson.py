@@ -105,6 +105,8 @@ def solve_poisson(
         raise KeyError(f"hierarchy has no right-hand-side field {rhs!r}")
     if potential not in hierarchy.field_names:
         hierarchy.allocate_field(potential)
+    for name in (rhs, potential):
+        hierarchy._needs_scalar(name, "solve_poisson")
 
     patches = hierarchy.patches
     right_sides = {id(p): hierarchy.gather(p, rhs) for p in patches}

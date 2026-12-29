@@ -317,7 +317,7 @@ def test_a_restriction_plan_with_more_pairs_than_guessed() -> None:
     assert plan[3].size == 10 * count**2
     values = np.random.default_rng(4).random(12 * count)
     last = values[-8:].reshape(4, 2).mean(axis=1)
-    halos._fast_restrict_kernel(*plan, values, 0)
+    halos._fast_restrict_kernel(*plan, values, 0, 1)
     np.testing.assert_allclose(values[: 4 * count].reshape(count, 4), [last] * count)
 
 
