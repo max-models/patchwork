@@ -13,12 +13,12 @@ from maybempi import MPI
 from methodcard import method
 from mpiarray import DistributedArray
 from mpiarray.grid import Grid
-from typing_extensions import Self
 
 from patchwork.fields._types import Array, BlockGrid, Bounds
 
 if TYPE_CHECKING:
     from mpiarray.domain_decomposition import DomainDecomposition
+    from typing_extensions import Self
 
     from patchwork.fields.weighting import Weighting
 

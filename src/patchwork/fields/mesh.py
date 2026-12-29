@@ -11,11 +11,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from typing_extensions import Self
-
 from patchwork.fields._types import Array
 
 if TYPE_CHECKING:
+    from typing_extensions import Self
+
     from patchwork.fields.weighting import Weighting
 
 __all__ = ["FieldStorage", "Mesh"]
