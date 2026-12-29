@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FluxSurfacePoisson(saturation=...)`: the polarization of ions with Larmor circles in the Padé form,
+  `lambda b / (1 + b)` with `b = k^2 rho_i^2`, instead of that of long waves. One LU as before.
 - `FieldLines`: fields on a few poloidal planes of a torus, joined along the magnetic field lines. `derivative` is the
   second-order derivative along B with its transpose, `deposit`, `gather` and `gather_gradient` move markers between two planes
   to where their line meets them (kernels in C++, CUDA and NumPy). `FluxSurfaceMap.straight_field_lines(field)` gives the map

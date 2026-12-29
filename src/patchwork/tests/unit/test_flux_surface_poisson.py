@@ -242,6 +242,53 @@ def test_the_response_has_no_net_charge_on_any_surface() -> None:
     np.testing.assert_allclose(left, (given * solver.volumes)[free], atol=1e-10)
 
 
+@pytest.mark.parametrize("mode", [0, 3])
+def test_the_saturated_polarization_is_the_pade_form(mode) -> None:
+    """A wave of the slab against lambda b / (1 + b), of second order; mode 0 has no reaction."""
+    epsilon, kappa, limit = 0.05, 3.0, 2.0
+    k2 = (2.0 * np.pi) ** 2 + (np.pi * mode) ** 2
+    b = epsilon * k2 / limit
+    answer = limit * b / (1.0 + b) + (kappa if mode else 0.0)
+    errors = []
+    for n in (32, 64):
+        solver = FluxSurfacePoisson(
+            slab((n, 2 * n)),
+            coefficient=epsilon,
+            reaction=kappa,
+            saturation=limit,
+            toroidal=False,
+        )
+        x, y = solver.nodes.coordinates.T
+        wave = np.sin(2.0 * np.pi * x) * np.cos(np.pi * mode * y)
+        errors.append(np.abs(solver.solve(wave) * answer - wave).max())
+    assert errors[1] < 4e-3
+    assert errors[0] / errors[1] > 3.7
+
+
+def test_the_saturated_operator_is_symmetric_and_has_its_limit() -> None:
+    """In the torus with coefficients of the point: reciprocity, and long waves for a large limit."""
+    mesh, given = mesh_of(solovev(), (12, 40)), problem()
+    common = {
+        "coefficient": given["polarization"],
+        "reaction": given["electrons"],
+        "faces": {"x_lower": Neumann()},
+    }
+    solver = FluxSurfacePoisson(
+        mesh, saturation=lambda r, z: 5.0 + np.sin(3.0 * r) + z, **common
+    )
+    one, two = np.random.default_rng(4).normal(size=(2, solver.nodes.num_nodes))
+    fixed = solver.surface == 12
+    one[fixed] = two[fixed] = 0.0
+    found = solver.solve(charge=one), solver.solve(charge=two)
+    assert two @ found[0] == pytest.approx(one @ found[1], rel=1e-10)
+    assert one @ found[0] > 0.0
+    # the ions answer less than those of long waves: the potential has more energy
+    plain = FluxSurfacePoisson(mesh, **common)
+    assert one @ found[0] > one @ plain.solve(charge=one)
+    large = FluxSurfacePoisson(mesh, saturation=1e12, **common)
+    np.testing.assert_allclose(large.solve(one), plain.solve(one), rtol=1e-6)
+
+
 def test_the_volumes_are_those_of_the_torus() -> None:
     solver = FluxSurfacePoisson(
         mesh_of(solovev(), (32, 128)), coefficient=1.0, reaction=1.0
@@ -280,7 +327,7 @@ def test_source_charge_field_and_arrays_agree() -> None:
         solver.surface_average(source[1:])
 
 
-@pytest.mark.parametrize("name", ["coefficient", "reaction"])
+@pytest.mark.parametrize("name", ["coefficient", "reaction", "saturation"])
 @pytest.mark.parametrize("bad", [0.0, -1.0, np.nan, np.inf])
 def test_a_bad_coefficient_is_named(name, bad) -> None:
     given = {"coefficient": 1.0, "reaction": 1.0}
@@ -305,6 +352,10 @@ def test_what_the_solver_refuses() -> None:
         FluxSurfacePoisson(slab((4, 4)), faces={"x_upper": Neumann(1.0)}, **given)
     with pytest.raises(ValueError, match="unknown faces"):
         FluxSurfacePoisson(slab((4, 4)), faces={"y_lower": Neumann()}, **given)
+    with pytest.raises(NotImplementedError, match="x_lower: with a saturation"):
+        FluxSurfacePoisson(
+            slab((4, 4)), faces={"x_lower": Dirichlet(1.0)}, saturation=1.0, **given
+        )
     refined = slab((8, 8))
     refined.add_patch(level=1, box=((4, 12), (4, 12)))
     with pytest.raises(NotImplementedError, match="not a refined mesh"):
