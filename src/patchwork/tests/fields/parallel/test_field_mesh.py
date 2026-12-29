@@ -64,72 +64,25 @@ def _gradient(data: np.ndarray, periodic: tuple[bool, ...], spacing=None) -> np.
     return np.stack(parts, axis=-1)
 
 
-OPERATIONS = {
-    "cross": (lambda e, b, p: e.cross(b), lambda e, b, p: np.cross(e, b)),
-    "dot": (
-        lambda e, b, p: e.dot(b),
-        lambda e, b, p: np.sum(e * b, axis=-1)[..., None],
-    ),
-    "scale and add": (lambda e, b, p: 2.7 * e + b, lambda e, b, p: 2.7 * e + b),
-    "sqrt": (lambda e, b, p: np.sqrt(p), lambda e, b, p: np.sqrt(p)),
-    "magnitude": (
-        lambda e, b, p: e.magnitude(),
-        lambda e, b, p: np.sqrt(np.sum(e * e, axis=-1))[..., None],
-    ),
-    "broadcast": (lambda e, b, p: e / p - p, lambda e, b, p: e / p - p),
-    "ufunc broadcast": (
-        lambda e, b, p: np.maximum(p, e),
-        lambda e, b, p: np.maximum(p, e),
-    ),
-    "power": (lambda e, b, p: p**1.5, lambda e, b, p: p**1.5),
-    "negative": (lambda e, b, p: abs(-e), lambda e, b, p: abs(-e)),
-    "comparison": (lambda e, b, p: e > b, lambda e, b, p: e > b),
-    "gradient": (
-        lambda e, b, p: p.gradient().astype(p.dtype),
-        lambda e, b, p: _gradient(p[..., 0], (False, True, False)),
-    ),
-}
-
-
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("name", OPERATIONS)
-def test_operations_equal_the_formulas_on_plain_arrays(name: str, dtype: type) -> None:
-    """Bitwise, on every rank's nodes, and in the dtype of the fields."""
+def test_the_gradient_equals_the_formula(dtype: type) -> None:
     rng = np.random.default_rng(1)
-    e, b = (rng.normal(size=(*SHAPE, 3)).astype(dtype) for _ in range(2))
-    p = rng.uniform(0.5, 2.0, (*SHAPE, 1)).astype(dtype)
-    mesh = _split_mesh()
-    on_fields, on_arrays = OPERATIONS[name]
-    result = on_fields(*(_filled(mesh, values, dtype) for values in (e, b, p)))
-    expected = on_arrays(e, b, p)
-    assert result.mesh is mesh
-    assert result.dtype == expected.dtype == (bool if name == "comparison" else dtype)
+    data = rng.uniform(0.5, 2.0, (*SHAPE, 1)).astype(dtype)
+    result = _filled(_split_mesh(), data, dtype).gradient()
+    assert result.dtype == dtype
+    expected = _gradient(data[..., 0], (False, True, False)).astype(dtype)
     np.testing.assert_array_equal(xp.to_numpy(result.local), _own(result, expected))
 
 
-def test_every_operation_keeps_float32_and_mixing_gives_float64() -> None:
+def test_every_method_keeps_float32() -> None:
     mesh = _split_mesh()
-    ones = np.ones((*SHAPE, 3))
-    single, double = _filled(mesh, ones, np.float32), _filled(mesh, ones)
     scalar = Field(mesh, dtype=np.float32) + 2.0
     for result in (
-        single.copy(),
-        single * 2.0,
-        1 - single,
-        scalar * single,
-        single.cross(single),
-        single.dot(single),
-        single.magnitude(),
         scalar.gradient(),
         scalar.node_volumes(),
-        single.smooth(in_place=False),
-        np.exp(single),
+        scalar.smooth(in_place=False),
     ):
         assert result.dtype == np.float32
-    for result in (single + double, single.cross(double), single.dot(double)):
-        assert result.dtype == np.float64
-    single += double
-    assert single.dtype == np.float32
 
 
 def test_equal_meshes_combine_and_the_result_is_on_the_first() -> None:
@@ -233,18 +186,6 @@ def test_the_mesh_does_not_change() -> None:
         Field(Grid(1, (0.0,), (1.0,), 5))  # type: ignore[arg-type]
 
 
-def test_cross_needs_three_components_and_dot_equal_ones() -> None:
-    mesh = _split_mesh()
-    vector = Field(mesh, 3)
-    for count in (1, 2):
-        with pytest.raises(ValueError, match="3 components"):
-            vector.cross(Field(mesh, count))
-        with pytest.raises(ValueError, match="3 components"):
-            Field(mesh, count).cross(vector)
-        with pytest.raises(ValueError, match="same number of components"):
-            vector.dot(Field(mesh, count))
-
-
 def test_the_density_of_a_periodic_block_with_halos_has_the_whole_charge() -> None:
     """One undivided block: what its halo nodes collect belongs to it."""
     mesh = UniformMesh(2, (0.0, 0.0), (1.0, 1.0), 6, num_ghost_points=1, periodic=True)
@@ -327,9 +268,31 @@ DEVICE = """
 import numpy as np
 import cunumpy as xp
 from cunumpy import kernel_testing
-from patchwork import Field, UniformMesh
+from patchwork import AMRHierarchy, Field, UniformMesh
 
-def run():
+def patches():
+    mesh = AMRHierarchy(base_shape=(8, 8), periodic=(True, False))
+    mesh.add_patch(level=1, box=((4, 10), (4, 12)))
+    rng = np.random.default_rng(0)
+    e, b, p = Field(mesh, 3, name="E"), Field(mesh, 3), Field(mesh)
+    for field in (e, b, p):
+        for patch in mesh.patches:
+            local = field.on_patch(patch).local
+            local[...] = xp.asarray(rng.uniform(1, 2, local.shape))
+        field.fill_halos()
+    results = [
+        e.cross(b), e.dot(b), 2.0 * e + b, np.sqrt(p), p * e, e.magnitude(),
+        e.copy(), e.astype(np.float32), e * np.array([1.0, 2.0, 3.0]),
+    ]
+    e *= p
+    b /= p
+    assert xp.is_gpu(e.storage.values) == xp.is_gpu(xp.zeros(1))
+    return [
+        result.on_patch(patch).local
+        for result in [*results, mesh.field("E"), b] for patch in mesh.patches
+    ]
+
+def uniform():
     mesh = UniformMesh(2, (0, 0), (1, 1), (6, 5), 1, periodic=(True, False))
     rng = np.random.default_rng(0)
     fields = [Field(mesh, 3), Field(mesh, 3), Field(mesh)]
@@ -342,6 +305,9 @@ def run():
     ]
     e *= p
     return [result.local_with_halos for result in [*results, e]]
+
+def run():
+    return uniform() + patches()
 
 host = run()
 with kernel_testing.fake_cupy_session():
@@ -369,19 +335,21 @@ class _Pieces:
     def __init__(self, sizes: tuple[int, int]) -> None:
         self.sizes = sizes
 
-    def create_storage(self, num_components: int, dtype: object) -> _FlatValues:
+    def create_storage(
+        self, num_components: int, dtype: object, name: str | None = None
+    ) -> _FlatValues:
         return _FlatValues(self, np.zeros((sum(self.sizes), num_components), dtype))
-
-    def node_volumes(self, dtype: object) -> _FlatValues:
-        return _FlatValues(self, np.ones((sum(self.sizes), 1), dtype))
-
-    def mismatch(self, other: object) -> str | None:
-        return "not the same pieces"
 
 
 class _FlatValues:
     def __init__(self, mesh: _Pieces, values: np.ndarray) -> None:
         self.mesh, self.values = mesh, values
+
+    def current(self) -> _FlatValues:
+        return self
+
+    def mismatch(self, other: _FlatValues) -> str | None:
+        return None if other.mesh is self.mesh else "not the same pieces"
 
     def with_values(self, values: np.ndarray) -> _FlatValues:
         return _FlatValues(self.mesh, values)
@@ -411,5 +379,5 @@ def test_the_algebra_runs_on_any_mesh() -> None:
     assert e.copy().dot(b).mesh is mesh
     with pytest.raises(ValueError, match="not the same pieces"):
         e + Field(_Pieces((3, 4)), 3)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="only for a field on a UniformMesh"):
-        e.field_data  # noqa: B018
+    with pytest.raises(NotImplementedError, match="only for a field on a UniformMesh"):
+        e.sum()

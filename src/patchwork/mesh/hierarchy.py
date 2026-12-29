@@ -38,8 +38,9 @@ if TYPE_CHECKING:
     import xarray as xr
     from mpiarray import DistributedArray
 
+    from patchwork.fields.field import Field
     from patchwork.mesh.line import Line
-    from patchwork.mesh.schedules import FieldLike, FieldStorage
+    from patchwork.mesh.schedules import FieldLike, HierarchyStorage
 
 #: A half-open box of cells, ``((i_lower, i_upper),)`` in 1D and
 #: ``((i_lower, i_upper), (j_lower, j_upper))`` in 2D.
@@ -1765,18 +1766,63 @@ class AMRHierarchy:
         """Cells of all patches held by every rank (a patch on several ranks is shared)."""
         return tuple(self._cells_on_rank)
 
-    def storage(self, name: FieldLike) -> FieldStorage:
-        """The values of field ``name`` on this rank, as a `FieldStorage`.
+    def storage(self, name: FieldLike) -> HierarchyStorage:
+        """The values of field ``name`` on this rank, as a `HierarchyStorage`.
 
         One flat array over all patches this rank holds, halos included, of which the
         arrays of `Patch.field` are views: for arithmetic on all patches at once. Its
-        `FieldStorage.like` makes a field on the same points that is not registered. Every
+        `HierarchyStorage.like` makes a field on the same points that is not registered. Every
         method of the hierarchy that takes the name of a field takes a storage too. Take
-        it again after `add_patch`. Not collective.
+        it again after `add_patch`. Not collective. `field` gives the same values with
+        operators.
         """
         from patchwork.mesh.schedules import flat_field
 
         return flat_field(self, name)
+
+    def field(self, name: str) -> Field:
+        """The node-centered field ``name`` as a `patchwork.Field`, for computing with it.
+
+        A handle to the registered field, not a copy: ``E += B`` writes into the arrays of
+        `Patch.field`, and after `add_patch` it has the new patch too. `regrid` leaves it
+        on this hierarchy: take it from the new one again. Not collective.
+
+        Examples:
+        --------
+        >>> E, B = mesh.field("E"), mesh.field("B")
+        >>> drift = E.cross(B) / B.dot(B)  # not registered
+        """
+        from patchwork.fields.field import Field
+
+        storage = self.storage(name)
+        centering = storage.spec["centering"]
+        if centering != "node":
+            raise NotImplementedError(
+                f"a Field on a hierarchy has its values on the nodes, and {name!r} is "
+                f"{centering}-centered"
+            )
+        return Field._of(storage)
+
+    def create_storage(
+        self, num_components: int, dtype: Any, name: str | None = None
+    ) -> HierarchyStorage:
+        """Zeros on the nodes, for `patchwork.Field`; registered if there is a ``name``.
+
+        With the default halo and split of `allocate_field`; allocate a field there and
+        take it with `field` for others. One component gives a scalar field, which the
+        solvers take. With a name it is as collective as `allocate_field`.
+        """
+        from patchwork.mesh.schedules import node_storage
+
+        if name is None:
+            return node_storage(self, num_components, dtype)
+        self.allocate_field(
+            name,
+            dtype=dtype,
+            centering="node",
+            num_components=None if num_components == 1 else num_components,
+        )
+        return self.storage(name)
 
     def _array(self, patch: Patch, name: FieldLike) -> DistributedArray:
         """`Patch.field`, for a storage too."""
@@ -2087,7 +2133,7 @@ class AMRHierarchy:
             from patchwork.mesh.halos import HaloExchange, Restriction
             from patchwork.mesh.schedules import _patch_meta, field_key, flat_field
 
-            flat_field(self, name)
+            flat_field(self, name).stale_halos = False  # zeros everywhere
             _patch_meta(self)
             halo_key = (
                 field_key(self, name),
@@ -2204,6 +2250,7 @@ class AMRHierarchy:
                 schedule = self._halo_schedule(name, None, None, "bilinear")
                 self._default_halo[name] = (signature, schedule)
             schedule.execute(name=name, below=name)
+            self.storage(name).stale_halos = False
             return
         if below is not None and self.centering(below) != self.centering(name):
             raise ValueError(
@@ -2214,6 +2261,8 @@ class AMRHierarchy:
         schedule.execute(name=name, below=name if below is None else below)
         if not (isinstance(name, str) and isinstance(below, (str, type(None)))):
             schedule.forget()  # it may be registered nowhere: do not keep its values
+        if level is None and below is None:
+            self.storage(name).stale_halos = False
 
     @sp.profile(
         "patchwork.restrict", tags=PROFILE_TAGS, work=rank_cells, work_unit="cell"
@@ -2228,6 +2277,7 @@ class AMRHierarchy:
         call `exchange_halos` after it for the halos. See
         `Restriction`.
         """
+        self.storage(name).stale_halos = True
         if not isinstance(name, str):
             self._restrict_schedule(name).execute(level=level, name=name)
             return
@@ -2710,11 +2760,11 @@ class AMRHierarchy:
             return None
         global _FLAT_CLASS, _FLAT_FIELD
         if _FLAT_FIELD is None:
-            from patchwork.mesh.schedules import FieldStorage, flat_field
+            from patchwork.mesh.schedules import HierarchyStorage, flat_field
 
-            _FLAT_CLASS = FieldStorage
+            _FLAT_CLASS = HierarchyStorage
             _FLAT_FIELD = flat_field
-        FieldStorage = _FLAT_CLASS
+        HierarchyStorage = _FLAT_CLASS
         flat_field = _FLAT_FIELD
         if fields is not None:
             unknown = set(fields) - set(self._field_specs)
@@ -2944,7 +2994,7 @@ class AMRHierarchy:
                 module = xp
             values = max(total, 1) * int(spec.get("num_components") or 1)
             flat = module.zeros(values, dtype=spec["dtype"])
-            new._flats[name] = FieldStorage(
+            new._flats[name] = HierarchyStorage(
                 new,
                 new._field_specs[name],
                 flat,
@@ -3738,9 +3788,9 @@ class AMRHierarchy:
         ``name`` is the last positional argument unless it is given by keyword.
         """
         if name is None:
-            from patchwork.mesh.schedules import FieldStorage
+            from patchwork.mesh.schedules import HierarchyStorage
 
-            if not arguments or not isinstance(arguments[-1], (str, FieldStorage)):
+            if not arguments or not isinstance(arguments[-1], (str, HierarchyStorage)):
                 raise TypeError(f"{what} needs the name of a field")
             arguments, name = arguments[:-1], arguments[-1]
         if len(arguments) != self.ndim + extra:
@@ -3897,7 +3947,7 @@ class AMRHierarchy:
         *points : array
             One array per axis of the hierarchy, all the same shape, in physical
             coordinates.
-        name : str or FieldStorage, optional
+        name : str or HierarchyStorage, optional
             Field whose blocks define the owner ranks; by default the last
             positional argument as in `owner`.
         rank : int, optional
@@ -4750,6 +4800,7 @@ class AMRHierarchy:
         `patchwork.Field` does: each row is deposited as on a scalar field.
         """
         coordinates, (charge,), name = self._split(arguments, name, 1, "deposit")
+        self.storage(name).stale_halos = True
         options = (reset, splines, times, logical)
         count = self.num_components(name)
         if count is None:
@@ -4996,6 +5047,7 @@ class AMRHierarchy:
             )
         from patchwork.mesh.accumulate import Accumulation
 
+        self.storage(name).stale_halos = True
         if not isinstance(name, str) and name.name is not None:
             name = name.name
         if isinstance(name, str):

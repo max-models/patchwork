@@ -10,7 +10,7 @@ order). This module turns those rows into what a rank executes:
   `mpiarray.DistributedArray.use_storage`), so that a schedule is a few gathers and
   scatters over all patches at once instead of a loop over them. A field with
   components has them next to each other at every point: the rows count points, and
-  `component_rows` turns them into the indices of the values (`FieldStorage`);
+  `component_rows` turns them into the indices of the values (`HierarchyStorage`);
 - `Placement`: for points of patches, the rank that holds them and their index in
   that rank's flat array;
 - `geometry`: the kernel's rows for a field.
@@ -21,6 +21,7 @@ Moving values between ranks is `mpiarray.IndexPlan`.
 from __future__ import annotations
 
 import weakref
+from collections.abc import Callable
 from math import prod
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -152,6 +153,14 @@ def _geometry_of(spec: dict[str, Any]) -> tuple:
     return (spec["centering"], _hashable(spec["halo"]), _hashable(spec["split"]))
 
 
+def _axes(split: Any, ndim: int) -> tuple[int, ...]:
+    """The option ``split`` of a field as the sorted axes."""
+    if split is None:
+        return ()
+    axes = (split,) if np.ndim(split) == 0 else split
+    return tuple(sorted(int(axis) % ndim for axis in axes))
+
+
 def field_layout(
     hierarchy: AMRHierarchy, spec: dict[str, Any], patch: Patch, *, points: bool = False
 ) -> mpa.Layout:
@@ -182,35 +191,42 @@ def field_layout(
     return found
 
 
-class FieldStorage:
+class HierarchyStorage:
     """The values of a field on this rank: one flat array over all its patches.
 
     `AMRHierarchy.storage` gives that of a registered field, `like` makes one of the same
     points that is registered nowhere, for an intermediate result. Every operation of
-    `AMRHierarchy` that takes the name of a field takes a storage instead.
+    `AMRHierarchy` that takes the name of a field takes a storage instead. It implements
+    `patchwork.fields.mesh.FieldStorage`, whose docstrings describe the methods that
+    `patchwork.Field` uses.
 
     ``data`` is the flat 1D array (NumPy or CuPy); ``offsets[p]`` is the first *point* of
     patch ``p`` (numbered as `AMRHierarchy.patches`) in it, ``-1`` where this rank does not
     hold the patch. A patch's points are its own and its halo, in C order. A field with
     components has them one after the other at every point, so a value is at
     ``point * components + component``; `values` is ``data`` with the components on an axis
-    of their own. ``spec`` are the options of `AMRHierarchy.allocate_field`, ``name`` the
+    of their own, of length 1 for a scalar field. ``spec`` are the options of `AMRHierarchy.allocate_field`, ``name`` the
     field's name, None for an unregistered one.
 
     A registered field's storage is made again when a patch is added: an operation given
     the old one takes the present one of that name. An unregistered one is of no use then,
     and raises ``RuntimeError``.
+
+    ``stale_halos`` says that the points have changed since `AMRHierarchy.exchange_halos`
+    last filled the halos: by a method of the hierarchy or of `patchwork.Field`, which every
+    rank calls, so that it is the same on all. A write into the arrays is not seen.
     """
 
     __slots__ = (
         "__weakref__",
         "_arrays",
-        "_hierarchy",
+        "_mesh",
         "components",
         "data",
         "name",
         "offsets",
         "spec",
+        "stale_halos",
     )
 
     def __init__(
@@ -223,7 +239,7 @@ class FieldStorage:
     ) -> None:
         """Wrap ``data``; see the class docstring."""
         # weak: the hierarchy keeps the storages of its fields
-        self._hierarchy = weakref.ref(hierarchy)
+        self._mesh = weakref.ref(hierarchy)
         self.spec = spec
         self.data = data
         self.offsets = offsets
@@ -231,11 +247,12 @@ class FieldStorage:
         #: the values per point: 1 for a scalar field and for ``num_components=1``
         self.components = int(spec.get("num_components") or 1)
         self._arrays: dict[int, DistributedArray] | None = None
+        self.stale_halos = True
 
     @property
-    def hierarchy(self) -> AMRHierarchy:
+    def mesh(self) -> AMRHierarchy:
         """The hierarchy whose patches the values are on."""
-        found = self._hierarchy()
+        found = self._mesh()
         if found is None:
             raise RuntimeError("the hierarchy of this field no longer exists")
         return found
@@ -254,10 +271,8 @@ class FieldStorage:
 
     @property
     def values(self) -> Any:
-        """A view of every value on this rank: ``(points,)``, or ``(points, components)``."""
+        """A view of every value on this rank, halos included: ``(points, components)``."""
         held = self.data[: self.points * self.components]
-        if self.num_components is None:
-            return held
         return held.reshape(-1, self.components)
 
     def like(
@@ -266,7 +281,7 @@ class FieldStorage:
         *,
         num_components: int | None | EllipsisType = ...,
         dtype: Any = None,
-    ) -> FieldStorage:
+    ) -> HierarchyStorage:
         """An unregistered storage on the same points, zero or with ``data``.
 
         ``data`` has the shape of `values`; it is used as it is, not copied, where it is
@@ -277,7 +292,8 @@ class FieldStorage:
         count = self.num_components if num_components is ... else num_components
         checked_components(count)
         points = self.points
-        shape = (points,) if count is None else (points, count)
+        shape = (points, count or 1)
+        zero = data is None
         if data is None:
             kind = self.data.dtype if dtype is None else np.dtype(dtype)
             data = xp.zeros(max(points, 1) * (count or 1), dtype=kind)
@@ -300,25 +316,35 @@ class FieldStorage:
             "units": None,
             "long_name": None,
         }
-        return FieldStorage(self.hierarchy, spec, data, self.offsets)
+        made = HierarchyStorage(self.mesh, spec, data, self.offsets)
+        made.stale_halos = not zero
+        return made
 
-    def component(self, number: int) -> FieldStorage:
+    def component(self, number: int) -> HierarchyStorage:
         """A copy of one component as an unregistered scalar storage."""
         return self.like(
-            self.data[number :: self.components][: self.points].copy(),
+            self.data[number :: self.components][: self.points, None].copy(),
             num_components=None,
         )
 
-    def set_component(self, number: int, values: FieldStorage) -> None:
+    def set_component(self, number: int, values: HierarchyStorage) -> None:
         """Write a scalar storage on the same points into one component."""
         self.data[number :: self.components] = values.data
 
     def array(self, patch: Patch) -> DistributedArray:
         """The field on one ``patch`` this rank holds, as a view: `Patch.field` by storage."""
+        hierarchy = self.current().mesh
+        numbers = hierarchy._shared_schedule(
+            "numbers", None, lambda: {id(p): n for n, p in enumerate(hierarchy.patches)}
+        )
+        if id(patch) not in numbers:
+            raise ValueError(
+                f"the level-{patch.level} patch {patch.box} is not one of the field's "
+                "hierarchy (after a regrid take those of the new one)"
+            )
         if self.name is not None:
             return patch.field(self.name)
         if self._arrays is None:
-            hierarchy = flat_field(self.hierarchy, self).hierarchy  # checks it
             self._arrays = {}
             for number, one in enumerate(hierarchy.patches):
                 if one.is_local:
@@ -336,37 +362,211 @@ class FieldStorage:
             return self._arrays[id(patch)]
         except KeyError:
             raise RuntimeError(
-                f"this rank holds no part of the level-{patch.level} patch {patch.box}, "
-                "or it is not a patch of the field's hierarchy"
+                f"this rank holds no part of the level-{patch.level} patch {patch.box}: "
+                f"it is on ranks {patch.ranks} (see AMRHierarchy.local_patches)"
             ) from None
+
+    # What `patchwork.Field` asks: `patchwork.fields.mesh.FieldStorage` ----------------#
+
+    def current(self) -> HierarchyStorage:
+        """The storage with the patches of now; ``RuntimeError`` if it has none."""
+        return flat_field(self.mesh, self)
+
+    def mismatch(self, other: Any) -> str | None:
+        """Say how the points of ``other`` differ from these, or None if they are the same."""
+        if not isinstance(other, HierarchyStorage):
+            return f"AMRHierarchy and {type(other.mesh).__name__}"
+        if other.mesh is not self.mesh:
+            name = self.name or other.name or "name"
+            return (
+                "two hierarchies. regrid returns a new one and moves the registered fields "
+                f"to it: continue with new.field({name!r})"
+            )
+        if self.spec["centering"] != other.spec["centering"]:
+            return (
+                f"centering {self.spec['centering']!r} and {other.spec['centering']!r}"
+            )
+        ndim = self.mesh.ndim
+        if self.spec["halo"] != other.spec["halo"]:
+            return f"halo widths {self.spec['halo']} and {other.spec['halo']}"
+        split = _axes(self.spec["split"], ndim)
+        if split != (theirs := _axes(other.spec["split"], ndim)):
+            return f"split along the axes {split} and {theirs}"
+        return None
+
+    def with_values(self, values: Any) -> HierarchyStorage:
+        """An unregistered storage holding ``values``; its halos are stale."""
+        count = values.shape[-1] if values.ndim else 0
+        same = count == self.components
+        scalar = self.num_components if same else None
+        return self.like(values, num_components=scalar if count == 1 else count)
+
+    def _operand(self, operand: Any) -> Any:
+        """An operand as an array that broadcasts against `values`."""
+        if isinstance(operand, HierarchyStorage):
+            return operand.values
+        if xp.isscalar(operand):
+            return operand
+        array = xp.get_array_module(self.data).asarray(operand)
+        if array.ndim > 1 or array.size not in (1, self.components):
+            raise ValueError(
+                f"an array of shape {array.shape} does not fit a field with "
+                f"{self.components} components on a hierarchy: it takes a number or one "
+                "value per component (use field.on_patch for the points)"
+            )
+        return array
+
+    def _settle_errors(self, op: Any, arrays: list[Any], result: Any) -> None:
+        """Report the floating-point errors of the patches' own points, and only those.
+
+        The halo points of ``result`` that are not finite are set to zero.
+        """
+        halo = halo_points(self.mesh, self)
+        inside = False
+        for one in result if isinstance(result, tuple) else (result,):
+            if one.dtype.kind not in "fc":
+                inside = True  # an integer or a bool does not show the error
+                one[halo] = 0
+                continue
+            values = one[halo]
+            values[~np.isfinite(values)] = 0.0
+            one[halo] = values
+            with np.errstate(all="ignore"):  # faster than to look at every value
+                inside = inside or not np.isfinite(np.sum(one))
+        if inside:  # again without the halos, for NumPy to warn or raise as it is told
+            own = np.ones(self.points, dtype=bool)
+            own[halo] = False
+            op(*(a[own] if np.ndim(a) == 2 else a for a in arrays))
+
+    def elementwise(self, op: Callable[..., Any], *operands: Any) -> Any:
+        """Return ``op(*operands)``, computed on the flat arrays: no loop over patches.
+
+        The halo points take part, since leaving them out costs more than the operation.
+        Their values mean nothing, but on the host a division by one that was never filled
+        gives neither a warning nor an infinite value.
+        """
+        arrays = [self._operand(operand) for operand in operands]
+        errors: list[str] = []
+        with np.errstate(
+            divide="call",
+            over="call",
+            invalid="call",
+            call=lambda kind, flag: errors.append(kind),
+        ):
+            result = op(*arrays)
+        if errors:
+            self._settle_errors(op, arrays, result)
+        if isinstance(result, tuple):
+            return tuple(self.with_values(item) for item in result)
+        return self.with_values(result)
+
+    def update(self, op: Callable[..., Any], operand: Any) -> None:
+        """Write ``op(values, operand)`` into `values`; the halos are stale then."""
+        values = self.values
+        if op in (xp.add, xp.subtract, xp.multiply):  # no error from an unfilled halo
+            op(values, self._operand(operand), out=values)
+        else:
+            result = self.elementwise(op, self, operand).values
+            xp.get_array_module(values).copyto(values, result, casting="same_kind")
+        self.stale_halos = True
+
+    def copy(self) -> HierarchyStorage:
+        """An unregistered storage with a copy of the values, halos included."""
+        made = self.like(self.values.copy())
+        made.stale_halos = self.stale_halos
+        return made
+
+    def astype(self, dtype: Any, copy: bool = True) -> HierarchyStorage:
+        """The values converted to ``dtype``; this storage itself if nothing is to do."""
+        if not copy and self.data.dtype == np.dtype(dtype):
+            return self
+        made = self.like(self.values.astype(dtype))
+        made.stale_halos = self.stale_halos
+        return made
+
+    def on_patch(self, patch: Patch) -> DistributedArray:
+        """`array` with the components on a last axis, of length 1 for a scalar field."""
+        array = self.array(patch)
+        if self.num_components is not None:
+            return array
+        layout = field_layout(self.mesh, {**self.spec, "num_components": 1}, patch)
+        return mpa.DistributedArray(layout, array.local_with_halos[..., None])
+
+    @property
+    def block(self) -> DistributedArray:
+        """The array of this rank's patch, where every rank holds one."""
+        mesh = self.mesh
+        size = mesh.comm.Get_size()
+        patches = mesh.patches
+        held = [r for p in patches for r in p.ranks] if len(patches) <= size else []
+        if sorted(held) != list(range(size)):
+            raise RuntimeError(
+                f"this needs one patch on every rank, and the hierarchy has {len(patches)} "
+                f"patches on {size} ranks: use field.on_patch(patch)"
+            )
+        return self.on_patch(mesh.local_patches[0])
+
+    def fill_halos(self) -> None:
+        """`AMRHierarchy.exchange_halos` (collective)."""
+        self.mesh.exchange_halos(self.name or self)
+
+    def accumulate_halos(self) -> None:
+        """`AMRHierarchy.accumulate_halos` (collective)."""
+        self.mesh.accumulate_halos(self.name or self)
+
+    def gather(self, positions: Any, weighting: Any) -> Any:
+        """Not there yet: `AMRHierarchy.interpolate` takes the storage."""
+        raise NotImplementedError(
+            "a field on an AMRHierarchy has no gather yet: use "
+            "mesh.interpolate(*positions, field.storage)"
+        )
+
+    def scatter(self, positions: Any, values: Any, weighting: Any) -> None:
+        """Not there yet: `AMRHierarchy.deposit` takes the storage."""
+        raise NotImplementedError(
+            "a field on an AMRHierarchy has no scatter yet: use "
+            "mesh.deposit(*positions, values, field.storage)"
+        )
+
+    def gradient(self) -> HierarchyStorage:
+        """Not there yet."""
+        raise NotImplementedError("a field on an AMRHierarchy has no gradient yet")
+
+    def node_volumes(self) -> HierarchyStorage:
+        """Not there yet: `CompositeNodes.volumes` are those of the composite nodes."""
+        raise NotImplementedError(
+            "a field on an AMRHierarchy has no node volumes yet: use "
+            "CompositeNodes(mesh).volumes"
+        )
 
     def __repr__(self) -> str:
         """The name, the points on this rank and the options of the field."""
         name = "unregistered" if self.name is None else repr(self.name)
         return (
-            f"FieldStorage({name}, points={self.points}, "
+            f"HierarchyStorage({name}, points={self.points}, "
             f"num_components={self.num_components}, centering={self.spec['centering']!r})"
         )
 
 
 #: What the operations of `AMRHierarchy` take as a field: its name or its storage.
-FieldLike: TypeAlias = "str | FieldStorage"
+FieldLike: TypeAlias = "str | HierarchyStorage"
 
 
-def flat_field(hierarchy: AMRHierarchy, name: FieldLike) -> FieldStorage:
+def flat_field(hierarchy: AMRHierarchy, name: FieldLike) -> HierarchyStorage:
     """The storage of field ``name`` on this rank, made on first use and kept.
 
     Moves the storage of every patch this rank holds into it (the arrays stay the
     same objects); made again after `AMRHierarchy.add_patch`. Not collective. A storage
     is checked instead: the present one if it is of a registered field.
     """
-    if isinstance(name, FieldStorage):
-        if name.hierarchy is not hierarchy:
+    if isinstance(name, HierarchyStorage):
+        if name.mesh is not hierarchy:
             raise ValueError("the field is on another hierarchy")
         if name.name is None:
             if name.offsets.size != len(hierarchy.patches):
                 raise RuntimeError(
-                    "this field was made before a patch was added to its hierarchy"
+                    "this field was made before a patch was added to its hierarchy: make "
+                    "it again, or give a field that has to stay a name"
                 )
             return name
         name = name.name
@@ -393,14 +593,69 @@ def flat_field(hierarchy: AMRHierarchy, name: FieldLike) -> FieldStorage:
     data.fill(0)
     for start, array, shape, size in arrays:
         array.use_storage(data[start : start + size].reshape(shape))
-    found = FieldStorage(hierarchy, spec, data, offsets, name)
+    found = HierarchyStorage(hierarchy, spec, data, offsets, name)
     hierarchy._flats[name] = found
     return found
 
 
+def node_storage(
+    hierarchy: AMRHierarchy, num_components: int, dtype: Any
+) -> HierarchyStorage:
+    """An unregistered storage of zeros on the nodes, with the default halo and split.
+
+    One component gives a scalar field, without an axis for it. Not collective.
+    """
+    checked_components(num_components)
+    count = int(num_components)
+    spec = {
+        "dtype": np.dtype(dtype),
+        "halo": 1,
+        "split": 0,
+        "centering": "node",
+        "conservative": False,
+        "num_components": None if count == 1 else count,
+        "units": None,
+        "long_name": None,
+    }
+
+    def places() -> tuple[np.ndarray, int]:
+        offsets = np.full(len(hierarchy.patches), -1, dtype=np.int64)
+        total = 0
+        for number, patch in enumerate(hierarchy.patches):
+            if patch.is_local:
+                offsets[number] = total
+                layout = field_layout(hierarchy, spec, patch, points=True)
+                total += prod(layout.storage_shape)
+        return offsets, total
+
+    offsets, total = hierarchy._shared_schedule("places", _geometry_of(spec), places)
+    data = xp.zeros(max(total, 1) * count, dtype=spec["dtype"])
+    made = HierarchyStorage(hierarchy, spec, data, offsets)
+    made.stale_halos = False
+    return made
+
+
+def halo_points(hierarchy: AMRHierarchy, name: FieldLike) -> np.ndarray:
+    """The numbers of a field's halo points on this rank, those outside the domain too."""
+
+    def build() -> np.ndarray:
+        spec = field_spec(hierarchy, name)
+        masks = [np.zeros(0, dtype=bool)]
+        for patch in hierarchy.local_patches:
+            layout = field_layout(hierarchy, spec, patch, points=True)
+            mask = np.ones(layout.storage_shape, dtype=bool)
+            mask[layout.interior] = False
+            masks.append(mask.reshape(-1))
+        return np.flatnonzero(np.concatenate(masks))
+
+    return hierarchy._shared_schedule(
+        "halo points", geometry_key(hierarchy, name), build
+    )
+
+
 def field_spec(hierarchy: AMRHierarchy, name: FieldLike) -> dict[str, Any]:
     """The options of a field given by name or storage (`AMRHierarchy.allocate_field`)."""
-    if isinstance(name, FieldStorage):
+    if isinstance(name, HierarchyStorage):
         return flat_field(hierarchy, name).spec
     try:
         return hierarchy._field_specs[name]
