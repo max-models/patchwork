@@ -39,6 +39,7 @@ import numpy as np
 import scope_profiler as sp
 
 from patchwork._profiling import PROFILE_TAGS
+from patchwork.maps.mapping import MAPS
 from patchwork.mesh.hierarchy import (
     _GATHER_TAG,
     AMRHierarchy,
@@ -46,7 +47,6 @@ from patchwork.mesh.hierarchy import (
     Patch,
     staggering,
 )
-from patchwork.mesh.mapping import MAPS
 from patchwork.mesh.ratios import stored_ratio
 
 if TYPE_CHECKING:

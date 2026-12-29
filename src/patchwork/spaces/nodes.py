@@ -816,7 +816,7 @@ class CompositeNodes:
                 (INNER, inside),
             ):
                 if self.mapped:
-                    from patchwork.mesh.mapping import face_measures
+                    from patchwork.maps.mapping import face_measures
 
                     position = self.logical_lower[cells].copy()
                     if side:

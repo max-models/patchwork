@@ -31,7 +31,7 @@ from patchwork.fields.splines import splines
 from patchwork.kernels.push_polar_covectors import kernel as push_polar_covectors
 from patchwork.kernels.spline_cell import clamped_cell, spline_cell
 from patchwork.kernels.spline_edges import along
-from patchwork.mesh.polar_map import TURN, PolarSplineMap, real_values
+from patchwork.maps.polar_map import TURN, PolarSplineMap, real_values
 
 __all__ = ["PolarSplines"]
 

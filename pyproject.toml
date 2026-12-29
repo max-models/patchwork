@@ -94,6 +94,7 @@ where = [ "src" ]
 [tool.setuptools.package-data]
 "*" = [ "py.typed", "*.cpp", "*.cu", "*.cuh", "*.h", "*.hpp" ]
 "patchwork.kernels" = [ "*.h", "*.hpp", "*.cuh", "*/*_cpp.cpp", "*/*.cu" ]
+"patchwork.maps" = [ "*.hpp" ]
 
 [tool.ruff]
 target-version = "py310"
@@ -123,6 +124,10 @@ exclude = [
   "src/patchwork/kernels/gather_line_gradient/gather_line_gradient_numpy.py",
   "src/patchwork/kernels/push_polar_covectors/push_polar_covectors_numpy.py",
   "src/patchwork/kernels/scatter_field_lines/scatter_field_lines_numpy.py",
+  "src/patchwork/kernels/map_table_eval/map_table_eval_numpy.py",
+  "src/patchwork/kernels/map_table_inverse/map_table_inverse_numpy.py",
+  "src/patchwork/kernels/map_table_inverse_jacobian/map_table_inverse_jacobian_numpy.py",
+  "src/patchwork/kernels/map_table_pullback/map_table_pullback_numpy.py",
 ]
 pythonVersion = "3.10"
 typeCheckingMode = "standard"

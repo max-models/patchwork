@@ -587,7 +587,7 @@ class CompositeCells:
         if hierarchy.ndim == 1:
             return np.ones(position.shape), position, np.zeros(position.shape)
         if hierarchy.mapped:
-            from patchwork.mesh.mapping import face_measures
+            from patchwork.maps.mapping import face_measures
 
             start = np.asarray(start)
             count = np.asarray(count)

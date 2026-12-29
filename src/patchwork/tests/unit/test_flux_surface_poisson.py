@@ -12,7 +12,7 @@ import sympy
 from scipy.special import iv, kv
 
 from patchwork import AMRHierarchy, AnnulusMap, Dirichlet, FluxSurfacePoisson, Neumann
-from patchwork.mesh.flux_surface_map import FluxSurfaceMap
+from patchwork.maps.flux_surface_map import FluxSurfaceMap
 
 TURN = 2.0 * np.pi
 MAJOR, KAPPA = 3.0, 1.7

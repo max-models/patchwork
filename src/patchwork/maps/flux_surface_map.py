@@ -16,8 +16,8 @@ import numpy as np
 import scipy
 from methodcard import method
 
-from patchwork.mesh.mapping import CoordinateMap, torus_jacobian
-from patchwork.mesh.polar_map import TURN, _in_turn, real_values
+from patchwork.maps.mapping import CoordinateMap, torus_jacobian
+from patchwork.maps.polar_map import TURN, _in_turn, real_values
 
 __all__ = ["FluxSurfaceMap"]
 
@@ -105,6 +105,7 @@ class FluxSurfaceMap(CoordinateMap):
             )
         self.ndim = int(ndim)
         self.periodic = (False, True, True)[: self.ndim]
+        self.kinks = ((),) * self.ndim
         self.labels = labels
         self._table = points.shape[:2]
         num_angle = points.shape[1]
@@ -333,7 +334,7 @@ class FluxSurfaceMap(CoordinateMap):
         return type(self)(self.labels, points[..., 0], points[..., 1], self.ndim)
 
     @property
-    def bounds(self) -> tuple[tuple[float, float], ...]:
+    def bounds(self) -> tuple[tuple[float, float], ...]:  # type: ignore[override]
         r"""The logical box of the map: $[s_0, s_1] \times [0, 2\pi]\,[\times [0, 2\pi]]$."""
         ends = (float(self.labels[0]), float(self.labels[-1]))
         return (ends, (0.0, TURN), (0.0, TURN))[: self.ndim]

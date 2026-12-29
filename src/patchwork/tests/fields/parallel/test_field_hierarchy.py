@@ -377,7 +377,11 @@ def test_other_geometries_work_on_the_stored_components(kind: str) -> None:
     options: dict[str, Any] = (
         {"bounds": ((0.0, 1.0), (0.0, 2.0)), "geometry": "cylindrical"}
         if kind == "r-z"
-        else {"map": "annulus", "bounds": ((1.0, 2.0), (0.0, 1.0))}
+        else {
+            "map": "annulus",
+            "bounds": ((1.0, 2.0), (0.0, 1.0)),
+            "periodic": (False, False),
+        }
     )
     mesh = AMRHierarchy(base_shape=(8, 8), comm=MPI.COMM_WORLD, **options)
     mesh.add_patch(level=1, box=((4, 12), (4, 12)))

@@ -16,7 +16,7 @@ import numpy as np
 from methodcard import method
 from scipy import sparse
 
-from patchwork.mesh.polar_map import real_values
+from patchwork.maps.polar_map import real_values
 from patchwork.spaces.polar import PolarSplines
 
 __all__ = ["PolarIntegrals"]

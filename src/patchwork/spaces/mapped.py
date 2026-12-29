@@ -23,7 +23,7 @@ from typing import Any
 
 import numpy as np
 
-from patchwork.mesh.mapping import CoordinateMap, quadrature
+from patchwork.maps.mapping import CoordinateMap, quadrature
 from patchwork.spaces.leaves import span_rows
 from patchwork.spaces.mass import (
     center_gradient,
@@ -322,7 +322,7 @@ def face_areas(
     ``lattice`` is the face's lower corner on the finest lattice, ``normal`` its
     axis and ``span`` the width of the cell it bounds there.
     """
-    from patchwork.mesh.mapping import face_measures
+    from patchwork.maps.mapping import face_measures
 
     hierarchy = nodes.hierarchy
     mapping = hierarchy.map
