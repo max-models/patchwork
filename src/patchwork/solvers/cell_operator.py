@@ -4,7 +4,9 @@ r"""Cell-centered composite linear solves on a static patch hierarchy.
 value per *leaf cell* (a cell of a patch that no finer patch covers), with a
 variable diffusion coefficient ``a`` (real, positive) and reaction ``c`` (real or
 complex), in the Cartesian plane or in the axisymmetric r–z plane of the
-hierarchy (``AMRHierarchy(geometry=...)``). In r–z it also takes the
+hierarchy (``AMRHierarchy(geometry=...)``). On a mapped hierarchy the faces take
+the orthogonal two-point flux, so only orthogonal maps (the identity and the
+annulus) are accepted; a non-orthogonal map is refused. In r–z it also takes the
 curl-curl of an azimuthal vector component, $\nabla\times(a\nabla\times
 A_\phi\hat\phi) = -a(\nabla^2 - 1/r^2)A_\phi$ for constant ``a``, the operator of a
 magnetoquasistatic field driven by azimuthal currents (``component="azimuthal"``).
@@ -159,6 +161,20 @@ MAX_REUSE_ITERATIONS = 8
 #: The share of the base cells in and next to a move above which every row is
 #: assembled again (`CellOperator.rebuild`).
 MAX_ASSEMBLED_SHARE = 0.6
+
+
+def _orthogonal_mapped(cells: CompositeCells) -> bool:
+    """Whether the map's coordinate lines meet at right angles in every leaf cell."""
+    mapping = cells.hierarchy.map
+    assert mapping is not None
+    metric = mapping.metric(cells._logical_centers(cells.lattice, cells.span))
+    ndim = cells.hierarchy.ndim
+    for a in range(ndim):
+        for b in range(a + 1, ndim):
+            scale = np.sqrt(metric[a, a] * metric[b, b])
+            if np.any(np.abs(metric[a, b]) > 1.0e-12 * scale):
+                return False
+    return True
 
 
 def _face_points(
@@ -2566,6 +2582,11 @@ class CellOperator:
             change = CellChange(_moved[1], _moved[0].cells)
             cells = CompositeCells(hierarchy, change=change)
         self.cells = CompositeCells(hierarchy) if cells is None else cells
+        if self.cells.mapped and not _orthogonal_mapped(self.cells):
+            raise NotImplementedError(
+                "a mapped hierarchy takes only orthogonal maps in CellOperator: "
+                "the face flux is the orthogonal two-point approximation"
+            )
         self._layout = (
             hierarchy_layout(hierarchy) if _moved is None else _moved[1].layouts[1]
         )
