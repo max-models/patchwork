@@ -172,14 +172,14 @@ class Accumulation:
 
         key = []
         for axis in range(ndim):
-            value = (lower[number, axis] + node[axis]) * span[number, axis]
+            value = (lower[number, axis] + node[axis]) * span[:, axis][number]
             key.append(value % lattice[axis] if periodic[axis] else value)
         owner = table[tuple(key)].astype(np.int64)
         if (owner < 0).any():
             raise RuntimeError("a node of a patch is not a node of the composite mesh")
         target = []
         for axis in range(ndim):
-            at = key[axis] // span[owner, axis]
+            at = key[axis] // span[:, axis][owner]
             if periodic[axis]:
                 # a node on the seam has two copies in a patch that spans it, at
                 # the start and at the end of the axis: the upper one is the owner
