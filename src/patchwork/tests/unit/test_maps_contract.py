@@ -15,12 +15,15 @@ from patchwork import (
     ColellaMap,
     CoordinateMap,
     CoreDiscMap,
+    Extruded,
     FluxSurfaceMap,
     IdentityMap,
     PolarSplineMap,
+    Shaped,
     SquareRingMap,
     TableMap,
     TokamakMap,
+    Torus,
 )
 
 TURN = 2.0 * np.pi
@@ -76,6 +79,24 @@ def every_map():
         pytest.param(CoreDiscMap(3), id="core-disc-3d"),
         pytest.param(TokamakMap(2), id="tokamak-2d"),
         pytest.param(TokamakMap(3), id="tokamak-3d"),
+        pytest.param(Extruded(CoreDiscMap(2)), id="extruded-core-disc"),
+        pytest.param(
+            Shaped(CoreDiscMap(2), major_radius=1.7, minor_radius=0.5),
+            id="shaped-core-disc",
+        ),
+        pytest.param(
+            Torus(
+                Shaped(
+                    CoreDiscMap(2),
+                    major_radius=1.7,
+                    minor_radius=0.5,
+                    elongation=1.6,
+                    triangularity=0.4,
+                )
+            ),
+            id="torus-shaped-core-disc",
+        ),
+        pytest.param(Torus(ColellaMap(2)), id="torus-colella"),
         pytest.param(SquareRingMap(), id="square-ring"),
         pytest.param(PolarSplineMap(2, 8), id="polar-spline-2d"),
         pytest.param(
