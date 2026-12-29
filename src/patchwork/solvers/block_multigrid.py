@@ -60,7 +60,7 @@ from mpiarray import IndexPlan
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import Backend, DeviceOperators, LinearSystem
-from patchwork.solvers.multigrid import _blas_limited, _num_threads
+from patchwork.solvers.multigrid import DENSE_COARSEST, _blas_limited, _num_threads
 
 #: The coarsest level of the V-cycle has at most this many nodes (gathered, LU).
 COARSEST_NODES = 4096
@@ -872,7 +872,7 @@ class _Level:
 class _Coarsest:
     """The coarsest level gathered on every rank and factorized."""
 
-    def __init__(self, level: _Level) -> None:
+    def __init__(self, level: _Level, device: bool = False) -> None:
         comm = level.comm
         coo = level.rows.matrix.tocoo()
         columns = np.concatenate(
@@ -892,9 +892,23 @@ class _Coarsest:
         )
         self._factor = scipy.sparse.linalg.splu(matrix)
         self._level = level
+        # one rank and a small coarsest level: its dense inverse on the device avoids
+        # the copy to the host every cycle; the down and up halves of the V-cycle are
+        # each a CUDA graph and this product runs between them
+        self._inverse: Any = None
+        if device and comm.Get_size() == 1 and size <= DENSE_COARSEST:
+            inverse = self._factor.solve(np.eye(size))
+            self._inverse = xp.to_cupy(np.ascontiguousarray(inverse))
+
+    @property
+    def on_device(self) -> bool:
+        """Whether the coarsest solve has its dense inverse on the device."""
+        return self._inverse is not None
 
     def solve(self, b: Any) -> Any:
         """The coarsest solution on this rank's nodes."""
+        if self._inverse is not None and xp.is_gpu(b):
+            return self._inverse @ b
         level = self._level
         host = np.ascontiguousarray(xp.to_numpy(b), dtype=float)
         whole = np.concatenate(level.comm.allgather(host))
@@ -911,7 +925,7 @@ class _Coarsest:
     assumptions=(
         "a uniform grid split into blocks (an mpiarray layout); the rows reach the next nodes only (a coarse level's up to two)",
         "a level is coarsened while every block keeps a node along every axis and it has more than COARSEST_NODES nodes",
-        "every vector the size of a block; on the device with CuPy (the coarsest solve on the host)",
+        "every vector the size of a block; on the device with CuPy (one rank: dense coarsest inverse and down/up CUDA graphs, else the coarsest solve on the host)",
         "point (Jacobi) smoothing: strong anisotropy slows it down",
     ),
     references=(
@@ -995,7 +1009,18 @@ class BlockMultigrid:
             self.levels.append(level)
         for level in self.levels[:-1]:
             level.estimate(self._sum, self.device)
-        self._coarsest = _Coarsest(self.levels[-1])
+        self._coarsest = _Coarsest(self.levels[-1], self.device)
+        self._graph: Any = None
+        self._graph_checked = False
+        self._work: Any = None
+
+    @staticmethod
+    def _dot(a: Any, b: Any) -> Any:
+        """The inner product of two own-node vectors."""
+        # ``xp.sum(a * b)`` has less dispatch overhead than a dot product on the device
+        if xp.is_gpu(a):
+            return xp.sum(a * b)
+        return a @ b
 
     def _cycle(self, depth: int, b: Any, out: Any = None) -> Any:
         """A V-cycle from level ``depth`` on $A x = b$ from zero.
@@ -1022,11 +1047,75 @@ class BlockMultigrid:
         level.transfer.correct(x, self._cycle(depth + 1, rhs))
         return level.smooth(b, steps, x=x, out=out)
 
+    def _graph_capable(self) -> bool:
+        """Whether the cycle is device launches only (no exchange, no host solve)."""
+        if not self.device or self._comm.Get_size() != 1:
+            return False
+        if any(level.stencil._fill.num_local for level in self.levels):
+            return False
+        return all(
+            not (t._fill.num_local or t._seam.nnz or t._parts.nnz or t._incoming)
+            for t in (level.transfer for level in self.levels[:-1])
+        )
+
+    def _graph_step_down(self) -> None:
+        """The way down of the V-cycle: smooth, then restrict the residual."""
+        for depth, level in enumerate(self.levels[:-1]):
+            b = self._graph_input if depth == 0 else level.buffer("rhs", True)
+            x = level.smooth(b, self.smoothing_steps)
+            self._down_boxes[depth] = x
+            rhs = self.levels[depth + 1].buffer("rhs", True)
+            level.transfer.restrict(level.residual(x, b), rhs)
+
+    def _graph_step_up(self) -> None:
+        """The way up of the V-cycle: prolong and correct, then smooth."""
+        below = self.levels[-1].stencil.boxes(True)[0]
+        for depth in range(len(self.levels) - 2, -1, -1):
+            level = self.levels[depth]
+            b = self._graph_input if depth == 0 else level.buffer("rhs", True)
+            x = self._down_boxes[depth]
+            level.transfer.correct(x, below)
+            out = self._graph_output if depth == 0 else None
+            below = level.smooth(b, self.smoothing_steps, x=x, out=out)
+
+    def _device_graph(self, residual: Any) -> Any:
+        """The captured V-cycle on the device, built on first use."""
+        if not self._graph_checked:
+            self._graph_checked = True
+            if self._graph_capable():
+                module = xp.get_array_module(residual)
+                self._graph_input = module.zeros_like(residual)
+                self._graph_output = module.zeros_like(residual)
+                self._down_boxes: list[Any] = [None] * (len(self.levels) - 1)
+                self._graph_down = xp.cuda.capture_graph(self._graph_step_down)
+                self._graph_up = xp.cuda.capture_graph(self._graph_step_up)
+                self._graph = (self._graph_down, self._graph_up)
+        return self._graph
+
+    def _precondition_direct(self, residual: Any) -> Any:
+        """One V-cycle into a kept vector: the caller uses it before the next call."""
+        if len(self.levels) == 1:
+            return self._coarsest.solve(residual)
+        graph = self._device_graph(residual) if xp.is_gpu(residual) else None
+        if graph is not None:
+            self._graph_input[...] = residual
+            graph[0].launch()
+            last = self.levels[-1]
+            rhs = last.buffer("rhs", True)
+            box = last.stencil.boxes(True)[0]
+            x = self._coarsest.solve(rhs)
+            last.stencil.interior(box)[...] = x.reshape(
+                last.stencil.interior(box).shape
+            )
+            graph[1].launch()
+            return self._graph_output
+        if self._work is None:
+            self._work = xp.get_array_module(residual).empty_like(residual)
+        return self._cycle(0, residual, self._work)
+
     def precondition(self, residual: Any) -> Any:
         """One V-cycle: $M^{-1} r$ (a new vector)."""
-        return self._cycle(
-            0, residual, xp.get_array_module(residual).empty_like(residual)
-        )
+        return self._precondition_direct(residual).copy()
 
     def product(self, x: Any) -> Any:
         """$A x$ on this rank's rows."""
@@ -1071,13 +1160,33 @@ class BlockMultigrid:
         residual = b - self.product(x)
         direction = self.precondition(residual)  # a new vector: updated in place
         stencil.interior(box)[...] = direction.reshape(stencil.interior(box).shape)
-        rr, rz = self._sum(residual @ residual, residual @ direction)
+        rr, rz = self._sum(
+            self._dot(residual, residual), self._dot(residual, direction)
+        )
         if self._converged(0, float(np.sqrt(rr)), reference):
             return x
+        product = None
+        if device and self._comm.Get_size() == 1 and stencil._fill.num_local == 0:
+            # no ghost cells to fill between the direction update and the product
+            from patchwork.kernels.block_stencil import kernel as stencil_kernel
+
+            cuda_kernel: Any = stencil_kernel.cuda_kernel
+            product = cuda_kernel.bind(
+                *stencil._arguments(True),
+                box,
+                image,
+                0,
+                self._threads,
+                image,
+                n_threads=int(image.size),
+            )
         for iteration in range(1, self.max_iterations + 1):
-            stencil.fill(box)
-            stencil.product(box, image)
-            (curvature,) = self._sum(direction @ image)
+            if product is not None:
+                product.launch()
+            else:
+                stencil.fill(box)
+                stencil.product(box, image)
+            (curvature,) = self._sum(self._dot(direction, image))
             alpha = float(rz / curvature)
             kernel(
                 shape,
@@ -1091,8 +1200,10 @@ class BlockMultigrid:
                 box,
                 residual,
             )
-            z = self.precondition(residual)
-            rr, rz_next = self._sum(residual @ residual, residual @ z)
+            z = self._precondition_direct(residual)
+            rr, rz_next = self._sum(
+                self._dot(residual, residual), self._dot(residual, z)
+            )
             if self._converged(iteration, float(np.sqrt(rr)), reference):
                 return x
             beta = float(rz_next / rz)
@@ -1104,7 +1215,7 @@ class BlockMultigrid:
         """Right-preconditioned BiCGStab from ``x``."""
         module = xp.get_array_module(b)
         residual = b - self.product(x)
-        (rr,) = self._sum(residual @ residual)
+        (rr,) = self._sum(self._dot(residual, residual))
         if self._converged(0, float(np.sqrt(rr)), reference):
             return x
         shadow = residual.copy()
@@ -1112,22 +1223,22 @@ class BlockMultigrid:
         direction = module.zeros_like(b)
         image = module.zeros_like(b)
         for iteration in range(1, self.max_iterations + 1):
-            (rho_next,) = self._sum(shadow @ residual)
+            (rho_next,) = self._sum(self._dot(shadow, residual))
             beta = (rho_next / rho) * (alpha / omega)
             rho = rho_next
             direction = residual + beta * (direction - omega * image)
             preconditioned = self.precondition(direction)
             image = self.product(preconditioned)
-            (projection,) = self._sum(shadow @ image)
+            (projection,) = self._sum(self._dot(shadow, image))
             alpha = rho / projection
             half = residual - alpha * image
             corrected = self.precondition(half)
             step = self.product(corrected)
-            ts, tt = self._sum(step @ half, step @ step)
+            ts, tt = self._sum(self._dot(step, half), self._dot(step, step))
             omega = ts / tt if tt > 0.0 else 0.0
             x += alpha * preconditioned + omega * corrected
             residual = half - omega * step
-            (rr,) = self._sum(residual @ residual)
+            (rr,) = self._sum(self._dot(residual, residual))
             if self._converged(iteration, float(np.sqrt(rr)), reference):
                 return x
             if omega == 0.0:
@@ -1149,7 +1260,7 @@ class BlockMultigrid:
             return back(self.solve_local(copy(right_hand_side)))
         module = xp.get_array_module(right_hand_side)
         b = module.asarray(right_hand_side, dtype=float)
-        (bb,) = self._sum(b @ b)
+        (bb,) = self._sum(self._dot(b, b))
         self.residuals = []
         self.iterations = 0
         if bb == 0.0:
