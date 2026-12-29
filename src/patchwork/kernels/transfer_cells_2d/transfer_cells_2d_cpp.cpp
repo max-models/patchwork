@@ -34,10 +34,11 @@ extern "C" void transfer_cells_2d(
     int64_t* new_levels, const int64_t* new_levels_shape,
     int64_t* new_offsets, const int64_t* new_offsets_shape,
     int64_t new_hx, int64_t new_hy,
-    int64_t base_x, int64_t base_y, int64_t ratio) {
+    int64_t base_x, int64_t base_y,
+    int64_t* ratios, const int64_t* ratios_shape) {
     (void)old_data_shape; (void)new_data_shape; (void)old_boxes_shape;
     (void)old_levels_shape; (void)old_offsets_shape; (void)new_boxes_shape;
-    (void)new_levels_shape; (void)new_offsets_shape;
+    (void)new_levels_shape; (void)new_offsets_shape; (void)ratios_shape;
     const i64 n_old = old_levels_shape[0], n_new = new_levels_shape[0];
     if (n_new == 0) return;
     i64 top = 0;
@@ -52,8 +53,8 @@ extern "C" void transfer_cells_2d(
     shape_x[0] = base_x;
     shape_y[0] = base_y;
     for (i64 level = 1; level <= top; ++level) {
-        shape_x[(size_t)level] = shape_x[(size_t)(level - 1)] * ratio;
-        shape_y[(size_t)level] = shape_y[(size_t)(level - 1)] * ratio;
+        shape_x[(size_t)level] = shape_x[(size_t)(level - 1)] * ratios[2 * level];
+        shape_y[(size_t)level] = shape_y[(size_t)(level - 1)] * ratios[2 * level + 1];
     }
     std::vector<Rect> covered;
     std::vector<std::pair<i64, i64>> spans;
@@ -91,23 +92,25 @@ extern "C" void transfer_cells_2d(
                 }
             }
             if (level == 0 || covered_area >= nx * ny) continue;
+            const double rx = (double)ratios[2 * level];
+            const double ry = (double)ratios[2 * level + 1];
             // dense buffer of the coarse points around this new patch
             const i64 cx_count = shape_x[(size_t)(level - 1)], cy_count = shape_y[(size_t)(level - 1)];
             i64 tx0, tx1, ty0, ty1;
             {
-                double at = (nb.x0 + 0.5) / (double)ratio - 0.5;
+                double at = (nb.x0 + 0.5) / rx - 0.5;
                 i64 lo = (i64)std::floor(at);
                 if (cx_count >= 2) lo = std::min(std::max<i64>(lo, 0), cx_count - 2);
                 tx0 = lo;
-                at = (nb.x1 - 0.5) / (double)ratio - 0.5;
+                at = (nb.x1 - 0.5) / rx - 0.5;
                 lo = (i64)std::floor(at);
                 if (cx_count >= 2) lo = std::min(std::max<i64>(lo, 0), cx_count - 2);
                 tx1 = lo + 2;
-                at = (nb.y0 + 0.5) / (double)ratio - 0.5;
+                at = (nb.y0 + 0.5) / ry - 0.5;
                 lo = (i64)std::floor(at);
                 if (cy_count >= 2) lo = std::min(std::max<i64>(lo, 0), cy_count - 2);
                 ty0 = lo;
-                at = (nb.y1 - 1 + 0.5) / (double)ratio - 0.5;
+                at = (nb.y1 - 1 + 0.5) / ry - 0.5;
                 lo = (i64)std::floor(at);
                 if (cy_count >= 2) lo = std::min(std::max<i64>(lo, 0), cy_count - 2);
                 ty1 = lo + 2;
@@ -136,7 +139,7 @@ extern "C" void transfer_cells_2d(
             ix.resize((size_t)nx); wx0.resize((size_t)nx); wx1.resize((size_t)nx);
             iy.resize((size_t)ny); wy0.resize((size_t)ny); wy1.resize((size_t)ny);
             for (i64 i = 0; i < nx; ++i) {
-                const double at = (nb.x0 + i + 0.5) / (double)ratio - 0.5;
+                const double at = (nb.x0 + i + 0.5) / rx - 0.5;
                 i64 l = (i64)std::floor(at);
                 if (cx_count >= 2) l = std::min(std::max<i64>(l, 0), cx_count - 2);
                 const double f = at - (double)l;
@@ -145,7 +148,7 @@ extern "C" void transfer_cells_2d(
                 wx1[(size_t)i] = f;
             }
             for (i64 j = 0; j < ny; ++j) {
-                const double at = (nb.y0 + j + 0.5) / (double)ratio - 0.5;
+                const double at = (nb.y0 + j + 0.5) / ry - 0.5;
                 i64 l = (i64)std::floor(at);
                 if (cy_count >= 2) l = std::min(std::max<i64>(l, 0), cy_count - 2);
                 const double f = at - (double)l;
