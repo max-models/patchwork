@@ -117,11 +117,12 @@ Mesh (`src/patchwork/mesh/`):
 - `gradient_tags`, `function_tags`, `marker_tags`, `marker_counts`, `cluster`,
   `quadtree_boxes`, `curve_ranks`, `knapsack_ranks`, `box_costs` (`mesh/regrid.py`);
   `transfer` (`mesh/transfer.py`) moves the fields from the old to the new hierarchy.
-- `Accumulation` (`mesh/accumulate.py`): behind `AMRHierarchy.accumulate_halos`. It
+- `Accumulation` (`mesh/accumulate.py`): behind `AMRHierarchy.accumulate_halos`. The moves
+  of all patches are index arrays into the flat field, found at once with `Placement`. It
   starts every patch's halo exchange with `wait=False`, moves copies owned by this rank
   directly in the host flat field, and packs only the copies whose owner is another rank
   into one `mpiarray.migrate` on a cached symmetric neighbour graph (one-time peer build);
-  serial/GPU paths keep the flat or per-move schedule.
+  one rank adds in the flat field, the GPU with an `mpiarray.IndexPlan`.
 - `FluxRegister` (`mesh/reflux.py`): `update`, `reflux`, `reset`.
 - `graded_nodes` (`mesh/grading.py`), `plot_patches` (`mesh/plotting.py`).
 - `Line` (`mesh/line.py`): `graded_toward`, `from_tags`.

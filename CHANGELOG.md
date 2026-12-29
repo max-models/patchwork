@@ -83,6 +83,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `AMRHierarchy.accumulate_halos` and `CompositeNodes.from_patches` find their index arrays for all patches at once and run on
+  one rank without a loop over the patches, with the same values bit for bit. On a quadtree of 3438 patches the first call after a
+  regrid takes 57 instead of 338 ms and 39 instead of 174 ms, later calls 1.3 instead of 7.4 ms and 0.5 instead of 14.8 ms.
+  `CompositeNodes.nodes_of_patches` looks up the patches of one level and shape together. `from_patches` raises when patches were
+  added since the nodes were numbered.
 - `backend="auto"` of `NodalPoisson` takes the FFT with its body correction for every uniform box with bodies of more than
   `AUTO_LU_UNKNOWNS` (2000) unknowns. It took the multigrid below 65,536 unknowns, which is 6 to 30 times slower: 256 x 256
   cells with two electrodes 14.0 against 2.6 ms per solve. `CAPACITANCE_MIN_UNKNOWNS` is gone;
