@@ -175,6 +175,32 @@ def _jacobian_inverse(jacobian: np.ndarray, determinant: np.ndarray) -> np.ndarr
     return inverse
 
 
+def _cofactor_column(jacobian: np.ndarray, normal: int) -> np.ndarray:
+    """Column ``normal`` of the cofactor matrix of a Jacobian ``(d, d, ...)``.
+
+    The area vector of a face normal to logical axis ``normal``: the cross
+    product of the other two columns in two and three dimensions, with the
+    alternating sign; ``(d, ...)``.
+    """
+    ndim = jacobian.shape[0]
+    if ndim == 1:
+        return jacobian[0, 0]
+    if ndim == 2:
+        if normal == 0:
+            return np.stack((jacobian[1, 1], -jacobian[0, 1]))
+        return np.stack((-jacobian[1, 0], jacobian[0, 0]))
+    first, second = [axis for axis in range(3) if axis != normal]
+    u, v = jacobian[:, first], jacobian[:, second]
+    cross = np.stack(
+        (
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        )
+    )
+    return -cross if normal == 1 else cross
+
+
 def _add_load(load: np.ndarray, columns: np.ndarray, contribution: np.ndarray) -> None:
     """Add per-cell, per-quadrature-point contributions ``(m, q, k)`` to ``load``."""
     points = contribution.shape[1]
@@ -308,17 +334,20 @@ def _mapped_edge_integrals(
         mine = np.nonzero(edges.direction == axis)[0]
         if not mine.size:
             continue
-        base = start[mine]
+        count = mine.size
         extent = length[mine]
-        for point, weight in zip(x, w, strict=True):
-            logical = base.copy()
-            logical[:, axis] += point * extent
-            coordinates = tuple(logical[:, a] for a in range(ndim))
-            where = np.column_stack(hierarchy.physical_points(coordinates))
-            jacobian = hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
-            tangent = jacobian[:, axis, :] * extent[None, :]
-            components = _vector(function, where)
-            total[mine] += weight * sum(components[a] * tangent[a] for a in range(ndim))
+        logical = np.repeat(start[mine][:, None, :], x.size, axis=1)
+        logical[:, :, axis] += x[None, :] * extent[:, None]
+        flat = logical.reshape(-1, ndim)
+        coordinates = tuple(flat[:, a] for a in range(ndim))
+        where = np.column_stack(hierarchy.physical_points(coordinates))
+        jacobian = hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
+        tangent = jacobian[:, axis, :] * np.repeat(extent, x.size)[None, :]
+        components = _vector(function, where)
+        along = components[0] * tangent[0]
+        for a in range(1, ndim):
+            along = along + components[a] * tangent[a]
+        total[mine] = (along.reshape(count, x.size) * w[None, :]).sum(axis=1)
     return total
 
 
@@ -359,30 +388,31 @@ def _mapped_face_integrals(
         span_rows(np.asarray(faces.span, dtype=float))
         * np.asarray(nodes._spacing, dtype=float)[None, :]
     )
-    x, w = _gauss(order)
+    unit, weights = _tensor(order, ndim - 1)
     total = np.zeros(faces.num_faces)
     for normal in range(ndim):
         mine = np.nonzero(faces.normal == normal)[0]
         if not mine.size:
             continue
+        count = mine.size
         tangential = [a for a in range(ndim) if a != normal]
-        base = lower[mine]
         size = extents[mine]
         area = np.prod(size[:, tangential], axis=1)
-        for corner in np.ndindex(*(x.size,) * len(tangential)):
-            logical = base.copy()
-            weight = float(np.prod([w[i] for i in corner]))
-            for k, axis in enumerate(tangential):
-                logical[:, axis] += x[corner[k]] * size[:, axis]
-            coordinates = tuple(logical[:, a] for a in range(ndim))
-            where = np.column_stack(hierarchy.physical_points(coordinates))
-            cofactor = hierarchy.map.cofactor(coordinates)  # type: ignore[union-attr]
-            components = _vector(function, where)
-            total[mine] += (
-                weight
-                * area
-                * sum(components[a] * cofactor[a, normal] for a in range(ndim))
-            )
+        logical = np.repeat(lower[mine][:, None, :], unit.shape[0], axis=1)
+        for k, axis in enumerate(tangential):
+            logical[:, :, axis] += unit[None, :, k] * size[:, axis][:, None]
+        flat = logical.reshape(-1, ndim)
+        coordinates = tuple(flat[:, a] for a in range(ndim))
+        where = np.column_stack(hierarchy.physical_points(coordinates))
+        jacobian = hierarchy.map.jacobian(coordinates)  # type: ignore[union-attr]
+        area_vector = _cofactor_column(np.asarray(jacobian), normal)
+        components = _vector(function, where)
+        flux = components[0] * area_vector[0]
+        for a in range(1, ndim):
+            flux = flux + components[a] * area_vector[a]
+        total[mine] = area * (
+            flux.reshape(count, unit.shape[0]) * weights[None, :]
+        ).sum(axis=1)
     return total
 
 
@@ -406,11 +436,18 @@ def _face_integrals(faces: CompositeFaces, function: Field, order: int) -> np.nd
     total = np.zeros(faces.num_faces)
     for normal in range(ndim):
         mine = np.nonzero(faces.normal == normal)[0]
+        if not mine.size:
+            continue
+        count = mine.size
         tangential = [a for a in range(ndim) if a != normal]
-        for point, weight in zip(unit, weights, strict=True):
-            where = lower[mine].copy()
-            where[:, tangential] += point[None, :] * sizes[mine][:, tangential]
-            total[mine] += weight * _vector(function, where)[normal]
+        size = sizes[mine]
+        where = np.repeat(lower[mine][:, None, :], unit.shape[0], axis=1)
+        for k, axis in enumerate(tangential):
+            where[:, :, axis] += unit[None, :, k] * size[:, axis][:, None]
+        components = _vector(function, where.reshape(-1, ndim))[normal]
+        total[mine] = (components.reshape(count, unit.shape[0]) * weights[None, :]).sum(
+            axis=1
+        )
     area = np.prod(np.where(sizes == 0.0, 1.0, sizes), axis=1)
     return total * area
 
