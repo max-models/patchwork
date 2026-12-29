@@ -10,6 +10,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - CUDA versions of the matrix-free nodal multigrid kernels `stencil_apply`, `stencil_cg` and
   `stencil_cycle`, matching the C++ and NumPy ones to round-off in 2D and 3D (also with a reaction
   and in single precision); `kernels/stencil_levels.cuh` holds the shared device code.
+- A mapped hierarchy inverts physical positions by a compiled table on its own, in `deposit`, `interpolate`, `locate`, `owner`
+  and wherever else it takes them: 2.5 (`ColellaMap`) to 50 times (`TokamakMap`, `CoreDiscMap`) faster on one thread, 7 to 70 times on
+  eight. One Newton step with the map takes the table's error to rounding, and points on cell faces and walls keep the inverse
+  of the map, so cells and owners are the same as before. The table takes 30 to 80 ms and is built after `table_after` points,
+  a number of each map; `AnnulusMap` and other maps with a cheap inverse get none (`table_after = None`). The maps
+  inside `Shaped`, `Extruded` and `Torus` get it too.
 - `kernels/linear_cell.hpp` (the cell of a position on a uniform axis, without a branch, for vectorised loops in float or double)
   and `kernels/whitney_cell.hpp` (the edge weights of `whitney_cell.cuh` in C++), for C++ kernels of other packages.
 - `patchwork_open_cell` in `kernels/linear_cell.cuh`: the cell without a clamp of the fraction, which continues the field beyond the ends.
@@ -351,6 +357,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `Extruded`, `Torus` and `Shaped` of a map that leaves out its bounds, periodic axes or kinks have those of the unit box.
 - `PolarPoisson.solve(source)` with a natural wall refused neutral sources with a jump or a narrow peak, such as a uniform beam
   less its mean. The net charge is now taken on finer points, with a bound of its error at jumps (`PolarIntegrals.net_charge`).
   A net charge above about 2 % of the absolute one is still refused (a few percent on the coarsest meshes), and so is a source that

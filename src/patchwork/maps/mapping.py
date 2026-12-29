@@ -312,7 +312,11 @@ class CoordinateMap:
     ``kinks`` lists on each axis the lines where the Jacobian jumps (they must
     be cell faces) and ``singular_corners`` marks the four degenerate corners
     of the core-disc maps. An empty declaration takes the unit box and no
-    periodic or kink lines.
+    periodic or kink lines. A hierarchy inverts a 2D map, also as the ``inner``
+    of another, by a compiled table once it was asked for ``table_after`` points,
+    about where the time to build the table is won back; a class with its own
+    ``inverse`` sets the number for it, or leaves it out if the inverse is a
+    cheap formula.
     """
 
     ndim: int
@@ -320,6 +324,7 @@ class CoordinateMap:
     periodic: tuple[bool, ...] = ()
     kinks: tuple[tuple[float, ...], ...] = ()
     singular_corners: bool = False
+    table_after: int | None = 7_000
 
     @property
     def is_identity(self) -> bool:
@@ -489,9 +494,9 @@ class Extruded(CoordinateMap):
         """The map of ``inner`` on three axes, the third the identity."""
         self.inner = _check_inner(inner, "extruded")
         self.ndim = 3
-        self.bounds = tuple(self.inner.bounds) + ((0.0, 1.0),)
-        self.periodic = tuple(self.inner.periodic) + (False,)
-        self.kinks = tuple(self.inner.kinks) + ((),)
+        self.bounds = _declared_bounds(self.inner, 2) + ((0.0, 1.0),)
+        self.periodic = _declared_periodic(self.inner, 2) + (False,)
+        self.kinks = _declared_kinks(self.inner, 2) + ((),)
         self.singular_corners = bool(self.inner.singular_corners)
 
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -505,16 +510,20 @@ class Extruded(CoordinateMap):
         first, second = self.inner.physical((values[0], values[1]))
         return first, second, values[2]
 
-    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The logical point $(F^{-1}(x, y), z)$."""
+    def _to_inner(self, physical: tuple[Any, ...]) -> tuple[tuple, tuple]:
+        """The physical points of ``inner``, and the third logical coordinate."""
         if len(physical) != 3:
             raise ValueError(
                 f"a 3D extruded map takes 3 coordinates, got {len(physical)}"
             )
         module = xp.get_array_module(*physical)
         values = module.broadcast_arrays(*(_real(module, value) for value in physical))
-        first, second = self.inner.inverse((values[0], values[1]))
-        return first, second, values[2]
+        return (values[0], values[1]), (values[2],)
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The logical point $(F^{-1}(x, y), z)$."""
+        plane, third = self._to_inner(physical)
+        return (*self.inner.inverse(plane), *third)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$DF$ of ``inner`` in the upper 2x2 block, one below."""
@@ -574,9 +583,9 @@ class Torus(CoordinateMap):
         """The torus of the poloidal map ``inner``."""
         self.inner = _check_inner(inner, "torus")
         self.ndim = 3
-        self.bounds = tuple(self.inner.bounds) + ((0.0, 2.0 * np.pi),)
-        self.periodic = tuple(self.inner.periodic) + (True,)
-        self.kinks = tuple(self.inner.kinks) + ((),)
+        self.bounds = _declared_bounds(self.inner, 2) + ((0.0, 2.0 * np.pi),)
+        self.periodic = _declared_periodic(self.inner, 2) + (True,)
+        self.kinks = _declared_kinks(self.inner, 2) + ((),)
         self.singular_corners = bool(self.inner.singular_corners)
 
     @property
@@ -592,18 +601,21 @@ class Torus(CoordinateMap):
         angle = values[2]
         return radius * module.cos(angle), -radius * module.sin(angle), height
 
-    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        r"""The poloidal point of $R = \sqrt{x^2+y^2}$, then the toroidal angle."""
+    def _to_inner(self, physical: tuple[Any, ...]) -> tuple[tuple, tuple]:
+        """The physical points of ``inner``, and the toroidal angle."""
         module = xp.get_array_module(*physical)
         x, y, height = module.broadcast_arrays(
             *(_real(module, value) for value in physical)
         )
-        radius = module.hypot(x, y)
         turn = 2.0 * np.pi
         angle = module.mod(module.arctan2(-y, x), turn)
         angle = module.where(angle >= turn, 0.0, angle)
-        first, second = self.inner.inverse((radius, height))
-        return first, second, angle
+        return (module.hypot(x, y), height), (angle,)
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        r"""The poloidal point of $R = \sqrt{x^2+y^2}$, then the toroidal angle."""
+        plane, angle = self._to_inner(physical)
+        return (*self.inner.inverse(plane), *angle)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$DF$ of ``inner`` turned by the toroidal angle, with $\partial_\varphi F$."""
@@ -656,9 +668,9 @@ class Shaped(CoordinateMap):
         self.elongation = float(elongation)
         self.triangularity = float(triangularity)
         self.ndim = 2
-        self.bounds = tuple(self.inner.bounds)
-        self.periodic = tuple(self.inner.periodic)
-        self.kinks = tuple(self.inner.kinks)
+        self.bounds = _declared_bounds(self.inner, 2)
+        self.periodic = _declared_periodic(self.inner, 2)
+        self.kinks = _declared_kinks(self.inner, 2)
         self.singular_corners = bool(self.inner.singular_corners)
 
     @property
@@ -675,14 +687,18 @@ class Shaped(CoordinateMap):
             self.elongation * a * q,
         )
 
-    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
-        """The shaping inverted analytically, then the inner map's inverse."""
+    def _to_inner(self, physical: tuple[Any, ...]) -> tuple[tuple, tuple]:
+        """The physical points of ``inner``: the shaping inverted analytically."""
         module = xp.get_array_module(*physical)
         radius, height = _real(module, physical[0]), _real(module, physical[1])
         q = height / (self.elongation * self.minor_radius)
         p = (radius - self.major_radius) / self.minor_radius
         p = p + self.triangularity * q * q
-        return self.inner.inverse((p, q))
+        return (p, q), ()
+
+    def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The shaping inverted analytically, then the inner map's inverse."""
+        return self.inner.inverse(self._to_inner(physical)[0])
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         """``DF`` of ``inner`` times the shaping's, by the chain rule."""
@@ -777,6 +793,8 @@ class ColellaMap(CoordinateMap):
     which a periodic box of markers can use; the hierarchy takes it on a bounded box.
     The inverse is found by Newton's method.
     """
+
+    table_after = 140_000
 
     def __new__(
         cls,
@@ -895,6 +913,8 @@ class CoreDiscMap(CoordinateMap):
 
     #: how far inside the square a corner is evaluated for the Jacobian (a fraction of the half width)
     corner_margin = 1e-3
+
+    table_after = 3_000
 
     def __new__(
         cls,
@@ -1252,6 +1272,8 @@ class SquareRingMap(CoordinateMap):
     inside and outside (`JoinedPoisson`). The ring needs no axis. The Jacobian jumps at $s = 1$
     and on the diagonals (integer $t$), which must be cell faces of the base lattice (``kinks``).
     """
+
+    table_after = 60_000
 
     def __init__(
         self,
