@@ -1,17 +1,20 @@
 """Cut-cell geometry of an embedded body on the leaf cells of a hierarchy.
 
 `CutCellGeometry` carries an `EmbeddedBody` (or a simgeometry shape adapted to
-one) on a Cartesian or cylindrical `AMRHierarchy`: every leaf cell has its
-fluid volume fraction and volume, the centroid of its fluid part and its
+one) on a Cartesian, cylindrical or mapped `AMRHierarchy`: every leaf cell has
+its fluid volume fraction and volume, the centroid of its fluid part and its
 classification (full fluid, cut, full body); every face of `CompositeCells`
 (between two leaf cells, including coarse-fine faces and the periodic seam) and
 every boundary face has its fluid area fraction (aperture), open area, and
 open-area centroid. On a cylindrical (r-z) hierarchy the volumes, areas,
 fractions and centroids carry the axisymmetric measure ``2 pi r``, and the
-interface measure is ``2 pi r ds``. The body's level-set gradient gives an
-outward unit normal on cut cells, and marker membership tells whether a point
-lies in fluid or body inside the domain. Mapped hierarchies are refused with a
-clear message.
+interface measure is ``2 pi r ds``. On a mapped hierarchy the body is pulled
+back to the logical coordinates of the map: the leaf cells and faces are
+integrated in logical boxes weighted by the map's Jacobian and cofactor at the
+body and fluid centroids, and the interface samples are transformed to physical
+points, normals and areas. The body's level-set gradient gives an outward unit
+normal on cut cells, and marker membership tells whether a point lies in fluid
+or body inside the domain.
 
 The leaf cells and faces come from `patchwork.spaces.cells.CompositeCells`, so
 the measures stay consistent across patches, hanging coarse-fine faces,
@@ -38,6 +41,43 @@ from patchwork.spaces.cells import CompositeCells
 from patchwork.spaces.leaves import span_along
 
 
+class _LogicalBody(EmbeddedBody):
+    """A physical body pulled back to the logical coordinates of a map."""
+
+    def __init__(
+        self,
+        body: EmbeddedBody,
+        mapping: Any,
+        lower: tuple[float, ...],
+        upper: tuple[float, ...],
+    ) -> None:
+        def physical(points: np.ndarray) -> np.ndarray:
+            points = np.asarray(points, dtype=float)
+            if points.shape[1] == 0:
+                return np.zeros_like(points)
+            mapped = mapping.physical(tuple(points[axis] for axis in range(body.ndim)))
+            return np.stack(
+                [np.asarray(value, dtype=float) for value in mapped], axis=0
+            )
+
+        def contains(points: np.ndarray) -> np.ndarray:
+            return body.contains_points(physical(points))
+
+        level = (
+            (lambda points: body.level_set(physical(points)))
+            if body.has_level_set
+            else None
+        )
+        super().__init__(
+            body.ndim,
+            lower,
+            upper,
+            contains,
+            level_set=level,
+            lipschitz=None,
+        )
+
+
 def _radial_midpoint(first: np.ndarray, second: np.ndarray) -> np.ndarray:
     """Centroid of a radial interval under the density ``r`` (2/3 of the quadratic mean)."""
     total = first + second
@@ -54,8 +94,8 @@ class CutCellGeometry:
     """Cut-cell measures of one embedded body on a hierarchy's leaf cells.
 
     Parameters:
-        hierarchy: A 1D, 2D or 3D Cartesian or 2D cylindrical (r-z)
-            `AMRHierarchy` (not mapped).
+        hierarchy: A 1D, 2D or 3D Cartesian, 2D cylindrical (r-z) or mapped
+            `AMRHierarchy`.
         body: An `EmbeddedBody`, a simgeometry shape (adapted by
             `embedded_body` / `from_simgeometry`), or any object with a
             simgeometry shape interface.
@@ -116,14 +156,14 @@ class CutCellGeometry:
         )
         return lower, upper
 
-    def _cell_normals(self, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    def _cell_normals(self) -> np.ndarray:
         """Outward body unit normal on cut cells from the level-set gradient."""
-        count = lower.shape[0]
+        count = self.cells.num_cells
         normals = np.zeros((count, self.hierarchy.ndim), dtype=float)
         if not self.body.has_level_set or not np.any(self.cut_cells):
             return normals
         selected = np.flatnonzero(self.cut_cells)
-        sizes = np.min(upper[selected] - lower[selected], axis=1)
+        sizes = np.min(self.cells.sizes[selected], axis=1)
         step = 1e-4 * sizes
         points = self.cell_centres[selected]
         gradient = np.empty((selected.size, self.hierarchy.ndim), dtype=float)
@@ -139,6 +179,16 @@ class CutCellGeometry:
         good = length > 0.0
         normals[selected[good]] = gradient[good] / length[good, None]
         return normals
+
+    def _physical(self, logical: np.ndarray) -> np.ndarray:
+        """Map row-wise logical points ``(m, ndim)`` to physical points."""
+        logical = np.asarray(logical, dtype=float)
+        if logical.shape[0] == 0:
+            return np.zeros_like(logical)
+        mapped = self.mapping.physical(
+            tuple(logical[:, axis] for axis in range(self.hierarchy.ndim))
+        )
+        return np.stack([np.asarray(value, dtype=float) for value in mapped], axis=1)
 
     def _build_cells(self) -> None:
         """Integrate the body over every leaf cell and derive fluid measures."""
@@ -211,7 +261,147 @@ class CutCellGeometry:
         self.fluid_cells = self.volume_fraction == 1.0
         self.body_cells = self.volume_fraction == 0.0
         self.cut_cells = ~(self.fluid_cells | self.body_cells)
-        self.normals = self._cell_normals(lower, upper)
+        self.normals = self._cell_normals()
+
+    def _determinant(self, points: np.ndarray) -> np.ndarray:
+        """``det DF`` at row-wise logical points ``(m, ndim)``."""
+        if points.shape[0] == 0:
+            return np.zeros(0)
+        return np.asarray(
+            self.mapping.det(
+                tuple(points[:, axis] for axis in range(self.hierarchy.ndim))
+            ),
+            dtype=float,
+        ).reshape(-1)
+
+    def _face_scale(self, points: np.ndarray, axis: int) -> np.ndarray:
+        """Physical area of a logical face patch per unit logical area normal to ``axis``."""
+        ndim = self.hierarchy.ndim
+        if points.shape[0] == 0:
+            return np.zeros(0)
+        cofactor = np.asarray(
+            self.mapping.cofactor(
+                tuple(points[:, component] for component in range(ndim))
+            ),
+            dtype=float,
+        ).reshape(ndim, ndim, -1)
+        column = cofactor[:, axis, :]
+        return np.sqrt(np.sum(column**2, axis=0))
+
+    def _build_mapped_cells(self) -> None:
+        """Integrate the pulled-back body over mapped cells, weighted by det DF."""
+        ndim = self.hierarchy.ndim
+        count = self.cells.num_cells
+        logical_lower = self.cells.logical_lower
+        logical_upper = logical_lower + self.cells.logical_span
+        logical_centres = 0.5 * (logical_lower + logical_upper)
+        logical_volume = np.prod(logical_upper - logical_lower, axis=1)
+        body_fraction_cell, body_centroid = measure_boxes(
+            self._logical_body,
+            logical_lower,
+            logical_upper,
+            order=self.order,
+            samples=self.samples,
+        )
+        volumes = np.asarray(self.cells.volumes, dtype=float)
+        body_physical_volume = (
+            body_fraction_cell * logical_volume * self._determinant(body_centroid)
+        )
+        body_fraction = np.divide(
+            body_physical_volume,
+            volumes,
+            out=np.zeros(count),
+            where=volumes > 0.0,
+        )
+        self.volume_fraction = _clamp_inside_fraction(1.0 - body_fraction)
+        self.body_fraction = 1.0 - self.volume_fraction
+        self.fluid_fraction = self.volume_fraction
+        self.fluid_volume = self.volume_fraction * volumes
+        self.body_volume = self.body_fraction * volumes
+        self.cell_centres = np.asarray(self.cells.centers, dtype=float)
+
+        # Fluid centroids: the open part of the cell pulled back to logical
+        # coordinates, mapped to physical space.
+        open_fraction = 1.0 - body_fraction_cell
+        open_logical = logical_centres.copy()
+        has_open = open_fraction > 0.0
+        open_logical[has_open] = (
+            logical_centres[has_open]
+            - body_fraction_cell[has_open, None] * body_centroid[has_open]
+        ) / open_fraction[has_open, None]
+        centroids = self._physical(open_logical)
+        centroids[self.volume_fraction <= 0.0] = self.cell_centres[
+            self.volume_fraction <= 0.0
+        ]
+        bad = ~np.all(np.isfinite(centroids), axis=1)
+        centroids[bad] = self.cell_centres[bad]
+        self.centroids = centroids
+
+        # Interface quadrature: sample in logical coordinates, transform point,
+        # normal and area weight with the map's cofactor.
+        candidates = (self.volume_fraction > 0.0) & (self.volume_fraction < 1.0)
+        sample_cell = np.zeros(0, dtype=np.int64)
+        sample_point = np.zeros((0, ndim))
+        sample_normal = np.zeros((0, ndim))
+        sample_weight = np.zeros(0)
+        (
+            cell,
+            logical_point,
+            logical_normal,
+            logical_weight,
+        ) = box_surface_quadrature(
+            self._logical_body,
+            logical_lower,
+            logical_upper,
+            order=self.order,
+            samples=self.samples,
+            candidates=candidates,
+        )
+        if cell.size:
+            point = self._physical(logical_point)
+            cofactor = np.asarray(
+                self.mapping.cofactor(
+                    tuple(logical_point[:, axis] for axis in range(ndim))
+                ),
+                dtype=float,
+            ).reshape(ndim, ndim, -1)
+            cofactor_normal = np.einsum("abk,bk->ak", cofactor, logical_normal.T)
+            scale = np.sqrt(np.sum(cofactor_normal**2, axis=0))
+            good = scale > 0.0
+            normal = np.zeros_like(logical_normal)
+            normal[good] = (cofactor_normal[:, good] / scale[good]).T
+            weight = logical_weight * scale
+            keep = weight > 0.0
+            sample_cell = cell[keep]
+            sample_point = point[keep]
+            sample_normal = normal[keep]
+            sample_weight = weight[keep]
+        self.interface_sample_cell = sample_cell
+        self.interface_sample_point = sample_point
+        self.interface_sample_normal = sample_normal
+        self.interface_sample_weight = sample_weight
+        interface_area = np.zeros(count)
+        interface_moment = np.zeros((count, ndim))
+        if sample_cell.size:
+            np.add.at(interface_area, sample_cell, sample_weight)
+            for component in range(ndim):
+                np.add.at(
+                    interface_moment[:, component],
+                    sample_cell,
+                    sample_weight * sample_point[:, component],
+                )
+        self.interface_area = interface_area
+        self.interface_centroid = self.cell_centres.copy()
+        has_interface = interface_area > 0.0
+        self.interface_centroid[has_interface] = (
+            interface_moment[has_interface] / interface_area[has_interface, None]
+        )
+        bad_interface = ~np.all(np.isfinite(self.interface_centroid), axis=1)
+        self.interface_centroid[bad_interface] = self.cell_centres[bad_interface]
+        self.fluid_cells = self.volume_fraction == 1.0
+        self.body_cells = self.volume_fraction == 0.0
+        self.cut_cells = ~(self.fluid_cells | self.body_cells)
+        self.normals = self._cell_normals()
 
     def _build_interface_vector(self) -> None:
         """Vector area ``int n_body dA`` of the interface inside each cell."""
@@ -219,11 +409,11 @@ class CutCellGeometry:
         vector = np.zeros((self.cells.num_cells, ndim), dtype=float)
         for axis in range(ndim):
             faces = self._faces[axis]
-            np.add.at(vector[:, axis], faces["low"], faces["open_area"])
-            np.add.at(vector[:, axis], faces["high"], -faces["open_area"])
+            np.add.at(vector, faces["low"], faces["open_vector"])
+            np.add.at(vector, faces["high"], -faces["open_vector"])
             boundary = self._boundary[axis]
             sign = np.where(boundary["side"] == 1, 1.0, -1.0)
-            np.add.at(vector[:, axis], boundary["cell"], sign * boundary["open_area"])
+            np.add.at(vector, boundary["cell"], sign[:, None] * boundary["open_vector"])
         self.interface_vector = vector
 
     def _close_snapped_faces(self) -> None:
@@ -245,11 +435,129 @@ class CutCellGeometry:
             faces["aperture"] = np.where(closed, 0.0, faces["aperture"])
             faces["open_area"] = np.where(closed, 0.0, faces["open_area"])
 
+    def _measure_mapped_faces(
+        self, entries: dict[str, np.ndarray], axis: int
+    ) -> dict[str, np.ndarray]:
+        """Measure the pulled-back body on logical faces of a mapped hierarchy."""
+        data = {key: np.asarray(value) for key, value in entries.items()}
+        plane = np.asarray(data["plane"], dtype=np.int64)
+        count = plane.size
+        ndim = self.hierarchy.ndim
+        i64 = np.int64
+        if count == 0:
+            empty = np.zeros(0)
+            area = np.zeros(0)
+            data.update(
+                {
+                    "area": area,
+                    "aperture": empty,
+                    "open_area": empty,
+                    "open_vector": np.zeros((0, ndim)),
+                    "centroid": np.zeros((0, ndim)),
+                }
+            )
+            return data
+        plane_position = self._positions[axis][plane]
+        if ndim == 1:
+            logical = plane_position[:, None]
+            physical = self._physical(logical)
+            body_fraction = self.body.contains_points(physical.T).astype(float)
+            aperture = _clamp_inside_fraction(1.0 - body_fraction)
+            open_area = aperture.copy()
+            open_vector = open_area[:, None]
+            data.update(
+                {
+                    "area": np.ones(count),
+                    "aperture": aperture,
+                    "open_area": open_area,
+                    "open_vector": open_vector,
+                    "centroid": physical,
+                }
+            )
+            return data
+        others = [other for other in range(ndim) if other != axis]
+        start = np.asarray(data["start"], dtype=np.int64)
+        extent = np.asarray(data["count"], dtype=np.int64)
+        if start.ndim == 1:
+            start = start[:, None]
+            extent = extent[:, None]
+        lower = np.empty((count, len(others)), dtype=float)
+        upper = np.empty((count, len(others)), dtype=float)
+        for column, other in enumerate(others):
+            first = start[:, column]
+            lower[:, column] = self._positions[other][first]
+            upper[:, column] = self._positions[other][first + extent[:, column]]
+        logical_centres = np.empty((count, ndim), dtype=float)
+        logical_centres[:, axis] = plane_position
+        for column, other in enumerate(others):
+            logical_centres[:, other] = 0.5 * (lower[:, column] + upper[:, column])
+        logical_area = np.prod(upper - lower, axis=1)
+        body_fraction, body_centroid = measure_boxes(
+            self._logical_body,
+            lower,
+            upper,
+            axes=others,
+            fixed={axis: plane_position},
+            order=self.order,
+            samples=self.samples,
+        )
+        area, _, _ = self.cells.face_metric(
+            axis,
+            np.asarray(data["plane"], dtype=i64),
+            np.asarray(data["start"], dtype=i64),
+            np.asarray(data["count"], dtype=i64),
+        )
+        open_fraction = 1.0 - body_fraction
+        open_logical = logical_centres.copy()
+        has_open = open_fraction > 0.0
+        open_logical[has_open] = (
+            logical_centres[has_open]
+            - body_fraction[has_open, None] * body_centroid[has_open]
+        ) / open_fraction[has_open, None]
+        # Weight each part by the map's face Jacobian at its own centroid.
+        body_measure = (
+            body_fraction * logical_area * self._face_scale(body_centroid, axis)
+        )
+        open_measure = (
+            open_fraction * logical_area * self._face_scale(open_logical, axis)
+        )
+        total_measure = body_measure + open_measure
+        aperture = np.ones(count)
+        has_measure = total_measure > 0.0
+        aperture[has_measure] = open_measure[has_measure] / total_measure[has_measure]
+        aperture = _clamp_inside_fraction(aperture)
+        open_area = aperture * area
+        face_centre = self._physical(logical_centres)
+        centroid = self._physical(open_logical)
+        centroid[open_fraction <= 0.0] = face_centre[open_fraction <= 0.0]
+        bad = ~np.all(np.isfinite(centroid), axis=1)
+        centroid[bad] = face_centre[bad]
+        # Vector area of the open part, pointing along the positive logical axis.
+        cofactor = np.asarray(
+            self.mapping.cofactor(
+                tuple(open_logical[:, component] for component in range(ndim))
+            ),
+            dtype=float,
+        ).reshape(ndim, ndim, -1)
+        open_vector = (cofactor[:, axis, :] * (logical_area * open_fraction)[None, :]).T
+        data.update(
+            {
+                "area": area,
+                "aperture": aperture,
+                "open_area": open_area,
+                "open_vector": open_vector,
+                "centroid": centroid,
+            }
+        )
+        return data
+
     # Faces ----------------------------------------------------------------#
     def _measure_faces(
         self, entries: dict[str, np.ndarray], axis: int
     ) -> dict[str, np.ndarray]:
         """Measure the body on every face of ``entries`` normal to ``axis``."""
+        if self.mapped:
+            return self._measure_mapped_faces(entries, axis)
         data = {key: np.asarray(value) for key, value in entries.items()}
         plane = np.asarray(data["plane"], dtype=np.int64)
         count = plane.size
@@ -314,11 +622,14 @@ class CutCellGeometry:
         ) / aperture[has_open, None]
         bad = ~np.all(np.isfinite(centroid), axis=1)
         centroid[bad] = face_centre[bad]
+        open_vector = np.zeros((count, ndim))
+        open_vector[:, axis] = open_area
         data.update(
             {
                 "area": area,
                 "aperture": aperture,
                 "open_area": open_area,
+                "open_vector": open_vector,
                 "centroid": centroid,
             }
         )
@@ -333,17 +644,13 @@ class CutCellGeometry:
         samples: int = 8,
     ) -> None:
         """Measure ``body`` on the leaf cells and faces of ``hierarchy``."""
-        if hierarchy.mapped:
-            raise ValueError(
-                "cut-cell geometry is defined on Cartesian and cylindrical "
-                "hierarchies; a mapped hierarchy is not supported"
-            )
         adapted = body if isinstance(body, EmbeddedBody) else embedded_body(body)
         if adapted.ndim != hierarchy.ndim:
             raise ValueError(
                 f"the body is {adapted.ndim}D but the hierarchy is {hierarchy.ndim}D"
             )
         self.radial = bool(hierarchy.cylindrical)
+        self.mapped = bool(hierarchy.mapped)
         self.order = int(order)
         self.samples = int(samples)
         if not 1 <= self.order <= 12:
@@ -351,18 +658,32 @@ class CutCellGeometry:
         if self.samples < 1 or int(samples) != samples:
             raise ValueError("samples must be a positive integer")
         self.hierarchy = hierarchy
-        self.body = _periodic_body(
-            adapted,
-            hierarchy.lower_bound,
-            hierarchy.upper_bound,
-            hierarchy.periodic,
-        )
+        if self.mapped:
+            self.mapping = hierarchy.map
+            assert self.mapping is not None
+            self.body = adapted
+            self._logical_body = _LogicalBody(
+                adapted,
+                self.mapping,
+                tuple(float(v) for v in hierarchy.lower_bound),
+                tuple(float(v) for v in hierarchy.upper_bound),
+            )
+        else:
+            self.body = _periodic_body(
+                adapted,
+                hierarchy.lower_bound,
+                hierarchy.upper_bound,
+                hierarchy.periodic,
+            )
         self.cells = CompositeCells(hierarchy)
         self._positions = tuple(
             np.asarray(hierarchy.node_positions(hierarchy.max_level, axis), float)
             for axis in range(hierarchy.ndim)
         )
-        self._build_cells()
+        if self.mapped:
+            self._build_mapped_cells()
+        else:
+            self._build_cells()
         self._faces: dict[int, dict[str, np.ndarray]] = {}
         self._boundary: dict[int, dict[str, np.ndarray]] = {}
         for axis in range(hierarchy.ndim):
@@ -376,9 +697,11 @@ class CutCellGeometry:
 
         The keys of `CompositeCells.faces` (``low``, ``high``, ``plane``,
         ``start``, ``count``) plus ``area`` (total face measure), ``aperture``
-        (fluid area fraction in ``[0, 1]``), ``open_area`` (``aperture * area``)
-        and ``centroid`` (centroid of the open fluid part in full coordinates,
-        ``(n, ndim)``; the geometric face centre where the aperture is zero).
+        (fluid area fraction in ``[0, 1]``), ``open_area`` (``aperture * area``),
+        ``open_vector`` (vector area of the open part along the positive axis,
+        ``(n, ndim)``) and ``centroid`` (centroid of the open fluid part in full
+        coordinates, ``(n, ndim)``; the geometric face centre where the aperture
+        is zero).
         """
         if not 0 <= axis < self.hierarchy.ndim:
             raise ValueError(
@@ -453,10 +776,14 @@ class CutCellGeometry:
             raise ValueError(
                 f"points must be ({self.hierarchy.ndim}, n), got {points.shape}"
             )
-        wrapped = np.asarray(
-            self.hierarchy.wrapped(np.array(points, dtype=float, copy=True)),
-            dtype=float,
-        )
+        if self.mapped:
+            # A mapped hierarchy wraps in logical coordinates inside locate().
+            wrapped = np.array(points, dtype=float, copy=True)
+        else:
+            wrapped = np.asarray(
+                self.hierarchy.wrapped(np.array(points, dtype=float, copy=True)),
+                dtype=float,
+            )
         return wrapped, self.cells.locate(wrapped)
 
     def in_body(self, points: Any) -> np.ndarray:

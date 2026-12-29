@@ -7,6 +7,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `CutCellGeometry` on mapped hierarchies: body fractions, face apertures, centroids,
+  interface measures and marker membership are integrated in the map's logical coordinates
+  weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella
+  domains (circle area and circumference to 1e-5 on the annulus and 1e-3 on Colella at 32
+  cells). `CutCellOperator` and `CellOperator(cut_cells=...)` still refuse mapped hierarchies.
 - CUDA versions of the matrix-free nodal multigrid kernels `stencil_apply`, `stencil_cg` and
   `stencil_cycle`, matching the C++ and NumPy ones to round-off in 2D and 3D (also with a reaction
   and in single precision); `kernels/stencil_levels.cuh` holds the shared device code.
