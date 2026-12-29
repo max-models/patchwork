@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FluxSurfacePoisson`: `-div(eps grad phi) + kappa (phi - <phi>) = rho` on a mesh along flux surfaces (`FluxSurfaceMap`), with
+  `<phi>` the average over a surface and the volume of the torus. This is the gyrokinetic field equation of long waves with
+  adiabatic electrons on a poloidal plane. The averages are unknowns of one sparse LU. New tutorial `Flux surface averages`.
 - `Field` on an `AMRHierarchy`: `Field(mesh, 3, name="E")` registers a node field, `mesh.field("E")` returns it, and `E.cross(B)`,
   `E.dot(B)`, the operators and NumPy ufuncs run on the nodes of all patches of a rank at once. Results are temporary fields
   without a name. `field.on_patch(patch)` gives the array of a patch, `field.storage` what the methods of the hierarchy take in
