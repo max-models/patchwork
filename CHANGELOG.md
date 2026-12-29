@@ -159,6 +159,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `CutCellOperator` builds its least-squares gradients, interface records and reaction weights for all groups at once
+  instead of looping over groups and quadrature samples in Python, and skips the surface root search where the recorded
+  surface point and distance are not read. On a 2D 128 x 128 disk the operator setup falls from 760 to 205 ms and the
+  total setup from 849 to 295 ms; on a 3D 24 x 24 x 24 sphere from 2731 to 1185 ms and 4140 to 2594 ms, with the same
+  solution to 7e-18 and an unchanged LU solve (backend `lu`).
 - `import patchwork` loads the mesh, the spaces, the solvers and SciPy on first use. The kernels of the halos load
   when a mesh allocates its first field, not at import: a code without patches does not load them.
 - `NodalPoisson(backend="multigrid")` assembles no matrix for the lumped scheme of a Cartesian hierarchy in 2D or 3D with one

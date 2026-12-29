@@ -928,3 +928,44 @@ def test_one_cell_non_cut_comparison_and_potential_field() -> None:
         built.solve(lambda x, y: 0.0 * x),
         atol=1e-12,
     )
+
+
+def test_least_squares_gradient_matches_linear_field_and_pseudoinverse_path() -> None:
+    def linear(x, y):
+        return 1.0 + 2.0 * x - 3.0 * y
+
+    n = 12
+    operator = CutCellOperator(
+        AMRHierarchy(base_shape=(n, n)),
+        body=Circle((0.5, 0.5), 0.25),
+        boundary=Dirichlet(linear),
+        faces={face: Dirichlet(linear) for face in FACES2},
+    )
+    values = linear(operator.group_centroids[:, 0], operator.group_centroids[:, 1])
+    gradient = np.stack(
+        [
+            operator._G_components[comp] @ values + operator._gconst[:, comp]
+            for comp in range(2)
+        ],
+        axis=1,
+    )
+    assert np.max(np.abs(gradient - np.array([2.0, -3.0]))) < 1.0e-11
+
+    # A periodic column has only collinear neighbours: the least-squares normal
+    # matrices are singular and take the expanded/pseudo-inverse path.
+    mesh = AMRHierarchy(base_shape=(1, 3), periodic=(True, True))
+    geometry = CutCellGeometry(mesh, Circle((0.5, 1.0 / 6.0), 0.1))
+    slender = CutCellOperator(
+        mesh,
+        geometry=geometry,
+        boundary=Dirichlet(0.0),
+        reaction=1.0,
+        check_connected=False,
+    )
+
+    def constant(x, y):
+        return 1.0 + 0.0 * x
+
+    solution = slender.solve(constant)
+    assert np.all(np.isfinite(solution))
+    assert np.max(np.abs(slender.residual(solution, constant))) < 1.0e-12
