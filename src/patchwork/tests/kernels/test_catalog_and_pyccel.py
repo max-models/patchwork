@@ -97,8 +97,8 @@ def _field(ndim, periodic=None, components=1):
 
 
 def _points(rng, field, n=2000):
-    lower = np.asarray(field.lower_bound)
-    upper = np.asarray(field.upper_bound)
+    lower = np.asarray(field.mesh.lower_bound)
+    upper = np.asarray(field.mesh.upper_bound)
     # include points slightly outside: clamped on bounded axes, wrapped on periodic;
     # component-major (ndim, N)
     return (lower - 0.05)[:, None] + (upper - lower + 0.1)[:, None] * rng.random(
@@ -176,8 +176,8 @@ def test_deposit_and_gather_are_transposes(ndim, periodic, weighting):
     field = _field(ndim, (periodic,) * ndim)
     density = _field(ndim, (periodic,) * ndim)
     field.local_with_halos[...] = rng.normal(size=field.local_with_halos.shape)
-    lower = np.asarray(field.lower_bound)
-    upper = np.asarray(field.upper_bound)
+    lower = np.asarray(field.mesh.lower_bound)
+    upper = np.asarray(field.mesh.upper_bound)
     points = lower[:, None] + (upper - lower)[:, None] * rng.random((ndim, 500))
     charges = rng.normal(size=500)
 

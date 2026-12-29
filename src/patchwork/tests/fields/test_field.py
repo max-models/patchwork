@@ -596,9 +596,7 @@ class _Potential(Field):
 
 
 def test_derived_fields_keep_the_subclass() -> None:
-    field = _Potential(
-        ndim=2, lower_bound=(0.0, 0.0), upper_bound=(1.0, 1.0), num_gridpoints=5
-    )
+    field = _Potential(UniformMesh(2, (0.0, 0.0), (1.0, 1.0), num_gridpoints=5))
     field.set_field_data(2.0)
 
     for derived in (
