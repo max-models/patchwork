@@ -5,7 +5,10 @@ $$-\nabla\cdot(\varepsilon\nabla\phi) + \kappa\,(\phi - \langle\phi\rangle) = \r
 on a mesh whose lines of constant first logical coordinate are the flux surfaces
 (`patchwork.mesh.flux_surface_map.FluxSurfaceMap`). It is the gyrokinetic field equation of long
 waves with adiabatic electrons for $\varepsilon = n_0 m_i / B^2$, the polarization of the ions, and
-$\kappa = e^2 n_0 / T_e$, the answer of electrons that even out only along the magnetic field.
+$\kappa = e^2 n_0 / T_e$, the answer of electrons that even out only along the magnetic field. With
+$\lambda = e^2 n_0 / T_i$ (``saturation``) the polarization is that of all waves in the Padé form
+$1 - \Gamma_0 \approx k_\perp^2\rho_i^2 / (1 + k_\perp^2\rho_i^2)$, which goes with charges averaged over
+the Larmor circles.
 """
 
 from __future__ import annotations
@@ -56,18 +59,67 @@ class _AveragedLU:
         return self._factor.solve(both)[: self._size]
 
 
+class _SaturatedLU:
+    """The LU of the operator whose polarization is ``K (1 + C K)^-1``, times ``1 + K C``.
+
+    ``C`` is the inverse of the diagonal ``limit``, what the polarization tends to at short
+    waves. The product with ``1 + K C`` leaves the stencil of ``K``.
+    """
+
+    def __init__(
+        self,
+        matrix: sparse.csr_matrix,
+        surface: np.ndarray,
+        weight: np.ndarray,
+        limit: np.ndarray,
+    ) -> None:
+        """Factorize: ``limit`` is the integrated saturation of every unknown."""
+        self._size = surface.size
+        _, surface = np.unique(surface, return_inverse=True)
+        total = np.bincount(surface, weight)
+        reaction = sparse.diags(weight)
+        stiffness = sparse.csr_matrix(matrix - reaction)
+        self._spread = sparse.csr_matrix(
+            sparse.identity(self._size) + stiffness @ sparse.diags(1.0 / limit)
+        )
+        shares = sparse.csr_matrix(
+            (weight, (np.arange(surface.size), surface)), (surface.size, total.size)
+        )
+        joint = sparse.bmat(
+            [
+                [stiffness + self._spread @ reaction, -self._spread @ shares],
+                [-shares.T, sparse.diags(total)],
+            ]
+        )
+        self._factor = _superlu(sparse.csc_matrix(joint))
+        self._zeros = np.zeros(total.size)
+
+    def solve(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """The potential at the unknowns."""
+        both = np.concatenate([self._spread @ right_hand_side, self._zeros])
+        return self._factor.solve(both)[: self._size]
+
+
 class _AveragedBackend(Backend):
-    """`_AveragedLU` for `NodalPoisson`; ``weight`` is the integrated reaction of every node."""
+    """`_AveragedLU` or `_SaturatedLU` for `NodalPoisson`.
+
+    ``weight`` is the integrated reaction of every node, ``limit`` the integrated saturation.
+    """
 
     name = "surface-averaged lu"
 
-    def __init__(self, surface: np.ndarray, weight: np.ndarray) -> None:
-        self._surface, self._weight = surface, weight
+    def __init__(
+        self, surface: np.ndarray, weight: np.ndarray, limit: np.ndarray | None = None
+    ) -> None:
+        self._surface, self._weight, self._limit = surface, weight, limit
 
-    def setup(self, system: LinearSystem) -> _AveragedLU:
+    def setup(self, system: LinearSystem) -> _AveragedLU | _SaturatedLU:
         """Factorize the operator of ``system`` with the averages."""
         rows = system.unknowns
-        return _AveragedLU(system.matrix, self._surface[rows], self._weight[rows])
+        given = system.matrix, self._surface[rows], self._weight[rows]
+        if self._limit is None:
+            return _AveragedLU(*given)
+        return _SaturatedLU(*given, self._limit[rows])
 
 
 @method(
@@ -75,6 +127,7 @@ class _AveragedBackend(Backend):
         "problem": r"-\nabla\cdot(\varepsilon\nabla\phi) + \kappa\,(\phi - \langle\phi\rangle) = \rho",
         "average": r"\langle\phi\rangle(s) = \frac{\oint \kappa\,\phi\, R\,\det DF\, d\theta}{\oint \kappa\, R\,\det DF\, d\theta} \approx \frac{\sum_{p \in s} d_p \phi_p}{\sum_{p \in s} d_p}, \qquad d_p = 2\pi R_p V_p \kappa_p",
         "matrix": r"\begin{pmatrix} K + D & -D P \\ -P^\top D & P^\top D P \end{pmatrix} \begin{pmatrix} \phi \\ a \end{pmatrix} = \begin{pmatrix} q \\ 0 \end{pmatrix}, \qquad D = \mathrm{diag}(d_p), \quad P_{ps} = 1 \text{ if } p \in s, \quad q_p = 2\pi R_p V_p \rho_p",
+        "saturation": r"K \to K\,(1 + \Lambda^{-1} K)^{-1}, \qquad \Lambda = \mathrm{diag}(2\pi R_p V_p \lambda_p) \quad \text{(Padé: } \varepsilon k^2 \to \lambda\, \tfrac{b}{1 + b}, \; b = \varepsilon k^2 / \lambda = k^2\rho_i^2\text{)}",
         "energy": r"\phi^\top K \phi + \sum_p d_p (\phi_p - a_{s(p)})^2 > 0",
     },
     order=2,
@@ -83,6 +136,7 @@ class _AveragedBackend(Backend):
         r"$\varepsilon$ is a number at every point: $\nabla_\perp$ is taken as the gradient in the plane, an error of $O(B_\mathrm{pol}^2 / B^2)$",
         r"where $\kappa$ is constant on a surface, as $n_0$ and $T_e$ are, $\langle\phi\rangle$ is the usual average over the volume between two surfaces; else $\kappa$ weights it, so that the reaction has no net charge on any surface and the operator stays symmetric",
         r"$K$ is the stiffness of the bilinear elements with $2\pi R\,\varepsilon$ at the cell centres, the other terms are lumped on the nodes",
+        r"with `saturation` the matrix is multiplied by $1 + K\Lambda^{-1}$, which keeps its stencil but not its symmetry, and the end surfaces are grounded or without flux; the Padé form is within 7 % of $1 - \Gamma_0$ at any wavelength",
         "one level: the average over a surface does not cross refined patches",
         "at least one of the two end surfaces has a prescribed potential",
         "every rank solves the whole plane on the host",
@@ -105,6 +159,10 @@ class FluxSurfacePoisson:
     physical point $(R, Z)$ or arrays over `nodes`. ``faces`` are the conditions on the
     first and the last surface, ``"x_lower"`` and ``"x_upper"``: a `Dirichlet` potential
     (grounded by default) or ``Neumann()``, no flux, on one of them.
+
+    ``saturation`` $\lambda$, given as ``reaction`` is, bounds the polarization at short waves: with
+    $\lambda = e^2 n_0 / T_i$ it is that of ions with Larmor circles in the Padé form,
+    $\lambda b / (1 + b)$ with $b = \varepsilon k^2/\lambda$. ``None`` leaves that of long waves.
 
     With ``toroidal`` (the default) the plane is the cross-section of a torus about the axis
     $R = 0$, the first physical coordinate, and integrals go over the whole rings: `volumes` are
@@ -150,6 +208,7 @@ class FluxSurfacePoisson:
         *,
         coefficient: Coefficient,
         reaction: Coefficient,
+        saturation: Coefficient | None = None,
         faces: Mapping[str, Dirichlet | Neumann] | None = None,
         toroidal: bool = True,
     ) -> None:
@@ -185,6 +244,15 @@ class FluxSurfacePoisson:
                 "a potential constant on every surface gets no reaction: without a Dirichlet "
                 "condition on x_lower or x_upper it is known up to a constant only"
             )
+        if saturation is not None:
+            for face, condition in conditions.items():
+                if isinstance(condition, Dirichlet) and (
+                    callable(condition.value) or condition.value != 0
+                ):
+                    raise NotImplementedError(
+                        f"{face}: with a saturation the end surfaces are grounded or "
+                        "without flux"
+                    )
         self.nodes = nodes = CompositeNodes(hierarchy)
         self.surface = nodes.lattice[:, 0].astype(np.int64)
         surfaces, around = (int(n) for n in hierarchy.base_shape)
@@ -204,6 +272,9 @@ class FluxSurfacePoisson:
         _, across = self._values("coefficient", coefficient)
         self.reaction, _ = self._values("reaction", reaction)
         self._weight = self.volumes * self.reaction
+        limit = None
+        if saturation is not None:
+            limit = self.volumes * self._values("saturation", saturation)[0]
         self._surface_weight = np.bincount(self.surface, self._weight)
         self.poisson = NodalPoisson(
             hierarchy,
@@ -212,7 +283,7 @@ class FluxSurfacePoisson:
             faces=conditions,
             coefficient=across * cell_rings,
             reaction=self.reaction * rings,
-            backend=_AveragedBackend(self.surface, self._weight),
+            backend=_AveragedBackend(self.surface, self._weight, limit),
         )
 
     def surface_average(self, values: np.ndarray) -> np.ndarray:
