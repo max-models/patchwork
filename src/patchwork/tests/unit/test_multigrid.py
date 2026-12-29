@@ -173,6 +173,19 @@ def test_mapped_hierarchies_match_the_lu() -> None:
         assert multigrid.solver.num_levels >= 2, name
 
 
+@pytest.mark.parametrize("name", ["annulus", "tokamak", "core_disc"])
+def test_mapped_prolongation_matches_the_physical_inverse_map(name: str) -> None:
+    mesh = _nested(24, 1, map=name)
+    solver = NodalPoisson(mesh, backend="multigrid")
+    fine, fine_unknowns = solver.nodes, solver.free
+    for coarse, coarse_unknowns in solver.solver._spaces:
+        logical = prolongation(coarse, coarse_unknowns, fine, fine_unknowns)
+        points = fine.coordinates[fine_unknowns].T
+        physical = coarse.evaluation(points) @ coarse.reduction[:, coarse_unknowns]
+        assert np.abs((logical - physical).toarray()).max() < 1.0e-12
+        fine, fine_unknowns = coarse, coarse_unknowns
+
+
 @pytest.mark.parametrize(
     ("name", "center"),
     [("annulus", (1.5, 0.0)), ("tokamak", (3.0, 0.0))],

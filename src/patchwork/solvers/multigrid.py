@@ -304,6 +304,22 @@ def _unknowns(nodes: CompositeNodes, system: LinearSystem) -> np.ndarray:
     return np.nonzero(keep)[0]
 
 
+def _logical_evaluation(nodes: CompositeNodes, points: np.ndarray) -> sparse.csr_matrix:
+    """``nodes.evaluation`` of logical ``points`` ``(ndim, k)``, without inverting a map."""
+    leaf, fraction, inside = nodes.point_cells(points, logical=True)
+    corners, weights = nodes._corner_weights(leaf, fraction, inside)
+    keep = weights != 0.0
+    indptr = np.zeros(points.shape[1] + 1, dtype=np.int64)
+    np.cumsum(keep.sum(axis=1), out=indptr[1:])
+    integer = index_type(max(nodes.num_nodes, int(indptr[-1])))
+    matrix = sparse.csr_matrix(
+        (weights[keep], corners[keep].astype(integer), indptr.astype(integer)),
+        shape=(points.shape[1], nodes.num_nodes),
+    )
+    matrix.sum_duplicates()
+    return matrix
+
+
 def prolongation(
     coarse: CompositeNodes,
     coarse_unknowns: np.ndarray,
@@ -317,11 +333,20 @@ def prolongation(
     prescribed nodes zero) evaluated at the fine unknowns:
     ``(fine unknowns, coarse unknowns)``. ``filled`` is
     ``coarse.reduction[:, coarse_unknowns]``, for callers that take the rows in parts.
+    On a mapped hierarchy the fine unknowns' logical positions are their lattice
+    positions, so no map is inverted.
     """
-    points = fine.coordinates[fine_unknowns].T
     if filled is None:
         filled = coarse.reduction[:, coarse_unknowns]
-    matrix = coarse.evaluation(points) @ filled
+    if fine.mapped and coarse.mapped and fine.hierarchy.map is coarse.hierarchy.map:
+        logical = (
+            fine._origin[:, None]
+            + fine.lattice[fine_unknowns].T * fine._spacing[:, None]
+        )
+        matrix = _logical_evaluation(coarse, logical) @ filled
+    else:
+        points = fine.coordinates[fine_unknowns].T
+        matrix = coarse.evaluation(points) @ filled
     matrix = sparse.csr_matrix(matrix)
     # the round-off weights of a fine node on a coarse one would widen the stencils
     matrix.data[np.abs(matrix.data) < ROUND_OFF_WEIGHT] = 0.0
