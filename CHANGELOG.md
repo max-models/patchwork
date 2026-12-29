@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FluxSurfacePoisson(averaged=False)`: the reaction acts on the whole potential, for the waves around the torus, whose
+  average over a flux surface is zero also where they have `m = 0` on a plane.
 - `LineModes`: operators on a uniform box, Dirichlet along one axis and periodic along the others, whose coefficients vary
   along the first only. Every Fourier mode is a small dense matrix, which the caller combines and inverts (`stiffness`,
   `diagonal`, `apply`). 20 x 40 x 10 cells take 0.1 ms per application, where an LU takes 90 ms to factorize.
