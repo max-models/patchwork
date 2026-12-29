@@ -21,6 +21,7 @@ from patchwork import (
     EmbeddedNeumann,
     NodalPoisson,
 )
+from patchwork.spaces import ghosts
 
 SQUARE = ("x_lower", "x_upper", "y_lower", "y_upper")
 UNIT = ((0.0, 1.0), (0.0, 1.0))
@@ -126,33 +127,133 @@ def test_second_order_in_a_tokamak(mass, where):
     assert np.log2(errors[0] / errors[1]) > 1.85
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize(("name", "most"), [(None, 3.5), ("tokamak", 2.0)])
-def test_the_error_is_close_to_that_without_a_body(name, most):
-    """At 1e3, for random places of the surface: at most ``most`` times the error of the mesh."""
+def places(name, seed, count):
+    """Cases at a ratio of 1e6 with random centers of the body."""
     center, spread = ((0.5, 0.5), 0.05) if name is None else ((3.0, 0.3), 0.1)
-    for move in np.random.default_rng(11).uniform(-spread, spread, (8, 2)):
-        case = Round(tuple(center + move), 0.2, 1.0e3)
-        solver, _, difference = solved(case, patched(48, name=name), "centered")
-        plain, _, without = solved(case, patched(48, name=name), "centered", body=False)
-        without[case.inside(plain.nodes.coordinates.T)] = 0.0
-        assert rms(solver, difference) < most * rms(plain, without)
+    moves = np.random.default_rng(seed).uniform(-spread, spread, (count, 2))
+    return [Round(tuple(center + move), 0.2, 1.0e6) for move in moves]
+
+
+def with_and_without(case, n, name):
+    """The errors with the body and, outside it, of the same mesh without one."""
+    solver, _, difference = solved(case, patched(n, name=name), "centered")
+    plain, _, without = solved(case, patched(n, name=name), "centered", body=False)
+    without[case.inside(plain.nodes.coordinates.T)] = 0.0
+    return rms(solver, difference), rms(plain, without)
+
+
+@pytest.mark.parametrize(
+    ("name", "place"), [(None, 23), (None, 95), ("tokamak", 83), ("tokamak", 40)]
+)
+def test_places_that_need_the_penalty(name, place, monkeypatch):
+    """Without it the error is 65, 15, 8 and 6 times that of the mesh."""
+    case = places(name, 11, 100)[place]
+    error, without = with_and_without(case, 96, name)
+    assert error < 2.0 * without
+    monkeypatch.setattr(ghosts, "PENALTY", 0.0)
+    assert with_and_without(case, 96, name)[0] > 5.0 * without
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("name", [None, "tokamak"])
-def test_second_order_at_a_ratio_of_1e6(name):
-    """The median over places of the surface: single ones can have a much larger error."""
-    middle = []
-    for n in (36, 72):
-        errors = []
-        for k in range(6):
-            center = (0.5, 0.5) if name is None else (3.0, 0.3)
-            case = Round((center[0] + 0.008 * k, center[1] + 0.0054 * k), 0.2, 1.0e6)
-            solver, _, difference = solved(case, patched(n, name=name), "centered")
-            errors.append(rms(solver, difference))
-        middle.append(np.median(errors))
-    assert np.log2(middle[0] / middle[1]) > 1.7
+def test_a_hundred_places_at_a_ratio_of_1e6(name):
+    """The largest error too is close to that without a body and falls as fast.
+
+    The order of the mesh itself is 2.0, in the tokamak 1.84 at these sizes.
+    """
+    largest = []
+    for n in (48, 96, 144):
+        errors = np.array(
+            [with_and_without(case, n, name) for case in places(name, 2026, 100)]
+        )
+        assert (errors[:, 0] / errors[:, 1]).max() < 2.5
+        largest.append(errors.max(axis=0))
+    order, plain = np.log(largest[0] / largest[2]) / np.log(3.0)
+    assert plain > 1.8
+    assert order > plain - 0.15
+
+
+def test_a_linear_potential_with_a_strong_tensor_is_exact():
+    """The penalty vanishes with the misfit, also at hanging nodes and for two potentials."""
+
+    def linear(x, y):
+        return 2.0 + 3.0 * x
+
+    bodies = [
+        EmbeddedDirichlet(lambda p: p[0] < 0.27, linear(0.27, 0.0)),
+        EmbeddedDirichlet(lambda p: p[0] > 0.81, linear(0.81, 0.0)),
+    ]
+    along = np.array([np.cos(0.4), np.sin(0.4)])
+    tensor = np.eye(2) + 1.0e4 * along[:, None] * along
+    mesh = patched(16, ((0.125, 0.5), (0.25, 0.5)), None)
+    count = CompositeNodes(mesh).cell_centers.shape[0]
+    solver = NodalPoisson(
+        mesh,
+        faces={face: Dirichlet(linear) for face in SQUARE},
+        mass="centered",
+        coefficient=np.broadcast_to(tensor, (count, 2, 2)),
+        embedded=bodies,
+    )
+    found = solver.solve(np.zeros(solver.nodes.num_nodes))
+    x, y = solver.nodes.coordinates.T
+    outside = (x > 0.27) & (x < 0.81) & ~solver.nodes.hanging
+    np.testing.assert_allclose(found[outside], linear(x, y)[outside], atol=1.0e-8)
+
+
+@pytest.mark.parametrize("name", [None, "tokamak"])
+def test_an_isotropic_coefficient_has_no_penalty(name, monkeypatch):
+    """Its matrix is that without one; a new coefficient and new potentials are taken up."""
+    case = places(name, 11, 1)[0]
+    solver = solved(case, patched(24, name=name), "centered")[0]
+    source = np.ones(solver.nodes.num_nodes)
+    solver.set_conditions(body_values=[3.0])
+    changed = solver.solve(source)
+    case.body = EmbeddedDirichlet(case.inside, 3.0)
+    fresh = solved(case, patched(24, name=name), "centered")[0]
+    np.testing.assert_allclose(changed, fresh.solve(source), atol=1.0e-9)
+    solver.set_coefficient(2.0)
+    isotropic = solver.matrix
+    monkeypatch.setattr(ghosts, "PENALTY", 0.0)
+    solver.set_coefficient(2.0)
+    np.testing.assert_array_equal(isotropic.toarray(), solver.matrix.toarray())
+
+
+@pytest.mark.slow
+def test_a_ball_with_a_strong_anisotropy(monkeypatch):
+    """In 3D at 1e6, a field that turns along z: second order, with the penalty a smaller error."""
+    center = np.array([0.52, 0.47, 0.51])
+
+    def exact(*x):
+        return 1.0 + sum((a - c) ** 2 for a, c in zip(x, center, strict=True)) - 0.0625
+
+    def along(z):
+        ones = np.ones_like(z)
+        return np.stack((np.cos(z + 0.3), np.sin(z + 0.3), 0.7 * ones)) / np.sqrt(1.49)
+
+    def source(x, y, z):
+        # minus div(grad + (1e6 - 1) b (b . grad)) with div b = 0 and b . grad b = b_z db/dz
+        b = along(z)
+        turn = 0.7 / np.sqrt(1.49) * (b[0] * (y - center[1]) - b[1] * (x - center[0]))
+        return -6.0 - (1.0e6 - 1.0) * 2.0 * (1.0 + turn)
+
+    body = EmbeddedDirichlet(
+        lambda p: ((p - center[:, None]) ** 2).sum(axis=0) < 0.0625, 1.0
+    )
+    faces = {f"{a}_{e}": Dirichlet(exact) for a in "xyz" for e in ("lower", "upper")}
+    errors = []
+    for n, penalty in ((12, ghosts.PENALTY), (24, ghosts.PENALTY), (24, 0.0)):
+        monkeypatch.setattr(ghosts, "PENALTY", penalty)
+        mesh = AMRHierarchy((n, n, n), (*UNIT, (0.0, 1.0)))
+        b = along(CompositeNodes(mesh).cell_centers[:, 2]).T
+        tensor = np.eye(3) + (1.0e6 - 1.0) * b[:, :, None] * b[:, None, :]
+        solver = NodalPoisson(
+            mesh, faces=faces, mass="centered", coefficient=tensor, embedded=[body]
+        )
+        points = solver.nodes.coordinates.T
+        difference = solver.solve(source(*points)) - exact(*points)
+        errors.append(rms(solver, np.where(body.inside(points), 0.0, difference)))
+    assert np.log2(errors[0] / errors[1]) > 1.6
+    assert errors[1] < 0.7 * errors[2]
 
 
 def test_second_order_with_a_strong_anisotropy():

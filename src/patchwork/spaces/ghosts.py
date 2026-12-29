@@ -16,11 +16,25 @@ $g$ to a node outside would do for an isotropic operator, but its factor is unbo
 the surface comes close to that node, and with a strongly anisotropic coefficient a mirror
 that is not along the normal is unstable.
 
-The matrix is not symmetric, and with a strong anisotropy it is not stable for every place of
-the surface. Of 100 random places of a circle (48 to 144 cells), at a ratio of $10^3$ none had an error
-above 1.7 times that of the mesh without a body in a tokamak mesh, and 3.1 times in a Cartesian
-one. From about $10^4$ a few percent of the places have errors 5 to 100 times larger, more of them
-on finer meshes: compare with a slightly moved mesh or surface there.
+The matrix is not symmetric. With a strong anisotropy it alone is nearly singular for a few percent of
+the places of a surface (from a ratio of about $10^4$): its smallest singular value is there up to 80 times
+smaller than elsewhere, and the error, up to 100 times larger, is that singular vector. So a
+tensor coefficient adds a penalty (`CutEdges`, as in Nitsche's method) for the misfit at the
+surface. Over the edges $e$ of the cells $K$ that it crosses, at the fraction $\theta$ from the node $p$
+outside to the ghost $g$,
+
+$$
+\sum_{K, e} \frac{\beta\, |K|\, (\mathbf{n}\cdot\mathsf{K}\mathbf{n} - k_\perp)}{2^{d-1} h_n^2}\,
+\big((1-\theta)\,\phi_p + \theta\,\phi_g - U\big)\,\big((1-\theta)\, v_p + \theta\, v_g\big),
+$$
+
+with the normal $\mathbf{n}$, the cell's extent $h_n$ along it, the smallest eigenvalue $k_\perp$ of
+$\mathsf{K}$ and $\beta = 5$. The misfit of a smooth potential is of second order, so the scheme stays so, and an isotropic
+coefficient has no penalty. At a ratio of $10^6$, for 200 random places of a circle and 48 to 144 cells, the
+largest error was 1.8 times that of the mesh without a body in a tokamak mesh and 1.5 times in a Cartesian
+one. This is measured, not proven: the symmetric part of the matrix is not definite for every place in the tokamak mesh.
+A gap of one or two cells between bodies is not resolved: at such ratios the potential there can exceed the
+bodies' several times.
 
 Only where there is no image (outside the domain, in a gap narrower than a cell) the ghost takes
 the line from the node $p$ that shares a cell with it, crossed at the fraction $\theta$ from $p$,
@@ -34,6 +48,7 @@ $$
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -46,11 +61,66 @@ from patchwork.spaces.boundaries import (
     _surface_crossing,
     _surface_normals,
 )
-from patchwork.spaces.mass import corner_bits
+from patchwork.spaces.mass import corner_bits, smallest_eigenvalue
 from patchwork.spaces.moves import any_corner, columns_of, rows_with
 
 #: Which of the points ``(ndim, k)`` a body contains.
 Inside = Callable[[np.ndarray], Any]
+
+#: The factor of the penalty of `CutEdges`. The error hardly depends on it between 1 and 20.
+PENALTY = 5.0
+
+
+def _cell_sides(nodes: Any, cells: np.ndarray) -> np.ndarray:
+    """The vectors along the axes of each cell, ``(k, axis, component)``: at the centre on a map."""
+    if not nodes.mapped:
+        return nodes.cell_size[cells][:, :, None] * np.eye(nodes.ndim)
+    span = nodes.logical_span[cells]
+    centers = nodes.logical_lower[cells] + 0.5 * span
+    jacobian = np.asarray(nodes.hierarchy.map.jacobian(tuple(centers.T)))
+    return np.moveaxis(jacobian, 2, 0).swapaxes(1, 2) * span[:, :, None]
+
+
+@dataclass(frozen=True)
+class CutEdges:
+    """The edges of the cells that a surface crosses, from a node outside to a ghost.
+
+    Attributes:
+        values: ``(m, n)``: the linear interpolant at the crossing, from all node values.
+        body: The body of each edge, ``(m,)``.
+        normal: The surface's unit normal near each crossing, ``(ndim, m)``.
+        edge: The edge of every pair of an edge and a cell around it.
+        cell: The leaf cell of every such pair.
+    """
+
+    values: sparse.csr_matrix
+    body: np.ndarray
+    normal: np.ndarray
+    edge: np.ndarray
+    cell: np.ndarray
+
+    def penalty(self, nodes: Any, tensor: np.ndarray) -> np.ndarray:
+        r"""The weight ``(m,)`` of each edge's squared misfit, ``tensor`` ``(cells, d, d)`` the coefficient.
+
+        Of every cell around it `PENALTY` times $|K| (k_n - k_\perp) / (2^{d-1} h_n^2)$, with
+        $k_n = \mathbf{n}\cdot\mathsf{K}\mathbf{n}$, $k_\perp$ the smallest eigenvalue and $h_n$ the
+        cell's extent along the normal: zero for an isotropic coefficient.
+        """
+        cells, inverse = np.unique(self.cell, return_inverse=True)
+        sides = _cell_sides(nodes, cells)
+        volume = np.abs(np.linalg.det(sides))
+        normal = self.normal[:, self.edge].T
+        extent = np.einsum("pad,pd->pa", sides[inverse], normal)
+        cell_tensor = tensor[cells]
+        through = np.einsum("pd,pde,pe->p", normal, cell_tensor[inverse], normal)
+        smallest = smallest_eigenvalue(cell_tensor)[inverse]
+        # round-off is no anisotropy
+        through = np.where(
+            through > (1.0 + 1.0e-12) * smallest, through - smallest, 0.0
+        )
+        weight = volume[inverse] * through / (extent**2).sum(axis=1)
+        share = PENALTY / 2 ** (nodes.ndim - 1)
+        return share * np.bincount(self.edge, weights=weight, minlength=self.body.size)
 
 
 def _corner_points(nodes: Any, cells: np.ndarray, corner: np.ndarray) -> np.ndarray:
@@ -68,10 +138,11 @@ def _corner_points(nodes: Any, cells: np.ndarray, corner: np.ndarray) -> np.ndar
 
 def _pairs(
     nodes: Any, cells: np.ndarray, outside: np.ndarray, ghost: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[tuple[np.ndarray, ...], np.ndarray, np.ndarray]:
     """The nodes outside and the ghosts that share a cell, along its edges and across it.
 
-    Returns both nodes of every pair and their points ``(ndim, k)``.
+    Returns both nodes of every pair and their points ``(ndim, k)``; then the pair and the
+    cell of every edge of a cell between two such nodes.
     """
     bits = corner_bits(nodes.ndim)
     corners = nodes.cell_corners[cells]
@@ -83,14 +154,19 @@ def _pairs(
     cell, first, second = (np.concatenate(part) for part in zip(*found, strict=True))
     out, into = nodes.cell_corners[cell, first], nodes.cell_corners[cell, second]
     # the cells around an edge name it once each
-    _, once = np.unique(np.stack((into, out)), axis=1, return_index=True)
+    _, once, pair = np.unique(
+        np.stack((into, out)), axis=1, return_index=True, return_inverse=True
+    )
+    along = np.flatnonzero(np.abs(bits[first] - bits[second]).sum(axis=1) == 1)
+    edge, edge_cell = np.asarray(pair).reshape(-1)[along], cell[along]
     cell, first, second = cell[once], first[once], second[once]
-    return (
+    pairs = (
         out[once],
         into[once],
         _corner_points(nodes, cell, first),
         _corner_points(nodes, cell, second),
     )
+    return pairs, edge, edge_cell
 
 
 def _domain(nodes: Any) -> Callable[[np.ndarray], np.ndarray]:
@@ -148,15 +224,17 @@ def _nearest(
     points: np.ndarray,
     surface: np.ndarray,
     length: np.ndarray,
-) -> np.ndarray:
-    """The surface point nearest to each point in the body, from a guess ``surface``.
+) -> tuple[np.ndarray, np.ndarray]:
+    """The surface point nearest to each point in the body, from a guess ``surface``; its normal.
 
     Twice from the point along the normal at the last guess, up to 1.5 times as
     far; a guess is kept where that does not leave the body or there is no normal.
     ``length`` is that of the cells at each point: the probes for the normal are
-    never smaller than a small part of it, also for a point on the surface.
+    never smaller than a small part of it, also for a point on the surface. The normal
+    is NaN where there is none.
     """
     surface = surface.copy()
+    normal = np.full_like(surface, np.nan)
     for _ in range(2):
         depth = np.linalg.norm(surface - points, axis=0)
         size = np.maximum(depth, 1.0e-3 * length)
@@ -170,7 +248,7 @@ def _nearest(
             found = start + _crossing(body, inside, start, end) * (end - start)
             nearer = np.linalg.norm(found - end, axis=0) <= size[there]
             surface[:, there[nearer]] = found[:, nearer]
-    return surface
+    return surface, normal
 
 
 def _inverse(matrix: sparse.csc_matrix, block: int = 256) -> sparse.csr_matrix:
@@ -190,7 +268,7 @@ def ghost_extension(
     nodes: Any,
     owner: np.ndarray,
     bodies: Sequence[EmbeddedDirichlet],
-) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+) -> tuple[sparse.csr_matrix, sparse.csr_matrix, CutEdges | None]:
     r"""The node values that the cells next to the bodies see, from those of the nodes outside.
 
     Parameters
@@ -208,6 +286,8 @@ def ghost_extension(
         ``(n, n)``: `CompositeNodes.reduction` with the ghosts' share of the nodes outside.
     walls : scipy.sparse.csr_matrix
         ``(n, len(bodies))``: the share of the bodies' potentials.
+    cut : CutEdges or None
+        The edges through the surfaces, ``None`` without ghosts.
     """
     n = nodes.num_nodes
     reduction = sparse.csr_matrix(nodes.reduction)
@@ -228,8 +308,9 @@ def ghost_extension(
     everywhere = np.flatnonzero(any_corner(ghost, corners))
 
     if not ghosts.size:
-        return reduction, sparse.csr_matrix((n, len(bodies)))
-    parts = [_pairs(nodes, everywhere, outside, ghost)]
+        return reduction, sparse.csr_matrix((n, len(bodies))), None
+    pairs, edge_pair, edge_cell = _pairs(nodes, everywhere, outside, ghost)
+    parts = [pairs]
     left = ghost.copy()
     left[parts[0][1]] = False
     if left.any():
@@ -256,6 +337,7 @@ def ghost_extension(
         if mine.any():
             fraction[mine] = _crossing(body, inside, start[:, mine], end[:, mine])
 
+    pair_out, pair_into, pair_fraction = out, into, fraction
     # of every ghost the line with the nearest surface point
     depth = (1.0 - fraction) * np.linalg.norm(end - start, axis=0)
     order = np.lexsort((depth, into))
@@ -264,12 +346,14 @@ def ghost_extension(
     out, fraction, start, end = out[best], fraction[best], start[:, best], end[:, best]
     surface = start + fraction * (end - start)
     length = np.linalg.norm(end - start, axis=0)
+    normal = np.full_like(surface, np.nan)
     for number, body, at_edge, inside in asked:
         mine = (owner[ghosts] == number) & (edge[ghosts] == at_edge)
         if mine.any():
-            surface[:, mine] = _nearest(
+            surface[:, mine], normal[:, mine] = _nearest(
                 body, inside, end[:, mine], surface[:, mine], length[mine]
             )
+    normal = np.where(np.isfinite(normal).all(axis=0), normal, (start - end) / length)
     image = 2.0 * surface - end
     interpolant = sparse.csr_matrix(nodes.evaluation(image))
     mirrored = np.diff(interpolant.indptr) > 0
@@ -318,4 +402,26 @@ def ghost_extension(
         (np.ones(ghosts.size), (ghosts, np.arange(ghosts.size))), shape=(n, ghosts.size)
     )
     extension = reduction @ (keep + put @ of_nodes)
-    return sparse.csr_matrix(extension), sparse.csr_matrix(reduction @ put @ of_walls)
+
+    used, edge = np.unique(edge_pair, return_inverse=True)
+    count, theta = np.arange(used.size), pair_fraction[used]
+    first, second = pair_out[used], pair_into[used]
+    values = sparse.csr_matrix(
+        (
+            np.concatenate((1.0 - theta, theta)),
+            (np.tile(count, 2), np.concatenate((first, second))),
+        ),
+        shape=(used.size, n),
+    )
+    cut = CutEdges(
+        values=values,
+        body=owner[second],
+        normal=normal[:, np.searchsorted(ghosts, second)],
+        edge=edge,
+        cell=edge_cell,
+    )
+    return (
+        sparse.csr_matrix(extension),
+        sparse.csr_matrix(reduction @ put @ of_walls),
+        cut,
+    )
