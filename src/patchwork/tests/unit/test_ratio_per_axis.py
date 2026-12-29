@@ -529,18 +529,9 @@ def test_the_composite_picture_and_the_integrals(shape, ratio) -> None:
 # What does not take them yet ----------------------------------------------------------------- #
 
 
-def test_what_needs_one_ratio_refuses_others() -> None:
-    from patchwork import CellOperator, CompositeCells, CompositeNodes, NodalPoisson
+def test_solve_poisson_refuses_a_ratio_per_axis() -> None:
     from patchwork.solvers.poisson import solve_poisson
 
-    mesh = refined((16, 12), (2, 1), {"u": {"halo": 1}, "v": {"centering": "node"}})
-    for build in (
-        CompositeCells,
-        CompositeNodes,
-        CellOperator,
-        NodalPoisson,
-        lambda h: h.integral("v"),
-        lambda h: solve_poisson(h, "u"),
-    ):
-        with pytest.raises(NotImplementedError, match="one refinement ratio"):
-            build(mesh)
+    mesh = refined((16, 12), (2, 1), {"u": {"halo": 1}})
+    with pytest.raises(NotImplementedError, match="one refinement ratio"):
+        solve_poisson(mesh, "u")
