@@ -214,12 +214,12 @@ the branch in alternating runs, ms per step. 388 patches: the defaults, median o
 | | after | 56.8 | 272.8 | 39.8 | 93.2 | 1460.8 | 77.8 | 1.3 | 47.6 | 2050 |
 
 Only the deposit (its `accumulate_halos`) and the solve (its `from_patches`) changed; the differences of the
-other parts are noise (at 3462 patches the two save about 350 ms, a seventh of the step). The two alone, on one mesh of 3438 patches, median of 3 alternating runs of 7 repeats, ms:
+other parts are noise (at 3462 patches the two save about 350 ms, a seventh of the step). The two alone, against `devel` with component fields (11ed32d), on one mesh of 3438 patches, median of 3 alternating runs, ms:
 
 | | first call, before | after | later calls, before | after |
 |---|---|---|---|---|
-| `accumulate_halos` | 287 | 53 | 6.5 | 1.2 |
-| `from_patches` | 146 | 35 | 12.7 | 0.4 |
+| `accumulate_halos` | 298 | 48 | 9.5 | 1.2 |
+| `from_patches` | 139 | 33 | 12.8 | 0.4 |
 
 - **The solver setup is the factorization.** With 3462 patches the LU is about 1160 of 1320 ms, the numbering of the
   nodes 61 and the assembly 37. `backend="multigrid"` takes 470 ms for the setup and 310 for a solve on

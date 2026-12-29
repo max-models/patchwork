@@ -18,6 +18,7 @@ from patchwork.fields.field import Field
 from patchwork.fields.line import LineGrid
 from patchwork.fields.prescribed import axial_potential, electric_field_from_potential
 from patchwork.fields.splines import CLAMPED_SPLINES, SPLINES, Splines, splines
+from patchwork.fields.uniform import UniformMesh
 from patchwork.fields.weighting import CUBIC, LINEAR, QUADRATIC, Weighting
 from patchwork.mesh import (
     AMRHierarchy,
@@ -177,6 +178,7 @@ __all__ = [
     "Field",
     "LineGrid",
     "Splines",
+    "UniformMesh",
     "Weighting",
     "axial_potential",
     "bsplines",

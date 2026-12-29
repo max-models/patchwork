@@ -30,6 +30,15 @@ NEUTRAL = 1e-6
 #: a neutral density is integrated over a domain that is off by that much.
 WALL_ERRORS = 10.0
 
+#: The largest share of the absolute charge that the error of the integral of a source with
+#: jumps adds to the limit.
+JUMP_ERRORS = 0.05
+
+#: The mesh misses a neutral source if the net charge at its quadrature points is off by this
+#: share of the absolute charge, 80 % of the positive charge. It is off by 50 % (all of the
+#: positive charge) when no point sees the structure.
+MISSED = 0.4
+
 
 @method(
     equations={
@@ -40,7 +49,8 @@ WALL_ERRORS = 10.0
     },
     assumptions=(
         "an axisymmetric (or straight) map and a coefficient of the cross-section only",
-        "a natural wall takes a neutral charge and gives the potential of zero mean; a net charge up to $10^{-6}$ of the absolute one, and for a source function 10 times the relative distance of the wall to the circle more, is spread as a uniform background",
+        "a natural wall takes a neutral charge and gives the potential of zero mean; a net charge up to $10^{-6}$ of the absolute one is spread as a uniform background. For a source function the limit has two more parts: 10 times the relative distance of the wall to the circle, and the error bound of the integral at jumps, 2 % in general and never above 5 %. The quadrature error of the mesh's own points is spread too",
+        "a source function whose charge at the mesh's quadrature points is off by more than 80 % of its positive charge is refused as not resolved",
         "every rank solves the whole system on the host, from the summed load: the result is the same on every rank",
     ),
     references=(
@@ -148,24 +158,39 @@ class PolarPoisson:
             given = np.moveaxis(np.linalg.solve(matrix, moved), 0, axis)
         return given
 
-    def _balanced(self, load: np.ndarray, sampled: bool) -> np.ndarray:
-        """A neutral load for a natural wall, or an error for a charged one.
-
-        ``sampled``: the load is the integral of a source function, off by the mesh's error.
-        """
-        total = load.sum()
-        limit = NEUTRAL
-        if sampled:
-            angles = np.linspace(0.0, 2.0 * np.pi, 16 * self.splines.num_cells[1])
-            vc, vs, _, _ = self.splines.map._circle(angles)
-            limit += WALL_ERRORS * np.abs(np.hypot(vc, vs) - 1.0).max()
-        if abs(total) > limit * np.abs(load).sum():
+    def _check_source(self, load: np.ndarray, source: Function) -> None:
+        """An error for a source function with a net charge, or one the mesh misses."""
+        net = absolute = float(load.sum())
+        error = 0.0
+        if callable(source):
+            net, error, absolute = self.integrals.net_charge(source)
+        if not np.isfinite([net, error, absolute]).all():
+            raise ValueError("the source is not finite")
+        absolute = abs(absolute)
+        angles = np.linspace(0.0, 2.0 * np.pi, 16 * self.splines.num_cells[1])
+        vc, vs, _, _ = self.splines.map._circle(angles)
+        limit = NEUTRAL + WALL_ERRORS * np.abs(np.hypot(vc, vs) - 1.0).max()
+        limit = limit * absolute + min(error, JUMP_ERRORS * absolute)
+        if abs(net) > limit:
             raise ValueError(
-                f"a natural wall takes a neutral charge, got a net charge of {total:.6g}: "
-                "add a background, or hold the wall at a potential"
+                f"a natural wall takes a neutral source, got a net charge of {net:.6g}, "
+                f"{abs(net) / absolute:.2g} of the integral of its absolute value: subtract "
+                "the source's mean over the domain, or hold the wall at a potential. If the "
+                f"source is neutral, {self.splines.num_cells} cells do not resolve it: it has "
+                "a structure between the quadrature points, take more cells or a higher order"
             )
+        if abs(load.sum() - net) > MISSED * absolute:
+            raise ValueError(
+                f"{self.splines.num_cells} cells do not resolve the source: its net charge is "
+                f"{load.sum():.6g} at their quadrature points and {net:.6g} at finer ones, with "
+                f"{absolute:.6g} as the integral of its absolute value. Take more cells or a "
+                "higher order"
+            )
+
+    def _neutral(self, load: np.ndarray) -> np.ndarray:
+        """The load with its net charge spread as a uniform background."""
         volumes = self.integrals.volumes()
-        return load - total * volumes / volumes.sum()
+        return load - load.sum() * volumes / volumes.sum()
 
     def solve(self, source: Function | None = None, *, charge: Any = None) -> Any:
         r"""The coefficients of $\phi$ for a source density or a charge on the functions.
@@ -183,7 +208,15 @@ class PolarPoisson:
         if not np.isfinite(load).all():
             raise ValueError("the source or charge is not finite")
         if not self._held:
-            load = self._balanced(load, sampled=source is not None)
+            if source is not None:
+                self._check_source(load, source)
+            elif abs(load.sum()) > NEUTRAL * np.abs(load).sum():
+                raise ValueError(
+                    f"a natural wall takes a neutral charge, got a net charge of {load.sum():.6g}: "
+                    "subtract it as a background, in proportion to `integrals.volumes()`, or "
+                    "hold the wall at a potential"
+                )
+            load = self._neutral(load)
         rows = np.fft.rfft(load.reshape(-1, self._axial), axis=1)
         potential = np.zeros_like(rows)
         if self._held:

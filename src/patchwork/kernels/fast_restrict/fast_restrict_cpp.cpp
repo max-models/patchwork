@@ -5,6 +5,8 @@
 // patches of a level are visited in their order and overwrite each other. With threads each
 // takes a slab of coarse indices along the first axis and visits the patches in the same
 // order, one level after the other, so the result is that of one thread.
+//
+// A point of the field has `components` values, one after the other; the plan counts points.
 #include <algorithm>
 #include <cstdint>
 
@@ -36,60 +38,66 @@ static_assert(sizeof(Group) == 6 * sizeof(i64));
 enum class Samples { one, halves, any };
 
 // The sum of the fine values at b: over nx, ny and nz where their number is not fixed.
+// `one` is the step to the next point along the last axis.
 template <int D, Samples S>
-inline double sample(const double* __restrict__ fine, i64 b, i64 fsx, i64 fsy, i64 nx,
-                     i64 ny, i64 nz) {
+inline double sample(const double* __restrict__ fine, i64 b, i64 one, i64 fsx, i64 fsy,
+                     i64 nx, i64 ny, i64 nz) {
     if constexpr (S == Samples::halves && D == 1) {
-        return fine[b] + fine[b + 1];
+        return fine[b] + fine[b + one];
     } else if constexpr (S == Samples::halves && D == 2) {
         return fine[b] + fine[b + fsy] + fine[b + fsx] + fine[b + fsx + fsy];
     } else if constexpr (S == Samples::halves) {
-        return fine[b] + fine[b + 1] + fine[b + fsy] + fine[b + fsy + 1] +
-               fine[b + fsx] + fine[b + fsx + 1] + fine[b + fsx + fsy] +
-               fine[b + fsx + fsy + 1];
+        return fine[b] + fine[b + one] + fine[b + fsy] + fine[b + fsy + one] +
+               fine[b + fsx] + fine[b + fsx + one] + fine[b + fsx + fsy] +
+               fine[b + fsx + fsy + one];
     } else {
         double total = 0.0;
         for (i64 i = 0; i < nx; ++i)
             for (i64 j = 0; j < ny; ++j)
-                for (i64 k = 0; k < nz; ++k) total += fine[b + i * fsx + j * fsy + k];
+                for (i64 k = 0; k < nz; ++k) total += fine[b + i * fsx + j * fsy + k * one];
         return total;
     }
 }
 
-// The coarse points of a pair whose first index lies in [low, high).
-template <int D, Samples S>
+// One component of the coarse points of a pair whose first index lies in [low, high).
+// Split: the field has several components; else the values of a row are contiguous.
+template <int D, Samples S, bool Split>
 inline void restrict_pair(const Pair& pair, double* data, i64 low, i64 high, i64 r, i64 nx,
-                          i64 ny, i64 nz) {
+                          i64 ny, i64 nz, i64 components) {
     const i64 skip = std::max<i64>(0, low - pair.low);
     const i64 count = std::min(pair.points[0], high - pair.low) - skip;
     if (count <= 0) return;
     const double samples = double(nx * ny * nz);
-    const i64 fsx = pair.fsx, fsy = pair.fsy;
-    const double* __restrict__ fine = data + pair.fine + skip * r * fsx;
-    double* __restrict__ coarse = data + pair.coarse + skip * pair.csx;
-    // rows along the last axis of the mesh, where the values lie one after the other
+    const i64 one = Split ? components : 1;
+    const i64 fsx = pair.fsx * one, fsy = pair.fsy * one;
+    const i64 csx = pair.csx * one, csy = pair.csy * one;
+    const double* __restrict__ fine = data + pair.fine * one + skip * r * fsx;
+    double* __restrict__ coarse = data + pair.coarse * one + skip * csx;
+    // rows along the last axis of the mesh, where the points lie one after the other
     const i64 planes = D >= 2 ? count : 1;
     const i64 rows = D >= 3 ? pair.points[1] : 1;
     const i64 points = D >= 2 ? pair.points[D - 1] : count;
     for (i64 x = 0; x < planes; ++x)
         for (i64 y = 0; y < rows; ++y) {
             const i64 b = (x * fsx + y * fsy) * r;
-            double* __restrict__ to = coarse + x * pair.csx + y * pair.csy;
+            double* __restrict__ to = coarse + x * csx + y * csy;
             if constexpr (S == Samples::one) {
                 const double* from = fine + b;
 #pragma GCC novector
-                for (i64 i = 0; i < points; ++i, from += r) to[i] = *from;
+                for (i64 i = 0; i < points; ++i, from += r * one) to[i * one] = *from;
             } else {
-                const i64 step = S == Samples::halves ? 2 : r;
+                const i64 step = (S == Samples::halves ? 2 : r) * one;
                 for (i64 i = 0; i < points; ++i)
-                    to[i] = sample<D, S>(fine, b + i * step, fsx, fsy, nx, ny, nz) / samples;
+                    to[i * one] =
+                        sample<D, S>(fine, b + i * step, one, fsx, fsy, nx, ny, nz) / samples;
             }
         }
 }
 
 template <int D, Samples S>
 void restrict_apply(const Pair* pairs, const Group* groups, i64 levels, const i64* slabs,
-                    double* data, i64 only_fine_level, i64 r, i64 nx, i64 ny, i64 nz) {
+                    double* data, i64 only_fine_level, i64 r, i64 nx, i64 ny, i64 nz,
+                    i64 components) {
     for (i64 g = 0; g < levels; ++g) {
         const Group& group = groups[g];
         if (only_fine_level > 0 && group.level != only_fine_level) continue;
@@ -97,19 +105,25 @@ void restrict_apply(const Pair* pairs, const Group* groups, i64 levels, const i6
         const i64* end = before + (group.high - group.low) + 1;
         const i64 work = end[-1];
         patchwork_threads::split(
-            work, patchwork_threads::team(work, MIN_PARALLEL), [&](i64 first, i64 last) {
+            work, patchwork_threads::team(work * components, MIN_PARALLEL), [&](i64 first, i64 last) {
                 // slabs of about as many points each
                 const i64 from = group.low + (std::lower_bound(before, end, first) - before);
                 const i64 to = group.low + (std::lower_bound(before, end, last) - before);
                 for (i64 p = group.first; p < group.last; ++p)
-                    restrict_pair<D, S>(pairs[p], data, from, to, r, nx, ny, nz);
+                    if (components == 1)
+                        restrict_pair<D, S, false>(pairs[p], data, from, to, r, nx, ny, nz, 1);
+                    else
+                        for (i64 c = 0; c < components; ++c)
+                            restrict_pair<D, S, true>(pairs[p], data + c, from, to, r, nx, ny,
+                                                      nz, components);
             });
     }
 }
 
 template <int D>
 void restrict_levels(const Pair* pairs, const Group* groups, i64 levels, const i64* slabs,
-                     const i64* nodal, double* data, i64 only_fine_level, i64 r) {
+                     const i64* nodal, double* data, i64 only_fine_level, i64 r,
+                     i64 components) {
     const i64 nx = nodal[0] ? 1 : r;
     const i64 ny = D >= 2 && !nodal[1] ? r : 1;
     const i64 nz = D >= 3 && !nodal[2] ? r : 1;
@@ -118,7 +132,7 @@ void restrict_levels(const Pair* pairs, const Group* groups, i64 levels, const i
                        : count == (i64(1) << D) && r == 2
                            ? restrict_apply<D, Samples::halves>
                            : restrict_apply<D, Samples::any>;
-    apply(pairs, groups, levels, slabs, data, only_fine_level, r, nx, ny, nz);
+    apply(pairs, groups, levels, slabs, data, only_fine_level, r, nx, ny, nz, components);
 }
 
 }  // namespace
@@ -128,7 +142,8 @@ extern "C" void fast_restrict(
     int64_t* pairs, const int64_t* pairs_shape,
     int64_t* groups, const int64_t* groups_shape,
     int64_t* slabs, const int64_t* slabs_shape,
-    double* data, const int64_t* data_shape, int64_t only_fine_level) {
+    double* data, const int64_t* data_shape, int64_t only_fine_level,
+    int64_t components) {
     (void)nodal_shape;
     (void)pairs_shape;
     (void)slabs_shape;
@@ -138,5 +153,5 @@ extern "C" void fast_restrict(
                        : ndim == 2 ? restrict_levels<2>
                                    : restrict_levels<3>;
     apply(reinterpret_cast<const Pair*>(pairs), reinterpret_cast<const Group*>(groups), levels,
-          slabs, nodal, data, only_fine_level, ratio);
+          slabs, nodal, data, only_fine_level, ratio, components);
 }

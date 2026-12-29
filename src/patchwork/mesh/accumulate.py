@@ -35,13 +35,22 @@ import numpy as np
 from maybempi import MPI
 from methodcard import method
 
+from patchwork.mesh.schedules import (
+    _patch_meta,
+    component_rows,
+    field_spec,
+    flat_field,
+    placement,
+    point_layout,
+)
+
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy
+    from patchwork.mesh.schedules import FieldLike, FieldStorage
 
 
-def _remote_rows(count: int, ndim: int) -> Any:
-    """The ``(count, ndim + 2)`` float64 remote-row buffer, or a clear MemoryError."""
-    width = ndim + 2
+def _remote_rows(count: int, width: int) -> Any:
+    """The ``(count, width)`` float64 remote-row buffer, or a clear MemoryError."""
     try:
         return np.empty((count, width), dtype=np.float64)
     except MemoryError as exc:
@@ -66,15 +75,10 @@ class Accumulation:
     """Add the halos of node field ``name`` and move every node's charge to its owner copy.
 
     Built collectively (the ranks tell each other which block they hold), executed as
-    often as needed. Collective over the hierarchy's communicator, as is `execute`.
+    often as needed, on any field of the same points, type and number of components.
+    Collective over the hierarchy's communicator, as is `execute`. The components of a
+    node move together, in one message.
     """
-
-    def _backend(self) -> Any:
-        """The backend of the fields: mpiarray makes its indices and buffers with the active one."""
-        backend = "cupy" if self._on_gpu else "numpy"
-        if xp.get_backend() == backend:
-            return nullcontext()
-        return xp.use_backend(backend)
 
     def _owner_table(self, boxes: np.ndarray, span: np.ndarray) -> np.ndarray:
         """The patch that owns every node of the finest lattice, -1 where there is no node."""
@@ -113,15 +117,13 @@ class Accumulation:
         _, rank, flat = self._placement.locate(owner, index, write=False)
         return rank, flat
 
-    def _find_moves(self) -> None:
+    def _find_moves(self, name: FieldLike) -> None:
         """The nodes of this rank's blocks whose charge moves, in the order of the patches.
 
         For all patches at once: the index of each in the rank's flat field
         (`_sources`), its owner patch and node there (`_owner`, `_node`), and the rank
         that holds it (`_ranks`).
         """
-        from patchwork.mesh.schedules import _patch_meta, flat_field, placement
-
         hierarchy, ndim = self._hierarchy, self._hierarchy.ndim
         ratio, finest = hierarchy.refinement_ratio, hierarchy.max_level
         periodic = hierarchy.periodic
@@ -132,8 +134,7 @@ class Accumulation:
         span = ratio ** (finest - levels)
         cells = np.array([hierarchy.level_shape(n) for n in range(finest + 1)])[levels]
         table = self._owner_table(boxes, span)
-        self._data = flat_field(hierarchy, self._name).data
-        self._placement = placement(hierarchy, self._name)
+        self._placement = placement(hierarchy, name)
         halo, offsets = self._placement.halo, self._placement.offsets
 
         # the blocks this rank holds: whole patches, but for those on several ranks
@@ -142,7 +143,7 @@ class Accumulation:
         shape = extent[local] + 1
         shared = [number for number in self._placement.shared if offsets[number] >= 0]
         for number in shared:
-            layout = hierarchy.patches[number].field(self._name).layout
+            layout = point_layout(hierarchy, name, hierarchy.patches[number])
             bounds = np.array(layout.index_bounds, dtype=np.int64)
             k = np.searchsorted(local, number)
             first[k], shape[k] = bounds[:, 0], bounds[:, 1] - bounds[:, 0]
@@ -196,34 +197,35 @@ class Accumulation:
             replicated = self._placement.blocks[patch][0][1]
             if replicated and (self._owner == patch).any():
                 raise ValueError(
-                    f"field {self._name!r} is replicated (split=None) on the several ranks "
+                    f"field {self._name or name!r} is replicated (split=None) on the several ranks "
                     f"of a patch: allocate it with split=0 to accumulate"
                 )
         self._ranks, self._targets = self._locate(self._owner, self._node)
         if hierarchy.comm.Get_size() == 1:
-            halos = np.ones(self._data.size, dtype=bool)
+            halos = np.ones(flat_field(hierarchy, name).points, dtype=bool)
             halos[flat] = False
-            self._halo_index = xp.asarray(np.flatnonzero(halos).astype(np.intp))
+            self._halo_index = np.flatnonzero(halos).astype(np.intp)
 
-    def __init__(self, hierarchy: AMRHierarchy, name: str) -> None:
+    def __init__(self, hierarchy: AMRHierarchy, name: FieldLike) -> None:
         """Find, for every node a rank holds, where its charge goes."""
-        if hierarchy._field_specs[name]["centering"] != "node":
+        spec = field_spec(hierarchy, name)
+        if spec["centering"] != "node":
             raise NotImplementedError("the scatter-add is for node-centered fields")
         self._hierarchy = hierarchy
-        self._name = name
-        # where the fields are; a rank without patches does as the others
-        on_gpu = any(
-            xp.is_gpu(patch.field(name).local_with_halos)
-            for patch in hierarchy.local_patches
-        )
-        if hierarchy.comm.Get_size() > 1:
-            on_gpu = hierarchy.comm.allreduce(on_gpu, op=MPI.LOR)
-        self._on_gpu = bool(on_gpu)
+        # an unregistered field is not kept: `execute` needs one then
+        self._name = name if isinstance(name, str) else name.name
+        self._components = int(spec.get("num_components") or 1)
+        self._on_gpu: bool | None = None
         self._halo_index: Any = None
         self._distributed_plan: tuple[Any, ...] | None = None
         self._device_plan: tuple[Any, Any] | None = None
-        with self._backend():
-            self._find_moves()
+        self._find_moves(name)
+
+    def _values(self, field: FieldStorage) -> Any:
+        """The values of ``field``, with a row per point if it has several components."""
+        if self._components == 1:
+            return field.data
+        return field.data.reshape(-1, self._components)
 
     def _gpu_plan(self) -> tuple[Any, Any]:
         """The plan that adds the moving nodes to their owners, and their flat indices.
@@ -266,12 +268,20 @@ class Accumulation:
             target_index = np.concatenate(
                 [target_here, np.zeros_like(sent), target_received]
             )
+            source_index, target_index, source_rank, target_rank = component_rows(
+                self._components,
+                (source_index, target_index),
+                (
+                    np.concatenate([kept, sending, sender]),
+                    np.concatenate([kept, destination[sent], receiving]),
+                ),
+            )
             zeros = np.zeros_like(source_index)
             plan = mpa.IndexPlan(
-                np.concatenate([kept, sending, sender]),
+                source_rank,
                 zeros,
                 source_index,
-                np.concatenate([kept, destination[sent], receiving]),
+                target_rank,
                 zeros,
                 target_index,
                 mode="add",
@@ -280,15 +290,15 @@ class Accumulation:
             self._device_plan = (plan, xp.asarray(source.astype(np.intp)))
         return self._device_plan
 
-    def _execute_device(self) -> None:
+    def _execute_device(self, field: FieldStorage) -> None:
         """Add the copies on the device; only the values for other ranks go to MPI."""
         plan, sources = self._gpu_plan()
-        plan.execute([self._data], [self._data])
+        plan.execute([field.data], [field.data])
         # an owner copy never moves, so no value that was added is emptied here
         if sources.size:
-            self._data[sources] = 0.0
+            self._values(field)[sources] = 0.0
 
-    def _execute_serial(self) -> None:
+    def _execute_serial(self, field: FieldStorage) -> None:
         """`execute` on one rank: every patch is one block, nothing to send.
 
         The halos of a block that is a whole patch are dropped (as mpiarray's
@@ -296,11 +306,11 @@ class Accumulation:
         copies goes straight into the owner copies. All in the flat field, without a
         loop over the patches.
         """
-        data = self._data
+        data = self._values(field)
         if self._halo_index.size:
             data[self._halo_index] = 0.0
         if self._on_gpu:
-            self._execute_device()
+            self._execute_device(field)
         elif self._sources.size:
             values = data[self._sources]
             data[self._sources] = 0.0
@@ -311,17 +321,18 @@ class Accumulation:
 
         Local copies move directly in the host flat field (``flat_field``), and only
         copies whose owner is on another rank are packed into rows of ``(owner
-        patch, node indices..., charge)``. The neighbour graph is symmetric and
+        patch, node indices..., charges...)``. The neighbour graph is symmetric and
         built once from the destinations the ranks report, so a step exchanges
         nothing with ranks that share no moving node. There is no fixed marker cap:
-        the temporary remote buffer is ``(remote, ndim + 2)`` float64 per rank, and
-        an allocation failure raises `MemoryError` rather than dropping rows.
+        the temporary remote buffer is ``(remote, ndim + 1 + components)`` float64 per
+        rank, and an allocation failure raises `MemoryError` rather than dropping rows.
         """
         if self._distributed_plan is None:
             rank = self._hierarchy.comm.Get_rank()
             here = self._ranks == rank
             sent = np.flatnonzero(~here)
-            rows = _remote_rows(sent.size, self._hierarchy.ndim)
+            width = self._hierarchy.ndim + 1 + self._components
+            rows = _remote_rows(sent.size, width)
             rows[:, 0] = self._owner[sent]
             for axis, at in enumerate(self._node):
                 rows[:, 1 + axis] = at[sent]
@@ -333,7 +344,6 @@ class Accumulation:
                 if other in local_peers or rank in theirs:
                     peers.add(other)
             self._distributed_plan = (
-                self._data,
                 self._sources[here],
                 self._targets[here],
                 self._sources[sent],
@@ -344,10 +354,9 @@ class Accumulation:
             )
         return self._distributed_plan
 
-    def _execute_distributed_host(self) -> None:
+    def _execute_distributed_host(self, field: FieldStorage) -> None:
         """Add the copies on the host: local moves in the flat field, remote by neighbours."""
         (
-            data,
             sources,
             destinations,
             remote_sources,
@@ -356,6 +365,7 @@ class Accumulation:
             neighbours,
             has_remote,
         ) = self._distributed_plan_cpu()
+        data, components = self._values(field), self._components
         local_values = data[sources]
         remote_values = (
             np.asarray(data[remote_sources], dtype=np.float64)
@@ -364,8 +374,8 @@ class Accumulation:
         )
         if sources.size:
             data[sources] = 0.0
-        if remote_sources.size:
-            rows[:, -1] = remote_values
+        if remote_values is not None:
+            rows[:, -components:] = remote_values.reshape(-1, components)
             data[remote_sources] = 0.0
         if sources.size:
             np.add.at(data, destinations, local_values)
@@ -377,26 +387,47 @@ class Accumulation:
         received_rows = np.asarray(received[0])
         if not received_rows.size:
             return
-        owner, *node = np.rint(received_rows[:, :-1]).astype(np.int64).T
-        np.add.at(data, self._locate(owner, tuple(node))[1], received_rows[:, -1])
+        owner, *node = np.rint(received_rows[:, :-components]).astype(np.int64).T
+        values = received_rows[:, -components:]
+        np.add.at(
+            data,
+            self._locate(owner, tuple(node))[1],
+            values if data.ndim > 1 else values[:, 0],
+        )
 
-    def _execute(self) -> None:
+    def _execute(self, field: FieldStorage) -> None:
         if self._hierarchy.comm.Get_size() == 1:
-            self._execute_serial()
+            self._execute_serial(field)
             return
         pending = [
-            patch.field(self._name).accumulate_halos(wait=False)
+            field.array(patch).accumulate_halos(wait=False)
             for patch in self._hierarchy.local_patches
         ]
         for handle in pending:
             if handle is not None:
                 handle.wait()
         if self._on_gpu:
-            self._execute_device()
+            self._execute_device(field)
             return
-        self._execute_distributed_host()
+        self._execute_distributed_host(field)
 
-    def execute(self) -> None:
+    def execute(self, name: FieldLike | None = None) -> None:
         """Add the halos and move the charge. Collective over the hierarchy's communicator."""
-        with self._backend():
-            self._execute()
+        name = self._name if name is None else name
+        if name is None:
+            raise ValueError(
+                "the schedule was built for an unregistered field: pass the field to add up"
+            )
+        field = flat_field(self._hierarchy, name)
+        if self._on_gpu is None:
+            # where the fields are; a rank without patches does as the others
+            on_gpu = field.points > 0 and xp.is_gpu(field.data)
+            if self._hierarchy.comm.Get_size() > 1:
+                on_gpu = self._hierarchy.comm.allreduce(on_gpu, op=MPI.LOR)
+            self._on_gpu = bool(on_gpu)
+        backend = "cupy" if self._on_gpu else "numpy"
+        # mpiarray makes its indices and buffers with the active backend
+        with nullcontext() if xp.get_backend() == backend else xp.use_backend(backend):
+            if self._on_gpu and self._halo_index is not None:
+                self._halo_index = xp.asarray(self._halo_index)
+            self._execute(field)

@@ -46,6 +46,7 @@ from patchwork.spaces.moves import any_corner
 
 if TYPE_CHECKING:
     from patchwork.mesh.hierarchy import AMRHierarchy, Patch
+    from patchwork.mesh.schedules import FieldLike
     from patchwork.spaces.moves import Closure, NodeChange
     from patchwork.spaces.owned import Fetch, OwnedDeposit, RankSum
 
@@ -1205,15 +1206,20 @@ class CompositeNodes:
         return self._reads_by_patch
 
     def to_patches(self, values: np.ndarray, name: str) -> None:
-        """Write node values ``(n,)`` into the node-centered field ``name``."""
+        """Write node values into the node-centered field ``name``.
+
+        ``(n,)``, or ``(n, components)`` for a field with ``num_components``.
+        """
         patches = self.hierarchy.local_patches
         for patch, nodes in zip(patches, self.nodes_of_patches(patches), strict=True):
             array = patch.field(name)
             block = tuple(slice(b0, b1) for b0, b1 in array.layout.index_bounds)
             array.local[...] = values[nodes][block]
 
-    def from_patches(self, name: str) -> np.ndarray:
-        """Node values ``(n,)`` of the node-centered field ``name``.
+    def from_patches(self, name: FieldLike) -> np.ndarray:
+        """Node values ``(n,)`` of the node-centered field ``name`` (or its storage).
+
+        A field with ``num_components`` gives ``(n, components)``.
 
         Where patches share a node the finest one's value is taken. Collective:
         every patch array is gathered (on one rank, read in place, in one gather from
@@ -1228,13 +1234,22 @@ class CompositeNodes:
         module, on_gpu = np, False
         first = next((patch for patch in hierarchy.patches if patch.is_local), None)
         if first is not None:
-            local = first.field(name).local
+            local = hierarchy._array(first, name).local
             module, on_gpu = xp.get_array_module(local), xp.is_gpu(local)
-        values = module.empty(self.num_nodes)
+        count = hierarchy.num_components(name)
+        values = module.empty(
+            self.num_nodes if count is None else (self.num_nodes, count)
+        )
         serial = hierarchy.comm.Get_size() == 1
         # a field without halos may not be in a flat array yet: moving it there would
         # detach the views that the caller has of its patches
-        flat = hierarchy._flats.get(name) if serial else None
+        flat = None
+        if serial:
+            flat = (
+                hierarchy._flats.get(name)
+                if isinstance(name, str)
+                else hierarchy.storage(name)
+            )
         if flat is not None:
             from patchwork.mesh.schedules import placement  # noqa: PLC0415
 
@@ -1244,13 +1259,15 @@ class CompositeNodes:
                 holder, place = self._node_reads()
                 index = flat.offsets[holder] + where.stored(holder, place)
                 self._flat_reads[key] = module.asarray(index)
-            values[...] = flat.data[self._flat_reads[key]]
+            values[...] = flat.values[self._flat_reads[key]]
             return values
         for patch, (nodes, index) in zip(
             hierarchy.patches, self._patch_reads(), strict=True
         ):
             if serial:
-                data = patch.field(name).local  # the whole patch, without halos
+                data = hierarchy._array(
+                    patch, name
+                ).local  # the whole patch, without halos
             else:
                 data = hierarchy.gather(patch, name)
             if on_gpu:

@@ -323,6 +323,144 @@ def test_the_net_charge_a_natural_wall_takes(cells) -> None:
                 solver.solve(source)
 
 
+MESHES = [(4, 8), (4, 32), (16, 32), (64, 128)]
+
+
+def beam(a: float, net: float = 0.0):
+    """A uniform beam of radius ``a`` less its mean, and ``net`` of the absolute charge more."""
+    more = net * 2.0 * a * a * (1.0 - a * a)
+    return lambda x, y: (np.hypot(x, y) < a) - a * a + more
+
+
+def beam_potential(r, a: float):
+    """The potential of ``beam(a)`` with no flux at r = 1, less its mean."""
+
+    def shape(r):
+        outside = r * r / 4.0 - 0.5 * np.log(np.maximum(r, a) / a) - 0.25
+        return np.where(r < a, -(1.0 - a * a) * r * r / 4.0, a * a * outside)
+
+    nodes, weights = np.polynomial.legendre.leggauss(400)
+    radius = 0.5 * (nodes + 1.0)
+    return shape(r) - (weights * radius * shape(radius)).sum()
+
+
+def narrow(width: float, net: float = 0.0):
+    """A Gaussian less its mean, and ``net`` of the absolute charge more."""
+    mean = width**2 * (1.0 - np.exp(-1.0 / width**2))
+    # it is positive within r0 = width sqrt(-log(mean))
+    inside = width**2 * (1.0 - mean) + mean * width**2 * np.log(mean)
+    more = net * 2.0 * inside
+    return lambda x, y: np.exp(-(x * x + y * y) / width**2) - mean + more
+
+
+def test_a_natural_wall_takes_sharp_neutral_sources() -> None:
+    """Beams of 20 radii and a Gaussian of width 0.1, on coarse and fine meshes."""
+    radii = np.linspace(0.1, 0.95, 20)
+    typical = []
+    for cells in MESHES:
+        splines = PolarSplines(cells)
+        solver = PolarPoisson(splines, wall=Neumann())
+        logical = inside(splines)
+        r = np.hypot(*splines.physical_points(*logical))
+        errors = []
+        for a in radii:
+            exact = beam_potential(r, a)
+            values = splines.evaluate(solver.solve(beam(a)), *logical, logical=True)
+            errors.append(np.sqrt(np.mean((values - exact) ** 2) / np.mean(exact**2)))
+        typical.append((max(errors), np.mean(errors)))
+        assert np.abs(solver.solve(narrow(0.1))).max() > 0.0
+        # with 10 % more or less charge they are refused
+        charged = [beam(a, net) for a, net in zip(radii, 10 * [0.1, -0.1], strict=True)]
+        for source in [*charged, narrow(0.1, 0.1), narrow(0.1, -0.1)]:
+            with pytest.raises(ValueError, match="net charge"):
+                solver.solve(source)
+    # first order, as the edge lies anywhere in a cell: 4 times the cells, twice
+    worst, mean = np.array(typical).T
+    assert worst[1] / worst[2] > 3.0 and worst[2] / worst[3] > 3.0
+    assert mean[1] / mean[2] > 3.0 and mean[2] / mean[3] > 3.0
+    assert worst[3] < 0.03 and mean[3] < 0.01
+
+
+@pytest.mark.parametrize("order", [None, 4, 7])
+def test_no_radius_of_a_beam_fools_the_error_bound(order) -> None:
+    """Two quadrature orders agree by chance at some radii; the bound holds at all of them."""
+    integrals = PolarIntegrals(PolarSplines((4, 8)), order)
+    for a in np.linspace(0.05, 0.97, 150):
+        net, error, absolute = integrals.net_charge(beam(a))
+        wall = 3e-3 * absolute
+        assert abs(net) <= error + wall
+        assert error <= 0.02 * absolute
+        exact = TURN * a * a * (1.0 - a * a)
+        assert absolute == pytest.approx(exact, rel=0.05)
+        # the points of the coarsest mesh see enough of every beam wider than half a cell
+        load = integrals.load(beam(a)).sum()
+        assert a < 0.1 or abs(load - net) < 0.4 * absolute
+
+
+@pytest.mark.parametrize("cells", [(4, 8), (16, 32)])
+def test_beams_off_the_axis_and_wedges(cells) -> None:
+    """Jumps that cross the cells, and one along the angle only."""
+    solver = PolarPoisson(PolarSplines(cells), wall=Neumann())
+
+    def moved(net):
+        source = beam(0.3, net)
+        return lambda x, y: source(x - 0.35, y - 0.2)
+
+    def wedge(net):
+        return lambda x, y: (np.abs(np.arctan2(y, x)) < 1.0) - 1.0 / np.pi + 0.4 * net
+
+    for source in (moved, wedge):
+        assert np.abs(solver.solve(source(0.0))).max() > 0.0
+        for net in (0.1, -0.1):
+            with pytest.raises(ValueError, match="net charge"):
+                solver.solve(source(net))
+
+
+@pytest.mark.parametrize("name", ["column", "torus"])
+def test_a_sharp_neutral_source_in_3d(name) -> None:
+    """A beam along the third axis, and one of half its length: a jump along that axis."""
+    torus = name == "torus"
+    shape = {"major_radius": 3.0, "toroidal": True} if torus else {"length": 2.0}
+    splines = PolarSplines((4, 8, 4), **shape)
+    solver = PolarPoisson(splines, wall=Neumann())
+
+    def source(net, half):
+        def density(x, y, z):
+            r = np.hypot(np.hypot(x, y) - 3.0, z) if torus else np.hypot(x, y)
+            along = np.arctan2(-y, x) if torus else z - 1.0
+            share = 0.16 * (0.5 if half else 1.0)
+            kept = (r < 0.4) & ((along > 0.0) | (not half))
+            return kept - share + net * 2.0 * share * (1.0 - share)
+
+        return density
+
+    for half in (False, True):
+        assert np.abs(solver.solve(source(0.0, half))).max() > 0.0
+        for net in (0.1, -0.1):
+            with pytest.raises(ValueError, match="net charge"):
+                solver.solve(source(net, half))
+
+
+def test_a_source_the_mesh_does_not_resolve() -> None:
+    """Refused, never solved without it, and the message names the resolution."""
+    solver = PolarPoisson(PolarSplines((4, 8)), wall=Neumann())
+    # a ring between two quadrature points, seen by no quadrature: only its mean is left
+    width, radius = 1e-3, 0.335
+    mean = 2.0 * np.sqrt(np.pi) * radius * width
+
+    def ring(x, y):
+        return np.exp(-(((np.hypot(x, y) - radius) / width) ** 2)) - mean
+
+    with pytest.raises(ValueError, match="do not resolve.*more cells"):
+        solver.solve(ring)
+    # a beam within the third point: the finer points show it, the mesh has twice its charge
+    with pytest.raises(ValueError, match="do not resolve the source.*more cells"):
+        solver.solve(beam(0.06))
+    fine = PolarPoisson(PolarSplines((16, 32)), wall=Neumann())
+    assert np.abs(fine.solve(beam(0.06))).max() > 0.0
+    assert not solver.solve(lambda x, y: 0.0 * x).any()
+
+
 @pytest.mark.parametrize("name", ["disc", "torus"])
 def test_a_known_potential_with_a_varying_coefficient(name) -> None:
     r"""$\varepsilon = 1 + r^2$ around the axis, $\phi = (1 - r^2)^2$: neither 1 nor its inverse."""

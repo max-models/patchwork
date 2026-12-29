@@ -20,7 +20,7 @@ src/patchwork/
     hierarchy.py         AMRHierarchy, Patch, IndexBox; fields, markers, deposit
     box_index.py         BoxIndex: which boxes of a set may overlap a box, in bins
     halos.py             HaloExchange, Restriction, coarse-to-fine interpolation
-    schedules.py         flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
+    schedules.py         FieldStorage, flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
     output.py            save and load (one HDF5 file, restart on any number of ranks), to_xarray
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
@@ -50,7 +50,7 @@ src/patchwork/
     owned.py             owned entities, Fetch, RankSum, OwnedDeposit (distributed spaces)
     mass.py              per-cell mass and stiffness blocks, lumped or consistent
     boundaries.py        Dirichlet, Neumann, EmbeddedDirichlet, EmbeddedFloating, faces_of
-    ghosts.py            ghost_extension: values behind a body's surface (mapped or centered)
+    ghosts.py            ghost_extension: values behind a body's surface (mapped or centered); CutEdges: its penalty
   solvers/               operators on the spaces and their linear solves
     nodal_poisson.py     NodalPoisson, solve_nodal_poisson
     joined_poisson.py    JoinedPoisson: several hierarchies joined at shared nodes
@@ -67,7 +67,7 @@ src/patchwork/
     device_krylov.py     gmres_cycle: GMRES on the device with one read per iteration (CellMultigrid)
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG
     poisson.py           solve_poisson: the older cell-centred 2D solve
-  fields/                fields on uniform grids: field.py, weighting.py, edges.py,
+  fields/                fields on uniform grids: field.py, mesh.py, uniform.py, weighting.py, edges.py,
                          splines.py, bsplines.py, faces.py, line.py, evaluate.py, prescribed.py,
                          _types.py, _method_checks.py
   kernels/               compiled kernels of the fields and of the AMR spaces, one folder each
@@ -97,7 +97,8 @@ Mesh (`src/patchwork/mesh/`):
   `base_shape`, `bounds`, `refinement_ratio`, `periodic`, `base_boxes` (L/T domains),
   `placement`, `max_cells_per_rank`, `base_ranks`, `comm`, `geometry`
   (`"cartesian"` or `"cylindrical"` r-z), `axis_nodes` (graded axes). Key methods:
-  `add_patch`, `allocate_field` (centering `cell`, `node`, `x-face`, ..., `z-edge`),
+  `add_patch`, `allocate_field` (centering `cell`, `node`, `x-face`, ..., `z-edge`;
+  `num_components` for a trailing component axis), `storage` (the `FieldStorage` of a field),
   `exchange_halos`, `restrict`, `regrid` (returns a new hierarchy), `rebalance`,
   `integral`, `gather`, geometry helpers (`spacing`, `cell_volumes`, `face_areas`,
   `to_physical`, `to_logical`, `node_positions`), markers (`locate`, `owner`,
@@ -106,6 +107,11 @@ Mesh (`src/patchwork/mesh/`):
 - `Patch` (`mesh/hierarchy.py`): dataclass with `level`, `box`, `ranks`, `comm`;
   `field(name)` gives the patch's mpiarray array (only where `is_local`).
 - `IndexBox`: type alias, half-open integer cell bounds per axis on the patch's level.
+- `FieldStorage` (`mesh/schedules.py`): a field's values on a rank, one flat array over its
+  patches, components last; `like` makes an unregistered one on the same points. The operations
+  of `AMRHierarchy` take one instead of a name (`FieldLike`). Schedules and marker tables are
+  shared by all fields of one geometry and count points; `component_rows` turns them into the
+  indices of values.
 - `HaloExchange`, `Restriction` (`mesh/halos.py`): schedules built once per field from the
   rows of the C++ kernel `kernels/mesh_schedules` (`mesh/schedules.py`: `geometry`,
   `Placement`), executed as gathers and scatters on the field's flat array per rank
@@ -162,7 +168,8 @@ the leaf cells (cells not covered by a finer patch):
 - `PolarSplines` (`spaces/polar.py`), not on a hierarchy: `num_dofs`, `extraction(form)`, `gradient`,
   `curl`, `divergence`; `extend`/`restrict` to and from the tensor grid; markers with `deposit`,
   `evaluate`, `gather`, `gather_gradient`; `evaluation`, `edge_evaluation` (matrices at logical points).
-  `PolarIntegrals` (`spaces/polar_integrals.py`): `mass(form)`, `volumes`, `load(f)` and their factors.
+  `PolarIntegrals` (`spaces/polar_integrals.py`): `mass(form)`, `volumes`, `load(f)` and their factors;
+  `net_charge(f)`, the integral of a function that may jump, with a bound of its error.
 - `CompositeCells` (`spaces/cells.py`): leaf cells, volumes, `faces(axis)`,
   `boundary(axis)`, `face_metric`, `locate`, `evaluate`, `from_patches`,
   `to_patches`, `deposit` / `gather` (Q0 markers, with `cut_cells=` and MPI `comm`);
@@ -214,7 +221,7 @@ Solvers (`src/patchwork/solvers/`):
   that only assembles; `joins` are pairs of `(block, face or faces)`; a sparse LU of the joint matrix; `solve`,
   `set_coefficient`, `flux`.
 - `PolarPoisson` (`solvers/polar_poisson.py`): `-div(eps grad phi) = rho` on `PolarSplines`, a sparse LU per
-  mode of the third axis; `wall` a `Dirichlet` or `Neumann()`; `solve(source | charge=)`.
+  mode of the third axis; `wall` a `Dirichlet` or `Neumann()` (a neutral source only); `solve(source | charge=)`.
 - `CurlCurl` (`solvers/curl_curl.py`): `curl(nu curl A) + beta A = J` on
   `CompositeEdges`; `solver` `lu`/`ams`/`auto`; `metric` `cartesian`/`cylindrical`
   (r–z rings); methods `load`, `solve`, `solve_owned` (rows on the owned edges), `flux`.
@@ -347,10 +354,13 @@ Without MPI, maybempi supplies a serial communicator and the same code runs.
 
 ```
 src/patchwork/fields/
-  __init__.py            public API: Field, Weighting, LINEAR/QUADRATIC/CUBIC, EdgeWeighting,
+  __init__.py            public API: Field, UniformMesh, Weighting, LINEAR/QUADRATIC/CUBIC, EdgeWeighting,
                          WHITNEY/QUADRATIC_EDGES/CUBIC_EDGES, Splines, splines, SPLINES,
                          CLAMPED_SPLINES, BlockGrid, Bounds, bsplines, prescribed fields
-  field.py               Field: the distributed node field (1590 lines, the bulk of the package)
+  field.py               Field: values on the nodes of a mesh; the algebra, marker checks, reductions, smoothing, I/O
+  mesh.py                Mesh, FieldStorage: the interfaces Field needs from a mesh and from the storage of its values
+  uniform.py             UniformMesh (an mpiarray Grid that does not change, with block_grid and layouts) and
+                         UniformStorage (the DistributedArray: elementwise, gather, scatter, halos, gradient)
   weighting.py           Weighting (node deposit + gather), LINEAR, QUADRATIC, CUBIC; the kernel convention
   edges.py               EdgeWeighting (edge gather + path deposit), WHITNEY, QUADRATIC_EDGES, CUBIC_EDGES
   splines.py             Splines (nodes/edges/faces/cells of one degree), splines(), SPLINES, CLAMPED_SPLINES
@@ -405,7 +415,9 @@ into the physical one.
 
 | Object | File | What it is | Key members |
 |---|---|---|---|
-| `Field` | `field.py` | An `mpiarray.grid.Grid` with an `mpiarray.DistributedArray` of shape `num_gridpoints + (num_components,)`; grid axes split over ranks with `num_ghost_points` halos, component axis never split | `__init__`, `on_grid`, `from_array`, `set_field_data`, `get_field_data`, `local`, `local_with_halos`, `to_numpy`, `fill_halos`, `exchange_halos`, `gather`, `scatter`, `deposit_density`, `node_volumes`, `block_grid`, `gradient`, `cross`/`dot`/`magnitude`, `smooth*`, `sum/mean/min/max`, `set_inside`, `evaluate`, `plot`, `export`/`load` |
+| `Field` | `field.py` | A `mesh`, which fields share, and a `FieldStorage` the mesh creates. On a `UniformMesh` an `mpiarray.DistributedArray` of shape `num_gridpoints + (num_components,)` (`field_data`); component axis never split | `__init__(mesh, num_components, dtype)`, `mesh`, `on_grid`, `from_array`, `set_field_data`, `get_field_data`, `local`, `local_with_halos`, `to_numpy`, `fill_halos`, `exchange_halos`, `gather`, `scatter`, `deposit_density`, `node_volumes`, `gradient`, `cross`/`dot`/`magnitude`, `smooth*`, `sum/mean/min/max`, `set_inside`, `evaluate`, `plot`, `export`/`load` |
+| `UniformMesh` | `uniform.py` | An `mpiarray.grid.Grid` with `num_ghost_points` halos that does not change (`with_node_cuts` makes another); equal meshes combine | `on_grid`, `layout`, `block_grid`, `node_cuts`, `with_node_cuts`, `distributed`, and the `Mesh` interface `create_storage`, `node_volumes`, `mismatch` |
+| `Mesh`, `FieldStorage` | `mesh.py` | Protocols: all that `Field` asks of a mesh and of its values, for another mesh to implement | `values`, `with_values`, `elementwise`, `update`, `copy`, `astype`, `gather`, `scatter`, `fill_halos`, `accumulate_halos`, `gradient` |
 | `Weighting` | `weighting.py` | Frozen dataclass: `scatter` and `gather` dicts `{ndim: kernel}`, `halo`, `degree`, `clamps` | `scatter_block`, `gather_block`, `scatter_kernel`, `gather_kernel` |
 | `LINEAR`, `QUADRATIC`, `CUBIC` | `weighting.py` | Built-in node weightings, degree 1/2/3, halo 1/2/2. CUBIC runs the `*_spline_*` kernels with degree 3 (`_WithDegree`) | |
 | `EdgeWeighting` | `edges.py` | Edge gather and path deposit on edge fields `num_nodes + (ndim,)` (line integrals) | `gather_block`, `deposit_paths_block`, `gradient_block` (discrete G), `divergence_block` (G^T) |
@@ -420,21 +432,22 @@ into the physical one.
 
 ### How the fields fit together
 
-1. **Construction.** `Field(ndim, lower_bound, upper_bound, num_gridpoints, num_components,
-   comm, num_ghost_points, domain_decomposition, periodic)` calls `Grid.__init__`
-   (mpiarray) and allocates `mpa.zeros(layout=self._layout(...))`: halos on the grid axes
-   only. `Field.on_grid(grid)` builds one from an mpiarray grid, split only when the grid's
+1. **Construction.** `UniformMesh(ndim, lower_bound, upper_bound, num_gridpoints,
+   num_ghost_points, comm, domain_decomposition, periodic)` is the grid; `Field(mesh,
+   num_components, dtype)` calls `mesh.create_storage`, which allocates
+   `mpa.zeros(layout=mesh.layout(num_components))`: halos on the grid axes
+   only. `Field.on_grid(grid)` (`UniformMesh.on_grid`) builds one from an mpiarray grid, split only when the grid's
    decomposition has more than one process (then `num_ghost_points=1` by default).
 2. **Setting data.** `set_field_data` takes a scalar, a global array (each rank copies its
    own nodes), a `DistributedArray` with the same split, or an array of the stored block's
    shape. `set_inside(shape, value)` uses simgeometry's `contains_points`.
 3. **Deposit.** `Field.scatter(positions, values, weighting=LINEAR)`:
-   - checks the halo (`_check_halo`: a split field needs `num_ghost_points >= weighting.halo`);
-   - fast path for float64 NumPy `(ndim, N)` / `(ncomp, N)` arrays: `_host_grid()` (cached
-     `block_grid(cpu=True, inside_domain=True)`) and straight into
-     `Weighting.scatter_block(positions, values, local_with_halos[grid.index], grid)`;
-   - otherwise `_marker_positions`/`_marker_values` normalise shapes; CuPy arrays stay on the
-     GPU (`block_grid(inside_domain=True)`), else everything is copied to the host and back;
+   - `_marker_positions`/`_marker_values` normalise shapes, except of float64 NumPy `(ndim, N)` /
+     `(ncomp, N)` arrays, which are ready;
+   - `UniformStorage.scatter` checks the halo (`_check_halo`: a split field needs
+     `num_ghost_points >= weighting.halo`) and calls `Weighting.scatter_block(positions, values,
+     values[grid.index], grid)` on the mesh's cached `block_grid(inside_domain=True)`; CuPy arrays
+     stay on the GPU, else everything is copied to the host and back;
    - `scatter_block` converts arrays with `cunumpy.kernels.as_kernel_array`, opens
      `kernel_output(field)` and calls `kernel(positions, values, buffer, *grid.geometry)`.
    Then, on a split field, the caller runs `exchange_halos()` (mpiarray `accumulate_halos`).
@@ -491,11 +504,12 @@ into the physical one.
   `kernels/{gather,scatter}_forms_spline_*`.
 - Clamped knots / FEEC spaces: `bsplines.py`, `clamped_cell` in `kernels/spline_cell*.py`,
   `BlockGrid.from_geometry(clamped=...)`, `tests/fields/test_clamped.py`.
-- Halo handling, block geometry under MPI: `Field.block_grid`, `_make_block_grid`,
-  `fill_halos`, `exchange_halos` in `field.py`; mpiarray does the communication.
-- Node volumes and densities: `Field.node_volumes`, `Field.deposit_density`.
+- Halo handling, block geometry under MPI: `UniformMesh.block_grid`, `UniformMesh.layout`
+  in `uniform.py`, `Field.fill_halos`, `exchange_halos`; mpiarray does the communication.
+- Node volumes and densities: `UniformMesh.node_volumes`, `Field.deposit_density`.
 - Smoothing filters: `Field.smooth`, `_smooth_with_halos`, `_convolve_axis`.
-- Gradient: `Field.gradient` (gathers a split field first). Cross/dot/magnitude: same file.
+- Gradient: `UniformStorage.gradient` in `uniform.py` (one halo exchange). Operators, ufuncs, cross/dot/magnitude:
+  `Field._elementwise` and below in `field.py`. Fields on another mesh: implement `Mesh` and `FieldStorage` (`mesh.py`).
 - xarray output, plotting: `evaluate.py`; NetCDF: `Field.export`, `Field.load`.
 - Prescribed potentials: `prescribed.py`.
 - Metal kernels: `kernels/<name>/<name>_metal.py`, `kernels/_metal_grid.py`.
