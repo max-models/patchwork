@@ -58,6 +58,10 @@ def expanded(begin: np.ndarray, count: np.ndarray) -> np.ndarray:
 class System:
     """One operator of the multigrid on vectors indexed by node (minus ``first``)."""
 
+    @staticmethod
+    def _strides(row: np.ndarray) -> tuple[int, int, int]:
+        return int((row[4] + 1) * (row[5] + 1)), int(row[5] + 1), 1
+
     def __init__(self, arguments: tuple, number: int) -> None:
         """Collect the node numbers of the system from the arrays of the mesh."""
         (
@@ -106,10 +110,6 @@ class System:
         self.spots = np.concatenate(spots)
         self.places = slice(places, places + self.spots.size)
         self.inverse = inverse
-
-    @staticmethod
-    def _strides(row: np.ndarray) -> tuple[int, int, int]:
-        return int((row[4] + 1) * (row[5] + 1)), int(row[5] + 1), 1
 
     def _links(self, level: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The linked nodes of a level, their sources and the number of these per link."""

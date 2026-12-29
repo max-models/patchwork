@@ -101,8 +101,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `NodalPoisson(backend="multigrid")` assembles no matrix for the lumped scheme of a Cartesian hierarchy in 2D or 3D with one
   coefficient and no bodies: the operator and the coarse ones are stencils on the patches (`patchwork.solvers.stencil_multigrid`,
   the compiled kernels `stencil_*`), equal to the assembled operator to round-off. On three levels of 512² cells the setup is
-  @2 times faster, a solve @3 times, with half the peak memory. `stiffness` and `matrix` are assembled when first read;
-  `MultigridBackend(matrix_free=False)` keeps the matrices.
+  seven times faster and so is a solve, with half the peak memory. `stiffness` and `matrix` are assembled when first read;
+  `MultigridBackend(matrix_free=False)` keeps the matrices, and so does an installation without a compiler by default.
 - `CompositeNodes` numbers its nodes one cell corner at a time, with a lower peak of the memory; `reduction` is built when first
   read, and `hanging_rows` has the rows of the hanging nodes alone.
 - `AMRHierarchy.accumulate_halos` and `CompositeNodes.from_patches` find their index arrays for all patches at once and run on

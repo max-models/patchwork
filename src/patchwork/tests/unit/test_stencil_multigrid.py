@@ -176,6 +176,11 @@ def test_any_number_of_threads_gives_the_same_solution() -> None:
     assert np.abs(one - several).max() <= 1e-9 * np.abs(one).max()
 
 
+def _available() -> list[str]:
+    host = stencil_cycle.kernel.host_kernel.kernel
+    return [name for name in ("numpy", "cpp") if host.available(name)]
+
+
 @pytest.mark.parametrize("ndim", [2, 3])
 @pytest.mark.parametrize("seed", range(6))
 def test_the_numpy_kernels_give_what_the_compiled_ones_give(
@@ -190,7 +195,9 @@ def test_the_numpy_kernels_give_what_the_compiled_ones_give(
             pytest.skip("no C++ compiler")
         with xp.kernels.use_host_kernel_implementation(language):
             solver = NodalPoisson(
-                mesh, backend=MultigridBackend(coarsest_unknowns=30), **options
+                mesh,
+                backend=MultigridBackend(coarsest_unknowns=30, matrix_free=True),
+                **options,
             )
             mine = solver.solver
             assert isinstance(mine, StencilMultigrid)
@@ -211,11 +218,6 @@ def test_the_numpy_kernels_give_what_the_compiled_ones_give(
         else:
             scale = max(np.abs(one).max(initial=0.0), 1.0)
             assert np.allclose(one, other, rtol=0, atol=1e-10 * scale)
-
-
-def _available() -> list[str]:
-    host = stencil_cycle.kernel.host_kernel.kernel
-    return [name for name in ("numpy", "cpp") if host.available(name)]
 
 
 def test_the_cycle_is_symmetric_and_the_smoother_bounded() -> None:
@@ -576,3 +578,10 @@ def test_every_rank_has_the_solution() -> None:
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
     assert "MPI_JOB_OK" in result.stdout
+
+
+def test_without_a_compiler_the_matrices_are_the_default() -> None:
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        solver = NodalPoisson(nested(2, 12), backend="multigrid")
+        assert isinstance(solver.solver, CompositeMultigrid)
+        assert "compiler" in str(why_assembled(solver))

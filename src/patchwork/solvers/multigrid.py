@@ -1823,7 +1823,8 @@ class MultigridBackend(Backend):
     or 3D without a matrix (`patchwork.solvers.stencil_multigrid`), with the same discrete
     operator, a much cheaper setup and less memory. Where that does not apply
     (`patchwork.solvers.stencil_multigrid.why_assembled`), or with ``False``, the operator and the
-    coarse ones are assembled.
+    coarse ones are assembled. By default they are too without a compiler, where the matrices of
+    SciPy are faster than loops over the patches in NumPy; ``True`` takes the stencils there as well.
     """
 
     name = "multigrid"
@@ -1838,10 +1839,10 @@ class MultigridBackend(Backend):
         smoother: str = "chebyshev",
         num_threads: int | None = None,
         warm_start: int = 0,
-        matrix_free: bool = True,
+        matrix_free: bool | None = None,
     ) -> None:
         """The options of `CompositeMultigrid`, and ``matrix_free`` (see the class)."""
-        self.matrix_free = bool(matrix_free)
+        self.matrix_free = matrix_free
         self.options: dict[str, Any] = {
             "rtol": rtol,
             "max_iterations": max_iterations,
@@ -1899,8 +1900,8 @@ class MultigridBackend(Backend):
     def __repr__(self) -> str:
         """The backend and its options."""
         options = ", ".join(f"{key}={value!r}" for key, value in self.options.items())
-        if not self.matrix_free:
-            options += ", matrix_free=False"
+        if self.matrix_free is not None:
+            options += f", matrix_free={self.matrix_free}"
         return f"MultigridBackend({options})"
 
 

@@ -105,6 +105,7 @@ def stencil_nodes(
         flat = np.arange(int(np.prod(number)), dtype=np.int64).reshape(tuple(number))
         flat = flat + offsets[p]
 
+        surface = np.zeros((0, 3), dtype=np.int64)
         for v in range(2):
             leaf = {c: own[c] & ~refined[c] if v else own[c] for c in corners}
             regular = np.logical_and.reduce([leaf[c] for c in corners])
@@ -191,11 +192,8 @@ def stencil_nodes(
         below[:, 0] = master[linked]
         hangs = np.flatnonzero(coarser[linked])
         q, g = home[linked[hangs]], position[linked[hangs]]
-        if hangs.size:
-            size = np.where(real != 0, coarse[q, 3:] - coarse[q, :3] + 1, 1)
+        size = np.where(real != 0, coarse[q, 3:] - coarse[q, :3] + 1, 1)
         for k, offset in enumerate(itertools.product((0, 1), repeat=3)):
-            if not hangs.size:
-                break
             local = np.where(real != 0, (g + offset) // 2 - coarse[q, :3], 0)
             new = ((np.array(offset) == 0) | ((real != 0) & (g % 2 == 1))).all(axis=1)
             number = (local[:, 0] * size[:, 1] + local[:, 1]) * size[:, 2] + local[:, 2]

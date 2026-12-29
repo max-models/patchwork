@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import copy
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import cunumpy as xp
 import numpy as np
@@ -64,13 +64,38 @@ _ASSEMBLED = (
 )
 
 
+def _base_hierarchies(hierarchy: AMRHierarchy, unknowns: int) -> list[AMRHierarchy]:
+    """The base level of ``hierarchy`` and its coarsenings, as `coarser_hierarchies` ends."""
+    base = multigrid.without_finest(hierarchy, 0)
+    return [base, *multigrid.coarser_hierarchies(base, unknowns)]
+
+
+def _boxes(boxes: list[Any]) -> np.ndarray:
+    """Boxes as rows of three lower and three upper cells, a missing first axis one cell wide."""
+    if not boxes:
+        return np.zeros((0, 6), dtype=np.int64)
+    given: Any = np.asarray(boxes, dtype=np.int64)
+    result = np.zeros((given.shape[0], 6), dtype=np.int64)
+    result[:, 3:] = 1
+    ndim = given.shape[1]
+    result[:, 3 - ndim : 3] = given[:, :, 0]
+    result[:, 6 - ndim : 6] = given[:, :, 1]
+    return result
+
+
 def why_assembled(solver: NodalPoisson) -> str | None:
     """Why `StencilMultigrid` cannot solve the operator of ``solver``; ``None`` if it can."""
     backend, hierarchy = solver.backend, solver.nodes.hierarchy
-    if type(backend) is not multigrid.MultigridBackend or not backend.matrix_free:
+    if type(backend) is not multigrid.MultigridBackend or (
+        backend.matrix_free is False
+    ):
         return "the backend takes a matrix"
     if backend.options["smoother"] != "chebyshev":
         return "Gauss-Seidel needs the rows"
+    if backend.options["smoothing_steps"] < 1:
+        return "a cycle without smoothing"
+    if backend.matrix_free is None and stencil_cycle.selected() == "numpy":
+        return "the stencils are slow without a compiler"
     if hierarchy.ndim < 2:
         return "a line has a tridiagonal matrix"
     if solver.mass != "lumped" or solver.metric != "cartesian" or hierarchy.mapped:
@@ -97,25 +122,6 @@ def why_assembled(solver: NodalPoisson) -> str | None:
     return "too many nodes" if 2 * nodes > MOST_NODES else None
 
 
-def _base_hierarchies(hierarchy: AMRHierarchy, unknowns: int) -> list[AMRHierarchy]:
-    """The base level of ``hierarchy`` and its coarsenings, as `coarser_hierarchies` ends."""
-    base = multigrid.without_finest(hierarchy, 0)
-    return [base, *multigrid.coarser_hierarchies(base, unknowns)]
-
-
-def _boxes(boxes: list[Any]) -> np.ndarray:
-    """Boxes as rows of three lower and three upper cells, a missing first axis one cell wide."""
-    if not boxes:
-        return np.zeros((0, 6), dtype=np.int64)
-    given = np.asarray(boxes, dtype=np.int64)
-    result = np.zeros((given.shape[0], 6), dtype=np.int64)
-    result[:, 3:] = 1
-    ndim = given.shape[1]
-    result[:, 3 - ndim : 3] = given[:, :, 0]
-    result[:, 6 - ndim : 6] = given[:, :, 1]
-    return result
-
-
 class StencilLevels:
     """The levels, their lists of nodes and the arguments of the ``stencil_*`` kernels.
 
@@ -125,6 +131,54 @@ class StencilLevels:
         size: The nodes of all patches of the hierarchy, the length of a vector.
         places: Where the vectors have the value of every composite node.
     """
+
+    @staticmethod
+    def _find(*mesh: np.ndarray) -> tuple[np.ndarray, ...]:
+        """The lists of one level: the arguments and results of the ``stencil_nodes`` kernel."""
+        real, boxes, finer, coarse = mesh[0], mesh[4], mesh[7], mesh[8]
+
+        def surface(some: np.ndarray) -> tuple[int, int]:
+            """The nodes on the faces of boxes, and the rows of nodes in them."""
+            cells = some[:, 3:] - some[:, :3]
+            whole = np.where(real != 0, cells + 1, 1)
+            inner = np.where(real != 0, np.maximum(cells - 1, 0), 1)
+            nodes = whole.prod(axis=1) - inner.prod(axis=1)
+            return int(nodes.sum()), int(whole[:, :2].prod(axis=1).sum())
+
+        (faces, rows), (holes, more) = surface(boxes), surface(finer)
+        sizes = np.array(
+            [2 * rows + more, 2 * faces + holes, faces, 4 * faces, faces,
+             4 * (boxes.shape[0] + coarse.shape[0])],
+            dtype=np.int64,
+        )  # fmt: skip
+        while True:
+            room = sizes.copy()
+            ranges = np.zeros((boxes.shape[0], 8), dtype=np.int64)
+            segments = np.empty((room[0], 2), dtype=np.int32)
+            spots, counts = (np.empty(room[1], dtype=np.int32) for _ in range(2))
+            links = np.empty(room[2], dtype=np.int32)
+            starts = np.empty(room[2] + 1, dtype=np.int32)
+            sources = np.empty(room[3], dtype=np.int32)
+            zeros = np.empty(room[4], dtype=np.int32)
+            pairs = np.empty((room[5], 8), dtype=np.int64)
+            stencil_nodes(
+                *mesh, ranges, segments, spots, counts, links, starts, sources,
+                zeros, pairs, sizes,
+            )  # fmt: skip
+            if (sizes <= room).all():
+                break
+        # copies: the arrays were as large as they could be
+        return (
+            ranges,
+            segments[: sizes[0]].copy(),
+            spots[: sizes[1]].copy(),
+            counts[: sizes[1]].copy(),
+            links[: sizes[2]].copy(),
+            starts[: sizes[2]].copy(),
+            sources[: sizes[3]].copy(),
+            zeros[: sizes[4]].copy(),
+            pairs[: sizes[5]].copy(),
+        )
 
     def __init__(
         self,
@@ -231,54 +285,6 @@ class StencilLevels:
         self.vector_size = vectors
         self.size = int(self._systems[0, 4])
         self.places = self.places_of(nodes, 0)
-
-    @staticmethod
-    def _find(*mesh: np.ndarray) -> tuple[np.ndarray, ...]:
-        """The lists of one level: the arguments and results of the ``stencil_nodes`` kernel."""
-        real, boxes, finer, coarse = mesh[0], mesh[4], mesh[7], mesh[8]
-
-        def surface(some: np.ndarray) -> tuple[int, int]:
-            """The nodes on the faces of boxes, and the rows of nodes in them."""
-            cells = some[:, 3:] - some[:, :3]
-            whole = np.where(real != 0, cells + 1, 1)
-            inner = np.where(real != 0, np.maximum(cells - 1, 0), 1)
-            nodes = whole.prod(axis=1) - inner.prod(axis=1)
-            return int(nodes.sum()), int(whole[:, :2].prod(axis=1).sum())
-
-        (faces, rows), (holes, more) = surface(boxes), surface(finer)
-        sizes = np.array(
-            [2 * rows + more, 2 * faces + holes, faces, 4 * faces, faces,
-             4 * (boxes.shape[0] + coarse.shape[0])],
-            dtype=np.int64,
-        )  # fmt: skip
-        while True:
-            room = sizes.copy()
-            ranges = np.zeros((boxes.shape[0], 8), dtype=np.int64)
-            segments = np.empty((room[0], 2), dtype=np.int32)
-            spots, counts = (np.empty(room[1], dtype=np.int32) for _ in range(2))
-            links = np.empty(room[2], dtype=np.int32)
-            starts = np.empty(room[2] + 1, dtype=np.int32)
-            sources = np.empty(room[3], dtype=np.int32)
-            zeros = np.empty(room[4], dtype=np.int32)
-            pairs = np.empty((room[5], 8), dtype=np.int64)
-            stencil_nodes(
-                *mesh, ranges, segments, spots, counts, links, starts, sources,
-                zeros, pairs, sizes,
-            )  # fmt: skip
-            if (sizes <= room).all():
-                break
-        # copies: the arrays were as large as they could be
-        return (
-            ranges,
-            segments[: sizes[0]].copy(),
-            spots[: sizes[1]].copy(),
-            counts[: sizes[1]].copy(),
-            links[: sizes[2]].copy(),
-            starts[: sizes[2]].copy(),
-            sources[: sizes[3]].copy(),
-            zeros[: sizes[4]].copy(),
-            pairs[: sizes[5]].copy(),
-        )
 
     def places_of(self, nodes: CompositeNodes, system: int) -> np.ndarray:
         """Where the vectors of ``system`` have the value of every node of its hierarchy.
@@ -424,13 +430,66 @@ class StencilMultigrid:
         self.num_threads = multigrid._num_threads() if threads is None else int(threads)
         self.history = SolutionHistory(options["warm_start"])
         self.levels_of_nodes = StencilLevels(
-            solver.nodes, solver._faces, int(options["coarsest_unknowns"])
+            cast("CompositeNodes", solver.nodes),
+            solver._faces,
+            int(options["coarsest_unknowns"]),
         )
         self.num_levels = self.levels_of_nodes.num_systems
         self.iterations = 0
         self.residuals: list[float] = []
         self._work: tuple[np.ndarray, ...] | None = None
         self.take(solver)
+
+    def _set_coarsest(
+        self, solver: NodalPoisson, coefficient: float, reacts: bool
+    ) -> None:
+        """Assemble the coarsest level and set up its solver."""
+        from patchwork.solvers.nodal_poisson import NodalPoisson  # noqa: PLC0415
+
+        levels = self.levels_of_nodes
+        options = {**self.options, "warm_start": 0}
+        coarse = NodalPoisson(
+            levels.hierarchies[-1],
+            faces={
+                face: type(condition)(0.0) for face, condition in solver._faces.items()
+            },
+            backend=multigrid.MultigridBackend(**options, matrix_free=False),
+            coefficient=None if coefficient == 1.0 else coefficient,
+        )
+        coarse_nodes = cast("CompositeNodes", coarse.nodes)
+        places = levels.places_of(coarse_nodes, levels.num_systems - 1)
+        if reacts:
+            weights = levels.reaction[levels.part(levels.num_systems - 1)][places]
+            coarse.set_reaction(weights / coarse.volumes)
+        self._coarsest = cast("multigrid.CompositeMultigrid | None", coarse.solver)
+        self._coarse_places = places[coarse.free]
+
+    def _vector_type(self) -> type:
+        """Single precision for the vectors of the cycle where it costs no iterations.
+
+        The bounds of `CompositeMultigrid` (`multigrid.VECTOR_SPREAD`, `multigrid.VECTOR_GAIN`).
+        """
+        levels = self.levels_of_nodes
+        lo, hi = levels._systems[0, :2]
+        plain = 2.0 * levels.coefs[lo : hi + 1].sum(axis=1)
+        reaction = levels.reaction[levels.part(0)] if levels.reaction.size else None
+        low, high = float(plain.min()), float(plain.max())
+        if reaction is not None:
+            high += float(reaction.max())
+        if not (
+            multigrid.CYCLE_VALUES is np.float32
+            and multigrid.VECTOR_RANGE[0] <= low
+            and high <= multigrid.VECTOR_RANGE[1]
+            and high <= multigrid.VECTOR_SPREAD * low
+        ):
+            return np.float64
+        if not self.singular and self._coarsest is not None:
+            count = self._coarse_places.size
+            ones = np.full(count, self.unknowns.size / count)
+            gain = high * float(np.abs(self._coarsest.cycle(ones)).max())
+            if not gain <= multigrid.VECTOR_GAIN:
+                return np.float64
+        return np.float32
 
     def take(self, solver: NodalPoisson) -> None:
         """Take the coefficient, the reaction and the unknowns of ``solver``, on the same mesh."""
@@ -461,56 +520,6 @@ class StencilMultigrid:
         self._set_coarsest(solver, coefficient, weights is not None)
         self.vector_type = self._vector_type()
 
-    def _set_coarsest(
-        self, solver: NodalPoisson, coefficient: float, reacts: bool
-    ) -> None:
-        """Assemble the coarsest level and set up its solver."""
-        from patchwork.solvers.nodal_poisson import NodalPoisson  # noqa: PLC0415
-
-        levels = self.levels_of_nodes
-        options = {**self.options, "warm_start": 0}
-        coarse = NodalPoisson(
-            levels.hierarchies[-1],
-            faces={
-                face: type(condition)(0.0) for face, condition in solver._faces.items()
-            },
-            backend=multigrid.MultigridBackend(**options, matrix_free=False),
-            coefficient=None if coefficient == 1.0 else coefficient,
-        )
-        places = levels.places_of(coarse.nodes, levels.num_systems - 1)
-        if reacts:
-            weights = levels.reaction[levels.part(levels.num_systems - 1)][places]
-            coarse.set_reaction(weights / coarse.volumes)
-        self._coarsest = coarse.solver
-        self._coarse_places = places[coarse.free]
-
-    def _vector_type(self) -> type:
-        """Single precision for the vectors of the cycle where it costs no iterations.
-
-        The bounds of `CompositeMultigrid` (`multigrid.VECTOR_SPREAD`, `multigrid.VECTOR_GAIN`).
-        """
-        levels = self.levels_of_nodes
-        lo, hi = levels._systems[0, :2]
-        plain = 2.0 * levels.coefs[lo : hi + 1].sum(axis=1)
-        reaction = levels.reaction[levels.part(0)] if levels.reaction.size else None
-        low, high = float(plain.min()), float(plain.max())
-        if reaction is not None:
-            high += float(reaction.max())
-        if not (
-            multigrid.CYCLE_VALUES is np.float32
-            and multigrid.VECTOR_RANGE[0] <= low
-            and high <= multigrid.VECTOR_RANGE[1]
-            and high <= multigrid.VECTOR_SPREAD * low
-        ):
-            return np.float64
-        if not self.singular and self._coarsest is not None:
-            count = self._coarse_places.size
-            ones = np.full(count, self.unknowns.size / count)
-            gain = high * float(np.abs(self._coarsest.cycle(ones)).max())
-            if not gain <= multigrid.VECTOR_GAIN:
-                return np.float64
-        return np.float32
-
     # What needs a matrix -----------------------------------------------------------#
     @property
     def matrix(self) -> Any:
@@ -525,14 +534,6 @@ class StencilMultigrid:
                 self._problem.system, **self.options
             )
         return self._composite
-
-    def __getattr__(self, name: str) -> Any:
-        """The attributes that only the assembled multigrid has."""
-        if name in _ASSEMBLED:
-            return getattr(self.assembled, name)
-        raise AttributeError(
-            f"{type(self).__name__!r} object has no attribute {name!r}"
-        )
 
     def _replace(self) -> multigrid.CompositeMultigrid:
         """The assembled solver, which solves from now on: its operator is no longer this one's."""
@@ -693,3 +694,11 @@ class StencilMultigrid:
         if self.singular:
             x -= (self._volumes @ x) / float(self._volumes.sum())
         return x
+
+    def __getattr__(self, name: str) -> Any:
+        """The attributes that only the assembled multigrid has."""
+        if name in _ASSEMBLED:
+            return getattr(self.assembled, name)
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )

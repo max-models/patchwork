@@ -295,7 +295,7 @@ default or `csr_relax` for Gauss--Seidel, `csr_apply` for products and transfers
 
 `NodalPoisson(backend="multigrid")` takes `StencilMultigrid` (`solvers/stencil_multigrid.py`) instead where `why_assembled`
 returns `None`: lumped, Cartesian, 2D or 3D, ratio 2, one coefficient, a reaction that is not negative, no bodies, Chebyshev
-smoothing. Its vectors hold every node of every patch, its operators are stencils on the patches plus lists of the other nodes
+smoothing, and a compiler (`matrix_free=True` forces the NumPy kernels). Its vectors hold every node of every patch, its operators are stencils on the patches plus lists of the other nodes
 (`StencilLevels`), and `stiffness`, `matrix` and `system` of the solver are assembled when first read (`NodalPoisson.__getattr__`).
 `MultigridBackend(matrix_free=False)` always assembles.
 
