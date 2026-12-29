@@ -1514,6 +1514,23 @@ class CompositeNodes:
         )
         return charge
 
+    def _corner_weights(
+        self, leaf: np.ndarray, fraction: list[np.ndarray], inside: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """`cell_weights` of points at a ``fraction`` of the cells ``leaf``."""
+        ndim = self.ndim
+        weights = np.empty((fraction[0].size, 1 << ndim))
+        weights[:, 0] = 1.0
+        stride = 1
+        for axis in range(ndim):
+            part = weights[:, :stride]
+            values = fraction[axis]
+            weights[:, stride : 2 * stride] = part * values[:, None]
+            part *= (1.0 - values)[:, None]
+            stride *= 2
+        weights[~inside] = 0.0  # outside the domain: no value
+        return self.cell_corners[leaf], weights
+
     def _deposit_by_cells(
         self, points: Any, charges: Any, patches: Any, logical: bool
     ) -> np.ndarray:
@@ -1768,23 +1785,6 @@ class CompositeNodes:
         the domain has weights zero.
         """
         return self._corner_weights(*self.point_cells(points))
-
-    def _corner_weights(
-        self, leaf: np.ndarray, fraction: list[np.ndarray], inside: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """`cell_weights` of points at a ``fraction`` of the cells ``leaf``."""
-        ndim = self.ndim
-        weights = np.empty((fraction[0].size, 1 << ndim))
-        weights[:, 0] = 1.0
-        stride = 1
-        for axis in range(ndim):
-            part = weights[:, :stride]
-            values = fraction[axis]
-            weights[:, stride : 2 * stride] = part * values[:, None]
-            part *= (1.0 - values)[:, None]
-            stride *= 2
-        weights[~inside] = 0.0  # outside the domain: no value
-        return self.cell_corners[leaf], weights
 
     def to_level(self, level: int) -> sparse.csr_matrix:
         """The composite interpolant on a level's lattice over the whole domain.
