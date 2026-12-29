@@ -1,11 +1,10 @@
 """A field on the nodes of a mesh, split over MPI ranks, with gather and scatter.
 
 `Field` has a mesh (`Field.mesh`), which several fields share, and the values on its nodes.
-On a `patchwork.AMRHierarchy` they are the arrays of its patches, for the algebra
-(operators, ufuncs, `Field.cross`, `Field.dot`, `Field.magnitude`) and `Field.on_patch`.
+On a `patchwork.AMRHierarchy` they are the arrays of its patches (`Field.on_patch`).
 On a `patchwork.UniformMesh` they are an `mpiarray.DistributedArray` of shape
 ``num_gridpoints + (num_components,)``: the grid axes are split over the ranks' process
-grid with ``num_ghost_points`` halo nodes, the component axis is never split. On it:
+grid with ``num_ghost_points`` halo nodes, the component axis is never split. On both:
 
 - `Field.gather` interpolates the field at marker positions and
   `Field.scatter` deposits marker values onto the nodes, both with a
@@ -40,6 +39,7 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.fields import _method_checks
 from patchwork.fields._types import Array, BlockGrid, IndexLike, PathLikeStr
 from patchwork.fields.mesh import FieldStorage, Mesh
+from patchwork.fields.splines import Splines
 from patchwork.fields.uniform import UniformMesh, UniformStorage
 from patchwork.fields.weighting import LINEAR, Weighting
 
@@ -80,9 +80,11 @@ class Field:
     `patchwork.AMRHierarchy.allocate_field`, and `patchwork.AMRHierarchy.field` returns it:
     ``regrid`` moves it to the new hierarchy, and it gets the patches that ``add_patch``
     adds. A field without a name, as every result of an operation, is temporary: it stays
-    on the patches it was made on, and raises ``RuntimeError`` once a patch was added. What
-    needs the whole grid as one array (`set_field_data`, `sum`, `gather`, `evaluate`,
-    ...) raises ``NotImplementedError`` there; the methods of the hierarchy take `storage`.
+    on the patches it was made on, and raises ``RuntimeError`` once a patch was added.
+    `gather`, `scatter`, the reductions, `gradient`, `evaluate` and `export` work on all
+    patches too. What needs the whole grid as one array (`set_field_data`, `to_numpy`,
+    `smooth`, ...) raises ``NotImplementedError`` there. The methods of the hierarchy
+    take `storage`.
 
     Examples:
     --------
@@ -477,8 +479,8 @@ class Field:
         """Return the array on one ``patch`` of the hierarchy, components last.
 
         A view, on a rank that holds the patch: write its own points with
-        ``field.on_patch(patch).local[...] = values``, then `fill_halos` where the
-        halos are needed.
+        ``field.on_patch(patch).local[...] = values``, then call `fill_halos` before
+        `gather`, which does not see that the array has changed.
         """
         return self._storage.on_patch(patch)
 
@@ -490,6 +492,9 @@ class Field:
         on one side). A deposit divided by it is a density whose sum times the
         volumes is the total deposited. The halo nodes are filled from the
         neighbouring ranks; those beyond a bounded domain edge stay zero.
+
+        On a hierarchy a node collects its share of each leaf cell around it, the finest
+        cells there are (`patchwork.mesh.node_fields.node_volumes`); in r–z of their rings.
         """
         return self._of(self._storage.node_volumes())
 
@@ -501,10 +506,6 @@ class Field:
         return DistributedArray(
             storage.mesh.layout(1), storage.values[..., component : component + 1]
         )
-
-    def _reduced(self, component: int | None) -> DistributedArray:
-        """What a reduction runs on: the field or one component."""
-        return self._uniform.array if component is None else self.component(component)
 
     # Halos -------------------------------------------------------------------#
 
@@ -539,54 +540,57 @@ class Field:
     def exchange_halos(self) -> None:
         """Add the halo nodes to their owners on the neighbouring ranks and clear them.
 
-        Call it after a deposit (`scatter`) into a distributed field.
+        Call it after a deposit (`scatter`) into a distributed field, and into any field
+        on a hierarchy, where it also adds up the copies of a node in several patches;
+        without a deposit since the last call it does nothing there.
         """
         self._storage.accumulate_halos()
 
     # Reductions and filters --------------------------------------------------#
 
-    @staticmethod
-    def _global_reduction(result: Any) -> Any:
-        """Return a reduction as a host scalar, or gathered as an array for ``axis``."""
-        if isinstance(result, DistributedArray):
-            return result.gather()
-        return result
+    def _reduce(self, name: str, axis: Any, component: int | None) -> Any:
+        if component is not None and not 0 <= component < self.num_components:
+            raise IndexError(f"invalid component {component}")
+        return self._storage.reduce(name, axis, component)
 
     def sum(
         self,
         axis: int | tuple[int, ...] | None = None,
         component: int | None = None,
     ) -> Any:
-        """Sum the field over all ranks, optionally for one component."""
-        data = self._reduced(component)
-        return self._global_reduction(data.sum(axis=axis))
+        """Sum the field over all ranks, optionally for one component (collective).
+
+        On a hierarchy every distinct node counts once, with the value of the finest patch
+        that holds it, whatever the size of its cells: an integral is
+        ``(field * field.node_volumes()).sum()``. This holds in r–z too. ``axis`` can then
+        only name all axes of the mesh, ``(0, 1)`` in 2D, for a value per component. The
+        same for `mean`, `min` and `max`.
+        """
+        return self._reduce("sum", axis, component)
 
     def mean(
         self,
         axis: int | tuple[int, ...] | None = None,
         component: int | None = None,
     ) -> Any:
-        """Return the mean over all ranks, optionally for one component."""
-        data = self._reduced(component)
-        return self._global_reduction(data.mean(axis=axis))
+        """Return the mean over all ranks, optionally for one component; see `sum`."""
+        return self._reduce("mean", axis, component)
 
     def min(
         self,
         axis: int | tuple[int, ...] | None = None,
         component: int | None = None,
     ) -> Any:
-        """Return the minimum over all ranks, optionally for one component."""
-        data = self._reduced(component)
-        return self._global_reduction(data.min(axis=axis))
+        """Return the minimum over all ranks, optionally for one component; see `sum`."""
+        return self._reduce("min", axis, component)
 
     def max(
         self,
         axis: int | tuple[int, ...] | None = None,
         component: int | None = None,
     ) -> Any:
-        """Return the maximum over all ranks, optionally for one component."""
-        data = self._reduced(component)
-        return self._global_reduction(data.max(axis=axis))
+        """Return the maximum over all ranks, optionally for one component; see `sum`."""
+        return self._reduce("max", axis, component)
 
     @staticmethod
     def _resolve_smoothing_kernel(
@@ -774,7 +778,7 @@ class Field:
         order=2,
         assumptions=(
             "a scalar field; second order inside and across a periodic seam, first order at the ends of a bounded axis (`numpy.gradient`, `edge_order=1`)",
-            "the order is checked on a periodic axis",
+            "the order is checked on a periodic axis; on a hierarchy see `patchwork.mesh.node_fields.NodeGradient`",
             "a split field exchanges one layer of halo nodes; the result does not depend on the split",
         ),
         symbolic=_method_checks.gradient_rules,
@@ -789,6 +793,11 @@ class Field:
         `numpy.gradient`). A split field exchanges one layer of halo nodes (collective),
         whatever its halo width; its own halo nodes are neither read nor changed, and
         those of the result are zero. The result does not depend on the split.
+
+        On a hierarchy the differences are taken in every patch, whose halo at a
+        coarse-fine edge comes from quadratic interpolation of the level below, and a node
+        has the difference of its finest patch (`patchwork.mesh.node_fields.NodeGradient`).
+        In r–z the components are along r and z. Not for mapped hierarchies.
         """
         if self.num_components != 1:
             raise ValueError(
@@ -807,6 +816,7 @@ class Field:
         component: int | None = None,
         name: str | None = None,
         units: str | None = None,
+        r: Any = None,
     ) -> xr.DataArray:
         """Evaluate the field as an ``xarray.DataArray`` with ``x``, ``y``, ``z`` dims.
 
@@ -827,6 +837,12 @@ class Field:
 
         Under MPI this gathers the global field, so call it on every rank.
 
+        On a hierarchy the values are those of `gather`, each from the finest patch at the
+        point, the same array on every rank. An omitted axis has the nodes of the finest
+        level over the whole domain, so give coordinates for a deep hierarchy. The axes of
+        an r–z hierarchy are ``r`` and ``z``. Points where the hierarchy has no patch are
+        NaN. Not for mapped hierarchies.
+
         Examples:
         --------
         >>> phi.evaluate()  # (x, y) on the grid nodes
@@ -836,10 +852,9 @@ class Field:
         """
         from patchwork.fields.evaluate import evaluate_field
 
-        self._uniform  # noqa: B018  # raises on a hierarchy
         return evaluate_field(
             self,
-            {"x": x, "y": y, "z": z},
+            {"r": r, "x": x, "y": y, "z": z},
             component=component,
             name=name,
             units=units,
@@ -854,16 +869,18 @@ class Field:
         component: int | None = None,
         name: str | None = None,
         units: str | None = None,
+        r: Any = None,
         **kwargs: Any,
     ) -> Any:
         """Plot the field with plasma-plots and return its ``PlotResult``.
 
-        ``x``, ``y``, ``z``, ``component``, ``name`` and ``units`` are as in
+        ``x``, ``y``, ``z``, ``r``, ``component``, ``name`` and ``units`` are as in
         `evaluate`. A one-dimensional result is drawn as a line, a
         two-dimensional one as a colour map. A 3D field with no axis fixed is
         shown on its ``z`` midplane. Other keyword arguments (``cmap``, ``vmin``,
         ``title``, ``backend``, ...) go to ``plasma_plots``. Needs the ``plot``
-        extra.
+        extra. `patchwork.plot_patches` draws a registered field patch by patch, with the
+        outlines of the patches.
 
         Under MPI, call it on every rank: the field is gathered everywhere.
 
@@ -875,10 +892,9 @@ class Field:
         """
         from patchwork.fields.evaluate import plot_field
 
-        self._uniform  # noqa: B018  # raises on a hierarchy
         return plot_field(
             self,
-            {"x": x, "y": y, "z": z},
+            {"r": r, "x": x, "y": y, "z": z},
             component=component,
             name=name,
             units=units,
@@ -962,8 +978,15 @@ class Field:
             )
         return values
 
+    @staticmethod
+    def _weighting(weighting: Weighting | Splines) -> Weighting:
+        """The weighting on the nodes, of a `Splines` too."""
+        return weighting.nodes if isinstance(weighting, Splines) else weighting
+
     @sp.profile("patchwork.Field.gather", tags=PROFILE_TAGS)
-    def gather(self, positions: Array | float, weighting: Weighting = LINEAR) -> Array:
+    def gather(
+        self, positions: Array | float, weighting: Weighting | Splines = LINEAR
+    ) -> Array:
         """Interpolate the field at marker positions with ``weighting``.
 
         ``positions`` has shape ``(ndim, N)`` (or is one point as a 1-D array of
@@ -972,15 +995,27 @@ class Field:
         periodic axis without halos it wraps around. Under MPI each rank
         interpolates from its own block, so its markers must lie in it, and the
         halo nodes must be filled (`fill_halos`) for markers near its edge.
+
+        On a hierarchy (`patchwork.AMRHierarchy.interpolate`, collective) each marker reads
+        the finest patch that holds it, and must be on the rank that
+        ``mesh.owner(*positions, field.storage)`` gives. Cells are half open: on an edge
+        between two patches it is the patch that starts there, on the upper wall of the
+        domain the last cell. On a periodic axis a position is wrapped into the domain;
+        outside the domain the result is zero. The halo nodes are filled first if an
+        operation has changed the field since they were. A weighting of degree 2 or more
+        needs a halo of 2 nodes (`patchwork.AMRHierarchy.allocate_field`), and folds its
+        stencil onto the edge nodes of the marker's patch where it would reach past them.
         """
-        return self._storage.gather(self._marker_positions(positions), weighting)
+        return self._storage.gather(
+            self._marker_positions(positions), self._weighting(weighting)
+        )
 
     @sp.profile("patchwork.Field.scatter", tags=PROFILE_TAGS)
     def scatter(
         self,
         positions: Array | float,
         values: Array | float,
-        weighting: Weighting = LINEAR,
+        weighting: Weighting | Splines = LINEAR,
     ) -> None:
         """Add marker values to the nodes with ``weighting`` (linear by default).
 
@@ -989,6 +1024,13 @@ class Field:
         for every marker. The values are added to the stored block, halo nodes
         included; under MPI call `exchange_halos` afterwards. A marker with
         a zero value contributes nothing, whatever its position.
+
+        On a hierarchy (`patchwork.AMRHierarchy.deposit`, collective) a marker deposits in
+        the finest patch that holds it, with the ranks, edges and weightings of `gather`,
+        and nothing outside the domain. The total is kept for every degree. The copies of
+        a node in several patches have parts of its value until `exchange_halos`, on one
+        rank too: `gather`, `fill_halos`, `gradient` and the reductions call it first, the
+        operators raise ``RuntimeError``.
         """
         if not (
             type(positions) is np.ndarray
@@ -1004,7 +1046,7 @@ class Field:
             # not the deposit of every step: marker arrays to check and convert
             positions = self._marker_positions(positions)
             values = self._marker_values(values, positions.shape[1])
-        self._storage.scatter(positions, values, weighting)
+        self._storage.scatter(positions, values, self._weighting(weighting))
 
     @method(
         equations={
@@ -1025,7 +1067,7 @@ class Field:
         self,
         positions: Array | float,
         values: Array | float,
-        weighting: Weighting = LINEAR,
+        weighting: Weighting | Splines = LINEAR,
     ) -> None:
         """Add the density of the marker ``values`` to the nodes: a deposit over the node volumes.
 
@@ -1036,6 +1078,10 @@ class Field:
         ``w v_x``, ...) this gives ``n``, ``n u_x``, ... Collective on a split
         field. With markers spread over the ranks of a replicated field, sum the
         result over the ranks.
+
+        On a hierarchy (collective) every copy of a node gets its density. The volumes are
+        those of the linear weights, so with a higher degree the density next to the edge of a
+        patch, where the stencil folds, is off by a few percent; the total is exact.
         """
         deposit = self._like()
         deposit.scatter(positions, values, weighting)
@@ -1140,18 +1186,12 @@ class Field:
         The file holds the node values (``x``, ``y``, ``z`` and, for several
         components, ``component``), the bounds and the periodic flags; the split
         over ranks is not stored. Collective under MPI: rank 0 writes.
+
+        On a hierarchy it is an HDF5 file (``.h5``) with the patches and this one field,
+        under its name or as ``"field"``, that `patchwork.AMRHierarchy.load` reads too.
+        Fields that belong together go in one file with `patchwork.AMRHierarchy.save`.
         """
-        array = self.evaluate(name="field")
-        array.attrs.update(
-            lower_bound=[float(v) for v in self.mesh.lower_bound],
-            upper_bound=[float(v) for v in self.mesh.upper_bound],
-            periodic=[int(flag) for flag in self.mesh.periodic],
-            num_components=self.num_components,
-        )
-        if self.mesh.mpi_rank == 0:
-            array.to_netcdf(file_path)
-        if self.mesh.mpi_size > 1:
-            self.mesh.comm.Barrier()  # pyright: ignore[reportOptionalMemberAccess]
+        self._storage.export(file_path)
 
     @classmethod
     def load(
@@ -1161,7 +1201,29 @@ class Field:
         num_ghost_points: int = 0,
         domain_decomposition: Any = None,
     ) -> Self:
-        """Read a field written by `export`, split as the arguments say."""
+        """Read a field written by `export`, split as the arguments say.
+
+        A field on a hierarchy comes with a new hierarchy as its ``mesh``, on any number of
+        ranks, where it is registered under its name in the file. ``num_ghost_points`` and
+        ``domain_decomposition`` are for a uniform grid.
+        """
+        from patchwork.mesh.output import is_hierarchy
+
+        if is_hierarchy(file_path):
+            if num_ghost_points or domain_decomposition is not None:
+                raise ValueError(
+                    f"{file_path} holds a field on an AMRHierarchy, which takes neither "
+                    "num_ghost_points nor domain_decomposition"
+                )
+            from patchwork.mesh.hierarchy import AMRHierarchy
+
+            mesh = AMRHierarchy.load(file_path, comm=comm)
+            if len(mesh.field_names) != 1:
+                raise ValueError(
+                    f"{file_path} holds the fields {mesh.field_names}, not one: use "
+                    "AMRHierarchy.load(path).field(name)"
+                )
+            return cls._of(mesh.field(mesh.field_names[0]).storage)
         import xarray as xr
 
         with xr.open_dataarray(file_path) as array:

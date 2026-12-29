@@ -6,9 +6,11 @@ from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
 import numpy as np
+from maybempi import MPI
 from methodcard import method
 
 from patchwork.fields import _method_checks
+from patchwork.fields.uniform import UniformMesh
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -16,6 +18,11 @@ if TYPE_CHECKING:
     from patchwork.fields.field import Field
 
 AXES = ("x", "y", "z")
+#: The names an axis can have: those of an r–z hierarchy too.
+SPATIAL = ("r", *AXES)
+
+#: How many points a hierarchy interpolates at once.
+CHUNK = 2**20
 
 # Relative tolerance on the domain bounds, so that coordinates computed in
 # floating point (e.g. ``np.linspace(lower, upper, n)``) are not rejected.
@@ -75,7 +82,14 @@ def evaluate_field(
     """Evaluate ``field`` on the requested coordinates; see ``Field.evaluate``."""
     import xarray as xr
 
-    axes = AXES[: field.ndim]
+    uniform = isinstance(field.mesh, UniformMesh)
+    if not uniform and field.mesh.mapped:
+        raise NotImplementedError(
+            "a field on a mapped hierarchy has no axes x and y to evaluate it along: use "
+            "field.gather for points, or mesh.to_xarray for the patches of a level"
+        )
+    cylindrical = not uniform and field.mesh.cylindrical
+    axes = ("r", "z") if cylindrical else AXES[: field.ndim]
     for axis, value in coordinates.items():
         if value is not None and axis not in axes:
             raise ValueError(
@@ -86,6 +100,9 @@ def evaluate_field(
             f"component {component} is out of range for a field with "
             f"{field.num_components} components"
         )
+
+    if not uniform:
+        return _on_patches(field, axes, coordinates, component, name, units)
 
     # Collective under MPI: every rank gathers the global field.
     data = np.asarray(field.to_numpy())
@@ -129,15 +146,91 @@ def evaluate_field(
     return nodes.interp(selection, method="linear", assume_sorted=True)
 
 
+def _on_patches(
+    field: Field,
+    axes: tuple[str, ...],
+    coordinates: dict[str, Any],
+    component: int | None,
+    name: str | None,
+    units: str | None,
+) -> xr.DataArray:
+    """`evaluate_field` on a hierarchy: the points are gathered as markers. Collective."""
+    import xarray as xr
+
+    mesh = field.mesh
+    chosen = {}
+    for dim, axis in enumerate(axes):
+        value = coordinates[axis]
+        if value is None:
+            nodes = np.array(mesh.node_positions(mesh.max_level, dim))
+            value = nodes[:-1] if mesh.periodic[dim] else nodes  # the seam once
+        else:
+            value = _check_coordinate(axis, value, *map(float, mesh.bounds[dim]))
+        if not isinstance(value, xr.DataArray):
+            value = xr.DataArray(value, dims=(axis,) if np.ndim(value) else ())
+        chosen[axis] = value
+    grids = xr.broadcast(*chosen.values())
+    size = grids[0].size
+    values = np.empty((field.num_components, size))
+    comm = mesh.comm
+    for start in range(0, size, CHUNK):
+        points = np.stack([g.data.flat[start : start + CHUNK] for g in grids])
+        owner = np.asarray(mesh.owner(*points, name=field.storage))
+        mine = owner == comm.Get_rank()
+        found = np.zeros((field.num_components, points.shape[1]))
+        found[:, mine] = xp.to_numpy(field.gather(points[:, mine]))
+        if comm.Get_size() > 1:
+            found = comm.allreduce(found, op=MPI.SUM)
+        found[:, owner < 0] = np.nan  # no patch there
+        values[:, start : start + CHUNK] = found
+    dims = grids[0].dims
+    coords: dict[Any, Any] = {}
+    for axis, value in chosen.items():
+        coords.update(value.coords)
+        coords[axis] = value.variable
+    shape = grids[0].shape
+    if component is None and field.num_components > 1:
+        data = values.T.reshape(*shape, field.num_components)
+        dims = (*dims, "component")
+        coords["component"] = np.arange(field.num_components)
+    else:
+        data = values[component or 0].reshape(shape)
+        if component is not None:
+            coords["component"] = component
+    attrs = {"units": units} if units is not None else {}
+    return xr.DataArray(data, dims=dims, coords=coords, name=name, attrs=attrs)
+
+
+def export_field(field: Field, path: Any) -> None:
+    """Write a field on a uniform grid to a NetCDF file; see ``Field.export``."""
+    mesh = field.mesh
+    array = evaluate_field(field, {}, name="field")
+    array.attrs.update(
+        lower_bound=[float(v) for v in mesh.lower_bound],
+        upper_bound=[float(v) for v in mesh.upper_bound],
+        periodic=[int(flag) for flag in mesh.periodic],
+        num_components=field.num_components,
+    )
+    if mesh.mpi_rank == 0:
+        array.to_netcdf(path)
+    if mesh.mpi_size > 1:
+        mesh.comm.Barrier()
+
+
 def _title(array: xr.DataArray) -> str | None:
     """Name the plot after the array and the coordinates fixed by the selection."""
     fixed = [
         f"{dim} = {float(array.coords[dim]):.4g}"
-        for dim in AXES
+        for dim in SPATIAL
         if dim in array.coords and dim not in array.dims
     ]
     parts = ([array.name] if array.name else []) + fixed
     return ", ".join(str(part) for part in parts) or None
+
+
+def _shared(value: Any) -> bool:
+    """Whether a coordinate has a dimension of its own name, as scattered points have."""
+    return bool(set(getattr(value, "dims", ())) - set(SPATIAL))
 
 
 def plot_field(
@@ -167,21 +260,18 @@ def plot_field(
             "component=, or plot field.magnitude()"
         )
 
+    if field.ndim == 3 and all(
+        np.ndim(v) for v in coordinates.values() if v is not None
+    ):
+        # no axis is fixed: the midplane of the domain in z
+        lower, upper = field.mesh.lower_bound[2], field.mesh.upper_bound[2]
+        if not any(_shared(value) for value in coordinates.values()):
+            coordinates = {**coordinates, "z": 0.5 * float(lower + upper)}
     array = evaluate_field(
         field, coordinates, component=component, name=name, units=units
     )
-    if array.ndim == 3:
-        # Default to the midplane of the domain in z.
-        midplane = float(field.mesh.midpoint[2])
-        array = evaluate_field(
-            field,
-            {**coordinates, "z": midplane},
-            component=component,
-            name=name,
-            units=units,
-        )
 
-    spatial = [dim for dim in array.dims if dim in AXES]
+    spatial = [dim for dim in array.dims if dim in SPATIAL]
     if len(spatial) != array.ndim:
         raise ValueError(
             f"cannot plot an evaluation with dimensions {array.dims}; "

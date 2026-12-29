@@ -131,7 +131,8 @@ class FieldStorage(Protocol):
     def gather(self, positions: Array, weighting: Weighting) -> Array:
         """Interpolate at this rank's markers: ``(ndim, N)`` to ``(num_components, N)``.
 
-        The halo nodes must be filled for markers near the edge of the rank's part.
+        A storage that knows when its halo nodes are not valid fills them first; otherwise
+        they must be filled for markers near the edge of the rank's part.
         """
         ...
 
@@ -147,7 +148,10 @@ class FieldStorage(Protocol):
         ...
 
     def accumulate_halos(self) -> None:
-        """Add the halo nodes to their owners and clear them (collective)."""
+        """Complete the deposits of `scatter` (collective): every node has its whole value.
+
+        A second call has nothing to add and changes nothing.
+        """
         ...
 
     def gradient(self) -> Self:
@@ -158,6 +162,15 @@ class FieldStorage(Protocol):
         """Return the volume each node collects in a deposit, as one component.
 
         A deposit divided by it is a density. The halo nodes are filled (collective).
+        """
+        ...
+
+    def reduce(self, name: str, axis: Any, component: int | None) -> Any:
+        """Return ``"sum"``, ``"mean"``, ``"min"`` or ``"max"`` over all ranks (collective).
+
+        Over the distinct nodes of the mesh and all components, or one. ``axis`` as in
+        NumPy, where the nodes form an array; all axes of the mesh together give a value
+        per component on every mesh.
         """
         ...
 
@@ -174,4 +187,8 @@ class FieldStorage(Protocol):
 
         ``TypeError`` on a mesh without patches.
         """
+        ...
+
+    def export(self, path: Any) -> None:
+        """Write the field with its mesh to a file for `Field.load` (collective)."""
         ...
