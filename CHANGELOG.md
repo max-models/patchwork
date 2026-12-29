@@ -224,6 +224,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Kernels built without OpenMP (Apple clang on macOS) skipped their loops when more than one thread was asked for: the multigrid of
+  `NodalPoisson` returned a wrong potential without an error, or did not converge. They now run on one thread.
 - The halo fill gives the same bits at every number of threads also with GCC 15 for Haswell and Sapphire Rapids processors,
   where the last bit of an interpolated value depended on which thread computed it.
 - `NodalPoisson(coefficient=...)` with `backend="fft"`, and with `"auto"` on a uniform 2D or 3D box, solved without the coefficient: the

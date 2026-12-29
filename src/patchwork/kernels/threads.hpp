@@ -42,6 +42,8 @@ inline void split(i64 count, int threads, Body&& body) {
         const i64 first = count * me / size, last = count * (me + 1) / size;
         if (first < last) body(first, last);
     }
+#else
+    body(i64(0), count);  // built without OpenMP (Apple clang): one thread, all the work
 #endif
 }
 
