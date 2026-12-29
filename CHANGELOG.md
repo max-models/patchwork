@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FieldLines`: fields on a few poloidal planes of a torus, joined along the magnetic field lines. `derivative` is the
+  second-order derivative along B with its transpose, `deposit`, `gather` and `gather_gradient` move markers between two planes
+  to where their line meets them (kernels in C++, CUDA and NumPy). `FluxSurfaceMap.straight_field_lines(field)` gives the map
+  the angle in which the lines are straight, `field_line_pitch` their pitch. New tutorial `Planes along field lines`.
 - Refinement ratios per axis and per level: `AMRHierarchy(refinement_ratio=(2, 1))` refines only across the first axis,
   `[2, (4, 1)]` gives the ratio of each level. Halos, restriction, regrid, markers, output, time steps, refluxing, the
   nodal and cell spaces and their solvers take them; `level_ratio` and `level_scale` give them per axis. A wall layer

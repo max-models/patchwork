@@ -119,7 +119,10 @@ exclude = [
   "src/patchwork/kernels/*/*_pyccel.py",
   "src/patchwork/kernels/*_pyccel.py",
   "src/patchwork/kernels/scatter_rows_3d/scatter_rows_3d_numpy.py",
+  "src/patchwork/kernels/gather_field_lines/gather_field_lines_numpy.py",
+  "src/patchwork/kernels/gather_line_gradient/gather_line_gradient_numpy.py",
   "src/patchwork/kernels/push_polar_covectors/push_polar_covectors_numpy.py",
+  "src/patchwork/kernels/scatter_field_lines/scatter_field_lines_numpy.py",
 ]
 pythonVersion = "3.10"
 typeCheckingMode = "standard"

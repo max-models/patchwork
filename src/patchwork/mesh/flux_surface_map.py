@@ -9,6 +9,7 @@ DESC, G-EQDSK or IMAS), the only place that knows that package.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -106,6 +107,7 @@ class FluxSurfaceMap(CoordinateMap):
         self.ndim = int(ndim)
         self.periodic = (False, True, True)[: self.ndim]
         self.labels = labels
+        self._table = points.shape[:2]
         num_angle = points.shape[1]
         angles = TURN * np.arange(num_angle + 1) / num_angle
         closed = np.concatenate([points, points[:, :1]], axis=1)
@@ -240,6 +242,93 @@ class FluxSurfaceMap(CoordinateMap):
             )
         return cls(rho, radius, height, ndim)
 
+    def _inside(self, s: Any) -> np.ndarray:
+        """The labels, those within round-off of an end moved onto it; others are refused."""
+        s = real_values(np, s)
+        low, high = self.labels[0], self.labels[-1]
+        slack = 1e-9 * (high - low)
+        if np.any(s < low - slack) or np.any(s > high + slack):
+            raise ValueError(
+                f"the map has flux surfaces for s in [{low:g}, {high:g}] only: the "
+                "bounds of a hierarchy must lie within its bounds"
+            )
+        return np.clip(s, low, high)
+
+    # Magnetic field lines -------------------------------------------------------------#
+    def field_line_pitch(
+        self, field: Callable[..., Any], s: Any, angle: Any
+    ) -> tuple[np.ndarray, np.ndarray]:
+        r"""$d\theta/d\varphi$ and $d\varphi/d\ell$ of the lines of an axisymmetric field.
+
+        ``field(R, Z)`` gives $(B_R, B_\varphi, B_Z)$, with $B_\varphi$ along the $\varphi$ of the 3D
+        map, clockwise seen from above. $\ell$ is the length along $\mathbf B$. A field without
+        a toroidal part somewhere, or one that crosses the surfaces, is refused.
+        """
+        s, angle = np.broadcast_arrays(self._inside(s), real_values(np, angle))
+        radius, height = np.moveaxis(self._at(s, angle), -1, 0)
+        given = field(radius, height)
+        if len(given) != 3:
+            raise ValueError("the magnetic field has the components (B_R, B_phi, B_Z)")
+        parts = [np.broadcast_to(real_values(np, b), s.shape) for b in given]
+        if not all(np.isfinite(b).all() for b in parts):
+            raise ValueError("the magnetic field must be finite on the whole map")
+        strength = np.sqrt(sum(b * b for b in parts))
+        around = parts[1]
+        if not (np.all(around > 1e-6 * strength) or np.all(around < -1e-6 * strength)):
+            raise ValueError(
+                "the magnetic field has no toroidal part, or one of both signs: its lines "
+                "do not lead from one poloidal plane to the next"
+            )
+        plane = np.stack([parts[0], parts[2]], axis=-1)
+        along_s, along_angle = self._at(s, angle, (1, 0)), self._at(s, angle, (0, 1))
+        normal = _cross(plane, along_angle) / np.hypot(*np.moveaxis(along_angle, -1, 0))
+        if np.max(np.abs(normal) / strength) > 1e-3:
+            raise ValueError(
+                "the magnetic field crosses the surfaces of the map: its part normal to them "
+                f"is up to {np.max(np.abs(normal) / strength):.1e} of the field"
+            )
+        turning = around / radius
+        pitch = _cross(along_s, plane) / _cross(along_s, along_angle) / turning
+        return pitch, turning / strength
+
+    def straight_field_lines(self, field: Callable[..., Any]) -> FluxSurfaceMap:
+        r"""The same surfaces with the angle in which the lines of ``field`` are straight.
+
+        The new angle $\vartheta(s, \theta)$ grows evenly with $\varphi$ along a line, starts
+        at the same points $\theta = 0$, and has $d\vartheta/d\varphi = \iota(s)$. ``field`` is
+        that of `field_line_pitch`. Its poloidal part must not vanish on a surface.
+        """
+        shape = self._table
+        fine = 4 * shape[1]
+        angles = TURN * np.arange(fine) / fine
+        grid = np.meshgrid(self.labels, angles, indexing="ij")
+        pitch, _ = self.field_line_pitch(field, *grid)
+        size = np.abs(pitch).min(axis=1)
+        if np.any(np.ptp(np.sign(pitch), axis=1)) or np.any(size < 1e-9):
+            raise ValueError(
+                "the poloidal field vanishes on a surface: a line there does not go around, "
+                "so there is no straight angle"
+            )
+        rate = 1.0 / pitch
+        rate /= rate.mean(axis=1, keepdims=True)
+        points = np.empty((*shape, 2))
+        even = TURN * np.arange(shape[1]) / shape[1]
+        closed = np.append(angles, TURN)
+        for row, values in enumerate(rate):
+            slope = make_interp_spline(
+                closed, np.append(values, values[0]), k=3, bc_type="periodic"
+            )
+            slope.extrapolate = True  # the round-off of an end point is not outside
+            new = slope.antiderivative()
+            start = float(new(0.0))  # it is counted from the first knot
+            total = float(new(TURN)) - start
+            old = np.interp(even, (new(closed) - start) * TURN / total, closed)
+            for _ in range(6):  # Newton's method from an error of the spacing squared
+                miss = (new(old) - start) * TURN / total - even
+                old = old - miss / slope(old)
+            points[row] = self._at(np.full_like(old, self.labels[row]), old)
+        return type(self)(self.labels, points[..., 0], points[..., 1], self.ndim)
+
     @property
     def bounds(self) -> tuple[tuple[float, float], ...]:
         r"""The logical box of the map: $[s_0, s_1] \times [0, 2\pi]\,[\times [0, 2\pi]]$."""
@@ -263,18 +352,6 @@ class FluxSurfaceMap(CoordinateMap):
         turn = real_values(np, logical[2])
         x = radius * np.cos(turn)
         return x, -radius * np.sin(turn), np.broadcast_to(height, x.shape)
-
-    def _inside(self, s: Any) -> np.ndarray:
-        """The labels, those within round-off of an end moved onto it; others are refused."""
-        s = real_values(np, s)
-        low, high = self.labels[0], self.labels[-1]
-        slack = 1e-9 * (high - low)
-        if np.any(s < low - slack) or np.any(s > high + slack):
-            raise ValueError(
-                f"the map has flux surfaces for s in [{low:g}, {high:g}] only: the "
-                "bounds of a hierarchy must lie within its bounds"
-            )
-        return np.clip(s, low, high)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         """The analytic derivatives of the splines (times the rotation in 3D)."""
