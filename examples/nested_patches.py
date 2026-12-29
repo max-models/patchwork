@@ -1,4 +1,7 @@
-"""Plot three nested refinement levels and their cell grids."""
+"""Nested refinement levels.
+
+Plot three nested refinement levels and their cell grids.
+"""
 
 from pathlib import Path
 

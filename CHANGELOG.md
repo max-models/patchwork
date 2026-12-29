@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The scaling campaign is ready for a cluster: a SLURM preset for Pitagora (`profiling/clusters/`), a smoke test of every kind
+  of run (`benchmarks/scaling/smoke.toml`), runs with 4 threads per rank, and `benchmarks/scaling/report.py` with time,
+  efficiency, ratio to AMReX and peak memory of a rank. The Poisson case runs the multigrid split over the ranks instead of PETSc.
 - `warm_start=k` of `MultigridBackend`, `DistributedMultigridBackend` and `CellMultigridBackend`: each solve starts from the
   combination of the last `k` solutions with the smallest residual (`patchwork.solvers.warm_start`). A smooth source that
   moves 0.2 cells per step takes 2 iterations instead of 5 with `k=6`; the noise of particles gains 0 to 1. Off by default.
@@ -88,6 +91,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   regrid takes 57 instead of 338 ms and 39 instead of 174 ms, later calls 1.3 instead of 7.4 ms and 0.5 instead of 14.8 ms.
   `CompositeNodes.nodes_of_patches` looks up the patches of one level and shape together. `from_patches` raises when patches were
   added since the nodes were numbered.
+- `CellOperator(backend="auto")` counts the iterations of the compiled multigrid for each coefficient and goes on with the LU
+  once its setup would have been paid for, on one rank and on several; at a new coefficient it goes back if the last one had too few solves for that.
+  Before, it stayed with the multigrid on one rank and, on several, with the LU from the first solve of more than 11 iterations on.
 - `backend="auto"` of `NodalPoisson` takes the FFT with its body correction for every uniform box with bodies of more than
   `AUTO_LU_UNKNOWNS` (2000) unknowns. It took the multigrid below 65,536 unknowns, which is 6 to 30 times slower: 256 x 256
   cells with two electrodes 14.0 against 2.6 ms per solve. `CAPACITANCE_MIN_UNKNOWNS` is gone;
@@ -111,8 +117,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   multigrid at these sizes too, and the limit `AUTO_DENSE_ENTRIES` is gone.
 - `CellOperator` on several ranks solves with the compiled multigrid on rank 0 and sends the solution to the others, where
   every rank had solved with its own LU: on one centred `n x n` patch per level with constant conditions and reaction and
-  without bodies, with `backend="multigrid"` (refused before) and with `"auto"` above `AUTO_LU_UNKNOWNS_ON_RANKS` cells, which goes on with the LU once a solve takes
-  more than `AUTO_ITERATIONS_ON_RANKS` iterations. With
+  without bodies, with `backend="multigrid"` (refused before) and with `"auto"` above `AUTO_LU_UNKNOWNS_ON_RANKS` cells. With
   0.66 million cells on three levels a solve on 2 ranks with 4 threads each takes 75 instead of 165 ms and the setup with
   the first solve 0.3 instead of 4.8 s. Building the operator and `solve` are collective there: every rank calls them, and the source of rank 0 counts.
   The solution meets the multigrid's tolerance (1e-10) instead of the LU's rounding. More ranks do not make it faster.
@@ -229,6 +234,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `curve_ranks` (`placement="morton"` and `"hilbert"`) no longer leaves the rest of the curve to the last rank, which on
+  512 ranks held up to 3.3 times the mean number of cells. Every rank now takes an equal share of what is left.
 - Kernels built without OpenMP (Apple clang on macOS) skipped their loops when more than one thread was asked for: the multigrid of
   `NodalPoisson` returned a wrong potential without an error, or did not converge. They now run on one thread.
 - The halo fill gives the same bits at every number of threads also with GCC 15 for Haswell and Sapphire Rapids processors,
