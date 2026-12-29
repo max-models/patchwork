@@ -65,7 +65,8 @@ module by module; this one shows how they fit together.
    potential in $(r, z)$ and fixed or floating bodies.
    On a mapped hierarchy, and with `mass="centered"`, `NodalPoisson` takes bodies at a fixed
    potential by ghost values: a node behind the surface is mirrored across the nearest surface
-   point (`spaces/ghosts.py`), which is second order, also with a tensor coefficient
+   point (`spaces/ghosts.py`), which is second order, also with a tensor coefficient,
+   where a penalty for the misfit at the surface keeps it stable at a conductivity ratio of 1e6
    ([mapped domains](/patchwork/examples/16-mapped-domains/)).
    **Cut cells.** `CutCellOperator` (`solvers/cut_cell_operator.py`) solves the same
    equation on the fluid part of cut leaf cells from `CutCellGeometry`, with Dirichlet/Neumann
