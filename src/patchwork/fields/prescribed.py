@@ -11,6 +11,7 @@ from methodcard import method
 from patchwork.fields import _method_checks
 from patchwork.fields._types import Array
 from patchwork.fields.field import Field
+from patchwork.fields.uniform import UniformMesh
 
 Potential = Callable[..., Array]
 
@@ -69,7 +70,7 @@ def electric_field_from_potential(
     upper_bound: tuple[float, ...],
     num_gridpoints: int | tuple[int, ...],
     comm: MPI.Comm | None = None,
-    **field_options: object,
+    **mesh_options: object,
 ) -> Field:
     """Return ``E = -grad(phi)`` on a grid for a prescribed potential.
 
@@ -78,16 +79,17 @@ def electric_field_from_potential(
     field has one component per axis, in V/m, from second-order central
     differences (one-sided at the grid ends).  No Poisson equation is solved:
     the field is fixed, e.g. for test particles.
-    ``field_options`` go to `Field`.
+    ``mesh_options`` (``num_ghost_points``, ``domain_decomposition``, ``periodic``) go to
+    `UniformMesh`.
     """
     ndim = len(lower_bound)
-    grid = Field(
+    grid = UniformMesh(
         ndim=ndim,
         lower_bound=lower_bound,
         upper_bound=upper_bound,
         num_gridpoints=num_gridpoints,
         comm=comm,
-        **field_options,  # pyright: ignore[reportArgumentType]
+        **mesh_options,  # pyright: ignore[reportArgumentType]
     )
     coordinates = xp.meshgrid(*grid.get_grid_points(), indexing="ij")
     phi = xp.asarray(potential(*coordinates), dtype=float)
@@ -104,5 +106,5 @@ def electric_field_from_potential(
         lower_bound=lower_bound,
         upper_bound=upper_bound,
         comm=comm,
-        **field_options,  # pyright: ignore[reportArgumentType]
+        **mesh_options,  # pyright: ignore[reportArgumentType]
     )

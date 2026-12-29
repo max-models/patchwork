@@ -5,17 +5,19 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from patchwork import CUBIC, LINEAR, QUADRATIC, Field
+from patchwork import CUBIC, LINEAR, QUADRATIC, Field, UniformMesh
 
 
 def _field(periodic: tuple[bool, ...], num_components: int = 1) -> Field:
     return Field(
-        ndim=2,
-        lower_bound=(0.0, 0.0),
-        upper_bound=(1.0, 1.0),
-        num_gridpoints=(11, 9),
+        UniformMesh(
+            ndim=2,
+            lower_bound=(0.0, 0.0),
+            upper_bound=(1.0, 1.0),
+            num_gridpoints=(11, 9),
+            periodic=periodic,
+        ),
         num_components=num_components,
-        periodic=periodic,
     )
 
 

@@ -15,8 +15,6 @@ see ``profiled.py``.
 from __future__ import annotations
 
 import argparse
-import itertools
-import resource
 import time
 
 import numpy as np
@@ -29,32 +27,25 @@ from patchwork.spaces.distributed_nodes import DistributedNodes
 S = 0.1
 
 
-def boxes(lo: int, hi: int, size: int, ndim: int) -> list[tuple]:
-    """The box ``[lo, hi)^ndim`` cut into boxes of at most ``size`` per axis."""
-    edges = list(range(lo, hi, size)) + [hi]
-    pieces = list(zip(edges[:-1], edges[1:], strict=True))
-    return [tuple(p) for p in itertools.product(pieces, repeat=ndim)]
-
-
-def hierarchy(ndim: int, n: int, nlevels: int, placement: str = "all") -> AMRHierarchy:
+def hierarchy(
+    ndim: int, n: int, nlevels: int, placement: str = "all", box: int = 64
+) -> AMRHierarchy:
     """Levels covering the middle half of the patch below, as in the AMReX driver.
 
-    Under MPI with ``placement="balanced"`` every level is cut into patches of at most
-    64 cells per axis, spread over the ranks (as AMReX's boxes).
+    With a ``placement`` other than ``"all"`` every level is cut into patches of at most
+    ``box`` cells per axis, spread over the ranks (as AMReX's boxes).
     """
     split = placement != "all"
+    levels = profiled.nested(n, nlevels, box if split else 2**nlevels * n, ndim)
     mesh = AMRHierarchy(
         base_shape=(n,) * ndim,
         bounds=((0.0, 1.0),) * ndim,
-        base_boxes=boxes(0, n, 64, ndim) if split else None,
-        placement=placement,
+        base_boxes=levels[0] if split else None,
+        placement=profiled.placement(placement, levels, MPI.COMM_WORLD.Get_size()),
     )
-    lo, hi = 0, n
     for level in range(1, nlevels):
-        quarter = (hi - lo) // 4
-        lo, hi = 2 * (lo + quarter), 2 * (hi - quarter)
-        for box in boxes(lo, hi, 64, ndim) if split else [((lo, hi),) * ndim]:
-            mesh.add_patch(level=level, box=box)
+        for patch in levels[level]:
+            mesh.add_patch(level=level, box=patch)
     return mesh
 
 
@@ -175,11 +166,6 @@ def gaussian_error(points: np.ndarray, result: np.ndarray) -> float:
     return best
 
 
-def peak_mb() -> float:
-    """Peak resident memory of the process (Linux: kB)."""
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-
-
 def nodal_sources(args: argparse.Namespace, solver: NodalPoisson) -> tuple:
     """The solve of a nodal solver, its points and the arguments of the solves.
 
@@ -200,9 +186,9 @@ def nodal_sources(args: argparse.Namespace, solver: NodalPoisson) -> tuple:
 
 def run(args: argparse.Namespace, comm) -> dict:
     """Build the hierarchy and the solver, solve ``repeats + 1`` times; the JSON line."""
-    baseline = peak_mb()
+    baseline = profiled.peak_mb()
     start = time.perf_counter()
-    mesh = hierarchy(args.ndim, args.n, args.nlevels, args.placement)
+    mesh = hierarchy(args.ndim, args.n, args.nlevels, args.placement, args.box)
     data = time.perf_counter() - start
 
     work = profiled.cells(mesh)
@@ -280,7 +266,7 @@ def run(args: argparse.Namespace, comm) -> dict:
         error = max(comm.allgather(float(differences.max(initial=0.0))))
 
     # as AMReX reports it: the largest peak of one rank, not the sum
-    peaks = comm.allgather(peak_mb())
+    peaks = comm.allgather(profiled.peak_mb())
     return {
         "mode": args.mode,
         "backend": args.backend,

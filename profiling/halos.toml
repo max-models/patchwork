@@ -5,7 +5,8 @@
 #   scope-profiler jobs run profiling/halos.toml --upload                   # all four variants
 #   scope-profiler jobs run profiling/halos.toml --variant 2d_weak --upload
 #
-# Weak scaling grows the cells per axis by ranks**(1/d) (--weak).
+# Weak scaling grows the cells per axis by ranks**(1/d) (--weak). The strong cases have at least
+# two patches for each of 512 ranks, the weak ones about 70 per rank.
 #
 # Every rank count runs patchwork and AMReX (benchmarks/amrex/cpp, with the same regions), as
 # variants of one run size (np4 · patchwork, np4 · amrex): set AMREX_BENCH_DIR to the
@@ -15,39 +16,50 @@
 [case]
 label = "halos"
 name = "Halos and restriction"
-description = "exchange_halos and restrict of a cell field on a base level and a fine level of many patches (placement balanced)."
+description = "exchange_halos and restrict of a cell field on a base level and a fine level of many patches, all levels placed along a Hilbert curve."
 command = ["python", "{case_dir}/run_code.py", "--profile-out", "{profile}", "{args}"]
 # the AMReX runs write one trace per rank: merged into the profile after each run
-postprocess = ["python", "{case_dir}/run_code.py", "--merge", "{run_dir}", "{profile}"]
+postprocess = ["python", "{case_dir}/run_code.py", "--merge", "{run_dir}", "{profile}", "{args}"]
 inputs = ["../benchmarks/amrex/bench_mesh.py", "../benchmarks/amrex/profiled.py", "../benchmarks/amrex/run_code.py"]
 env = { OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1" }
 metadata = { benchmark = "B4" }
 
 [variants.2d_strong]
 name = "Halos and restriction in 2D, strong scaling"
-args = ["--ndim", "2", "--n", "512", "--tile", "16"]
+args = ["--ndim", "2", "--n", "1024", "--tile", "16", "--box", "16"]
 [variants.2d_weak]
 name = "Halos and restriction in 2D, weak scaling"
-args = ["--ndim", "2", "--n", "512", "--tile", "16", "--weak"]
+args = ["--ndim", "2", "--n", "256", "--tile", "32", "--box", "64", "--weak"]
 [variants.3d_strong]
 name = "Halos and restriction in 3D, strong scaling"
-args = ["--ndim", "3", "--n", "64", "--tile", "8"]
+args = ["--ndim", "3", "--n", "128", "--tile", "16", "--box", "16"]
 [variants.3d_weak]
 name = "Halos and restriction in 3D, weak scaling"
-args = ["--ndim", "3", "--n", "64", "--tile", "8", "--weak"]
+args = ["--ndim", "3", "--n", "64", "--tile", "16", "--box", "32", "--weak"]
 
 [[launch]]
 ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
 args = ["--code", "patchwork", "--driver", "bench_mesh",
-        "--mode", "halo", "--placement", "balanced", "--repeats", "20"]
-sbatch = { time = "00:15:00" }
+        "--mode", "halo", "--placement", "hilbert", "--repeats", "20"]
+sbatch = { time = "00:10:00" }
 metadata = { code = "patchwork" }
+
+# the same cores with 4 threads per rank: at most 64 ranks, so one node of 256 cores holds them
+# (the preset's node count is worked out from the ranks alone)
+[[launch]]
+ntasks = [1, 2, 4, 8, 16, 32, 64]
+args = ["--code", "patchwork", "--driver", "bench_mesh",
+        "--mode", "halo", "--placement", "hilbert", "--repeats", "20"]
+sbatch = { time = "00:10:00", cpus_per_task = 4 }
+# srun does not pass on the job's cpus-per-task, and Open MPI's mpirun binds a rank to one core
+env = { OMP_NUM_THREADS = "4", SRUN_CPUS_PER_TASK = "4", OMPI_MCA_hwloc_base_binding_policy = "none", PRTE_MCA_hwloc_default_binding_policy = "none" }
+metadata = { code = "patchwork", threads = "4 threads" }
 
 [[launch]]
 ntasks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
 args = ["--code", "amrex", "--driver", "bench_mesh",
-        "--mode", "halo", "--placement", "balanced", "--repeats", "20"]
-sbatch = { time = "00:15:00" }
+        "--mode", "halo", "--placement", "hilbert", "--repeats", "20"]
+sbatch = { time = "00:10:00" }
 metadata = { code = "amrex" }
 
 [store]
