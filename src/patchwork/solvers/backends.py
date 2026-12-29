@@ -50,6 +50,7 @@ import itertools
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib import import_module
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import cunumpy as xp
@@ -1423,11 +1424,20 @@ BACKENDS: dict[str, type[Backend]] = {
     for backend in (LUBackend, PetscBackend, FFTBackend, AutoBackend, AMGBackend)
 }
 
+#: Backends whose module registers them in `BACKENDS` on import, by name; imported
+#: on the first lookup so the import does not have to come first.
+LAZY_BACKENDS: dict[str, str] = {
+    "multigrid": "patchwork.solvers.multigrid",
+    "distributed-multigrid": "patchwork.solvers.distributed_multigrid",
+}
+
 
 def backend_of(backend: str | Backend) -> Backend:
     """A backend from its name (with its default options), or the backend itself."""
     if isinstance(backend, Backend):
         return backend
+    if backend not in BACKENDS and backend in LAZY_BACKENDS:
+        import_module(LAZY_BACKENDS[backend])
     if backend not in BACKENDS:
         raise ValueError(
             f"backend must be one of {sorted(BACKENDS)} or a Backend, got {backend!r}"

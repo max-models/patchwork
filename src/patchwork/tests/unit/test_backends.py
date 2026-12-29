@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 import scipy.sparse.linalg
@@ -270,6 +273,8 @@ def test_backends_by_name_and_by_instance() -> None:
     assert isinstance(backend_of("fft"), FFTBackend)
     assert isinstance(backend_of("auto"), AutoBackend)
     assert isinstance(backend_of("petsc"), PetscBackend)
+    assert backend_of("multigrid").name == "multigrid"
+    assert backend_of("distributed-multigrid").name == "distributed-multigrid"
     custom = FFTBackend(workers=1)
     assert backend_of(custom) is custom
     assert "workers=1" in repr(custom)
@@ -279,6 +284,24 @@ def test_backends_by_name_and_by_instance() -> None:
         backend_of("mumps")
     with pytest.raises(NotImplementedError):
         Backend().setup(NodalPoisson(_mesh((4,))).system)
+
+
+def test_every_backend_name_works_in_a_fresh_process() -> None:
+    """The multigrid modules register themselves on import; a lookup imports them."""
+    script = (
+        "from patchwork import AMRHierarchy, NodalPoisson\n"
+        "for name in ('multigrid', 'distributed-multigrid'):\n"
+        "    solver = NodalPoisson(AMRHierarchy(base_shape=(8, 8)), backend=name)\n"
+        "    assert solver.backend.name == name\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_a_mesh_without_unknowns_needs_no_backend() -> None:
