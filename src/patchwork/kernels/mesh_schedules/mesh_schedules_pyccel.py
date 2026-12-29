@@ -8,8 +8,9 @@ prefers. Loaded by `patchwork.kernels.mesh_schedules`; used by
 Three axes: a 1D or 2D hierarchy is passed as 3D with one cell along each missing
 axis (``ndim`` says how many are real). ``levels`` and ``boxes`` ``(n, 3, 2)`` are
 the patches (half-open cell boxes on their levels), ordered by level and then box as
-`AMRHierarchy.patches`; ``base_shape``, ``periodic`` and ``nodal`` (whether the
-field's points are nodes along an axis) are per axis. A point of a patch is numbered
+`AMRHierarchy.patches`; ``ratios`` ``(levels, 3)`` are the cells of each level along one
+of the level below, per axis (row 0 is not used); ``base_shape``, ``periodic`` and
+``nodal`` (whether the field's points are nodes along an axis) are per axis. A point of a patch is numbered
 by its index, in C order, in the patch's *storage box*: its own points (the cells,
 with one more along the nodal axes) and ``width`` more on every side along the real
 axes, as the field's storage when the patch is on one rank. The points of the field
@@ -33,8 +34,8 @@ negative), as patchwork's halo exchange fills them:
 ``what & 2``: the restriction: ``restrict_target`` rows ``(coarse patch, coarse
 point, fine patch)`` for every own point of a coarse patch under a finer patch
 (across periodic faces too), ``restrict_samples`` the fine points whose mean it
-takes: the coinciding one along the nodal axes, ``ratio`` of them along the others
-(the first ``ratio ** cell axes`` columns, in C order).
+takes: the coinciding one along the nodal axes, the ratio of them along the others
+(the first columns, as many as the product of those ratios, in C order).
 
 ``counts`` gets the number of rows of ``same``, the interpolation, ``slots`` and the
 restriction. Rows beyond an output's capacity (its first extent) are counted but
@@ -164,7 +165,6 @@ def _in_domain(
             ):
                 return 0
         return 1
-    scale = level_shape[level, 0] // base_shape[0]
     cell = np.zeros(3, dtype=np.int64)
     for corner in range(8):
         valid = 1
@@ -177,7 +177,7 @@ def _in_domain(
                 v = v % level_shape[level, k]
             elif v < 0 or v >= level_shape[level, k]:
                 valid = 0
-            cell[k] = v // scale if k < ndim else 0
+            cell[k] = v // (level_shape[level, k] // base_shape[k]) if k < ndim else 0
         if valid == 1:
             if (
                 domain[(cell[0] * base_shape[1] + cell[1]) * base_shape[2] + cell[2]]
@@ -233,7 +233,7 @@ def mesh_schedules(
     ndim: int,
     levels: "int[:]",
     boxes: "int[:,:,:]",
-    ratio: int,
+    ratios: "int[:,:]",
     base_shape: "int[:]",
     periodic: "int[:]",
     nodal: "int[:]",
@@ -271,11 +271,11 @@ def mesh_schedules(
     bin_count = np.ones((nlevels, 3), dtype=np.int64)
     bin_offset = np.zeros(nlevels + 1, dtype=np.int64)
     box = np.zeros((2, 3), dtype=np.int64)
-    scale = 1
     for level in range(nlevels):
         for k in range(ndim):
-            level_shape[level, k] = base_shape[k] * scale
-        scale = scale * ratio
+            level_shape[level, k] = base_shape[k]
+            if level > 0:
+                level_shape[level, k] = level_shape[level - 1, k] * ratios[level, k]
         for k in range(3):
             # the mean extent of the level's patches, rounded up
             extent = 0
@@ -342,7 +342,6 @@ def mesh_schedules(
     # the periodic images of a level: shifts by up to ``periods`` periods along each axis,
     # more than one where the halo (or the coarse points the interpolation of the level
     # above looks for, ``reach`` beyond the domain) is wider than the axis
-    reach = max(width, (width + ratio - 1) // ratio + 3)
     periods = np.zeros((nlevels, 3), dtype=np.int64)
     most = 1
     for level in range(nlevels):
@@ -350,6 +349,8 @@ def mesh_schedules(
         for k in range(ndim):
             if periodic[k] == 1:
                 size = level_shape[level, k]
+                ratio = ratios[min(level + 1, nlevels - 1), k]
+                reach = max(width, (width + ratio - 1) // ratio + 3)
                 periods[level, k] = (size + nodal[k] + reach - 1) // size
                 images = images * (2 * periods[level, k] + 1)
         most = max(most, images)
@@ -406,6 +407,7 @@ def mesh_schedules(
             )
             size = 1
             for k in range(ndim):
+                ratio = ratios[levels[p], k]
                 size = size * ((store[1, k] - 1) // ratio - store[0, k] // ratio + 5)
             widest = max(widest, size)
         from_patch = np.zeros(largest, dtype=np.int64)
@@ -523,6 +525,7 @@ def mesh_schedules(
                                 buffer[0, k] = 0
                                 buffer[1, k] = 1
                             for k in range(ndim):
+                                ratio = ratios[level, k]
                                 buffer[0, k] = (own[0, k] - width) // ratio - 2
                                 buffer[1, k] = (own[1, k] + width - 1) // ratio + 3
                             volume = (
@@ -582,6 +585,7 @@ def mesh_schedules(
                             first[k] = 0
                             fraction[k] = 0.0
                         for k in range(ndim):
+                            ratio = ratios[level, k]
                             if nodal[k] == 1:
                                 at = float(y[k]) / float(ratio)
                             else:
@@ -708,6 +712,7 @@ def mesh_schedules(
             _storage(boxes, nodal, ndim, f, width, store)
             _own(boxes, nodal, f, image)
             for k in range(ndim):
+                ratio = ratios[level, k]
                 image[0, k] = boxes[f, k, 0] // ratio
                 image[1, k] = boxes[f, k, 1] // ratio + nodal[k]
             for k in range(3):
@@ -756,6 +761,7 @@ def mesh_schedules(
                                     lo[k] = y[k]
                                     hi[k] = y[k] + 1
                                 for k in range(ndim):
+                                    ratio = ratios[level, k]
                                     lo[k] = y[k] * ratio
                                     hi[k] = lo[k] + 1
                                     if nodal[k] == 0:

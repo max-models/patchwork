@@ -49,7 +49,7 @@ def locate_points(
         pending = np.flatnonzero(inside & (found < 0))
         if pending.size == 0:
             break
-        index = [fine[axis][pending] // span[level] for axis in range(3)]
+        index = [fine[axis][pending] // span[level, axis] for axis in range(3)]
         offset = [index[axis] - table_corner[level, axis] for axis in range(3)]
         within = np.ones(pending.size, dtype=bool)
         for axis in range(3):

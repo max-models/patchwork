@@ -28,7 +28,7 @@ def leaf_cells(
     patches of one level and shape are taken together.
     """
     ratio, finest, ndim = (
-        hierarchy.refinement_ratio,
+        hierarchy.uniform_ratio("the leaf cells of the composite spaces"),
         hierarchy.max_level,
         hierarchy.ndim,
     )

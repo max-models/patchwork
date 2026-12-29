@@ -307,7 +307,10 @@ fill its rectangle); an unlisted face is grounded.
 - No time integration or particle push: the fluxes of refluxing and the markers are the caller's.
 - The non-cut cell operator has the LU only, on every rank; the cut-cell operator has the
   LU, GMRES, PETSc and row-distributed GMRES paths above.
-- No per-axis or per-level refinement ratios, no non-rectangular patches.
+- A refinement ratio that differs between axes or levels (`refinement_ratio=(2, 1)`,
+  `[2, (4, 1)]`) works on the patches: halos, restriction, regrid, markers and output. The
+  composite spaces and the solvers on them take one ratio for all axes and levels and refuse others.
+- No non-rectangular patches.
 - The edge space is Cartesian only (1D, 2D, 3D); the nodal Poisson solve uses Cartesian control
   volumes also on an $(r, z)$ hierarchy.
 - The Shortley-Weller rows are used only at regular nodes; elsewhere, and for the cell operator,

@@ -122,7 +122,7 @@ def hierarchy_layout(hierarchy: Any) -> tuple:
     )
     return (
         tuple(int(n) for n in hierarchy.base_shape),
-        int(hierarchy.refinement_ratio),
+        hierarchy.refinement_ratio,
         tuple((float(lo), float(hi)) for lo, hi in hierarchy.bounds),
         tuple(bool(flag) for flag in hierarchy.periodic),
         str(getattr(hierarchy, "geometry", "cartesian")),

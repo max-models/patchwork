@@ -409,12 +409,13 @@ def line_of(hierarchy: AMRHierarchy) -> Line:
             "the base boxes leave a gap in the domain: a line is one interval"
         )
     finest = hierarchy.max_level
-    ratio = hierarchy.refinement_ratio
     keys, positions = [], []
     for level in range(finest + 1):
         # the lower nodes of the cells that no finer patch covers, numbered on the finest
         # level, so that a node on two levels is counted once and the order is exact
         x = hierarchy.node_positions(level, 0)
+        (ratio,) = hierarchy.level_ratio(level + 1)
+        (span,) = hierarchy.level_scale(finest, level)
         finer = [p.box[0] for p in hierarchy.patches_at_level(level + 1)]
         for patch in hierarchy.patches_at_level(level):
             ((lower, upper),) = patch.box
@@ -422,7 +423,7 @@ def line_of(hierarchy: AMRHierarchy) -> Line:
             for lo, hi in finer:
                 leaf[max(lo // ratio - lower, 0) : max(hi // ratio - lower, 0)] = False
             i = lower + np.flatnonzero(leaf)
-            keys.append(i * ratio ** (finest - level))
+            keys.append(i * span)
             positions.append(x[i])
     nodes = np.concatenate(positions)[np.argsort(np.concatenate(keys))]
     # the end to the last bit: a marker on the wall is inside on both

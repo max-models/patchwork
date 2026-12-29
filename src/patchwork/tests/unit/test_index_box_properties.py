@@ -49,6 +49,16 @@ def box_pairs(draw: st.DrawFn, valid: bool = False):
     return draw(boxes(ndim, valid)), draw(boxes(ndim, valid))
 
 
+def _refine(box, ratio: int):
+    """``Refine``: the same ratio on every axis."""
+    return _refine_box(box, (ratio,) * len(box))
+
+
+def _coarsen(box, ratio: int):
+    """``Coarsen``: the same ratio on every axis."""
+    return _coarsen_box(box, (ratio,) * len(box))
+
+
 def _cells(box) -> int:
     """``Cells``: prod(hi - lo)."""
     return math.prod(hi - lo for lo, hi in box)
@@ -62,20 +72,20 @@ def _aligned(box, ratio: int) -> bool:
 @given(boxes(), ratios)
 def test_coarsen_refine(box, ratio):
     """``CoarsenRefine``: coarsening a refined box gives it back."""
-    assert _coarsen_box(_refine_box(box, ratio), ratio) == box
+    assert _coarsen(_refine(box, ratio), ratio) == box
 
 
 @given(boxes(), ratios)
 def test_refine_coarsen_iff_aligned(box, ratio):
     """``RefineCoarsen`` and ``RefineCoarsenOnlyIfAligned``."""
-    round_trip = _refine_box(_coarsen_box(box, ratio), ratio)
+    round_trip = _refine(_coarsen(box, ratio), ratio)
     assert (round_trip == box) == _aligned(box, ratio)
 
 
 @given(boxes(), ratios)
 def test_coarsen_floor(box, ratio):
     """``CoarsenFloor``: coarsening rounds every bound down by less than a cell."""
-    back = _refine_box(_coarsen_box(box, ratio), ratio)
+    back = _refine(_coarsen(box, ratio), ratio)
     for (lo, hi), (lo_back, hi_back) in zip(box, back, strict=True):
         assert lo_back <= lo < lo_back + ratio
         assert hi_back <= hi < hi_back + ratio
@@ -84,7 +94,7 @@ def test_coarsen_floor(box, ratio):
 @given(boxes(valid=True), ratios)
 def test_refine_valid(box, ratio):
     """``RefineValid``: a refined box is a box, aligned to the level below."""
-    fine = _refine_box(box, ratio)
+    fine = _refine(box, ratio)
     assert _box(fine, len(box)) == fine
     assert _aligned(fine, ratio)
 
@@ -92,15 +102,15 @@ def test_refine_valid(box, ratio):
 @given(boxes(valid=True), ratios)
 def test_coarsen_valid(box, ratio):
     """``CoarsenValid``: coarsening an aligned box keeps it a box."""
-    aligned = _refine_box(box, ratio)
-    coarse = _coarsen_box(aligned, ratio)
+    aligned = _refine(box, ratio)
+    coarse = _coarsen(aligned, ratio)
     assert _box(coarse, len(box)) == coarse
 
 
 @given(boxes(), ratios)
 def test_cells_refine(box, ratio):
     """``CellsRefine``: a refined box has ratio**ndim times the cells."""
-    assert _cells(_refine_box(box, ratio)) == ratio ** len(box) * _cells(box)
+    assert _cells(_refine(box, ratio)) == ratio ** len(box) * _cells(box)
 
 
 @given(boxes(valid=True))
@@ -113,7 +123,7 @@ def test_shared_self(box):
 def test_shared_refine(pair, ratio):
     """``SharedRefine``: refining both boxes multiplies the shared cells."""
     a, b = pair
-    fine = _shared_cells(_refine_box(a, ratio), _refine_box(b, ratio))
+    fine = _shared_cells(_refine(a, ratio), _refine(b, ratio))
     assert fine == ratio ** len(a) * _shared_cells(a, b)
 
 

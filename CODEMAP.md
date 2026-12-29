@@ -103,6 +103,10 @@ Mesh (`src/patchwork/mesh/`):
   `to_physical`, `to_logical`, `node_positions`), markers (`locate`, `owner`,
   `migrate`, `deposit`, `interpolate`, `accumulate_halos`, `wrap`; physical positions, or
   logical ones of a mapped hierarchy with `logical=True`).
+- The refinement ratio (`mesh/ratios.py`: `normalized_ratio`): an integer, a tuple per axis or
+  either per level. Code asks for `level_ratio(level)` (to the level below) and
+  `level_scale(level, below)`, both per axis; `uniform_ratio(what)` gives the one integer or
+  refuses (the composite spaces, the solvers and the compiled 2D fast paths need it).
 - `Patch` (`mesh/hierarchy.py`): dataclass with `level`, `box`, `ranks`, `comm`;
   `field(name)` gives the patch's mpiarray array (only where `is_local`).
 - `IndexBox`: type alias, half-open integer cell bounds per axis on the patch's level.

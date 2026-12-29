@@ -290,8 +290,8 @@ class TimeStepper:
             ``dt`` is given. Positive and finite.
         time: Initial time of every level (default 0).
         ratio: Number of steps a finer level takes for one of the level below
-            when ``subcycle`` is true (default `AMRHierarchy.refinement_ratio`).
-            A positive integer.
+            when ``subcycle`` is true, a positive integer. By default the refinement
+            ratio between the two levels, the largest of the axes where it differs.
         subcycle: Whether finer levels take ``ratio`` steps of ``dt / ratio``
             (default true). With false every level takes one step of the same
             ``dt``.
@@ -464,12 +464,14 @@ class TimeStepper:
         self.dt = None if dt is None else _positive(dt, "dt")
         initial_time = _finite(time, "time")
         if ratio is None:
-            chosen_ratio = hierarchy.refinement_ratio
+            chosen_ratio = None
         elif _is_integer(ratio) and int(ratio) >= 1:
             chosen_ratio = int(ratio)
         else:
             raise ValueError(f"ratio must be a positive integer, got {ratio!r}")
-        self.ratio = chosen_ratio
+        #: The steps of a finer level for one below; ``None``: the largest refinement
+        #: ratio of the axes between the two levels.
+        self.ratio: int | None = chosen_ratio
         self.subcycle = bool(subcycle)
         if interpolation not in _INTERPOLATIONS:
             raise ValueError(
@@ -885,8 +887,9 @@ class TimeStepper:
         if level >= self.hierarchy.max_level:
             return
         if self.subcycle:
-            fine_dt = dt / self.ratio
-            for substep in range(self.ratio):
+            steps = self.ratio or max(self.hierarchy.level_ratio(level + 1))
+            fine_dt = dt / steps
+            for substep in range(steps):
                 fine_time = time + substep * fine_dt
                 self._step_level(level + 1, fine_time, fine_dt)
         else:

@@ -41,7 +41,8 @@ from methodcard import method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.mesh.halos import _Points
-from patchwork.mesh.hierarchy import _grid_meta, _refine_box
+from patchwork.mesh.hierarchy import _coarsen_box, _grid_meta, _refine_box
+from patchwork.mesh.ratios import Ratio, scale_of_level
 from patchwork.mesh.schedules import flat_field
 
 if TYPE_CHECKING:
@@ -463,10 +464,10 @@ def _centres(hierarchy: AMRHierarchy, level: int) -> list[np.ndarray]:
 
 def _domain_cells(hierarchy: AMRHierarchy, level: int) -> np.ndarray:
     """Which cells of a level are in the domain."""
-    scale = hierarchy.refinement_ratio**level
+    scale = hierarchy.level_scale(level)
     cells = np.zeros(hierarchy.level_shape(level), dtype=bool)
     for patch in hierarchy.patches_at_level(0):
-        cells[tuple(slice(lo * scale, hi * scale) for lo, hi in patch.box)] = True
+        cells[tuple(slice(lo, hi) for lo, hi in _refine_box(patch.box, scale))] = True
     return cells
 
 
@@ -523,10 +524,14 @@ def marker_counts(
     mine = np.ascontiguousarray(found)
     everyone = np.empty_like(mine)
     hierarchy.comm.Allreduce(mine, everyone, op=MPI.SUM)
-    ratio = hierarchy.refinement_ratio
     for level in range(top, -1, -1):
         if level < top:
-            blocks = [part for n in everyone.shape for part in (n // ratio, ratio)]
+            ratio = hierarchy.level_ratio(level + 1)
+            blocks = [
+                part
+                for n, r in zip(everyone.shape, ratio, strict=True)
+                for part in (n // r, r)
+            ]
             axes = tuple(range(1, 2 * everyone.ndim, 2))
             everyone = everyone.reshape(blocks).sum(axis=axes)
         counts[level] = np.where(_domain_cells(hierarchy, level), everyone, 0.0)
@@ -656,9 +661,11 @@ def gradient_tags(
     return tags
 
 
-def _coarsen(mask: np.ndarray, ratio: int) -> np.ndarray:
-    """Which coarse cells hold a true fine cell: ``mask`` over blocks of ``ratio``."""
-    blocks = [part for n in mask.shape for part in (n // ratio, ratio)]
+def _coarsen(mask: np.ndarray, ratio: Sequence[int]) -> np.ndarray:
+    """Which coarse cells hold a true fine cell: ``mask`` over blocks of ``ratio`` (per axis)."""
+    blocks = [
+        part for n, r in zip(mask.shape, ratio, strict=True) for part in (n // r, r)
+    ]
     return np.asarray(mask.reshape(blocks).any(axis=tuple(range(1, 2 * mask.ndim, 2))))
 
 
@@ -702,9 +709,9 @@ def _widen(
     boxes: list[IndexBox],
     shape: tuple[int, ...],
     allowed: np.ndarray | None,
-    min_size: int,
+    min_size: Sequence[int],
 ) -> list[IndexBox]:
-    """Widen the boxes shorter than ``min_size`` into free, allowed cells."""
+    """Widen the boxes shorter than ``min_size`` (per axis) into free, allowed cells."""
     taken = np.zeros(shape, dtype=bool)
     for box in boxes:
         taken[tuple(slice(lo, hi) for lo, hi in box)] = True
@@ -713,7 +720,7 @@ def _widen(
         lows = [lo for lo, _ in box]
         highs = [hi for _, hi in box]
         for axis in range(len(shape)):
-            while highs[axis] - lows[axis] < min_size:
+            while highs[axis] - lows[axis] < min_size[axis]:
                 grew = False
                 for side in (-1, 1):  # the lower side first, then the upper one
                     cell = lows[axis] - 1 if side < 0 else highs[axis]
@@ -792,13 +799,21 @@ def _cut(inside: np.ndarray) -> tuple[int, int]:
     return axis, inside.shape[axis] // 2
 
 
-def _chop(box: Box, max_size: int | None) -> list[Box]:
-    """Cut a box into nearly equal parts of at most ``max_size`` cells per side."""
+def _sides(size: int | Sequence[int], ndim: int) -> tuple[int, ...]:
+    """A side length per axis, from one number for all or one per axis."""
+    sides = tuple(size) if isinstance(size, (tuple, list)) else (size,) * ndim
+    if len(sides) != ndim:
+        raise ValueError(f"expected one side per axis, {ndim} of them, got {size}")
+    return sides  # type: ignore[return-value]
+
+
+def _chop(box: Box, max_size: Sequence[int] | None) -> list[Box]:
+    """Cut a box into nearly equal parts of at most ``max_size`` cells (per axis)."""
     if max_size is None:
         return [box]
     ranges = []
-    for lo, hi in box:
-        parts = -(-(hi - lo) // max_size)
+    for (lo, hi), most in zip(box, max_size, strict=True):
+        parts = -(-(hi - lo) // most)
         edges = [lo + (hi - lo) * k // parts for k in range(parts + 1)]
         ranges.append(list(zip(edges[:-1], edges[1:], strict=True)))
     return [tuple(parts) for parts in itertools.product(*ranges)]
@@ -825,9 +840,9 @@ def _chop(box: Box, max_size: int | None) -> list[Box]:
 def cluster(
     tags: np.ndarray,
     efficiency: float = 0.7,
-    max_size: int | None = None,
+    max_size: int | Sequence[int] | None = None,
     allowed: np.ndarray | None = None,
-    min_size: int = 1,
+    min_size: int | Sequence[int] = 1,
 ) -> list[IndexBox]:
     """Cover the tagged cells with boxes (the Berger-Rigoutsos algorithm).
 
@@ -842,10 +857,12 @@ def cluster(
     Args:
         tags: Booleans, one per cell: a 1D, 2D or 3D array.
         efficiency: The smallest fraction of tagged cells in a box, in (0, 1].
-        max_size: The longest side of a box, in cells; default: no limit.
+        max_size: The longest side of a box, in cells, one number or one per
+            axis; default: no limit.
         allowed: Booleans of the shape of ``tags``: where boxes may go.
             Tagged cells that are not allowed are dropped.
-        min_size: The shortest side a box should have, in cells. A shorter box
+        min_size: The shortest side a box should have, in cells (one number or
+            one per axis). A shorter box
             is widened, one row or column at a time, into cells that are
             allowed and that no other box has, as far as there is room: it
             stays shorter where there is none (the shape of ``tags`` or the
@@ -861,11 +878,15 @@ def cluster(
         raise ValueError("tags must be a 1D, 2D or 3D array")
     if not 0.0 < efficiency <= 1.0:
         raise ValueError(f"efficiency must be in (0, 1], got {efficiency}")
-    if max_size is not None and max_size < 1:
+    longest = None if max_size is None else _sides(max_size, tags.ndim)
+    shortest = _sides(min_size, tags.ndim)
+    if longest is not None and min(longest) < 1:
         raise ValueError(f"max_size must be at least 1, got {max_size}")
-    if min_size < 1:
+    if min(shortest) < 1:
         raise ValueError(f"min_size must be at least 1, got {min_size}")
-    if max_size is not None and min_size > max_size:
+    if longest is not None and any(
+        low > high for low, high in zip(shortest, longest, strict=True)
+    ):
         raise ValueError(f"min_size {min_size} exceeds max_size {max_size}")
     if allowed is not None:
         allowed = np.asarray(allowed, dtype=bool)
@@ -882,7 +903,7 @@ def cluster(
         inside = tags[where]
         fits = allowed is None or bool(allowed[where].all())
         if inside.mean() >= efficiency and fits:
-            boxes.extend(_chop(box, max_size))
+            boxes.extend(_chop(box, longest))
             continue
         axis, cut = _cut(inside)
         lo, hi = box[axis]
@@ -890,8 +911,8 @@ def cluster(
         first[axis] = (lo, lo + cut)
         second[axis] = (lo + cut, hi)
         pending.extend([tuple(second), tuple(first)])  # type: ignore[arg-type]
-    if min_size > 1:
-        boxes = _widen(boxes, tags.shape, allowed, min_size)
+    if max(shortest) > 1:
+        boxes = _widen(boxes, tags.shape, allowed, shortest)
     return sorted(boxes)
 
 
@@ -1137,7 +1158,7 @@ def _new_boxes_2d_raw(
             host: Any = kernel.host_kernel.kernel
             raw = host.get("cpp")
             _BOXES_KERNEL = raw
-        ratio = hierarchy.refinement_ratio
+        ratio = hierarchy.uniform_ratio("the compiled clustering")
         max_size = -1 if max_patch_size is None else max_patch_size // ratio
         boxes_in, levels_in = _grid_meta(hierarchy)
         scratch = _BOX_SCRATCH.get(nlevels)
@@ -1350,11 +1371,14 @@ def new_boxes(
     ``min_patch_size`` is in cells of the new level, ``forbid`` as for
     `AMRHierarchy.regrid`.
     """
-    ratio = hierarchy.refinement_ratio
     periodic = hierarchy.periodic
-    if max_patch_size is not None and max_patch_size < ratio:
+    levels = [level for level, values in tags.items() if values.any()]
+    top = max(levels) + 1 if levels else 0
+    ratios = [hierarchy.level_ratio(level + 1) for level in range(max(top, 1))]
+    largest = max(map(max, ratios))
+    if max_patch_size is not None and max_patch_size < largest:
         raise ValueError(
-            f"max_patch_size must be at least the refinement ratio {ratio}"
+            f"max_patch_size must be at least the refinement ratio {largest}"
         )
     if buffer < 0 or nesting < 0:
         raise ValueError("buffer and nesting must not be negative")
@@ -1376,8 +1400,6 @@ def new_boxes(
     )
     if fast is not None:
         return fast
-    levels = [level for level, values in tags.items() if values.any()]
-    top = max(levels) + 1 if levels else 0
     # each level's tags, grown by the buffer, and the cells a finer level needs
     grown: dict[int, np.ndarray] = {}
     for level in range(top - 1, -1, -1):
@@ -1386,7 +1408,7 @@ def new_boxes(
         if level + 1 in grown:
             # the next level's cells, with the margin of their own nesting
             finer = _grow(grown[level + 1], nesting, periodic, outside=False)
-            level_tags |= _coarsen(finer, ratio)
+            level_tags |= _coarsen(finer, ratios[level])
         grown[level] = _grow(level_tags, buffer, periodic, outside=False) & domain
     boxes: dict[int, list[IndexBox]] = {}
     covered = _domain_cells(hierarchy, 0)
@@ -1397,11 +1419,16 @@ def new_boxes(
         # a cell of this level may be refined only if none of its fine cells is forbidden
         forbidden = _forbidden_cells(hierarchy, forbid, level + 1)
         if forbidden is not None:
-            allowed &= ~_coarsen(forbidden, ratio)
-        max_size = None if max_patch_size is None else max_patch_size // ratio
-        min_size = -(-min_patch_size // ratio)
+            allowed &= ~_coarsen(forbidden, ratios[level])
+        # the sides of a box in cells of this level, per axis where the ratios differ
+        max_size = (
+            None
+            if max_patch_size is None
+            else tuple(max_patch_size // r for r in ratios[level])
+        )
+        min_size = tuple(-(-min_patch_size // r) for r in ratios[level])
         coarse = cluster(grown[level], efficiency, max_size, allowed, min_size)
-        boxes[level + 1] = [_refine_box(box, ratio) for box in coarse]
+        boxes[level + 1] = [_refine_box(box, ratios[level]) for box in coarse]
         covered = np.zeros(hierarchy.level_shape(level + 1), dtype=bool)
         for box in boxes[level + 1]:
             covered[tuple(slice(lo, hi) for lo, hi in box)] = True
@@ -1411,21 +1438,25 @@ def new_boxes(
     return boxes
 
 
-def _refine(mask: np.ndarray, ratio: int) -> np.ndarray:
-    """The fine cells of every true coarse cell: ``mask`` repeated ``ratio`` times per axis."""
-    for axis in range(mask.ndim):
-        mask = np.repeat(mask, ratio, axis=axis)
+def _refine(mask: np.ndarray, ratio: Sequence[int]) -> np.ndarray:
+    """The fine cells of every true coarse cell: ``mask`` repeated ``ratio`` times (per axis)."""
+    for axis, times in enumerate(ratio):
+        mask = np.repeat(mask, times, axis=axis)
     return mask
 
 
-def _blocks(mask: np.ndarray, size: int) -> np.ndarray:
-    """Which aligned blocks of ``size`` cells per axis hold a true cell (a partial last block counts)."""
-    padded = np.zeros([-(-n // size) * size for n in mask.shape], dtype=bool)
+def _blocks(mask: np.ndarray, size: Sequence[int]) -> np.ndarray:
+    """Which aligned blocks of ``size`` cells (per axis) hold a true cell (a partial last block counts)."""
+    padded = np.zeros(
+        [-(-n // s) * s for n, s in zip(mask.shape, size, strict=True)], dtype=bool
+    )
     padded[tuple(slice(0, n) for n in mask.shape)] = mask
     return _coarsen(padded, size)
 
 
-def _block_cells(blocks: np.ndarray, size: int, shape: tuple[int, ...]) -> np.ndarray:
+def _block_cells(
+    blocks: np.ndarray, size: Sequence[int], shape: tuple[int, ...]
+) -> np.ndarray:
     """The cells of the true blocks, cut to ``shape``."""
     cells = _refine(blocks, size)
     return cells[tuple(slice(0, n) for n in shape)]
@@ -1473,20 +1504,22 @@ def quadtree_boxes(
     pieces as `cluster` does. ``block_size`` is in cells of the new level and
     must be a multiple of the refinement ratio.
     """
-    ratio = hierarchy.refinement_ratio
     periodic = hierarchy.periodic
-    if int(block_size) != block_size or block_size < ratio or block_size % ratio:
-        raise ValueError(
-            f"block_size must be a multiple of the refinement ratio {ratio}, "
-            f"got {block_size}"
-        )
+    levels = [level for level, values in tags.items() if values.any()]
+    top = max(levels) + 1 if levels else 0
+    ratios = [hierarchy.level_ratio(level + 1) for level in range(max(top, 1))]
+    for ratio in sorted({r for one in ratios for r in one}):
+        if int(block_size) != block_size or block_size < ratio or block_size % ratio:
+            raise ValueError(
+                f"block_size must be a multiple of the refinement ratio {ratio}, "
+                f"got {block_size}"
+            )
     if buffer < 0 or nesting < 0:
         raise ValueError("buffer and nesting must not be negative")
     if min_patch_size < 1:
         raise ValueError("min_patch_size must be at least 1")
-    size = int(block_size) // ratio  # a block of level k + 1, in cells of level k
-    levels = [level for level, values in tags.items() if values.any()]
-    top = max(levels) + 1 if levels else 0
+    # a block of level k + 1, in cells of level k, per axis
+    sizes = [tuple(int(block_size) // r for r in ratio) for ratio in ratios]
     # top down: the blocks each level needs, for its own tags and the finer blocks
     refined: dict[int, np.ndarray] = {}  # level k + 1 -> its blocks, over level k
     margin: np.ndarray | None = None  # cells of level k the finer blocks need
@@ -1499,26 +1532,26 @@ def quadtree_boxes(
             outside=False,
         )
         if margin is not None:
-            need |= _coarsen(margin, ratio)
+            need |= _coarsen(margin, ratios[level])
         need &= domain
-        refined[level + 1] = _blocks(need, size)
-        cells = _block_cells(refined[level + 1], size, domain.shape) & domain
+        refined[level + 1] = _blocks(need, sizes[level])
+        cells = _block_cells(refined[level + 1], sizes[level], domain.shape) & domain
         margin = _grow(cells, nesting, periodic, outside=False)
     # bottom up: each needed block, cut to the cells where its level may go
     boxes: dict[int, list[IndexBox]] = {}
     covered = _domain_cells(hierarchy, 0)
-    min_size = -(-min_patch_size // ratio)
     for level in range(top):
+        min_size = tuple(-(-min_patch_size // r) for r in ratios[level])
         domain = _domain_cells(hierarchy, level)
         allowed = _shrink(covered | ~domain, nesting, periodic) & covered
         forbidden = _forbidden_cells(hierarchy, forbid, level + 1)
         if forbidden is not None:
-            allowed &= ~_coarsen(forbidden, ratio)
+            allowed &= ~_coarsen(forbidden, ratios[level])
         found: list[IndexBox] = []
         for index in zip(*np.nonzero(refined[level + 1]), strict=True):
             block = tuple(
                 (int(m) * size, min((int(m) + 1) * size, n))
-                for m, n in zip(index, domain.shape, strict=True)
+                for m, n, size in zip(index, domain.shape, sizes[level], strict=True)
             )
             inside = allowed[tuple(slice(lo, hi) for lo, hi in block)]
             if inside.all():
@@ -1536,18 +1569,23 @@ def quadtree_boxes(
             found.extend(parts)
         if not found:
             break
-        boxes[level + 1] = [_refine_box(box, ratio) for box in sorted(found)]
+        boxes[level + 1] = [_refine_box(box, ratios[level]) for box in sorted(found)]
         covered = np.zeros(hierarchy.level_shape(level + 1), dtype=bool)
         for box in boxes[level + 1]:
             covered[tuple(slice(lo, hi) for lo, hi in box)] = True
     return boxes
 
 
-def _curve_keys(items: list[tuple], ratio: int, curve: str) -> list[int]:
+def _curve_keys(items: list[tuple], ratio: Ratio, curve: str) -> list[int]:
     """The key of every ``(level, n, box)`` on a curve: its lower corner in finest cells."""
     top = max(level for level, _, _ in items)
+    ndim = len(items[0][2])
+    scales = [scale_of_level(ratio, ndim, top, level) for level in range(top + 1)]
     corners = np.array(
-        [[lo * ratio ** (top - level) for lo, _ in box] for level, _, box in items],
+        [
+            [lo * scale for (lo, _), scale in zip(box, scales[level], strict=True)]
+            for level, _, box in items
+        ],
         dtype=np.uint64,
     )
     if corners.shape[1] == 1:  # 1D: the curve is the axis
@@ -1594,14 +1632,15 @@ def curve_ranks(
     size: int,
     *,
     curve: str = "morton",
-    ratio: int = 2,
+    ratio: Ratio = 2,
     load: Sequence[float] | None = None,
     weights: Mapping[int, Sequence[float]] | None = None,
 ) -> dict[int, list[int]]:
     """The rank of each box: the boxes of all levels along a space-filling curve, cut into ``size`` runs.
 
-    ``boxes`` maps a level to its boxes. Every box gets the key of its lower
-    corner, in cells of the finest level, on the ``curve``: ``"morton"`` (the
+    ``boxes`` maps a level to its boxes, ``ratio`` is `AMRHierarchy.refinement_ratio`.
+    Every box gets the key of its lower corner, in cells of the finest level, on the
+    ``curve``: ``"morton"`` (the
     Z-order curve) or ``"hilbert"`` (without the Z's jumps, so that the run of
     a rank is more compact). Boxes close in space are close on the curve
     whatever their level, and a box comes before the finer boxes at the same
@@ -1731,7 +1770,6 @@ def box_costs(
             for rank in patch.ranks:
                 load[rank] += measured_weight(0, patch.box) / len(patch.ranks)
         return weights, load
-    ratio = hierarchy.refinement_ratio
     top = max(boxes, default=0)
     leaf_cost = {}
     for level in range(top + 1):
@@ -1746,7 +1784,8 @@ def box_costs(
             )
         leaf = np.ones(shape, dtype=bool)
         for box in boxes.get(level + 1, ()):
-            leaf[tuple(slice(lo // ratio, hi // ratio) for lo, hi in box)] = False
+            under = _coarsen_box(box, hierarchy.level_ratio(level + 1))
+            leaf[tuple(slice(lo, hi) for lo, hi in under)] = False
         leaf_cost[level] = np.where(leaf, values, 0.0)
 
     def weight(level: int, box: IndexBox) -> float:

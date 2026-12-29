@@ -74,7 +74,6 @@ class Accumulation:
             raise NotImplementedError("the scatter-add is for node-centered fields")
         self._hierarchy = hierarchy
         self._name = name
-        ratio = hierarchy.refinement_ratio
         finest = hierarchy.max_level
         periodic = hierarchy.periodic
         lattice = np.asarray(hierarchy.level_shape(finest), dtype=np.int64)
@@ -89,7 +88,9 @@ class Accumulation:
             -1,
             dtype=np.int32,
         )
-        span = np.array([ratio ** (finest - patch.level) for patch in patches])
+        span = np.array(
+            [hierarchy.level_scale(finest, patch.level) for patch in patches]
+        )
         lower = np.array([[lo for lo, _ in patch.box] for patch in patches])
         sizes = np.array([hierarchy.level_shape(patch.level) for patch in patches])
         extent = np.array([[hi - lo for lo, hi in patch.box] for patch in patches])
@@ -98,7 +99,7 @@ class Accumulation:
         ):  # coarse to fine: the finest paints last
             axes = []
             for axis, (lo, hi) in enumerate(patch.box):
-                index = np.arange(lo, hi + 1) * span[number]
+                index = np.arange(lo, hi + 1) * span[number, axis]
                 axes.append(index % lattice[axis] if periodic[axis] else index)
             table[np.ix_(*axes)] = number
 
@@ -139,7 +140,7 @@ class Accumulation:
             number = numbers[which]
             key = []
             for axis in range(ndim):
-                value = (lower[number, axis] + node[axis]) * span[number]
+                value = (lower[number, axis] + node[axis]) * span[number, axis]
                 key.append(value % lattice[axis] if periodic[axis] else value)
             owner = table[tuple(key)].astype(np.int64)
             if (owner < 0).any():
@@ -148,7 +149,7 @@ class Accumulation:
                 )
             target = []
             for axis in range(ndim):
-                at = key[axis] // span[owner]
+                at = key[axis] // span[owner, axis]
                 if periodic[axis]:
                     # a node on the seam has two copies in a patch that spans it, at
                     # the start and at the end of the axis: the upper one is the owner

@@ -193,6 +193,7 @@ class CompositeCells:
         With ``change`` (the old cells and the patches that moved since) the arrays
         that the old cells have are taken over outside the region of the move.
         """
+        hierarchy.uniform_ratio("CompositeCells")
         self.hierarchy = hierarchy
         finest = hierarchy.max_level
         self.mapped = bool(hierarchy.mapped)
@@ -223,7 +224,7 @@ class CompositeCells:
             coarsest = [patch.level == 0 for patch in hierarchy.patches]
             base = int(sizes[coarsest].prod(axis=1).sum())
             # a fine patch lies over whole cells of the level below
-            under = hierarchy.refinement_ratio**hierarchy.ndim
+            under = hierarchy.uniform_ratio("CompositeCells") ** hierarchy.ndim
             self._cache["count"] = cells - (cells - base) // under
         return self._cache["count"]
 
@@ -260,7 +261,10 @@ class CompositeCells:
         """The leaf cell over every finest-lattice cell, -1 outside the domain."""
         if "owner" not in self._cache:
             hierarchy = self.hierarchy
-            finest, ratio = hierarchy.max_level, hierarchy.refinement_ratio
+            finest, ratio = (
+                hierarchy.max_level,
+                hierarchy.uniform_ratio("CompositeCells"),
+            )
             shape = hierarchy.level_shape(finest)
             small = int(np.prod(shape)) < np.iinfo(np.int32).max
             owner = np.full(
