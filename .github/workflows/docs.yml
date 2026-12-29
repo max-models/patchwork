@@ -62,6 +62,11 @@ jobs:
         examples/virtual-cathode/index.html
         examples/pierce-gun/index.html
         examples/emitter-tip/index.html
+        examples/anisotropic-heat/index.html
+        examples/cut-cells/index.html
+        examples/composite-heat/index.html
+        examples/convection/index.html
+        examples/double-slit/index.html
         examples/01-first-hierarchy/index.html
         examples/getting-started/index.html
         examples/gather-and-scatter/index.html
