@@ -393,6 +393,66 @@ def test_the_block_multigrid_says_when_it_does_not_converge() -> None:
             block.solve(np.ones(SHAPE))
 
 
+@pytest.mark.parametrize("periodic", [False, True])
+def test_the_block_multigrid_graph_gives_the_gpu_solution(periodic: bool) -> None:
+    """The captured V-cycle on the real GPU against a direct solve of the assembled rows."""
+    cupy = pytest.importorskip("cupy")
+    if "fake" in cupy.__version__:
+        pytest.skip("cunumpy's fake CuPy cannot compile CUDA kernels")
+    try:
+        if not cupy.cuda.runtime.getDeviceCount():
+            pytest.skip("no CUDA device")
+    except cupy.cuda.runtime.CUDARuntimeError:
+        pytest.skip("no CUDA device")
+    if not xp.is_gpu(xp.zeros(1)):
+        pytest.skip("run with CUNUMPY_BACKEND=cupy")
+    from scipy.sparse.linalg import spsolve
+
+    shape = (33, 33)
+    periodic_axes = (periodic, False)
+    faces = {
+        "y_lower": Dirichlet(0.5),
+        "y_upper": Neumann(-0.2),
+    }
+    if not periodic:
+        faces.update({"x_lower": Dirichlet(0.5), "x_upper": Dirichlet(-0.5)})
+    block = BlockPoisson(
+        _layout(shape, periodic=periodic_axes),
+        ((0.0, 1.0), (0.0, 1.0)),
+        periodic=periodic_axes,
+        faces=faces,
+        backend=BlockMultigridBackend(coarsest_nodes=30),
+    )
+    system = block.system
+    x, y = np.meshgrid(
+        np.linspace(0, 1, shape[0]), np.linspace(0, 1, shape[1]), indexing="ij"
+    )
+    source = np.exp(-((x - 0.4) ** 2 + (y - 0.6) ** 2) / 0.02)
+    expected = spsolve(
+        block.matrix.tocsc(), np.asarray(block.right_hand_side(source)).ravel()
+    ).reshape(shape)
+    device = block.solve(xp.asarray(source))
+    assert xp.is_gpu(device)
+    if not periodic:
+        assert system._graph is not None and system._graph[0].captured
+    assert system._coarsest.on_device
+    np.testing.assert_allclose(
+        xp.to_numpy(device), expected, rtol=0, atol=1e-8 * abs(expected).max()
+    )
+    # a second right-hand side reuses the graph
+    other = source * (1.0 + x)
+    expected_other = spsolve(
+        block.matrix.tocsc(), np.asarray(block.right_hand_side(other)).ravel()
+    ).reshape(shape)
+    result = block.solve(xp.asarray(other))
+    np.testing.assert_allclose(
+        xp.to_numpy(result),
+        expected_other,
+        rtol=0,
+        atol=1e-8 * abs(expected_other).max(),
+    )
+
+
 @pytest.mark.skipif(
     MPIRUN is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
