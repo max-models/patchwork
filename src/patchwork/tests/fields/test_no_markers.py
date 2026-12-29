@@ -4,7 +4,7 @@ import cunumpy as xp
 import numpy as np
 import pytest
 
-from patchwork import Field
+from patchwork import Field, UniformMesh
 from patchwork.fields._types import BlockGrid
 from patchwork.fields.edges import CUBIC_EDGES, QUADRATIC_EDGES, WHITNEY
 from patchwork.fields.splines import CLAMPED_SPLINES, SPLINES
@@ -81,12 +81,14 @@ def test_wrong_shapes_are_refused_without_markers(weighting):
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 def test_field_gather_at_no_positions(weighting, ndim):
     field = Field(
-        ndim=ndim,
-        lower_bound=(0.0,) * ndim,
-        upper_bound=(1.0,) * ndim,
-        num_gridpoints=SHAPE[:ndim],
+        UniformMesh(
+            ndim=ndim,
+            lower_bound=(0.0,) * ndim,
+            upper_bound=(1.0,) * ndim,
+            num_gridpoints=SHAPE[:ndim],
+            num_ghost_points=2,
+        ),
         num_components=2,
-        num_ghost_points=2,
     )
     gathered = field.gather(xp.zeros((ndim, 0)), weighting)
     assert gathered.shape == (2, 0)

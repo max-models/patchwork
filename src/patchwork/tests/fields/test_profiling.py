@@ -7,7 +7,7 @@ import pytest
 import scope_profiler as sp
 from maybempi import MPI
 
-from patchwork import Field
+from patchwork import Field, UniformMesh
 
 # the profiler gathers its results on rank 0 under MPI
 pytestmark = pytest.mark.skipif(
@@ -27,7 +27,9 @@ def _fresh_profiler(monkeypatch):
 def _region_names(**setup_kwargs) -> set[str]:
     sp.setup(output=None, **setup_kwargs)
     # an application region, recorded either way
-    field = Field(ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=5)
+    field = Field(
+        UniformMesh(ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=5)
+    )
     with sp.region("user.run"):
         field.scatter(np.array([[0.3]]), 1.0)
     results = sp.finalize(verbose=False, return_results=True)
