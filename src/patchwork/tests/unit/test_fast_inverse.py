@@ -268,6 +268,19 @@ def test_a_composed_map_with_its_own_inverse_keeps_it() -> None:
     assert inverse.around == [] and inverse.remaining is None
 
 
+def test_a_composed_map_can_switch_the_table_off() -> None:
+    class Never(TokamakMap):
+        """A tokamak without a table."""
+
+        table_after = None
+
+    plane = Never(2)
+    for mapping in (plane, Torus(plane)):
+        inverse = fast.FastInverse(mapping, mapping.bounds, mapping.periodic)
+        assert inverse.remaining is None
+    assert TokamakMap(2).table_after is not None
+
+
 class Bent(Ring):
     """A ring whose formula and kinks a test chooses."""
 
@@ -294,7 +307,7 @@ def test_a_map_without_a_good_table_keeps_its_own_inverse(mapping) -> None:
     inverse.remaining = 1
     logical = (np.array([0.5, 0.61]), np.array([1.0, 2.0]))
     points = mapping.physical(logical)
-    found = inverse(points, (12, 24))
+    found = inverse(points, lambda: (12, 24))
     assert inverse.table is None and inverse.remaining is None
     np.testing.assert_array_equal(found, mapping.inverse(points))
 

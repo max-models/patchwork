@@ -1639,7 +1639,7 @@ class AMRHierarchy:
                 )
             given = tuple(np.asarray(values, dtype=float) for values in coordinates)
             logical = list(
-                self._point_inverse()(given, self.level_shape(self.max_level))
+                self._point_inverse()(given, lambda: self.level_shape(self.max_level))
             )
             for axis, flag in enumerate(self.periodic):
                 if flag:

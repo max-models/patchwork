@@ -8,6 +8,7 @@ that error to rounding, for one more evaluation of the map.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -108,6 +109,8 @@ class FastInverse:
         self.table: TableMap | None = None
         #: The points still to come before the table is built, None for never.
         self.remaining = table_after(mapping)
+        if any(outer.table_after is None for outer in self.around):
+            self.remaining = None
 
     def _by_table(
         self, table: TableMap, points: np.ndarray, faces: tuple[int, ...]
@@ -173,7 +176,7 @@ class FastInverse:
         return table if np.mean(again) <= 0.01 else None
 
     def _inverse(
-        self, physical: tuple[Any, ...], faces: tuple[int, ...]
+        self, physical: tuple[Any, ...], faces: Callable[[], tuple[int, ...]]
     ) -> tuple[Any, ...]:
         """The logical points of the 2D map inside."""
         if self.table is None and self.remaining is not None:
@@ -186,20 +189,22 @@ class FastInverse:
         points = np.stack([np.ravel(values) for values in physical]).astype(float)
         logical = np.empty_like(points)
         again = np.empty(points.shape[1], dtype=bool)
+        lattice = faces()
         for start in range(0, points.shape[1], PIECE):
             part = slice(start, start + PIECE)
             piece = np.ascontiguousarray(points[:, part])
-            logical[:, part], again[part] = self._by_table(self.table, piece, faces)
+            logical[:, part], again[part] = self._by_table(self.table, piece, lattice)
         if again.any():
             logical[:, again] = _stacked(self.mapping.inverse, points[:, again])
         return tuple(values.reshape(np.shape(physical[0])) for values in logical)
 
     def __call__(
-        self, physical: tuple[Any, ...], faces: tuple[int, ...]
+        self, physical: tuple[Any, ...], faces: Callable[[], tuple[int, ...]]
     ) -> tuple[Any, ...]:
         """The logical points of physical ones, one array per axis.
 
-        ``faces`` is the number of cells of the finest level along each axis.
+        ``faces()`` is the number of cells of the finest level along each axis, asked for
+        only if there is a table.
         """
         outside: tuple[Any, ...] = ()
         for outer in self.around:
