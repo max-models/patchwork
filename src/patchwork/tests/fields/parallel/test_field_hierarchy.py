@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import gc
 import operator
+import time
 import tracemalloc
+import weakref
 from typing import Any
 
 import cunumpy as xp
@@ -120,19 +122,23 @@ def test_many_evaluations_leave_nothing_behind() -> None:
     e.cross(b)
     kept = (len(mesh._flats), len(mesh._schedules), len(mesh._point_layouts))
     size = e.storage.data.nbytes
-    gc.collect()
     gc.disable()  # a result is freed at once, not by the garbage collector
+    try:
+        gone = weakref.ref(e.cross(b).storage)
+        assert gone() is None
+    finally:
+        gc.enable()
     tracemalloc.start()
     try:
-        for _ in range(10):
-            e.cross(b)
-        start = tracemalloc.get_traced_memory()[0]
-        for _ in range(1000):
-            e.cross(b)
-        grown = tracemalloc.get_traced_memory()[0] - start
+        used = []
+        for count in (10, 1000):
+            for _ in range(count):
+                e.cross(b)
+            gc.collect()  # empties Python's own lists of free tuples
+            used.append(tracemalloc.get_traced_memory()[0])
     finally:
         tracemalloc.stop()
-        gc.enable()
+    grown = used[1] - used[0]
     assert mesh.field_names == ("E", "B")
     assert kept == (len(mesh._flats), len(mesh._schedules), len(mesh._point_layouts))
     assert grown < max(size, 10_000)  # less than one result, of the 1000
@@ -287,7 +293,7 @@ def test_several_patches_on_a_rank_have_none() -> None:
         Field(UniformMesh(1, (0.0,), (1.0,), 5)).on_patch(field.mesh.patches[0])
 
 
-@pytest.mark.skipif(SIZE == 1, reason="needs a rank without patches")
+@pytest.mark.mpi(min_size=2)
 def test_a_rank_without_patches_has_empty_fields() -> None:
     mesh = mesh_of(2, "idle")
     e, b = filled(Field(mesh, 3, name="E")), filled(Field(mesh, 3))
@@ -393,3 +399,26 @@ def test_the_repr_names_the_field() -> None:
     mesh = mesh_of(2)
     assert "'E'" in repr(Field(mesh, 3, name="E"))
     assert "num_components=3" in str(Field(mesh, 3))
+
+
+@pytest.mark.skipif(SIZE > 1, reason="a timing on one rank")
+def test_the_cross_product_on_1024_patches_costs_that_of_one_array() -> None:
+    """No loop over the patches: the smallest time of alternating calls, within 1.2."""
+    side = 16
+    boxes = [
+        ((i * side, (i + 1) * side), (j * side, (j + 1) * side))
+        for i, j in np.ndindex(32, 32)
+    ]
+    mesh = AMRHierarchy(base_shape=(32 * side, 32 * side), base_boxes=boxes)
+    assert len(mesh.patches) == 1024
+    e, b = filled(Field(mesh, 3)), filled(Field(mesh, 3), 1)
+    x, y = e.storage.values.copy(), b.storage.values.copy()
+    times: list[list[float]] = [[], []]
+    for _ in range(20):
+        for seconds, call in zip(
+            times, (lambda: e.cross(b), lambda: xp.cross(x, y)), strict=True
+        ):
+            start = time.perf_counter()
+            call()
+            seconds.append(time.perf_counter() - start)
+    assert min(times[0]) <= 1.2 * min(times[1])

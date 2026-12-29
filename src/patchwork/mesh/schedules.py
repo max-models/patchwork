@@ -415,28 +415,6 @@ class HierarchyStorage:
             )
         return array
 
-    def elementwise(self, op: Callable[..., Any], *operands: Any) -> Any:
-        """Return ``op(*operands)``, computed on the flat arrays: no loop over patches.
-
-        The halo points take part, since leaving them out costs more than the operation.
-        Their values mean nothing, but on the host a division by one that was never filled
-        gives neither a warning nor an infinite value.
-        """
-        arrays = [self._operand(operand) for operand in operands]
-        errors: list[str] = []
-        with np.errstate(
-            divide="call",
-            over="call",
-            invalid="call",
-            call=lambda kind, flag: errors.append(kind),
-        ):
-            result = op(*arrays)
-        if errors:
-            self._settle_errors(op, arrays, result)
-        if isinstance(result, tuple):
-            return tuple(self.with_values(item) for item in result)
-        return self.with_values(result)
-
     def _settle_errors(self, op: Any, arrays: list[Any], result: Any) -> None:
         """Report the floating-point errors of the patches' own points, and only those.
 
@@ -458,6 +436,28 @@ class HierarchyStorage:
             own = np.ones(self.points, dtype=bool)
             own[halo] = False
             op(*(a[own] if np.ndim(a) == 2 else a for a in arrays))
+
+    def elementwise(self, op: Callable[..., Any], *operands: Any) -> Any:
+        """Return ``op(*operands)``, computed on the flat arrays: no loop over patches.
+
+        The halo points take part, since leaving them out costs more than the operation.
+        Their values mean nothing, but on the host a division by one that was never filled
+        gives neither a warning nor an infinite value.
+        """
+        arrays = [self._operand(operand) for operand in operands]
+        errors: list[str] = []
+        with np.errstate(
+            divide="call",
+            over="call",
+            invalid="call",
+            call=lambda kind, flag: errors.append(kind),
+        ):
+            result = op(*arrays)
+        if errors:
+            self._settle_errors(op, arrays, result)
+        if isinstance(result, tuple):
+            return tuple(self.with_values(item) for item in result)
+        return self.with_values(result)
 
     def update(self, op: Callable[..., Any], operand: Any) -> None:
         """Write ``op(values, operand)`` into `values`; the halos are stale then."""

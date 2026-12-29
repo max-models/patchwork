@@ -123,6 +123,13 @@ def test_operations_equal_numpy_on_every_block(
         ground.assert_equal(field, arrays)
 
 
+@pytest.mark.mpi(min_size=2)
+def test_the_operations_on_several_ranks(ground: Ground) -> None:
+    """The test above, among those that every pull request runs under ``mpirun``."""
+    for name in OPERATIONS:
+        test_operations_equal_numpy_on_every_block(ground, name, np.float64)
+
+
 def test_a_ufunc_with_two_results(ground: Ground) -> None:
     field = ground.random(3, 0)
     parts = np.modf(field)
@@ -219,8 +226,9 @@ def test_the_halo_nodes_give_no_warning(ground: Ground) -> None:
         np.floor_divide(7, whole),
         [np.floor_divide(7, a) for a in ground.arrays(whole)],
     )
-    if not isinstance(ground.mesh, UniformMesh):  # that one divides its halos too
-        e /= p
+    if isinstance(ground.mesh, UniformMesh):
+        return  # mpiarray gives no warnings, and in place it divides the halos too
+    e /= p
     for block in ground.blocks(p):
         block[(0,) * block.ndim] = 0.0
     if ground.blocks(p):
