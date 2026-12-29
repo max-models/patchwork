@@ -85,7 +85,9 @@ def test_many_exchanges(ndim: int) -> None:
 @pytest.mark.parametrize("ranks", [2, 4])
 def test_the_same_on_several_ranks(ranks: int) -> None:
     """All cases, with split patches, an idle rank and the message count (see the job)."""
-    env = {**os.environ, "OMP_NUM_THREADS": "1"}
+    # ranks that wait let the others run where there are fewer cores than ranks
+    idle = {"OMPI_MCA_mpi_yield_when_idle": "1"}
+    env = {**os.environ, "OMP_NUM_THREADS": "1", **idle}
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
     result = subprocess.run(
