@@ -1,4 +1,6 @@
-r"""An L-shaped domain: the base level as two boxes, patches at the inner corner.
+r"""L-shaped domain with patches.
+
+An L-shaped domain: the base level as two boxes, patches at the inner corner.
 
 The domain is the square $[-1, 1]^2$ without its lower-right quadrant. Its
 harmonic potential $r^{2/3} \sin(2\theta/3)$ vanishes on the two inner edges

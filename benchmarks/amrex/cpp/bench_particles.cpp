@@ -1,7 +1,7 @@
 // AMReX side of the patchwork vs AMReX marker benchmark (B6).
 //
 // The hierarchy of bench_solve (n_cell base cells per axis, each finer level over the
-// middle half of the one below, boxes of at most 64 cells), `count` markers drawn from
+// middle half of the one below, boxes of at most `max_grid_size` cells, 64), `count` markers drawn from
 // a Gaussian of width 0.15 around the centre (clipped to the domain), unit charges.
 // Times (median of `repeats`):
 // - migrate: move every marker by a small random step, then Redistribute (find the
@@ -53,10 +53,11 @@ int main(int argc, char* argv[]) {
     amrex::Initialize(argc, argv);
     {
         ParmParse pp;
-        int n_cell = 64, nlevels = 3, repeats = 5;
+        int n_cell = 64, nlevels = 3, repeats = 5, max_grid_size = 64;
         Long count = 100000;
         pp.query("n_cell", n_cell);
         pp.query("nlevels", nlevels);
+        pp.query("max_grid_size", max_grid_size);
         pp.query("count", count);
         pp.query("repeats", repeats);
         bench::Profile profile(pp);
@@ -72,7 +73,7 @@ int main(int argc, char* argv[]) {
         for (int lev = 0; lev < nlevels; ++lev) {
             geom[lev].define(domain, rb, 0, periodic);
             grids[lev].define(patch);
-            grids[lev].maxSize(64);
+            grids[lev].maxSize(max_grid_size);
             dmap[lev].define(grids[lev]);
             patch.grow(-patch.length(0) / 4);
             patch.refine(2);
@@ -80,14 +81,21 @@ int main(int argc, char* argv[]) {
         }
         Container pc(geom, dmap, grids, ratio);
 
-        // the markers, all made on rank 0 in its first box of level 0, then sent
-        // where they belong
-        if (ParallelDescriptor::IOProcessor()) {
+        // the markers, an equal share made on every rank that holds a box of level 0, in its
+        // first one, then sent where they belong
+        std::vector<int> makers(dmap[0].ProcessorMap().begin(), dmap[0].ProcessorMap().end());
+        std::sort(makers.begin(), makers.end());
+        makers.erase(std::unique(makers.begin(), makers.end()), makers.end());
+        const auto maker =
+            std::find(makers.begin(), makers.end(), ParallelDescriptor::MyProc());
+        if (maker != makers.end()) {
+            const Long place = maker - makers.begin(), number = makers.size();
+            const Long share = count / number + (place < count % number);
             MFIter mfi(pc.ParticleBoxArray(0), pc.ParticleDistributionMap(0));
             auto& tile = pc.DefineAndReturnParticleTile(0, mfi.index(), mfi.LocalTileIndex());
-            std::mt19937_64 rng(1);
+            std::mt19937_64 rng(1 + ParallelDescriptor::MyProc());
             std::normal_distribution<Real> normal(0.5, 0.15);
-            for (Long m = 0; m < count; ++m) {
+            for (Long m = 0; m < share; ++m) {
                 PType p;
                 p.id() = PType::NextID();
                 p.cpu() = ParallelDescriptor::MyProc();
@@ -130,9 +138,12 @@ int main(int argc, char* argv[]) {
                     phases.stop();
                 }
             };
+            // between barriers, as the patchwork driver: the time of the slowest rank
+            ParallelDescriptor::Barrier();
             double t0 = now();
             part("b6.migrate");
             pc.Redistribute();
+            ParallelDescriptor::Barrier();
             double t1 = now();
             part("b6.deposit");
             for (int lev = 0; lev < nlevels; ++lev) {
@@ -150,6 +161,7 @@ int main(int argc, char* argv[]) {
                     });
                 rho[lev].SumBoundary(geom[lev].periodicity());
             }
+            ParallelDescriptor::Barrier();
             double t2 = now();
             part("b6.gather");
             for (int lev = 0; lev < nlevels; ++lev) {
@@ -167,9 +179,11 @@ int main(int argc, char* argv[]) {
                             [=] AMREX_GPU_DEVICE(PType& q, int, Real val) { q.rdata(1) = val; });
                     });
             }
+            ParallelDescriptor::Barrier();
             double t3 = now();
             part("b6.sort");
             pc.SortParticlesByCell();
+            ParallelDescriptor::Barrier();
             phases.stop();
             double t4 = now();
             if (r) {
@@ -182,6 +196,12 @@ int main(int argc, char* argv[]) {
         Real charge = 0.0;
         for (int lev = 0; lev < nlevels; ++lev) charge += rho[lev].sum(0, true);
         ParallelDescriptor::ReduceRealSum(charge);
+        // the markers of the fullest rank over the mean
+        const double markers = double(pc.TotalNumberOfParticles());
+        double fullest = double(pc.TotalNumberOfParticles(true, true));
+        ParallelDescriptor::ReduceRealMax(fullest);
+        const double imbalance = fullest * ParallelDescriptor::NProcs() / markers;
+        const double peak = bench::peak_mb();
 
         amrex::Print() << "{\"code\": \"amrex\", \"ndim\": " << AMREX_SPACEDIM
                        << ", \"n_cell\": " << n_cell << ", \"nlevels\": " << nlevels
@@ -191,7 +211,8 @@ int main(int argc, char* argv[]) {
                        << ", \"deposit_s\": " << median(deposit)
                        << ", \"gather_s\": " << median(gather)
                        << ", \"sort_s\": " << median(sort) << ", \"charge\": " << charge
-                       << "}\n";
+                       << ", \"marker_imbalance\": " << imbalance
+                       << ", \"peak_mb\": " << peak << "}\n";
     }
     amrex::Finalize();
 }

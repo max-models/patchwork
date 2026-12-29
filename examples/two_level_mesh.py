@@ -1,4 +1,7 @@
-"""Build and plot a two-level 2D mesh, with or without MPI."""
+"""Two-level mesh.
+
+Build and plot a two-level 2D mesh, with or without MPI.
+"""
 
 from pathlib import Path
 

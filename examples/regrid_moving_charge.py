@@ -1,4 +1,6 @@
-"""A charge that moves, a mesh that follows it, and what every step costs.
+"""Regrid a moving charge.
+
+A charge that moves, a mesh that follows it, and what every step costs.
 
 A Gaussian charge crosses a grounded box. At every step its density is set on
 the patches, the cells across which it changes by more than a threshold are
