@@ -27,11 +27,12 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import itertools
 import json
 import math
 import os
 import sys
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
 import cunumpy as xp
 import numpy as np
@@ -181,51 +182,86 @@ def _point_shape(patch: Patch, nodal: Sequence[bool]) -> tuple[int, ...]:
     return tuple(n + on for n, on in zip(patch.shape, nodal, strict=True))
 
 
-def _starts(hierarchy: AMRHierarchy, centering: str) -> tuple[np.ndarray, int]:
+class _Description(NamedTuple):
+    """The patches of a hierarchy as arrays, in the order of their numbers.
+
+    Every rank has the same.
+    """
+
+    levels: np.ndarray
+    boxes: np.ndarray  # (patch, axis, begin and end)
+    #: the first rank of every patch
+    owners: np.ndarray
+    #: the groups of ranks, and that of every patch
+    groups: list[tuple[int, ...]]
+    rank_groups: np.ndarray
+
+
+def _describe(patches: Sequence[Patch], ndim: int) -> _Description:
+    """The description of the ``patches``."""
+    count = len(patches)
+    ends = itertools.chain.from_iterable(
+        itertools.chain.from_iterable(patch.box for patch in patches)
+    )
+    groups: dict[tuple[int, ...], int] = {}
+    numbers = [groups.setdefault(patch.ranks, len(groups)) for patch in patches]
+    rank_groups = np.array(numbers, dtype=np.int64)
+    return _Description(
+        levels=np.fromiter((p.level for p in patches), np.int64, count),
+        boxes=np.fromiter(ends, np.int64, 2 * ndim * count).reshape(count, ndim, 2),
+        owners=np.array([ranks[0] for ranks in groups], dtype=np.int64)[rank_groups],
+        groups=list(groups),
+        rank_groups=rank_groups,
+    )
+
+
+def _starts(described: _Description, centering: str) -> tuple[np.ndarray, int]:
     """Where the values of every patch start in a field's dataset, and its length.
 
     The patches are in the order of the first rank that holds them, then of their numbers.
     """
-    nodal = staggering(centering, hierarchy.ndim)
-    patches = hierarchy._patches
-    sizes = np.array(
-        [math.prod(_point_shape(patch, nodal)) for patch in patches], dtype=np.int64
-    )
-    order = np.argsort([patch.ranks[0] for patch in patches], kind="stable")
+    boxes = described.boxes
+    nodal = np.array(staggering(centering, boxes.shape[1]), dtype=np.int64)
+    sizes = np.prod(boxes[:, :, 1] - boxes[:, :, 0] + nodal, axis=1)
+    order = np.argsort(described.owners, kind="stable")
     starts = np.empty_like(sizes)
     starts[order] = np.cumsum(sizes[order]) - sizes[order]
     return starts, int(sizes.sum())
 
 
-def _write_mesh(handle: Any, hierarchy: AMRHierarchy, attrs: dict[str, Any]) -> None:
+def _write_description(
+    handle: Any,
+    hierarchy: AMRHierarchy,
+    described: _Description,
+    attrs: dict[str, Any],
+) -> None:
     """Write everything but the fields."""
     handle.attrs["format"] = FORMAT
     handle.attrs["format_version"] = FORMAT_VERSION
-    patches = hierarchy._patches
-    groups = {ranks: i for i, ranks in enumerate({p.ranks: None for p in patches})}
-    # as bytes: an MPI-enabled h5py does not write strings of variable length
-    header = np.frombuffer(_header(hierarchy, list(groups)).encode(), dtype=np.uint8)
-    handle["hierarchy"] = header
-    handle["levels"] = np.array([p.level for p in patches], dtype=np.int64)
-    handle["boxes"] = np.array([p.box for p in patches], dtype=np.int64)
-    handle["rank_groups"] = np.array([groups[p.ranks] for p in patches], dtype=np.int64)
+    header = _header(hierarchy, described.groups).encode()
+    handle["hierarchy"] = np.frombuffer(header, dtype=np.uint8)
+    handle["levels"] = described.levels
+    handle["boxes"] = described.boxes
+    handle["rank_groups"] = described.rank_groups
     for axis, nodes in enumerate(hierarchy.axis_nodes):
         if nodes is not None:
             handle[f"axis_nodes/{axis}"] = nodes
     for name, spec in hierarchy._field_specs.items():
-        starts, _ = _starts(hierarchy, spec["centering"])
+        starts, _ = _starts(described, spec["centering"])
         handle[f"offsets/{_dataset_name(name)}"] = starts
     group = handle.create_group("attributes")
     for key, value in attrs.items():
         group.attrs[key] = value
 
 
-def _in_rows(patch: Patch, spec: dict[str, Any]) -> bool:
-    """Whether the block of a rank is one piece of the file.
+def _in_columns(hierarchy: AMRHierarchy, spec: dict[str, Any]) -> list[int]:
+    """The patches where the block of a rank is not one piece of the file.
 
-    It is not where several ranks split a patch along another axis than the first.
+    Those that several ranks split along another axis than the first.
     """
-    return len(patch.ranks) == 1 or spec["split"] in (None, 0, (0,), [0])
+    if spec["split"] in (None, 0, (0,), [0]):
+        return []
+    return [i for i, p in enumerate(hierarchy._patches) if len(p.ranks) > 1]
 
 
 def _own_blocks(
@@ -233,17 +269,18 @@ def _own_blocks(
 ) -> Iterator[tuple[int, np.ndarray]]:
     """The blocks of a field that this rank writes, and where each starts in the file."""
     rank = hierarchy.comm.Get_rank()
-    spec = hierarchy._field_specs[name]
     patches = hierarchy._patches
-    mine = [i for i, p in enumerate(patches) if p.is_local and _in_rows(p, spec)]
-    for number in sorted(mine, key=lambda i: starts[i]):
+    others = set(_in_columns(hierarchy, hierarchy._field_specs[name]))
+    mine = [i for i, p in enumerate(patches) if p.is_local and i not in others]
+    mine = np.array(mine, dtype=np.int64)
+    mine = mine[np.argsort(starts[mine])]
+    for number, start in zip(mine.tolist(), starts[mine].tolist(), strict=True):
         array = patches[number].field(name)
-        first = 0
         if array.layout.distributed:
-            first = array.layout.index_bounds[0][0] * math.prod(array.shape[1:])
+            start += array.layout.index_bounds[0][0] * math.prod(array.shape[1:])
         elif rank != patches[number].ranks[0]:
             continue  # a copy
-        yield int(starts[number]) + first, xp.to_numpy(array.local)
+        yield start, xp.to_numpy(array.local)
 
 
 def _runs(
@@ -293,50 +330,53 @@ def _abort(comm: Any, error: Exception, path: str) -> NoReturn:
     raise error  # not reached: Abort does not return
 
 
-def _check_before_parallel(
-    h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
-) -> None:
-    """Raise on every rank what can be found out before the ranks open the file together.
-
-    A missing folder, or a value that HDF5 refuses, then does not end the job.
-    """
-    error = None
-    try:
-        with open(path, "ab"):
-            pass
-        if hierarchy.comm.Get_rank() == 0:
-            # everything but the fields, into a file in memory
-            with h5py.File(path, "w", driver="core", backing_store=False) as handle:
-                _write_mesh(handle, hierarchy, attrs)
-    except Exception as problem:
-        error = problem
-    _raise_together(hierarchy.comm, error, "saving the hierarchy")
-
-
 def _save_parallel(
-    h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
+    h5py: Any,
+    path: str,
+    hierarchy: AMRHierarchy,
+    described: _Description,
+    attrs: dict[str, Any],
 ) -> None:
     """Every rank writes its own blocks into the file (an MPI-enabled h5py).
 
-    An error on one rank while the file is open ends the job: see `_abort`.
+    Rank 0 writes the description before that, so a value that HDF5 refuses, a missing
+    folder or a full disk raises on every rank there. An error on one rank while all have
+    the file open ends the job: see `_abort`.
     """
     comm = hierarchy.comm
-    attrs = comm.bcast(attrs, root=0)
-    _check_before_parallel(h5py, path, hierarchy, attrs)
+    error = None
+    try:
+        if comm.Get_rank() == 0:
+            # in memory first: HDF5 2.0 can crash after a write to the disk has failed
+            with h5py.File(path, "w", driver="core", backing_store=False) as handle:
+                _write_description(handle, hierarchy, described, attrs)
+                handle.flush()
+                image = handle.id.get_file_image()
+            with open(path, "wb") as file:
+                file.write(image)
+    except Exception as problem:
+        error = problem
+    _raise_together(comm, error, "saving the hierarchy")
+    try:
+        with open(path, "r+b"):
+            pass
+    except OSError as problem:  # another rank's folder or rights, say
+        error = problem
+    _raise_together(comm, error, "saving the hierarchy")
     try:
         # no `with`: after an error it would close the file, and wait for the other ranks
-        handle = h5py.File(path, "w", driver="mpio", comm=comm)
-        _write_mesh(handle, hierarchy, attrs)
+        handle = h5py.File(path, "r+", driver="mpio", comm=comm)
         for name, spec in hierarchy._field_specs.items():
-            starts, length = _starts(hierarchy, spec["centering"])
+            starts, length = _starts(described, spec["centering"])
             # creating a dataset is collective, writing a run is not
             dataset = handle.create_dataset(
                 f"fields/{_dataset_name(name)}", shape=(length,), dtype=_dtype(spec)
             )
             for start, run in _runs(_own_blocks(hierarchy, name, starts), _dtype(spec)):
                 dataset[start : start + len(run)] = run
-            for number, patch in enumerate(hierarchy._patches):
-                if patch.is_local and not _in_rows(patch, spec):
+            for number in _in_columns(hierarchy, spec):
+                patch = hierarchy._patches[number]
+                if patch.is_local:
                     whole = patch.field(name).to_numpy()  # collective over its ranks
                     if comm.Get_rank() == patch.ranks[0]:
                         start = starts[number]
@@ -378,15 +418,18 @@ def _received_runs(
                 yield start, run
     else:
         comm.Send(np.zeros(2, dtype=np.int64), dest=0, tag=_GATHER_TAG)
-    for number, patch in enumerate(hierarchy._patches):
-        if not _in_rows(patch, spec):
-            whole = hierarchy.gather(patch, name, root=0)
-            if root:
-                yield int(starts[number]), whole.ravel()
+    for number in _in_columns(hierarchy, spec):
+        whole = hierarchy.gather(hierarchy._patches[number], name, root=0)
+        if root:
+            yield int(starts[number]), whole.ravel()
 
 
 def _save_gathered(
-    h5py: Any, path: str, hierarchy: AMRHierarchy, attrs: dict[str, Any]
+    h5py: Any,
+    path: str,
+    hierarchy: AMRHierarchy,
+    described: _Description,
+    attrs: dict[str, Any],
 ) -> None:
     """Rank 0 writes the file and receives a few MB of the fields at a time.
 
@@ -399,14 +442,14 @@ def _save_gathered(
         if root:
             try:
                 handle = h5py.File(path, "w")
-                _write_mesh(handle, hierarchy, attrs)
+                _write_description(handle, hierarchy, described, attrs)
             except Exception as problem:  # raised on every rank, together
                 error = problem
         _raise_together(hierarchy.comm, error, "saving the hierarchy")
         for name, spec in hierarchy._field_specs.items():
             dataset = None
             try:
-                starts, length = _starts(hierarchy, spec["centering"])
+                starts, length = _starts(described, spec["centering"])
                 for start, run in _received_runs(hierarchy, name, starts):
                     if error is not None:
                         continue  # the ranks go on sending: none waits
@@ -444,15 +487,17 @@ def save(hierarchy: AMRHierarchy, path: str | os.PathLike[str]) -> None:
     # an older file of this name stays until the new one is complete
     partial = f"{path}.partial"
     parallel = comm.Get_size() > 1 and bool(h5py.get_config().mpi)
-    attrs, error = {}, None
+    attrs, described, error = {}, None, None
     try:
         attrs = _checked_attrs(hierarchy.attrs)
-    except (TypeError, ValueError) as problem:
+        described = _describe(hierarchy._patches, hierarchy.ndim)
+    except Exception as problem:
         error = problem
     _raise_together(comm, error, "saving the hierarchy")
+    assert described is not None
     try:
         (_save_parallel if parallel else _save_gathered)(
-            h5py, partial, hierarchy, attrs
+            h5py, partial, hierarchy, described, attrs
         )
         if parallel:
             comm.Barrier()

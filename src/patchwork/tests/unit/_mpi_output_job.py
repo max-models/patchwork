@@ -113,7 +113,7 @@ def differences(mesh: AMRHierarchy) -> list[str]:
 def fail_at(place: str, rank: int) -> None:
     """Let this ``rank`` fail in one of the steps of a save by all ranks.
 
-    ``open``, ``mesh``, ``dataset``, ``block`` or ``close``; ``gather`` for a save by rank 0
+    ``open``, ``dataset``, ``block`` or ``close`` of the file of all ranks; ``gather`` for a save by rank 0
     (an h5py without MPI); or a number: the largest file, in bytes, that the system lets the
     rank write.
     """
@@ -129,14 +129,13 @@ def fail_at(place: str, rank: int) -> None:
         return
     owner, method = {
         "open": (h5py.File, "__init__"),
-        "mesh": (h5py.Group, "create_group"),
         "dataset": (h5py.Group, "create_dataset"),
         "block": (h5py.Dataset, "__setitem__"),
         "close": (h5py.File, "close"),
         "gather": (output, "_own_blocks"),
     }[place]
     open_file, real = h5py.File.__init__, getattr(owner, method)
-    # not `File.driver`, which is collective; the check before has a file in memory
+    # not `File.driver`, which is collective; the description is in a file in memory before
     together = []
 
     def opening(self, *args, **kwargs):

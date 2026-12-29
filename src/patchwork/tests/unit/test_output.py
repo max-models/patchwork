@@ -446,7 +446,8 @@ def test_many_patches_make_no_more_datasets(path) -> None:
     assert len(names) < 12
 
 
-def test_a_failed_save_keeps_the_older_file(path, monkeypatch) -> None:
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_a_failed_save_keeps_the_older_file(path, monkeypatch, ordinary) -> None:
     mesh = build(COMM)
     mesh.save(path)
     mesh.attrs["bad"] = {"a": 1}
@@ -455,7 +456,8 @@ def test_a_failed_save_keeps_the_older_file(path, monkeypatch) -> None:
     assert differences(AMRHierarchy.load(path)) == []
     if SIZE > 1:
         COMM.Barrier()
-    ordinary_h5py(monkeypatch)
+    if ordinary:
+        ordinary_h5py(monkeypatch)
 
     def full(self, name, value):
         raise OSError("No space left on device")
@@ -470,6 +472,118 @@ def test_a_failed_save_keeps_the_older_file(path, monkeypatch) -> None:
     assert [file.name for file in path.parent.iterdir()] == ["mesh.h5"]
     with pytest.raises((OSError, RuntimeError)):
         build(COMM).save(path.parent / "missing" / "mesh.h5")
+
+
+def raises_everywhere(mesh: AMRHierarchy, path: Path, message: str) -> None:
+    """The save raises on every rank: none ends the job or waits."""
+    with pytest.raises((OSError, RuntimeError, TypeError, ValueError), match=message):
+        mesh.save(path)
+    if SIZE > 1:
+        assert COMM.allgather(RANK) == list(range(SIZE))
+
+
+def older_file_stays(path: Path) -> None:
+    """The file of `build` is complete, and the only one in the folder."""
+    assert [file.name for file in path.parent.iterdir()] == ["mesh.h5"]
+    assert differences(AMRHierarchy.load(path)) == []
+    if SIZE > 1:
+        COMM.Barrier()
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+@pytest.mark.parametrize("place", ["create_group", "open", "close", "limit"])
+def test_a_description_that_cannot_be_written(
+    path, monkeypatch, place: str, ordinary: bool
+) -> None:
+    """Rank 0 writes it before the ranks open the file together: each raises, none aborts."""
+    if place == "limit" and (ordinary or SIZE == 1 or not h5py.get_config().mpi):
+        pytest.skip(
+            "HDF5 2.0 writes this file itself, and can crash after such an error"
+        )
+    build(COMM).save(path)
+    mesh = build(COMM)
+    if ordinary:
+        ordinary_h5py(monkeypatch)
+
+    def full(*args, **kwargs):
+        raise OSError("No space left on device")
+
+    if RANK == 0:
+        if place == "limit":  # the system refuses the file, not a function of ours
+            resource = pytest.importorskip("resource")
+            limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (3000, limits[1]))
+        elif place == "close":
+            close = h5py.File.close
+
+            def closing(self):
+                close(self)
+                full()
+
+            monkeypatch.setattr(h5py.File, "close", closing)
+        elif place == "open":
+            monkeypatch.setattr(h5py.File, "__init__", full)
+        else:
+            monkeypatch.setattr(h5py.Group, place, full)
+    try:
+        raises_everywhere(
+            mesh, path, "too large" if place == "limit" else "No space left"
+        )
+    finally:
+        if place == "limit" and RANK == 0:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    monkeypatch.undo()
+    older_file_stays(path)
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+@pytest.mark.parametrize(
+    ("wrong", "message"),
+    [
+        ("attribute", "NULL"),
+        ("large attribute", "too large"),
+        ("map", "int\\(\\) argument"),
+        ("field", "already exists"),
+    ],
+)
+def test_a_value_that_the_description_cannot_hold(
+    path, monkeypatch, wrong: str, message: str, ordinary: bool
+) -> None:
+    """An attribute, a map's parameter or a field's name: an error, and no partial file."""
+    build(COMM).save(path)
+    mesh = build(COMM)
+    if ordinary:
+        ordinary_h5py(monkeypatch)
+    if wrong == "attribute":
+        mesh.attrs["odd"] = "a\0b"
+    elif wrong == "large attribute":
+        mesh.attrs["odd"] = ["Ar+"] * 5_000
+    elif wrong == "map":
+        mesh = AMRHierarchy((4, 4), map=ColellaMap(2), comm=COMM)
+        mesh.map.amplitude = {1.0, 2.0}  # a set is nothing that JSON has
+    else:
+        mesh.allocate_field(
+            "a\0b"
+        )  # HDF5 ends the name at the NUL: "a" is there already
+    raises_everywhere(mesh, path, message)
+    older_file_stays(path)
+
+
+@pytest.mark.parametrize("rank", range(SIZE))
+def test_a_rank_that_cannot_open_the_new_file(path, monkeypatch, rank: int) -> None:
+    """A folder of its own, say: found before the ranks open the file together."""
+    if SIZE == 1 or not h5py.get_config().mpi:
+        pytest.skip("rank 0 alone opens the file")
+    build(COMM).save(path)
+
+    def refused(*args, **kwargs):
+        raise FileNotFoundError("a rank's own folder")
+
+    if RANK == rank:
+        monkeypatch.setattr(output, "open", refused, raising=False)
+    raises_everywhere(build(COMM), path, "a rank's own folder")
+    monkeypatch.undo()
+    older_file_stays(path)
 
 
 @pytest.mark.parametrize("ordinary", [False, True])

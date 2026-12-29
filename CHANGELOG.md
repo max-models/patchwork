@@ -83,6 +83,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `AMRHierarchy.save` with an h5py built for MPI writes the description of the patches once, on rank 0, before the ranks open the
+  file together; it wrote it twice, first into a trial file and then on every rank. A full disk or a missing folder at that
+  point raises on every rank and no longer ends the job. The arrays of the description come from NumPy and not from a loop over
+  the patches per field, with every h5py.
 - `backend="auto"` of `NodalPoisson` takes the FFT with its body correction for every uniform box with bodies of more than
   `AUTO_LU_UNKNOWNS` (2000) unknowns. It took the multigrid below 65,536 unknowns, which is 6 to 30 times slower: 256 x 256
   cells with two electrodes 14.0 against 2.6 ms per solve. `CAPACITANCE_MIN_UNKNOWNS` is gone;
