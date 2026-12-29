@@ -83,8 +83,8 @@ tutorials/               Jupyter notebooks, published as the docs' examples; one
   showcase/              animated examples (plasma, beams, fluids, waves, patterns) of the docs' home and Showcase pages
 docs/                    Astro/Starlight site; hand pages in docs/src/content/docs/
 benchmarks/              amrex/ (vs AMReX), time/ (time driver vs AMReX and the explicit loop),
-                         quadtree/, scaling/ (fluidplasma MHD step)
-profiling/               scope-profiler jobs cases of the Profiling section (docs)
+                         quadtree/, scaling/ (smoke test and tables of the cluster runs, split multigrid)
+profiling/               scope-profiler jobs cases of the Profiling section (docs); clusters/ has the SLURM presets
 verification/            Dafny proofs of the box helpers (`make verify`)
 README.qmd               source of README.md (`make readme`)
 ```
@@ -588,7 +588,7 @@ into the physical one.
 - `benchmarks/`: comparisons with AMReX (C++ drivers in `benchmarks/amrex/cpp/`), the time
   driver (`benchmarks/time/compare_amrex.py` and `bench_overhead.py`, with the AMReX
   `AmrLevel` driver `benchmarks/time/bench_time.cpp`), quadtree vs clustered patches, and
-  fluidplasma's MHD step; the last numbers are in
+  the tables of a scaling campaign (`benchmarks/scaling/report.py`); the last numbers are in
   `benchmarks/amrex/RESULTS.md` and `benchmarks/quadtree/RESULTS.md`. `--profile-out`
   profiles a driver (`benchmarks/amrex/profiled.py`).
 - `profiling/`: the `scope-profiler jobs` case files of the Profiling section of the docs

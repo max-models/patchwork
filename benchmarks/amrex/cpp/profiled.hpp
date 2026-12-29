@@ -13,6 +13,8 @@
 #include <AMReX_ParallelDescriptor.H>
 #include <AMReX_ParmParse.H>
 
+#include <sys/resource.h>
+
 #include <string>
 
 #include "scope_profiler.h"
@@ -67,6 +69,15 @@ inline double local_cells(const amrex::BoxArray& ba, const amrex::DistributionMa
         if (dm[i] == amrex::ParallelDescriptor::MyProc()) cells += double(ba[i].numPts());
     }
     return cells;
+}
+
+// The largest peak resident memory of one rank in MB (collective).
+inline double peak_mb() {
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    double peak = usage.ru_maxrss / 1024.0;  // Linux: kB
+    amrex::ParallelDescriptor::ReduceRealMax(peak);
+    return peak;
 }
 
 }  // namespace bench

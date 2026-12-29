@@ -4,6 +4,8 @@
 #   scope-profiler jobs run profiling/amr_pic.toml --upload   # on a cluster: SLURM jobs
 #   scope-profiler jobs run profiling/amr_pic.toml --scheduler dry-run
 #
+# The base is cut into patches of 16 cells: as one patch it would sit on one rank.
+#
 # Each rank count runs three meshes, which the catalogue shows as variants of one run size
 # (np4 · cluster, np4 · quadtree, ...): clustered patches, quadtree blocks placed by cells, and
 # quadtree blocks on a Morton curve weighted by the markers. --upload pushes every finished run
@@ -21,21 +23,21 @@ metadata = { base = 256, levels = 3, markers = 4000000, steps = 20 }
 
 [[launch]]
 ntasks = [1, 2, 4, 8, 16, 32, 64]
-args = ["--base", "256", "--levels", "3", "--markers", "4000000", "--steps", "20", "--no-solve",
+args = ["--base", "256", "--base-patch", "16", "--levels", "3", "--markers", "4000000", "--steps", "20", "--no-solve",
         "--method", "cluster", "--max-patch-size", "32"]
 metadata = { mesh = "cluster" }
 sbatch = { time = "00:20:00" }
 
 [[launch]]
 ntasks = [1, 2, 4, 8, 16, 32, 64]
-args = ["--base", "256", "--levels", "3", "--markers", "4000000", "--steps", "20", "--no-solve",
+args = ["--base", "256", "--base-patch", "16", "--levels", "3", "--markers", "4000000", "--steps", "20", "--no-solve",
         "--method", "quadtree", "--block-size", "16"]
 metadata = { mesh = "quadtree" }
 sbatch = { time = "00:20:00" }
 
 [[launch]]
 ntasks = [1, 2, 4, 8, 16, 32, 64]
-args = ["--base", "256", "--levels", "3", "--markers", "4000000", "--steps", "20", "--no-solve",
+args = ["--base", "256", "--base-patch", "16", "--levels", "3", "--markers", "4000000", "--steps", "20", "--no-solve",
         "--method", "quadtree", "--block-size", "16", "--placement", "morton",
         "--marker-cost", "0.1"]
 metadata = { mesh = "quadtree, morton" }
