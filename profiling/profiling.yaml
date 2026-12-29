@@ -18,7 +18,7 @@ cases:
     tags: [cpu, mpi, strong-scaling, amr]
     scaling: strong
     # facts of each run in the runs table, from the run_metadata.json the script writes
-    columns: [patches, refined_cells, load_imbalance, marker_imbalance]
+    columns: [patches, refined_cells, load_imbalance, marker_imbalance, step_s, peak_mb]
     code:
       - path: ../benchmarks/quadtree/bench_quadtree.py
         url: https://github.com/max-models/patchwork/blob/devel/benchmarks/quadtree/bench_quadtree.py
@@ -30,9 +30,9 @@ cases:
   - id: poisson-3d-strong
     title: Nodal Poisson in 3D, strong scaling
     description: >-
-      NodalPoisson on three levels with PETSc and BoomerAMG against AMReX's MLNodeLaplacian, from 1 to 512 ranks, the same 64^3 base on every rank count: numbering, assembly and AMG setup (b2.setup), then the solves (b2.solve).
+      NodalPoisson on three levels with the multigrid split over the ranks against AMReX's MLNodeLaplacian, from 1 to 512 ranks, the same 128^3 base on every rank count: numbering, assembly and the multigrid levels (b2.setup), then the solves (b2.solve).
     group: Solvers
-    tags: [cpu, mpi, strong-scaling, petsc, amrex]
+    tags: [cpu, mpi, strong-scaling, amrex]
     scaling: strong
     columns: [n_cell, points, peak_mb]
     code:
@@ -46,9 +46,9 @@ cases:
   - id: poisson-3d-weak
     title: Nodal Poisson in 3D, weak scaling
     description: >-
-      NodalPoisson on three levels with PETSc and BoomerAMG against AMReX's MLNodeLaplacian, from 1 to 512 ranks, the cells per axis grown by the cube root of the ranks: numbering, assembly and AMG setup (b2.setup), then the solves (b2.solve).
+      NodalPoisson on three levels with the multigrid split over the ranks against AMReX's MLNodeLaplacian, from 1 to 512 ranks, a 64^3 base on one rank, the cells per axis grown by the cube root of the ranks: numbering, assembly and the multigrid levels (b2.setup), then the solves (b2.solve).
     group: Solvers
-    tags: [cpu, mpi, weak-scaling, petsc, amrex]
+    tags: [cpu, mpi, weak-scaling, amrex]
     scaling: weak
     columns: [n_cell, points, peak_mb]
     code:
@@ -62,11 +62,11 @@ cases:
   - id: halos-2d-strong
     title: Halos and restriction in 2D, strong scaling
     description: >-
-      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 16 cells (placement balanced), from 1 to 512 ranks, the same 512-cell base on every rank count: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
+      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 16 cells, placed along a Hilbert curve, from 1 to 512 ranks, the same 1024-cell base on every rank count: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
     group: Mesh
     tags: [cpu, mpi, strong-scaling, amrex]
     scaling: strong
-    columns: [n_cell, patches, cells]
+    columns: [n_cell, patches, cells, peak_mb]
     code:
       - path: ../benchmarks/amrex/bench_mesh.py
         url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_mesh.py
@@ -78,11 +78,11 @@ cases:
   - id: halos-2d-weak
     title: Halos and restriction in 2D, weak scaling
     description: >-
-      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 16 cells (placement balanced), from 1 to 512 ranks, the cells per axis grown by the square root of the ranks: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
+      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 32 cells, placed along a Hilbert curve, from 1 to 512 ranks, a 256-cell base on one rank, the cells per axis grown by the square root of the ranks: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
     group: Mesh
     tags: [cpu, mpi, weak-scaling, amrex]
     scaling: weak
-    columns: [n_cell, patches, cells]
+    columns: [n_cell, patches, cells, peak_mb]
     code:
       - path: ../benchmarks/amrex/bench_mesh.py
         url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_mesh.py
@@ -94,11 +94,11 @@ cases:
   - id: halos-3d-strong
     title: Halos and restriction in 3D, strong scaling
     description: >-
-      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 8 cells (placement balanced), from 1 to 512 ranks, the same 64-cell base on every rank count: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
+      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 16 cells, placed along a Hilbert curve, from 1 to 512 ranks, the same 128-cell base on every rank count: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
     group: Mesh
     tags: [cpu, mpi, strong-scaling, amrex]
     scaling: strong
-    columns: [n_cell, patches, cells]
+    columns: [n_cell, patches, cells, peak_mb]
     code:
       - path: ../benchmarks/amrex/bench_mesh.py
         url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_mesh.py
@@ -110,11 +110,11 @@ cases:
   - id: halos-3d-weak
     title: Halos and restriction in 3D, weak scaling
     description: >-
-      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 8 cells (placement balanced), from 1 to 512 ranks, the cells per axis grown by the cube root of the ranks: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
+      exchange_halos and restrict against AMReX's FillPatchTwoLevels and average_down, for a cell field on a base level and a fine level in tiles of 16 cells, placed along a Hilbert curve, from 1 to 512 ranks, a 64-cell base on one rank, the cells per axis grown by the cube root of the ranks: the first fill with the schedules (b4.first_fill), then fills (b4.fill) and restrictions (b4.restrict).
     group: Mesh
     tags: [cpu, mpi, weak-scaling, amrex]
     scaling: weak
-    columns: [n_cell, patches, cells]
+    columns: [n_cell, patches, cells, peak_mb]
     code:
       - path: ../benchmarks/amrex/bench_mesh.py
         url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_mesh.py
@@ -126,11 +126,11 @@ cases:
   - id: markers-strong
     title: Markers, strong scaling
     description: >-
-      mpiparticles markers on patchwork against AMReX's AmrParticleContainer, on three 2D levels, from 1 to 512 ranks, a million markers on every rank count: migrate (b6.migrate), deposit and accumulation (b6.deposit), gather (b6.gather) and a sort by patch and cell (b6.sort).
+      mpiparticles markers on patchwork against AMReX's AmrParticleContainer, on three 2D levels, from 1 to 512 ranks, 16 million markers on every rank count: migrate (b6.migrate), deposit and accumulation (b6.deposit), gather (b6.gather) and a sort by patch and cell (b6.sort).
     group: Markers
     tags: [cpu, mpi, strong-scaling, mpiparticles, amrex]
     scaling: strong
-    columns: [n_cell, markers]
+    columns: [n_cell, markers, marker_imbalance, peak_mb]
     code:
       - path: ../benchmarks/amrex/bench_particles.py
         url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_particles.py
@@ -146,7 +146,7 @@ cases:
     group: Markers
     tags: [cpu, mpi, weak-scaling, mpiparticles, amrex]
     scaling: weak
-    columns: [n_cell, markers]
+    columns: [n_cell, markers, marker_imbalance, peak_mb]
     code:
       - path: ../benchmarks/amrex/bench_particles.py
         url: https://github.com/max-models/patchwork/blob/devel/benchmarks/amrex/bench_particles.py
