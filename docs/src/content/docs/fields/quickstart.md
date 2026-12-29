@@ -25,6 +25,27 @@ E = -phi.gradient()  # two components, V/m
 E.mesh is mesh  # True: so is the mesh of every result
 ```
 
+## On patches
+
+On an `AMRHierarchy` a `Field` has the same operators, ufuncs, `cross`, `dot` and `magnitude`. They run on the nodes of all
+patches at once; `on_patch` gives the array of one patch:
+
+```python
+from patchwork import AMRHierarchy
+
+mesh = AMRHierarchy(base_shape=(32, 32))
+mesh.add_patch(level=1, box=((16, 48), (16, 48)))
+E = Field(mesh, num_components=3, name="E")  # registered: mesh.field("E") returns it
+B = Field(mesh, num_components=3)  # temporary, as every result is
+for patch in mesh.local_patches:
+    E.on_patch(patch).local[..., 0] = 1.0
+B.set_field_data(0.05, component=2)
+drift = E.cross(B) / B.dot(B)
+```
+
+`regrid` moves only the registered fields to the hierarchy it returns. See
+[Fields on patches](/patchwork/examples/fields-on-patches/).
+
 ## Markers
 
 Positions are component-major, `(ndim, N)`; values `(ncomp, N)`.

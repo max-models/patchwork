@@ -20,7 +20,7 @@ src/patchwork/
     hierarchy.py         AMRHierarchy, Patch, IndexBox; fields, markers, deposit
     box_index.py         BoxIndex: which boxes of a set may overlap a box, in bins
     halos.py             HaloExchange, Restriction, coarse-to-fine interpolation
-    schedules.py         FieldStorage, flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
+    schedules.py         HierarchyStorage, flat_field (a field's patches in one flat array per rank), Placement, geometry (mesh_schedules rows)
     output.py            save and load (one HDF5 file, restart on any number of ranks), to_xarray
     regrid.py            tagging, Berger-Rigoutsos cluster, quadtree, rank placement
     transfer.py          transfer: the fields of a regrid moved to the new hierarchy, conservative_from_below
@@ -67,7 +67,7 @@ src/patchwork/
     device_krylov.py     gmres_cycle: GMRES on the device with one read per iteration (CellMultigrid)
     distributed.py       PetscSystem: rows split over ranks, Krylov + AMG
     poisson.py           solve_poisson: the older cell-centred 2D solve
-  fields/                fields on uniform grids: field.py, mesh.py, uniform.py, weighting.py, edges.py,
+  fields/                Field on any mesh, and the uniform grid: field.py, mesh.py, uniform.py, weighting.py, edges.py,
                          splines.py, bsplines.py, faces.py, line.py, evaluate.py, prescribed.py,
                          _types.py, _method_checks.py
   kernels/               compiled kernels of the fields and of the AMR spaces, one folder each
@@ -98,7 +98,7 @@ Mesh (`src/patchwork/mesh/`):
   `placement`, `max_cells_per_rank`, `base_ranks`, `comm`, `geometry`
   (`"cartesian"` or `"cylindrical"` r-z), `axis_nodes` (graded axes). Key methods:
   `add_patch`, `allocate_field` (centering `cell`, `node`, `x-face`, ..., `z-edge`;
-  `num_components` for a trailing component axis), `storage` (the `FieldStorage` of a field),
+  `num_components` for a trailing component axis), `storage` (the `HierarchyStorage` of a field), `field` (a node field as a `Field`),
   `exchange_halos`, `restrict`, `regrid` (returns a new hierarchy), `rebalance`,
   `integral`, `gather`, geometry helpers (`spacing`, `cell_volumes`, `face_areas`,
   `to_physical`, `to_logical`, `node_positions`), markers (`locate`, `owner`,
@@ -107,7 +107,7 @@ Mesh (`src/patchwork/mesh/`):
 - `Patch` (`mesh/hierarchy.py`): dataclass with `level`, `box`, `ranks`, `comm`;
   `field(name)` gives the patch's mpiarray array (only where `is_local`).
 - `IndexBox`: type alias, half-open integer cell bounds per axis on the patch's level.
-- `FieldStorage` (`mesh/schedules.py`): a field's values on a rank, one flat array over its
+- `HierarchyStorage` (`mesh/schedules.py`): a field's values on a rank, one flat array over its
   patches, components last; `like` makes an unregistered one on the same points. The operations
   of `AMRHierarchy` take one instead of a name (`FieldLike`). Schedules and marker tables are
   shared by all fields of one geometry and count points; `component_rows` turns them into the
@@ -413,9 +413,9 @@ into the physical one.
 
 | Object | File | What it is | Key members |
 |---|---|---|---|
-| `Field` | `field.py` | A `mesh`, which fields share, and a `FieldStorage` the mesh creates. On a `UniformMesh` an `mpiarray.DistributedArray` of shape `num_gridpoints + (num_components,)` (`field_data`); component axis never split | `__init__(mesh, num_components, dtype)`, `mesh`, `on_grid`, `from_array`, `set_field_data`, `get_field_data`, `local`, `local_with_halos`, `to_numpy`, `fill_halos`, `exchange_halos`, `gather`, `scatter`, `deposit_density`, `node_volumes`, `gradient`, `cross`/`dot`/`magnitude`, `smooth*`, `sum/mean/min/max`, `set_inside`, `evaluate`, `plot`, `export`/`load` |
-| `UniformMesh` | `uniform.py` | An `mpiarray.grid.Grid` with `num_ghost_points` halos that does not change (`with_node_cuts` makes another); equal meshes combine | `on_grid`, `layout`, `block_grid`, `node_cuts`, `with_node_cuts`, `distributed`, and the `Mesh` interface `create_storage`, `node_volumes`, `mismatch` |
-| `Mesh`, `FieldStorage` | `mesh.py` | Protocols: all that `Field` asks of a mesh and of its values, for another mesh to implement | `values`, `with_values`, `elementwise`, `update`, `copy`, `astype`, `gather`, `scatter`, `fill_halos`, `accumulate_halos`, `gradient` |
+| `Field` | `field.py` | A `mesh`, which fields share, and a `FieldStorage` the mesh creates. On an `AMRHierarchy` a `HierarchyStorage`: the algebra, `on_patch`, `storage`, `name`; the rest raises `NotImplementedError`. On a `UniformMesh` an `mpiarray.DistributedArray` of shape `num_gridpoints + (num_components,)` (`field_data`); component axis never split | `__init__(mesh, num_components, dtype)`, `mesh`, `on_grid`, `from_array`, `set_field_data`, `get_field_data`, `local`, `local_with_halos`, `to_numpy`, `fill_halos`, `exchange_halos`, `gather`, `scatter`, `deposit_density`, `node_volumes`, `gradient`, `cross`/`dot`/`magnitude`, `smooth*`, `sum/mean/min/max`, `set_inside`, `evaluate`, `plot`, `export`/`load` |
+| `UniformMesh` | `uniform.py` | An `mpiarray.grid.Grid` with `num_ghost_points` halos that does not change (`with_node_cuts` makes another); equal meshes combine | `on_grid`, `layout`, `block_grid`, `node_cuts`, `with_node_cuts`, `distributed`, and the `Mesh` interface `create_storage`; `node_volumes`, `mismatch` |
+| `Mesh`, `FieldStorage` | `mesh.py` | Protocols: all that `Field` asks of a mesh and of its values, for another mesh to implement. Implemented by `UniformMesh` with `UniformStorage`, `AMRHierarchy` with `HierarchyStorage` | `current`, `mismatch`, `like`, `block`, `on_patch`, `values`, `with_values`, `elementwise`, `update`, `copy`, `astype`, `gather`, `scatter`, `fill_halos`, `accumulate_halos`, `gradient` |
 | `Weighting` | `weighting.py` | Frozen dataclass: `scatter` and `gather` dicts `{ndim: kernel}`, `halo`, `degree`, `clamps` | `scatter_block`, `gather_block`, `scatter_kernel`, `gather_kernel` |
 | `LINEAR`, `QUADRATIC`, `CUBIC` | `weighting.py` | Built-in node weightings, degree 1/2/3, halo 1/2/2. CUBIC runs the `*_spline_*` kernels with degree 3 (`_WithDegree`) | |
 | `EdgeWeighting` | `edges.py` | Edge gather and path deposit on edge fields `num_nodes + (ndim,)` (line integrals) | `gather_block`, `deposit_paths_block`, `gradient_block` (discrete G), `divergence_block` (G^T) |
@@ -508,6 +508,8 @@ into the physical one.
 - Smoothing filters: `Field.smooth`, `_smooth_with_halos`, `_convolve_axis`.
 - Gradient: `UniformStorage.gradient` in `uniform.py` (one halo exchange). Operators, ufuncs, cross/dot/magnitude:
   `Field._elementwise` and below in `field.py`. Fields on another mesh: implement `Mesh` and `FieldStorage` (`mesh.py`).
+- `Field` on patches: `HierarchyStorage.elementwise`, `mismatch`, `current` in `mesh/schedules.py`, `AMRHierarchy.field` and
+  `create_storage`; tests in `tests/fields/parallel/test_field_algebra.py` (both meshes) and `test_field_hierarchy.py`.
 - xarray output, plotting: `evaluate.py`; NetCDF: `Field.export`, `Field.load`.
 - Prescribed potentials: `prescribed.py`.
 - Metal kernels: `kernels/<name>/<name>_metal.py`, `kernels/_metal_grid.py`.
