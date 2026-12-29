@@ -31,9 +31,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `NodalPoisson` takes bodies at a fixed potential (`EmbeddedDirichlet`) on mapped hierarchies, and with
   `mass="centered"` on any, together with a tensor coefficient. The nodes behind the surface get mirrored
   values (`patchwork.spaces.ghosts`). It is second order in `TokamakMap`, also where a patch ends on the
-  surface (volume-weighted L2 error). At a conductivity ratio of 1e3, for 100 random places of a circle, the error was at
-  most 1.7 times that of the mesh without a body in `TokamakMap` and 3.1 times on a Cartesian mesh. From about 1e4 a few
-  percent of the places have errors 5 to 100 times larger.
+  surface (volume-weighted L2 error). With a tensor coefficient a penalty for the
+  misfit at the surface (`CutEdges`) keeps the scheme stable: at a conductivity ratio of 1e6, for 200 random places of a
+  circle and 48, 96 and 144 cells, the error was at most 1.8 times that of the mesh without a body in `TokamakMap` and 1.5 times
+  on a Cartesian mesh. Without it a few percent of the places had errors 5 to 100 times larger.
 - `PolarPoisson`: a direct solver of $-\nabla\cdot(\varepsilon\nabla\phi) = \rho$ on `PolarSplines`, 4th order with cubic
   splines, with a given potential or no flux at the wall. On a column or a torus it solves mode by mode along the
   third axis. It solves on the host, the whole system on every rank. `PolarIntegrals` has the mass matrices of the 0- and
