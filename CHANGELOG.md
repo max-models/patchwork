@@ -88,7 +88,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `AMRHierarchy.accumulate_halos` and `CompositeNodes.from_patches` find their index arrays for all patches at once and run on
   one rank without a loop over the patches, with the same values bit for bit. On a quadtree of 3438 patches the first call after a
-  regrid takes 57 instead of 338 ms and 39 instead of 174 ms, later calls 1.3 instead of 7.4 ms and 0.5 instead of 14.8 ms.
+  regrid takes 53 instead of 287 ms and 35 instead of 146 ms, later calls 1.2 instead of 6.5 ms and 0.4 instead of 12.7 ms.
   `CompositeNodes.nodes_of_patches` looks up the patches of one level and shape together. `from_patches` raises when patches were
   added since the nodes were numbered.
 - `CellOperator(backend="auto")` counts the iterations of the compiled multigrid for each coefficient and goes on with the LU

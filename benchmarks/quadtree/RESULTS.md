@@ -208,18 +208,18 @@ the branch in alternating runs, ms per step. 388 patches: the defaults, median o
 
 | patches | | tag | regrid | migrate | deposit | solver | solve | halos | gather | total |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 388 | before | 35.7 | 40.1 | 12.6 | 37.4 | 105.6 | 22.4 | 0.3 | 7.8 | 262 |
-| | after | 34.0 | 36.4 | 12.2 | 12.8 | 94.7 | 8.0 | 0.2 | 7.4 | 206 |
-| 3462 | before | 60.1 | 363.7 | 28.8 | 392.6 | 1609.6 | 229.5 | 1.4 | 78.8 | 2765 |
-| | after | 54.8 | 273.1 | 41.9 | 96.9 | 1382.0 | 76.0 | 1.2 | 49.7 | 1976 |
+| 388 | before | 34.6 | 37.9 | 13.5 | 36.2 | 100.3 | 22.3 | 0.2 | 7.5 | 253 |
+| | after | 35.1 | 39.1 | 14.1 | 14.3 | 101.7 | 8.5 | 0.2 | 7.7 | 221 |
+| 3462 | before | 54.9 | 322.3 | 28.6 | 324.4 | 1440.5 | 193.6 | 1.3 | 68.1 | 2434 |
+| | after | 56.8 | 272.8 | 39.8 | 93.2 | 1460.8 | 77.8 | 1.3 | 47.6 | 2050 |
 
 Only the deposit (its `accumulate_halos`) and the solve (its `from_patches`) changed; the differences of the
-other parts are noise (at 3462 patches the two save about 450 ms, a sixth of the step). The two alone, on one mesh of 3438 patches, median of 3 alternating runs of 7 repeats, ms:
+other parts are noise (at 3462 patches the two save about 350 ms, a seventh of the step). The two alone, on one mesh of 3438 patches, median of 3 alternating runs of 7 repeats, ms:
 
 | | first call, before | after | later calls, before | after |
 |---|---|---|---|---|
-| `accumulate_halos` | 338 | 57 | 7.4 | 1.3 |
-| `from_patches` | 174 | 39 | 14.8 | 0.5 |
+| `accumulate_halos` | 287 | 53 | 6.5 | 1.2 |
+| `from_patches` | 146 | 35 | 12.7 | 0.4 |
 
 - **The solver setup is the factorization.** With 3462 patches the LU is about 1160 of 1320 ms, the numbering of the
   nodes 61 and the assembly 37. `backend="multigrid"` takes 470 ms for the setup and 310 for a solve on
