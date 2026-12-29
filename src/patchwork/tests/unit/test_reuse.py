@@ -299,14 +299,21 @@ def test_layout_changes_invalidate_the_cached_solver() -> None:
 
     from patchwork.maps.mapping import ColellaMap
 
-    colella = AMRHierarchy((8, 8), ((0.0, 1.0), (0.0, 1.0)), map=ColellaMap(2, 0.05))
-    colella_solver = CellOperator(
-        colella, faces={f: Dirichlet(0.0) for f in FACES}, backend="lu"
+    skew = AMRHierarchy(
+        (8, 8),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
     )
-    colella_solver.solve(1.0)
-    colella.map.amplitude = 0.3
+    skew_solver = CellOperator(
+        skew,
+        faces={"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(0.0)},
+        backend="lu",
+    )
+    skew_solver.solve(1.0)
+    skew.map = ColellaMap(2, 0.05)
     with pytest.raises(ValueError, match="hierarchy changed"):
-        colella_solver.solve(1.0)
+        skew_solver.solve(1.0)
 
     graded = AMRHierarchy(
         base_shape=(8, 8),

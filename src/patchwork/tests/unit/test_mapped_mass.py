@@ -378,6 +378,14 @@ def test_a_mapped_cell_operator_takes_symmetric_coarse_fine_faces_only() -> None
         CellOperator(mesh, coarse_fine="conservative")
 
 
+@pytest.mark.parametrize("name", ["colella", "core_disc", "tokamak"])
+def test_the_cell_operator_refuses_a_non_orthogonal_map(name: str) -> None:
+    """A two-point face flux is inconsistent where the coordinate lines are skewed."""
+    mesh = AMRHierarchy((12, 12), ((0.0, 1.0), (0.0, 1.0)), map=name)
+    with pytest.raises(NotImplementedError, match="orthogonal"):
+        CellOperator(mesh)
+
+
 def test_a_mapped_2d_curl_curl_uses_the_cell_areas() -> None:
     mesh = AMRHierarchy(
         (4, 8),
