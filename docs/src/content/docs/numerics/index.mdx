@@ -235,7 +235,7 @@ depending on where its side crosses the edges.
 
 Each rank stores its block of the grid with halo nodes, at least as many as the weighting needs
 (one for `LINEAR`, two for `QUADRATIC` and `CUBIC`). The kernels see the stored block as a grid of its own
-([`Field.block_grid`](/patchwork/numerics/fields-field/)), without the halos beyond a bounded edge of
+([`UniformMesh.block_grid`](/patchwork/numerics/fields-uniform/)), without the halos beyond a bounded edge of
 the domain. A cycle of a particle code then runs, on every rank:
 
 1. select its own markers (from the block's first node up to the next rank's first node);
@@ -250,7 +250,7 @@ The split deposit and gather equal the serial ones.
 ## Operations on the field
 
 - **[Gradient](/patchwork/numerics/fields-field/)** of a scalar field: central differences, second
-  order, one-sided at the ends of a bounded axis.
+  order, one-sided at the ends of a bounded axis. A split field exchanges one layer of halo nodes.
 - **[Smoothing](/patchwork/numerics/fields-field/)**: separable binomial, Gaussian or uniform filters,
   zero outside a bounded axis, wrapped on a periodic one.
 - **[Prescribed fields](/patchwork/numerics/fields-prescribed/)**: $\mathbf E = -\nabla\phi$ of a

@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from mpiarray.grid import Grid
 
-from patchwork import Field
+from patchwork import Field, UniformMesh
 
 
 def test_grid_spacing_uses_n_cells_on_a_periodic_axis() -> None:
@@ -35,18 +35,20 @@ def test_grid_spacing_uses_n_cells_on_a_periodic_axis() -> None:
 def _field(periodic: tuple[bool, ...], shape: tuple[int, ...]) -> Field:
     ndim = len(shape)
     return Field(
-        ndim=ndim,
+        UniformMesh(
+            ndim=ndim,
+            lower_bound=(0.0,) * ndim,
+            upper_bound=(1.0,) * ndim,
+            num_gridpoints=shape,
+            periodic=periodic,
+        ),
         num_components=1,
-        lower_bound=(0.0,) * ndim,
-        upper_bound=(1.0,) * ndim,
-        num_gridpoints=shape,
-        periodic=periodic,
     )
 
 
 def test_deposit_at_cell_centres_is_uniform_across_the_periodic_seam() -> None:
     field = _field((False, True), (7, 6))
-    dx, dy = field.grid_spacing
+    dx, dy = field.mesh.grid_spacing
     # One marker in the centre of every cell, including the wrap cell between
     # the last node and the first.
     xs = (np.arange(6) + 0.5) * dx
@@ -64,7 +66,7 @@ def test_deposit_at_cell_centres_is_uniform_across_the_periodic_seam() -> None:
 
 def test_deposit_wraps_a_marker_beyond_the_last_node() -> None:
     field = _field((False, True), (5, 4))
-    dx, dy = field.grid_spacing
+    dx, dy = field.mesh.grid_spacing
     # A quarter cell past the last node along y lands 3/4 on node 3, 1/4 on node 0.
     field.scatter(np.array([[2 * dx], [3.25 * dy]]), np.array([[1.0]]))
     data = field.field_data.local_with_halos[..., 0]
@@ -75,7 +77,7 @@ def test_deposit_wraps_a_marker_beyond_the_last_node() -> None:
 
 def test_gather_interpolates_between_the_last_and_first_node() -> None:
     field = _field((False, True), (5, 8))
-    dx, dy = field.grid_spacing
+    dx, dy = field.mesh.grid_spacing
     y_nodes = np.arange(8) * dy
     field.field_data.local_with_halos[..., 0] = np.cos(2.0 * np.pi * y_nodes)[None, :]
     point = np.array([[2 * dx], [7.5 * dy]])
@@ -86,7 +88,7 @@ def test_gather_interpolates_between_the_last_and_first_node() -> None:
 
 def test_gather_and_deposit_wrap_in_three_dimensions() -> None:
     field = _field((False, True, True), (4, 4, 4))
-    dx, dy, dz = field.grid_spacing
+    dx, dy, dz = field.mesh.grid_spacing
     field.scatter(np.array([[dx], [3.5 * dy], [3.5 * dz]]), np.array([[1.0]]))
     data = field.field_data.local_with_halos[..., 0]
     assert data[1, 3, 3] == pytest.approx(0.25)
@@ -101,7 +103,7 @@ def test_gather_and_deposit_wrap_in_three_dimensions() -> None:
 
 def test_bounded_axes_still_clamp() -> None:
     field = _field((False, False), (5, 5))
-    dx, dy = field.grid_spacing
+    dx, dy = field.mesh.grid_spacing
     field.scatter(np.array([[4 * dx], [4 * dy]]), np.array([[1.0]]))
     data = field.field_data.local_with_halos[..., 0]
     assert data[4, 4] == pytest.approx(1.0)
@@ -110,6 +112,6 @@ def test_bounded_axes_still_clamp() -> None:
 
 def test_grid_points_follow_the_periodic_layout() -> None:
     field = _field((False, True), (5, 4))
-    x_points, y_points = field.get_grid_points()
+    x_points, y_points = field.mesh.get_grid_points()
     assert np.allclose(x_points, np.linspace(0.0, 1.0, 5))
     assert np.allclose(y_points, np.arange(4) * 0.25)
