@@ -305,6 +305,34 @@ def test_marker_blocks(ndim, degree):
     _compare("gather_blocks", [rel, count, stride, base, degree, buffer, np.zeros(300)])
 
 
+@pytest.mark.parametrize("count", [400, MANY])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("degree", [0, 1, 2, 3])
+def test_marker_blocks_parallel(ndim, degree, count):
+    """Many markers in a small buffer: the threaded path of both block kernels."""
+    rng = np.random.default_rng(11)
+    shapes = [(4, 5, 4)[:ndim], (5, 4, 4)[:ndim]]
+    sizes = [int(np.prod(s)) for s in shapes]
+    block = rng.integers(0, 2, count)
+    shape = np.array(shapes, dtype=np.int64)[block]
+    count_array = shape.T.copy()
+    strides = [np.cumprod([1, *s[:0:-1]])[::-1] for s in shapes]
+    stride = np.array(strides, dtype=np.int64)[block].T.copy()
+    base = np.array([0, sizes[0]], dtype=np.int64)[block]
+    rel = rng.uniform(-0.5, 1.05, (ndim, count)) * count_array
+    buffer, values = rng.normal(size=sum(sizes)), rng.normal(size=count)
+    values[::9] = 0.0
+    _compare(
+        "scatter_blocks",
+        [rel, count_array, stride, base, values, degree, buffer],
+        tolerance=1e-10,
+    )
+    _compare(
+        "gather_blocks",
+        [rel, count_array, stride, base, degree, buffer, np.zeros(count)],
+    )
+
+
 @dtypes
 @pytest.mark.parametrize("size", [0, 1, 1000])
 def test_vector_kernels(size, dtype):
