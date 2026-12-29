@@ -2705,6 +2705,82 @@ class CellOperator:
         self._lu_gain = max(self.iterations / solve - 1.0, 0.0) if slow else 0.0
         self._lu_saving += self._lu_gain
 
+    @contextmanager
+    def _all_or_nothing(self) -> Iterator[None]:
+        """Take the operator back to what it was if a change is refused halfway.
+
+        The arrays of the operator are replaced, never written into, so references to
+        them are enough; the cache of the geometry is filled in place and copied. The
+        solvers are updated in place and may be large: the old one is not kept, and is
+        set up again at the next solve after a refused change.
+        """
+        solvers = ("_fast", "solver", "_solver_matrix", "_solver_backend_name")
+        solvers += ("_factorization", "_preconditioner")
+        before = {k: v for k, v in self.__dict__.items() if k not in solvers}
+        before["_geometry"] = dict(self._geometry)
+        try:
+            yield
+        except BaseException:
+            self.__dict__.clear()
+            self.__dict__.update(before, **dict.fromkeys(solvers))
+            raise
+
+    @property
+    def _num_unknowns(self) -> int:
+        return int(self.free.size + len(self._floating))
+
+    def _check_anchored(self, c: np.ndarray) -> None:
+        if not self._num_unknowns:
+            return
+        anchored = (
+            bool(self._wall_cells and any(cells.size for cells in self._wall_cells))
+            or bool(np.any(c[self.free] != 0.0))
+            or (self._azimuthal and self.cells.hierarchy.on_axis)
+        )
+        if not anchored:
+            raise ValueError(
+                "the operator is singular: without a Dirichlet face, a body or a "
+                "reaction the solution is only known up to a constant"
+            )
+        if self._num_unknowns:
+            # its rows without an entry other than zero
+            nonzero = np.zeros(self._num_unknowns, dtype=bool)
+            nonzero[self.matrix.indices[self.matrix.data != 0.0]] = True
+            empty = ~nonzero
+            if empty.any():
+                raise ValueError(
+                    f"the operator is singular: {int(empty.sum())} unknowns have "
+                    "neither diffusion nor reaction"
+                )
+
+    def _factorize_matrix(self) -> None:
+        self._check_anchored(self.reaction)
+        if not self._num_unknowns:
+            return
+        taken = -np.real(self.reaction[self.free]) * self._volumes_free
+        indefinite = bool(np.any(taken > 0.0))
+        pivots = indefinite and bool(
+            np.any(taken > COLAMD_REACTION * self._stiffness_free.diagonal())
+        )
+        singular = (
+            "the operator is singular: the negative reaction is minus an eigenvalue of the "
+            "diffusion, up to rounding"
+        )
+        try:
+            factorization = scipy.sparse.linalg.splu(
+                self.matrix, permc_spec="COLAMD" if pivots else "MMD_AT_PLUS_A"
+            )
+        except RuntimeError as error:
+            if indefinite and "singular" in str(error):
+                raise ValueError(singular) from error
+            raise
+        if indefinite:
+            condition = _condition(factorization, self.matrix)
+            if condition > SINGULAR_CONDITION:
+                raise ValueError(f"{singular} (condition number {condition:.0e})")
+        self._factorization = factorization
+        self.solver_setups += 1
+
     def _take_lu(self) -> bool:
         """Go on with the LU if the solves so far would have paid for it.
 
@@ -2766,26 +2842,6 @@ class CellOperator:
     def _check_layout(self) -> None:
         """Raise if the hierarchy changed since the operator was assembled."""
         require_layout(self.cells.hierarchy, self._layout, "CellOperator")
-
-    @contextmanager
-    def _all_or_nothing(self) -> Iterator[None]:
-        """Take the operator back to what it was if a change is refused halfway.
-
-        The arrays of the operator are replaced, never written into, so references to
-        them are enough; the cache of the geometry is filled in place and copied. The
-        solvers are updated in place and may be large: the old one is not kept, and is
-        set up again at the next solve after a refused change.
-        """
-        solvers = ("_fast", "solver", "_solver_matrix", "_solver_backend_name")
-        solvers += ("_factorization", "_preconditioner")
-        before = {k: v for k, v in self.__dict__.items() if k not in solvers}
-        before["_geometry"] = dict(self._geometry)
-        try:
-            yield
-        except BaseException:
-            self.__dict__.clear()
-            self.__dict__.update(before, **dict.fromkeys(solvers))
-            raise
 
     def _fast_unknowns(
         self, source: CellValue | None, integrated: np.ndarray | None
@@ -2976,10 +3032,6 @@ class CellOperator:
             for axis in range(self.cells.hierarchy.ndim)
         )
 
-    @property
-    def _num_unknowns(self) -> int:
-        return int(self.free.size + len(self._floating))
-
     def _refuse_singular(
         self,
         faces: Mapping[str, Dirichlet | Neumann],
@@ -3112,30 +3164,6 @@ class CellOperator:
                 self._update_values()
             self.condition_updates += 1
 
-    def _check_anchored(self, c: np.ndarray) -> None:
-        if not self._num_unknowns:
-            return
-        anchored = (
-            bool(self._wall_cells and any(cells.size for cells in self._wall_cells))
-            or bool(np.any(c[self.free] != 0.0))
-            or (self._azimuthal and self.cells.hierarchy.on_axis)
-        )
-        if not anchored:
-            raise ValueError(
-                "the operator is singular: without a Dirichlet face, a body or a "
-                "reaction the solution is only known up to a constant"
-            )
-        if self._num_unknowns:
-            # its rows without an entry other than zero
-            nonzero = np.zeros(self._num_unknowns, dtype=bool)
-            nonzero[self.matrix.indices[self.matrix.data != 0.0]] = True
-            empty = ~nonzero
-            if empty.any():
-                raise ValueError(
-                    f"the operator is singular: {int(empty.sum())} unknowns have "
-                    "neither diffusion nor reaction"
-                )
-
     def _cell_system(self) -> CellSystem:
         """The assembled operator as the iterative backends receive it."""
         return CellSystem(
@@ -3195,34 +3223,6 @@ class CellOperator:
             and self._is_lu(self._chosen_backend)
             and backend.choose(self._system, device=True) is backend.multigrid
         )
-
-    def _factorize_matrix(self) -> None:
-        self._check_anchored(self.reaction)
-        if not self._num_unknowns:
-            return
-        taken = -np.real(self.reaction[self.free]) * self._volumes_free
-        indefinite = bool(np.any(taken > 0.0))
-        pivots = indefinite and bool(
-            np.any(taken > COLAMD_REACTION * self._stiffness_free.diagonal())
-        )
-        singular = (
-            "the operator is singular: the negative reaction is minus an eigenvalue of the "
-            "diffusion, up to rounding"
-        )
-        try:
-            factorization = scipy.sparse.linalg.splu(
-                self.matrix, permc_spec="COLAMD" if pivots else "MMD_AT_PLUS_A"
-            )
-        except RuntimeError as error:
-            if indefinite and "singular" in str(error):
-                raise ValueError(singular) from error
-            raise
-        if indefinite:
-            condition = _condition(factorization, self.matrix)
-            if condition > SINGULAR_CONDITION:
-                raise ValueError(f"{singular} (condition number {condition:.0e})")
-        self._factorization = factorization
-        self.solver_setups += 1
 
     def _system_change(
         self, backend: Any
