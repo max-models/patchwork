@@ -71,6 +71,16 @@ Inside = Callable[[np.ndarray], Any]
 PENALTY = 5.0
 
 
+def _cell_sides(nodes: Any, cells: np.ndarray) -> np.ndarray:
+    """The vectors along the axes of each cell, ``(k, axis, component)``: at the centre on a map."""
+    if not nodes.mapped:
+        return nodes.cell_size[cells][:, :, None] * np.eye(nodes.ndim)
+    span = nodes.logical_span[cells]
+    centers = nodes.logical_lower[cells] + 0.5 * span
+    jacobian = np.asarray(nodes.hierarchy.map.jacobian(tuple(centers.T)))
+    return np.moveaxis(jacobian, 2, 0).swapaxes(1, 2) * span[:, :, None]
+
+
 @dataclass(frozen=True)
 class CutEdges:
     """The edges of the cells that a surface crosses, from a node outside to a ghost.
@@ -111,16 +121,6 @@ class CutEdges:
         weight = volume[inverse] * through / (extent**2).sum(axis=1)
         share = PENALTY / 2 ** (nodes.ndim - 1)
         return share * np.bincount(self.edge, weights=weight, minlength=self.body.size)
-
-
-def _cell_sides(nodes: Any, cells: np.ndarray) -> np.ndarray:
-    """The vectors along the axes of each cell, ``(k, axis, component)``: at the centre on a map."""
-    if not nodes.mapped:
-        return nodes.cell_size[cells][:, :, None] * np.eye(nodes.ndim)
-    span = nodes.logical_span[cells]
-    centers = nodes.logical_lower[cells] + 0.5 * span
-    jacobian = np.asarray(nodes.hierarchy.map.jacobian(tuple(centers.T)))
-    return np.moveaxis(jacobian, 2, 0).swapaxes(1, 2) * span[:, :, None]
 
 
 def _corner_points(nodes: Any, cells: np.ndarray, corner: np.ndarray) -> np.ndarray:
