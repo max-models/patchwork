@@ -4,7 +4,7 @@ description: Fields on uniform grids, with compiled gather and scatter, weightin
 ---
 
 Patchwork's `patchwork.fields` holds `Field`, a scalar or vector field on the nodes of a
-uniform 1D, 2D or 3D grid split over MPI ranks, together with the compiled `Weighting`
+`UniformMesh`, a uniform 1D, 2D or 3D grid split over MPI ranks, together with the compiled `Weighting`
 kernels that deposit marker values onto the nodes and gather the field at marker positions.
 The same package provides the B-spline weightings and `splines(p)` shapes, edge
 `EdgeWeighting`s, `LineGrid` for graded lines and `FaceField` for a divergence-free field on

@@ -14,6 +14,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   spaces, `distributed-multigrid` and `solve_poisson` still need one ratio for all axes and levels and refuse others when
   they are built. `cell_span` and `CompositeCells.span` have one column per axis where a level is refined unlike along the
   axes (`AMRHierarchy.isotropic` is false).
+- `allocate_field(name, num_components=3)` on an `AMRHierarchy`: vectors and tensors on a last axis that is never split. Halo
+  exchange, restriction, accumulation, regridding, rebalancing, deposit, interpolation, integrals, files and `to_xarray` treat
+  each component as a scalar field, to the last bit, and one exchange sends as many messages as for a scalar field.
+- `AMRHierarchy.storage(name)`: a field's values on a rank as one array over all its patches (`FieldStorage`). The methods of the
+  hierarchy take a storage instead of a name, also one that is registered nowhere (`FieldStorage.like`).
+- `UniformMesh`: the uniform grid of a `Field`, which several fields share. It is an mpiarray `Grid` that does not change.
+  `patchwork.fields.mesh` has the interfaces `Mesh` and `FieldStorage` with all that `Field` asks of a mesh.
 - The scaling campaign is ready for a cluster: a SLURM preset for Pitagora (`profiling/clusters/`), a smoke test of every kind
   of run (`benchmarks/scaling/smoke.toml`), runs with 4 threads per rank, and `benchmarks/scaling/report.py` with time,
   efficiency, ratio to AMReX and peak memory of a rank. The Poisson case runs the multigrid split over the ranks instead of PETSc.
@@ -93,6 +100,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `Field` has a mesh instead of being a grid: `Field(UniformMesh(ndim, lower_bound, ...), num_components=3)`, and
+  `field.mesh.grid_spacing`, `field.mesh.get_grid_points()`, `field.mesh.block_grid()`, `field.mesh.comm`, ... for what was on the field.
+  `Field.on_grid` and `Field.from_array` take the same arguments as before. `Field.set_node_cuts` gives the field a new mesh.
+- Every operation on fields checks that their meshes are equal and names the difference: arithmetic between fields with other bounds or periodic
+  axes raises, where it went through before. Bounds are equal within 1e-6 of the side length, no longer within an absolute 1e-8.
+- `Field.gradient` of a split field exchanges one layer of halo nodes instead of gathering the whole field on every rank, with the
+  same bits. `gradient` and `magnitude` of a float32 field are float32.
+- NumPy ufuncs broadcast a scalar field over a vector field, as the operators do.
+- `Field.deposit_density` and `node_volumes` also exchange the halo nodes of an undivided periodic grid that has them; the charge in
+  them was lost.
 - `CellOperator(backend="auto")` counts the iterations of the compiled multigrid for each coefficient and goes on with the LU
   once its setup would have been paid for, on one rank and on several; at a new coefficient it goes back if the last one had too few solves for that.
   Before, it stayed with the multigrid on one rank and, on several, with the LU from the first solve of more than 11 iterations on.

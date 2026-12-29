@@ -32,11 +32,12 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.mesh.halos import _Points, _weighted_sum
 from patchwork.mesh.hierarchy import (
     _grid_meta,
+    each_component,
     host_copies,
     staggering,
     to_target,
 )
-from patchwork.mesh.schedules import Placement, flat_field
+from patchwork.mesh.schedules import Placement, component_rows, flat_field
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -603,6 +604,7 @@ class _Transfer:
     ) -> None:
         """Find where the points are; collective, ``name`` is any field of the kind."""
         self._old, self._new = old, new
+        components = int(new._field_specs[name].get("num_components") or 1)
         comm = new.comm
         me, serial = comm.Get_rank(), comm.Get_size() == 1
         sources, targets = Placement(old, name), Placement(new, name)
@@ -640,23 +642,28 @@ class _Transfer:
                     read[slot[mine]] = place[mine]
                     scratch = int(np.count_nonzero(mine))
                 fill = self._local_fill(targets, rows.fill, read, me)
-            plan = mpa.IndexPlan(
-                *(
-                    np.concatenate(
-                        [np.broadcast_to(part[k], part[0].shape) for part in columns]
-                    )
-                    for k in range(6)
-                ),
-                comm=comm,
+            rows_of = [
+                np.concatenate(
+                    [np.broadcast_to(part[k], part[0].shape) for part in columns]
+                )
+                for k in range(6)
+            ]
+            # all components of a point in one message
+            rows_of[2], rows_of[5], rows_of[0], rows_of[1], rows_of[3], rows_of[4] = (
+                component_rows(
+                    components,
+                    (rows_of[2], rows_of[5]),
+                    (rows_of[0], rows_of[1], rows_of[3], rows_of[4]),
+                )
             )
+            plan = mpa.IndexPlan(*rows_of, comm=comm)
             self._steps.append((rows.whole, plan, scratch, fill))
 
     def execute(self, name: str) -> None:
         """Move field ``name``; collective."""
-        source, target = (
-            flat_field(self._old, name).data,
-            flat_field(self._new, name).data,
-        )
+        field = flat_field(self._new, name)
+        source, target = flat_field(self._old, name).data, field.data
+        components = field.components
         old, new = self._old.patches, self._new.patches
         for whole, plan, scratch, fill in self._steps:
             for number, previous in whole:
@@ -665,17 +672,21 @@ class _Transfer:
             if scratch is None:  # one rank
                 plan.execute([source], [target])
             else:
-                coarse = xp.zeros(max(scratch, 1), dtype=target.dtype)
+                coarse = xp.zeros(max(scratch, 1) * components, dtype=target.dtype)
                 plan.execute([source, target], [target, coarse])
             if fill is None:
                 continue
             places, stencil, weights, offsets = fill
-            values = coarse[stencil]
-            target[places] = (
-                _weighted_sum(values, weights)
-                if offsets is None
-                else conservative_from_below(values, offsets)
-            )
+            # a point's components are next to each other
+            into = target.reshape(-1, components)
+            coarse = coarse.reshape(-1, components)
+            for component in range(components):
+                values = coarse[:, component][stencil]
+                into[places, component] = (
+                    _weighted_sum(values, weights)
+                    if offsets is None
+                    else conservative_from_below(values, offsets)
+                )
 
 
 @sp.profile("patchwork.regrid_transfer", tags=PROFILE_TAGS)
@@ -695,9 +706,9 @@ def transfer(old: AMRHierarchy, new: AMRHierarchy, names: Sequence[str]) -> None
         spec = new._field_specs[name]
         kind = (spec["centering"], spec["conservative"])
         stored = tuple(
-            hierarchy._field_specs[name][key]
+            hierarchy._field_specs[name].get(key)
             for hierarchy in (old, new)
-            for key in ("halo", "split")
+            for key in ("halo", "split", "num_components")
         )
         groups.setdefault(kind, {}).setdefault(stored, []).append(name)
     for (centering, conservative), fields in groups.items():
@@ -753,55 +764,34 @@ def transfer_cells_2d(
         old_patches, new_patches = old.patches, new.patches
         base_x, base_y = int(new.base_shape[0]), int(new.base_shape[1])
         ratio = new.uniform_ratio("the compiled transfer")
-        transfers = []
         for name in names:
             old_flat = flat_field(old, name)
             new_flat = flat_field(new, name)
             old_data, new_data = host_copies(old_flat.data, new_flat.data)
             old_halo = old_patches[0].field(name).layout.halo
             new_halo = new_patches[0].field(name).layout.halo
-            transfers.append(
-                (
-                    old_data,
-                    new_data,
-                    new_flat.data,
-                    np.ascontiguousarray(old_flat.offsets, dtype=np.int64),
-                    np.ascontiguousarray(new_flat.offsets, dtype=np.int64),
-                    int(old_halo[0]),
-                    int(old_halo[1]),
-                    int(new_halo[0]),
-                    int(new_halo[1]),
-                )
-            )
-        for (
-            old_data,
-            new_data,
-            target,
-            old_offsets,
-            new_offsets,
-            old_hx,
-            old_hy,
-            new_hx,
-            new_hy,
-        ) in transfers:
-            raw(
-                old_data,
-                new_data,
+            tables = (
                 old_boxes,
                 old_levels,
-                old_offsets,
-                old_hx,
-                old_hy,
+                np.ascontiguousarray(old_flat.offsets, dtype=np.int64),
+                int(old_halo[0]),
+                int(old_halo[1]),
                 new_boxes,
                 new_levels,
-                new_offsets,
-                new_hx,
-                new_hy,
+                np.ascontiguousarray(new_flat.offsets, dtype=np.int64),
+                int(new_halo[0]),
+                int(new_halo[1]),
                 base_x,
                 base_y,
                 ratio,
             )
-            to_target(new_data, target)
+            each_component(
+                old_data,
+                new_data,
+                new_flat.components,
+                lambda source, target, tables=tables: raw(source, target, *tables),
+            )
+            to_target(new_data, new_flat.data)
         return True
     except Exception:  # noqa: BLE001 -- the general Python transfer stands in
         return False

@@ -1,9 +1,9 @@
-"""A field on the nodes of a uniform grid, split over MPI ranks, with gather and scatter.
+"""A field on the nodes of a mesh, split over MPI ranks, with gather and scatter.
 
-`Field` is an `mpiarray.grid.Grid` holding an
-`mpiarray.DistributedArray` of shape ``num_gridpoints + (num_components,)``:
-the grid axes are split over the ranks' process grid with ``num_ghost_points`` halo
-nodes, the component axis is never split. On it:
+`Field` has a mesh (`Field.mesh`), which several fields share, and the values on its nodes.
+On a `patchwork.UniformMesh` they are an `mpiarray.DistributedArray` of shape
+``num_gridpoints + (num_components,)``: the grid axes are split over the ranks' process
+grid with ``num_ghost_points`` halo nodes, the component axis is never split. On it:
 
 - `Field.gather` interpolates the field at marker positions and
   `Field.scatter` deposits marker values onto the nodes, both with a
@@ -21,7 +21,7 @@ as the kernels take them.
 
 from __future__ import annotations
 
-import math
+import functools
 import operator
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -36,28 +36,17 @@ from mpiarray.grid import Grid
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.fields import _method_checks
-from patchwork.fields._types import Array, BlockGrid, Bounds, IndexLike, PathLikeStr
+from patchwork.fields._types import Array, BlockGrid, IndexLike, PathLikeStr
+from patchwork.fields.mesh import FieldStorage, Mesh
+from patchwork.fields.uniform import UniformMesh, UniformStorage
 from patchwork.fields.weighting import LINEAR, Weighting
 
 if TYPE_CHECKING:
     import xarray as xr
-    from mpiarray.domain_decomposition import DomainDecomposition
     from simgeometry.shapes import Shape
     from typing_extensions import Self
 
 __all__ = ["BlockGrid", "Field"]
-
-
-def _periodic_flags(periodic: object, ndim: int) -> tuple[bool, ...]:
-    """Normalise a ``periodic`` argument (None, a bool or a sequence) to one flag per axis."""
-    if periodic is None:
-        return (False,) * ndim
-    if isinstance(periodic, bool):
-        return (periodic,) * ndim
-    flags = tuple(bool(flag) for flag in periodic)  # type: ignore[union-attr]
-    return (
-        flags[:ndim] if len(flags) >= ndim else flags + (False,) * (ndim - len(flags))
-    )
 
 
 def _marker_dtype(array: Array) -> type:
@@ -68,208 +57,75 @@ def _marker_dtype(array: Array) -> type:
     return np.float32 if getattr(array, "dtype", None) == np.float32 else float
 
 
-class Field(Grid):
-    """A field on the nodes of a uniform grid, split over MPI ranks.
+class Field:
+    """Values on the nodes of a mesh, split over MPI ranks as the mesh is.
 
-    ``num_gridpoints`` nodes (one count per axis, or one for all) span
-    ``lower_bound`` to ``upper_bound`` on a bounded axis;
-    on a periodic axis the last node neighbours the first, so there are
-    ``num_gridpoints`` cells over the length. ``comm`` and ``domain_decomposition``
-    split the grid axes over the ranks as `mpiarray.grid.Grid` does; each
-    rank stores its block with ``num_ghost_points`` halo nodes on every side
-    (`local_with_halos`). Without ``comm`` every rank holds the whole field.
+    ``mesh`` is a `patchwork.UniformMesh` (or another `patchwork.fields.mesh.Mesh`). A
+    field refers to it and does not change it, so fields share one mesh; everything about
+    the grid (bounds, spacing, node coordinates, index ranges, communicator) is there.
+    `on_grid` and `from_array` make the mesh too.
+
+    Fields combine when their meshes are the same object or equal; otherwise the error
+    names the difference. A field with one component broadcasts over the components of
+    another.
 
     Examples:
     --------
-    >>> phi = Field(ndim=2, lower_bound=(0, 0), upper_bound=(1, 1), num_gridpoints=33)
+    >>> mesh = UniformMesh(2, (0, 0), (1, 1), num_gridpoints=33)
+    >>> phi = Field(mesh)
     >>> phi.set_field_data(np.zeros((33, 33)))
     >>> values = phi.gather(np.array([[0.5], [0.25]]))  # (1, 1)
     """
 
     __array_priority__ = 1000
 
-    # Layout ------------------------------------------------------------------#
-
-    def _periodic_for_darray(self) -> tuple[bool, ...] | None:
-        """Return periodic flags for the grid axes plus the component axis."""
-        if self.periodic is None:
-            return None
-        return _periodic_flags(self.periodic, self.ndim) + (False,)
-
-    @staticmethod
-    def _decomposition_of(grid: Grid) -> DomainDecomposition:
-        """The domain decomposition of ``grid`` (mpiarray types it loosely)."""
-        return cast("DomainDecomposition", grid.domain_decomposition_class)
-
-    def _layout(
-        self,
-        num_components: int,
-        periodic: tuple[bool, ...] | None = None,
-        halo: int | None = None,
-    ) -> mpa.Layout:
-        """Return the layout of a ``num_gridpoints + (num_components,)`` array.
-
-        The grid axes are split over the process grid and carry ``halo`` ghost
-        nodes (default: the field's); the component axis stays on every rank.
-        """
-        halo = self.num_ghost_points if halo is None else halo
-        return self._decomposition_of(self).layout(
-            self.num_gridpoints + (num_components,),
-            halo=(halo,) * self.ndim + (0,),
-            periodic=periodic,
-        )
-
     def __init__(
-        self,
-        ndim: int,
-        lower_bound: tuple,
-        upper_bound: tuple,
-        num_gridpoints: int | tuple[int, ...],
-        num_components: int = 1,
-        comm: MPI.Comm | None = None,
-        num_ghost_points: int = 0,
-        domain_decomposition: Any = None,
-        periodic: bool | tuple[bool, ...] | None = None,
-        dtype: type = float,
+        self, mesh: Mesh, num_components: int = 1, dtype: type = float
     ) -> None:
-        """Create a zero field; see the class docstring for the arguments."""
-        if isinstance(num_gridpoints, (int, np.integer)):
-            num_gridpoints = (int(num_gridpoints),) * ndim
-        super().__init__(
-            ndim=ndim,
-            lower_bound=lower_bound,
-            upper_bound=upper_bound,
-            num_gridpoints=num_gridpoints,
-            num_ghost_points=num_ghost_points,
-            comm=comm,
-            domain_decomposition=domain_decomposition,
-            periodic=periodic,
-        )
+        """Create a zero field on ``mesh``."""
+        if not isinstance(mesh, Mesh):
+            raise TypeError(
+                f"a Field needs a mesh such as UniformMesh, got {type(mesh).__name__}; "
+                "Field.on_grid makes one of an mpiarray Grid"
+            )
         if num_components < 1:
             raise ValueError(f"num_components must be >= 1, got {num_components}")
-        self._num_components = num_components
-        self._dtype = xp.dtype(dtype)
-        # only the grid axes are split; the component axis stays on every rank
-        self._field_data = mpa.zeros(
-            dtype=self.dtype,
-            layout=self._layout(num_components, self._periodic_for_darray()),
+        self._storage: FieldStorage = mesh.create_storage(
+            num_components, xp.dtype(dtype)
         )
 
-    def _make_block_grid(
-        self, layout: mpa.Layout, cpu: bool, inside_domain: bool
-    ) -> BlockGrid:
-        """Compute `block_grid`."""
-        ndim = self.ndim
-        halo = layout.halo[:ndim]
-        flags = _periodic_flags(self.periodic, ndim)
-        first, last = [], []  # the stored nodes the grid starts and ends with
-        for axis in range(ndim):
-            start = layout.index_bounds[axis][0]
-            owned = layout.local_shape[axis]
-            h = halo[axis]
-            # the halo nodes beyond a bounded edge of the domain are outside it
-            trim = inside_domain and not flags[axis]
-            low = h if trim and start == 0 else 0
-            high = h if trim and start + owned == self.num_gridpoints[axis] else 0
-            first.append(low)
-            last.append(owned + 2 * h - high)
-        spacing = np.asarray(xp.to_numpy(self.grid_spacing), dtype=float)
-        start = np.array(
-            [
-                bounds[0] - h + low
-                for bounds, h, low in zip(
-                    layout.index_bounds[:ndim], halo, first, strict=True
-                )
-            ],
-            dtype=float,
-        )
-        num_gridpoints = np.array(
-            [stop - low for low, stop in zip(first, last, strict=True)], dtype=int
-        )
-        lower = np.asarray(xp.to_numpy(self.bounds.lower_bound), dtype=float)
-        lower = lower + start * spacing
-        upper = lower + (num_gridpoints - 1) * spacing
-        periodic = tuple(
-            bool(flag) and h == 0 for flag, h in zip(flags, halo, strict=True)
-        )
-        convert = np.asarray if cpu else xp.asarray
-        return BlockGrid(
-            bounds=Bounds(lower_bound=convert(lower), upper_bound=convert(upper)),
-            grid_spacing=convert(spacing),
-            num_gridpoints=num_gridpoints if cpu else xp.asarray(num_gridpoints),
-            periodic=periodic,
-            geometry=(
-                *(float(v) for v in lower),
-                *(float(v) for v in spacing),
-                *(int(n) for n in num_gridpoints),
-                *(int(flag) for flag in periodic),
-            ),
-            index=tuple(
-                slice(low, stop) for low, stop in zip(first, last, strict=True)
-            ),
-        )
+    @classmethod
+    def _of(cls, storage: FieldStorage) -> Self:
+        """The field that holds ``storage``."""
+        field = cls.__new__(cls)
+        field._storage = storage
+        return field
 
-    @method(
-        equations={
-            r"nodes": r"x_{d,k} = x^{\mathrm{lo}}_d + k\, h_d, \qquad h_d = \frac{x^{\mathrm{hi}}_d - x^{\mathrm{lo}}_d}{N_d - 1} \text{ (bounded)}, \quad h_d = \frac{x^{\mathrm{hi}}_d - x^{\mathrm{lo}}_d}{N_d} \text{ (periodic)}",
-            r"lower": r"x^{\mathrm{lo}}_{\mathrm{block},d} = x^{\mathrm{lo}}_d + (s_d - n_h + \ell_d)\, h_d, \qquad \ell_d = n_h \text{ at a bounded lower domain edge}, \ 0 \text{ otherwise}",
-            r"count": r"N_{\mathrm{block},d} = n_d + 2 n_h - n_h\,[\text{bounded lower edge}] - n_h\,[\text{bounded upper edge}]",
-            r"periodic": r"\mathrm{periodic}_{\mathrm{block},d} = \mathrm{periodic}_d \wedge (n_h = 0)",
-        },
-        assumptions=(
-            "$s_d$ the first owned global node, $n_d$ the owned nodes, $n_h$ the halo width; the edge terms only with `inside_domain` (the grid of `scatter` and `gather`)",
-            r"on a periodic axis the last node is one spacing before $x^{\mathrm{hi}}_d$ and neighbours node 0 (mpiarray's `Grid`)",
-            r"with halo nodes the kernels see a bounded block, and the halos hold the wrapped-around nodes: on a split periodic axis the markers must already lie in $[x^{\mathrm{lo}}, x^{\mathrm{hi}})$",
-            "a split field needs at least `weighting.halo` halo nodes",
-        ),
-    )
-    def block_grid(self, cpu: bool = False, inside_domain: bool = False) -> BlockGrid:
-        """The grid of this rank's stored block (halo nodes included), for the kernels.
-
-        Under a spatial decomposition the kernels deposit into and interpolate
-        from `local_with_halos`, a block of the global grid that starts
-        ``halo`` nodes before the block's first node. They see it as a grid of
-        its own: its lower bound is that node, its node count the stored extent.
-        A periodic axis is periodic for the kernels only without halo nodes; with
-        them the halo nodes hold the wrapped-around nodes (`fill_halos`,
-        `exchange_halos`). ``cpu`` returns host arrays, for the NumPy and
-        Pyccel kernels. Cached per layout.
-
-        With ``inside_domain`` the grid leaves out the halo nodes beyond a bounded
-        edge of the domain, which no exchange fills or collects: the kernels then
-        clamp there as on an unsplit field, and a stencil wider than a cell
-        neither deposits into nor reads from nodes outside the domain. This is the
-        grid of `scatter` and `gather`. ``local_with_halos[grid.index]``
-        is the part of the stored block it describes; without ``inside_domain``
-        that is all of it.
-        """
-        layout = self.field_data.layout
-        cache = self.__dict__.setdefault("_block_grids", {})
-        key = (layout, cpu, inside_domain)
-        if key not in cache:
-            if len(cache) > 4:
-                cache.clear()
-            cache[key] = self._make_block_grid(layout, cpu, inside_domain)
-        return cache[key]
+    @property
+    def _uniform(self) -> UniformStorage:
+        """The storage, for what only a uniform grid has."""
+        if not isinstance(self._storage, UniformStorage):
+            raise TypeError(
+                f"only for a field on a UniformMesh, not on a {type(self.mesh).__name__}"
+            )
+        return self._storage
 
     def set_node_cuts(self, cuts: Any) -> None:
         """Move this field to blocks cut at ``cuts`` (``None``: the even split); collective.
 
-        ``cuts`` are per axis ``None`` or the node indices ``(0, c1, ..., n)``
-        where the blocks start and end (mpiarray's
-        ``DomainDecomposition.set_node_cuts``, e.g. from
-        ``balanced_node_cuts``). The values move to the ranks of their new
+        The field gets a new mesh, `UniformMesh.with_node_cuts`; other fields on the old
+        one stay there, and combine with this one again when they are cut alike.
+        The values move to the ranks of their new
         blocks (``DistributedArray.redistribute``); the halos are filled again
         (`fill_halos`). Every rank passes the same cuts. A field that every
         rank holds whole does not change.
         """
+        storage = self._uniform
         if not self.distributed:
             return
-        Grid.set_node_cuts(self, cuts)
-        layout = self._layout(self.num_components, self._periodic_for_darray())
-        self._field_data = self._field_data.redistribute(layout)
-        for cache in ("_block_grids", "_host_block_grid"):
-            self.__dict__.pop(cache, None)
+        mesh = storage.mesh.with_node_cuts(cuts)
+        layout = mesh.layout(self.num_components)
+        self._storage = UniformStorage(mesh, storage.array.redistribute(layout))
         self.fill_halos()
 
     # Construction ------------------------------------------------------------#
@@ -287,33 +143,11 @@ class Field(Grid):
         On a spatially decomposed grid each rank holds its own nodes plus
         ``num_ghost_points`` halo nodes on every side (1 for `LINEAR`, 2 for
         `QUADRATIC`), which the deposit accumulates into and the interpolation
-        reads from (`block_grid`); otherwise, or with ``split=False``, every rank
+        reads from (`UniformMesh.block_grid`); otherwise, or with ``split=False``, every rank
         holds the whole grid.
         """
-        decomposition = cls._decomposition_of(grid)
-        distributed = (
-            split
-            and not decomposition.replicated
-            and math.prod(decomposition.proc_sizes) > 1
-        )
-        field = cls(
-            ndim=grid.ndim,
-            num_components=num_components,
-            lower_bound=grid.lower_bound,
-            upper_bound=grid.upper_bound,
-            num_gridpoints=grid.num_gridpoints,
-            comm=grid.comm if distributed else None,
-            num_ghost_points=num_ghost_points if distributed else 0,
-            domain_decomposition=decomposition.decompose if distributed else None,
-            periodic=grid.periodic,
-        )
-        if distributed:
-            # the blocks of the grid, also where they are not the even split
-            cuts = decomposition.node_cuts(tuple(grid.num_gridpoints))
-            own = cls._decomposition_of(field).node_cuts(tuple(grid.num_gridpoints))
-            if cuts != own:
-                field.set_node_cuts(cuts)
-        return field
+        mesh = UniformMesh.on_grid(grid, split=split, num_ghost_points=num_ghost_points)
+        return cls(mesh, num_components=num_components)
 
     @classmethod
     def from_array(
@@ -327,7 +161,10 @@ class Field(Grid):
         periodic: bool | tuple[bool, ...] | None = None,
         dtype: type | None = None,
     ) -> Self:
-        """Create a field from global scalar (``num_gridpoints``) or component-last data."""
+        """Create a field from global scalar (``num_gridpoints``) or component-last data.
+
+        Its mesh is a `UniformMesh` with the nodes of ``data``.
+        """
         data = xp.asarray(data, dtype=dtype)
         if data.ndim == 0:
             raise ValueError("Field.from_array requires at least one spatial axis")
@@ -346,56 +183,41 @@ class Field(Grid):
                 f"Expected data with {ndim} or {ndim + 1} dimensions, got {data.ndim}",
             )
 
-        field = cls(
+        mesh = UniformMesh(
             ndim=ndim,
             lower_bound=lower_bound,
             upper_bound=upper_bound,
             num_gridpoints=num_gridpoints,
-            num_components=num_components,
-            comm=comm,
             num_ghost_points=num_ghost_points,
+            comm=comm,
             domain_decomposition=domain_decomposition,
             periodic=periodic,
-            dtype=field_data.dtype,  # pyright: ignore[reportArgumentType]
         )
+        field = cls(mesh, num_components, field_data.dtype)  # pyright: ignore[reportArgumentType]
         field.set_field_data(field_data)
         return field
 
     def _like(self, num_components: int | None = None, dtype: Any = None) -> Self:
-        """A zero field of this type on the same grid and split."""
-        return type(self)(
-            ndim=self.ndim,
-            lower_bound=self.lower_bound,
-            upper_bound=self.upper_bound,
-            num_gridpoints=self.num_gridpoints,
-            num_components=(
-                self.num_components if num_components is None else num_components
-            ),
-            comm=self.comm,
-            num_ghost_points=self.num_ghost_points,
-            domain_decomposition=list(self._decomposition_of(self).decompose),
-            periodic=tuple(self._decomposition_of(self).periodic),
-            dtype=self.dtype if dtype is None else dtype,
+        """A zero field of this type on the same mesh."""
+        return self._of(
+            self._storage.mesh.create_storage(
+                self.num_components if num_components is None else num_components,
+                self.dtype if dtype is None else dtype,
+            )
         )
 
     def copy(self, copy_data: bool = True) -> Self:
-        """Return a field on the same grid, with a copy of the data (or zeros)."""
-        result = self._like()
-        if copy_data:
-            result._field_data = self.field_data.copy()
-        return result
+        """Return a field on the same mesh, with a copy of the data (or zeros)."""
+        return self._of(self._storage.copy()) if copy_data else self._like()
 
     def astype(self, dtype: type, copy: bool = True) -> Self:
         """Return a field with data converted to ``dtype``."""
-        result = self.copy(copy_data=False)
-        result._dtype = xp.dtype(dtype)
-        result._field_data = self.field_data.astype(dtype, copy=copy)
-        return result
+        return self._of(self._storage.astype(dtype, copy=copy))
 
     @property
     def distributed(self) -> bool:
         """Whether the ranks hold different parts of the grid."""
-        return bool(self.field_data.layout.distributed)
+        return self._uniform.mesh.distributed
 
     # Setting and getting data ------------------------------------------------#
 
@@ -457,11 +279,11 @@ class Field(Grid):
         if (
             component is None
             and self.num_components == 1
-            and data.shape == self.num_gridpoints
+            and data.shape == self.mesh.num_gridpoints
         ):
             component = 0
 
-        if component is not None and data.shape == self.num_gridpoints:
+        if component is not None and data.shape == self.mesh.num_gridpoints:
             stored = self.local_with_halos
             own = self.field_data.local.shape[:-1]
             if own == stored.shape[:-1] == data.shape:
@@ -481,7 +303,7 @@ class Field(Grid):
         if target.shape != data.shape:
             raise ValueError(
                 f"Expected data of shape {self.field_data.shape} (global), "
-                f"{self.num_gridpoints} (one component) or {target.shape} (stored "
+                f"{self.mesh.num_gridpoints} (one component) or {target.shape} (stored "
                 f"block), got {data.shape}"
             )
         target[...] = data
@@ -525,10 +347,10 @@ class Field(Grid):
         self._check_index(index, component)  # pyright: ignore[reportArgumentType]
         local_index = []
         for d in range(self.ndim):
-            lower, upper = self.proc_index_bounds[d]
+            lower, upper = self.mesh.proc_index_bounds[d]
             if not lower <= index[d] < upper:  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
                 return
-            local_index.append(index[d] - lower + self.num_ghost_points)  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
+            local_index.append(index[d] - lower + self.mesh.num_ghost_points)  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
         self.local_with_halos[tuple(local_index) + (component,)] = value
 
     def get_value(self, index: IndexLike, component: int = 0) -> Any:
@@ -539,17 +361,17 @@ class Field(Grid):
         owns = True
         local_index = []
         for d in range(self.ndim):
-            low, high = self.proc_index_bounds[d]
+            low, high = self.mesh.proc_index_bounds[d]
             if not low <= index[d] < high:  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
                 owns = False
                 break
-            local_index.append(index[d] - low + self.num_ghost_points)  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
+            local_index.append(index[d] - low + self.mesh.num_ghost_points)  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
         value = (
             self.local_with_halos[tuple(local_index) + (component,)] if owns else 0.0
         )
-        if self.mpi_size > 1:
+        if self.mesh.mpi_size > 1:
             # only the owner contributes a value
-            value = self.comm.allreduce(value, op=MPI.SUM)  # pyright: ignore[reportOptionalMemberAccess]
+            value = self.mesh.comm.allreduce(value, op=MPI.SUM)  # pyright: ignore[reportOptionalMemberAccess]
         return value
 
     def set_inside(self, shape: Shape, value: float, component: int = 0) -> None:
@@ -560,7 +382,7 @@ class Field(Grid):
         """
         if not 0 <= component < self.num_components:
             raise IndexError(f"invalid component {component}")
-        grid = self.block_grid(cpu=True)
+        grid = self.mesh.block_grid(cpu=True)
         lower = grid.bounds.lower_bound
         axes = [
             lower[d] + grid.grid_spacing[d] * np.arange(grid.num_gridpoints[d])
@@ -594,7 +416,7 @@ class Field(Grid):
         """This rank's stored block, halo nodes included: a writable view.
 
         This is the array the kernels read and write, on the grid of
-        `block_grid`.
+        `UniformMesh.block_grid`.
         """
         return self.field_data.local_with_halos
 
@@ -607,30 +429,14 @@ class Field(Grid):
         volumes is the total deposited. The halo nodes are filled from the
         neighbouring ranks; those beyond a bounded domain edge stay zero.
         """
-        volumes = self._like(num_components=1)
-        periodic = _periodic_flags(self.periodic, self.ndim)
-        local = xp.ones(volumes.local.shape[:-1], dtype=self.dtype)
-        for axis in range(self.ndim):
-            start, stop = self.proc_index_bounds[axis]
-            factor = np.full(stop - start, float(self.grid_spacing[axis]))
-            if not periodic[axis]:
-                nodes = np.arange(start, stop)
-                last = int(self.num_gridpoints[axis]) - 1
-                factor[(nodes == 0) | (nodes == last)] *= 0.5
-            shape = [1] * self.ndim
-            shape[axis] = stop - start
-            local = local * xp.asarray(factor).reshape(shape)
-        volumes.local[..., 0] = local
-        if volumes.distributed:
-            volumes.fill_halos()
-        return volumes
+        return self._of(self._storage.mesh.node_volumes(self.dtype))
 
     def component(self, component: int) -> DistributedArray:
         """Return one component as a distributed array sharing this field's storage."""
         if not 0 <= component < self.num_components:
             raise IndexError(f"invalid component {component}")
         return DistributedArray(
-            self._layout(1, tuple(self.field_data.layout.periodic)),
+            self.mesh.layout(1),
             self.local_with_halos[..., component : component + 1],
         )
 
@@ -648,7 +454,7 @@ class Field(Grid):
     )
     def fill_halos(self) -> None:
         """Fill the halo nodes from the neighbouring ranks (``update_halos``)."""
-        self.field_data.update_halos()
+        self._storage.fill_halos()
 
     @method(
         equations={
@@ -665,7 +471,7 @@ class Field(Grid):
 
         Call it after a deposit (`scatter`) into a distributed field.
         """
-        self.field_data.accumulate_halos()
+        self._storage.accumulate_halos()
 
     # Reductions and filters --------------------------------------------------#
 
@@ -790,9 +596,7 @@ class Field(Grid):
 
         target = self if in_place else self.copy()
         kernel = self._resolve_smoothing_kernel(filter_name=filter_name)
-        periodic = tuple(
-            bool(flag) for flag in target.field_data.layout.periodic[: self.ndim]
-        )
+        periodic = target.mesh.periodic
         comp_indices = (
             [component] if component is not None else list(range(target.num_components))
         )
@@ -849,11 +653,7 @@ class Field(Grid):
         radius = int(kernel.size // 2)
         work = mpa.zeros(
             dtype=float,
-            layout=self._layout(
-                self.num_components,
-                tuple(field_data.layout.periodic),
-                halo=radius,
-            ),
+            layout=self.mesh.layout(self.num_components, halo=radius),
         )
         work.local[...] = field_data.local
         interior = work.layout.interior
@@ -905,7 +705,7 @@ class Field(Grid):
         assumptions=(
             "a scalar field; second order inside and across a periodic seam, first order at the ends of a bounded axis (`numpy.gradient`, `edge_order=1`)",
             "the order is checked on a periodic axis",
-            "a distributed field is gathered first, so the result does not depend on the split",
+            "a split field exchanges one layer of halo nodes; the result does not depend on the split",
         ),
         symbolic=_method_checks.gradient_rules,
         problem=_method_checks.gradient_problem,
@@ -916,36 +716,16 @@ class Field(Grid):
 
         Second-order central differences inside the domain and across a periodic
         seam, first-order one-sided differences at the ends of a bounded axis (as
-        `numpy.gradient`). A distributed field is gathered first (collective),
-        so the result does not depend on the split.
+        `numpy.gradient`). A split field exchanges one layer of halo nodes (collective),
+        whatever its halo width; its own halo nodes are neither read nor changed, and
+        those of the result are zero. The result does not depend on the split.
         """
         if self.num_components != 1:
             raise ValueError(
                 f"gradient() needs a scalar field, this one has {self.num_components} "
                 "components"
             )
-        data = xp.asarray(
-            self.to_ndarray()[..., 0] if self.distributed else self.local[..., 0],
-            dtype=float,
-        )
-        periodic = _periodic_flags(self.periodic, self.ndim)
-        components = []
-        for axis in range(self.ndim):
-            spacing = float(self.grid_spacing[axis])
-            if periodic[axis]:
-                derivative = (
-                    xp.roll(data, -1, axis=axis) - xp.roll(data, 1, axis=axis)
-                ) / (2.0 * spacing)
-            else:
-                derivative = xp.gradient(data, spacing, axis=axis)
-            components.append(derivative)
-        result = self._like(num_components=self.ndim, dtype=float)
-        stacked = xp.stack(components, axis=-1)
-        if self.distributed:
-            result.set_field_data(stacked)
-        else:
-            result.local[...] = stacked
-        return result
+        return self._of(self._storage.gradient())
 
     # Evaluation and plotting -------------------------------------------------#
 
@@ -1110,28 +890,6 @@ class Field(Grid):
             )
         return values
 
-    def _check_halo(self, weighting: Weighting) -> None:
-        """Raise if this field is split with fewer halo nodes than ``weighting`` needs."""
-        if self.num_ghost_points < weighting.halo and self.distributed:
-            raise ValueError(
-                f"the {weighting.name} weighting needs num_ghost_points >= "
-                f"{weighting.halo} on a field split over ranks, this one has "
-                f"{self.num_ghost_points}"
-            )
-
-    def _host_grid(self) -> BlockGrid:
-        """`block_grid` on the CPU inside the domain, cached for the current layout.
-
-        Checked by identity, without hashing the layout: the deposit of every step
-        takes this path.
-        """
-        layout = self.field_data.layout
-        cached = self.__dict__.get("_host_block_grid")
-        if cached is None or cached[0] is not layout:
-            cached = (layout, self.block_grid(cpu=True, inside_domain=True))
-            self.__dict__["_host_block_grid"] = cached
-        return cached[1]
-
     @sp.profile("patchwork.Field.gather", tags=PROFILE_TAGS)
     def gather(self, positions: Array | float, weighting: Weighting = LINEAR) -> Array:
         """Interpolate the field at marker positions with ``weighting``.
@@ -1143,25 +901,7 @@ class Field(Grid):
         interpolates from its own block, so its markers must lie in it, and the
         halo nodes must be filled (`fill_halos`) for markers near its edge.
         """
-        self._check_halo(weighting)
-        positions = self._marker_positions(positions)
-        stored = self.local_with_halos
-
-        if xp.is_gpu(positions) and xp.is_gpu(stored):
-            # gather on the GPU: no copies of the markers or the field
-            import cupy  # pyright: ignore[reportMissingImports]  # the GPU extra
-
-            grid = self.block_grid(inside_domain=True)
-            result = cupy.zeros((self.num_components, positions.shape[1]))
-            weighting.gather_block(positions, stored[grid.index], result, grid)
-            return result
-
-        grid = self._host_grid()
-        result_cpu = np.zeros((self.num_components, positions.shape[1]), dtype=float)
-        weighting.gather_block(
-            xp.to_numpy(positions), xp.to_numpy(stored)[grid.index], result_cpu, grid
-        )
-        return xp.asarray(result_cpu)
+        return self._storage.gather(self._marker_positions(positions), weighting)
 
     @sp.profile("patchwork.Field.scatter", tags=PROFILE_TAGS)
     def scatter(
@@ -1178,12 +918,9 @@ class Field(Grid):
         included; under MPI call `exchange_halos` afterwards. A marker with
         a zero value contributes nothing, whatever its position.
         """
-        self._check_halo(weighting)
-        data = self.local_with_halos
-        if (
+        if not (
             type(positions) is np.ndarray
             and type(values) is np.ndarray
-            and type(data) is np.ndarray
             and positions.ndim == 2
             and values.ndim == 2
             and positions.shape[0] == self.ndim
@@ -1192,30 +929,10 @@ class Field(Grid):
             and positions.dtype == np.float64
             and values.dtype == np.float64
         ):
-            # the deposit of every step: host marker arrays as the compiled
-            # kernels take them, with nothing to check or convert
-            grid = self._host_grid()
-            weighting.scatter_block(positions, values, data[grid.index], grid)
-            return
-        positions = self._marker_positions(positions)
-        values = self._marker_values(values, positions.shape[1])
-
-        if xp.is_gpu(positions) and xp.is_gpu(data):
-            # deposit on the GPU: no copies of the markers or the field
-            grid = self.block_grid(inside_domain=True)
-            weighting.scatter_block(positions, values, data[grid.index], grid)
-            return
-
-        grid = self._host_grid()
-        field_data_cpu = xp.to_numpy(data)
-        weighting.scatter_block(
-            xp.to_numpy(positions),
-            xp.to_numpy(values),
-            field_data_cpu[grid.index],
-            grid,
-        )
-        if field_data_cpu is not data:
-            data[...] = xp.asarray(field_data_cpu)
+            # not the deposit of every step: marker arrays to check and convert
+            positions = self._marker_positions(positions)
+            values = self._marker_values(values, positions.shape[1])
+        self._storage.scatter(positions, values, weighting)
 
     @method(
         equations={
@@ -1250,158 +967,113 @@ class Field(Grid):
         """
         deposit = self._like()
         deposit.scatter(positions, values, weighting)
-        if deposit.distributed:
-            deposit.exchange_halos()
-        local = self.local
-        local += deposit.local / self.node_volumes().local
+        deposit.exchange_halos()
+        density = deposit / self.node_volumes()  # zero in the halo nodes
+        self._storage.update(xp.add, density._storage)
 
     # Arithmetic --------------------------------------------------------------#
 
-    def _aligned_data(self, other: Field) -> DistributedArray:
-        """Return ``other``'s data with this field's layout.
-
-        Layouts that differ only in periodicity, which matters for halo exchanges
-        but not for arithmetic, share storage with ``other``; any other
-        difference raises.
-        """
-        mine = self.field_data.layout
-        theirs = other.field_data.layout
-        if mine == theirs:
-            return other.field_data
-        if (
-            mine.shape == theirs.shape
-            and mine.halo == theirs.halo
-            and mine.process_grid == theirs.process_grid
-            and mine.bounds == theirs.bounds
-            and mine.comm == theirs.comm
-        ):
-            return DistributedArray(mine, other.field_data.local_with_halos)
-        self.field_data._check_compatibility(other.field_data)
-        return other.field_data
-
     def _check_field_compatibility(self, other: Field, components: bool = True) -> None:
-        """Raise unless ``other`` is a field on the same grid and split.
+        """Raise unless ``other`` is a field on the same mesh, or an equal one.
 
         With ``components=False`` the component counts may differ.
         """
         if not isinstance(other, Field):
             raise TypeError(f"expected a Field, got {type(other).__name__}")
-        if self.ndim != other.ndim:
-            raise ValueError("Fields must have the same number of dimensions")
+        mesh, theirs = self._storage.mesh, other._storage.mesh
+        difference = None if theirs is mesh else mesh.mismatch(theirs)
+        if difference is not None:
+            raise ValueError(f"the fields are on different meshes: {difference}")
         if components and self.num_components != other.num_components:
-            raise ValueError("Number of components must match")
-        if not xp.allclose(self.lower_bound, other.lower_bound):
-            raise ValueError("lower_bound must be the same")
-        if not xp.allclose(self.upper_bound, other.upper_bound):
-            raise ValueError("upper_bound must be the same")
-        if self.num_gridpoints != other.num_gridpoints:
-            raise ValueError("Grid resolution must match")
-        if components:
-            self._aligned_data(other)
+            raise ValueError(
+                f"the fields need the same number of components, not "
+                f"{self.num_components} and {other.num_components}"
+            )
 
-    def _stretched(self, num_components: int, like: Field) -> DistributedArray:
-        """This scalar field's data broadcast to ``num_components``, in ``like``'s layout.
+    def _stretched(self, num_components: int) -> FieldStorage:
+        """The storage, a single component broadcast to ``num_components``.
 
-        A read-only view, for the operand of an elementwise operation.
+        A read-only view then, for the operand of an elementwise operation.
         """
-        like._check_field_compatibility(self, components=False)
-        shape = like.local_with_halos.shape
-        if shape[:-1] != self.local_with_halos.shape[:-1]:
-            raise ValueError("Fields must have the same split over the ranks")
-        return DistributedArray(
-            like.field_data.layout, xp.broadcast_to(self.local_with_halos, shape)
-        )
+        if self.num_components == num_components:
+            return self._storage
+        values = self._storage.values
+        shape = (*values.shape[:-1], num_components)
+        return self._storage.with_values(xp.broadcast_to(values, shape))
 
-    def _coerce_operand(self, other: Any) -> Any:
-        """Return a value suitable for DistributedArray field operations."""
-        if isinstance(other, Field):
-            return self._aligned_data(other)
-        if xp.isscalar(other):
-            return other
-
-        other = xp.asarray(other)
-        if other.shape == self.num_gridpoints and self.num_components == 1:
-            expanded = xp.zeros(self.field_data.shape, dtype=other.dtype)
-            expanded[..., 0] = other
-            return expanded
-        return other
-
-    def _operands(self, other: Any) -> tuple[Field, Any, Any]:
-        """Return ``(template, own data, other operand)`` for an elementwise operation.
+    def _elementwise(self, op: Any, *operands: Any) -> Any:
+        """Apply ``op`` to fields, scalars and arrays; the result is a field, or several.
 
         A scalar field (one component) broadcasts over the components of a vector
-        field, on either side; the template is then the vector field, whose type,
-        grid and components the result takes.
+        field, on either side; the result takes the type and the mesh of the first
+        field with the most components.
         """
-        if not isinstance(other, Field) or other.num_components == self.num_components:
-            return self, self.field_data, self._coerce_operand(other)
-        if other.num_components == 1:
-            return self, self.field_data, other._stretched(self.num_components, self)
-        if self.num_components == 1:
-            return other, self._stretched(other.num_components, other), other.field_data
-        raise ValueError(
-            f"cannot combine fields with {self.num_components} and "
-            f"{other.num_components} components; one of them may have one"
+        fields = [item for item in operands if isinstance(item, Field)]
+        template = max(fields, key=lambda field: field.num_components)
+        count = template.num_components
+        for field in fields:
+            template._check_field_compatibility(field, components=False)
+            if field.num_components not in (1, count):
+                raise ValueError(
+                    f"cannot combine fields with {field.num_components} and {count} "
+                    "components; one of them may have one"
+                )
+        result = template._storage.elementwise(
+            op,
+            *(
+                item._stretched(count) if isinstance(item, Field) else item
+                for item in operands
+            ),
         )
+        if isinstance(result, tuple):
+            return tuple(template._of(item) for item in result)
+        return template._of(result)
 
     def _binary(self, other: Any, op: Any, reflected: bool = False) -> Self:
         """Apply an elementwise binary operation; ``reflected`` swaps the operands."""
-        template, mine, theirs = self._operands(other)
-        data = op(theirs, mine) if reflected else op(mine, theirs)
-        return template._new_with_data(data)  # pyright: ignore[reportReturnType]
-
-    def _new_with_data(self, field_data: DistributedArray) -> Self:
-        """Create a matching field that owns the provided distributed data."""
-        result = self.copy(copy_data=False)
-        result._field_data = field_data
-        result._dtype = field_data.dtype
-        result._num_components = int(field_data.shape[-1])
-        return result
+        operands = (other, self) if reflected else (self, other)
+        return self._elementwise(op, *operands)
 
     def _binary_iop(self, other: Any, op: Any) -> Self:
-        """Apply an in-place elementwise operation to field data."""
-        if isinstance(other, Field) and other.num_components != self.num_components:
-            if other.num_components != 1:
+        """Apply an in-place elementwise operation, halo nodes included."""
+        if isinstance(other, Field):
+            self._check_field_compatibility(other, components=False)
+            if other.num_components not in (1, self.num_components):
                 raise ValueError(
                     f"cannot update a field with {self.num_components} components "
                     f"by one with {other.num_components}"
                 )
-            other_data = other._stretched(self.num_components, self).local_with_halos
-        else:
-            other_data = self.field_data._coerce_other_data(self._coerce_operand(other))
-        op(self.local_with_halos, other_data, out=self.local_with_halos)
+            other = other._stretched(self.num_components)
+        self._storage.update(op, other)
         return self
 
     def cross(self, other: Self) -> Self:
         """Return the pointwise cross product of two 3-component fields."""
+        self._check_field_compatibility(other, components=False)
         if self.num_components != 3 or other.num_components != 3:
-            raise ValueError("the cross product needs fields with 3 components")
-        self._check_field_compatibility(other)
-        return self._new_with_data(
-            DistributedArray(
-                self.field_data.layout,
-                xp.cross(self.local_with_halos, other.local_with_halos),
-            ),
-        )
+            raise ValueError(
+                "the cross product needs fields with 3 components, not "
+                f"{self.num_components} and {other.num_components}"
+            )
+        mine, theirs = self._storage.values, other._storage.values
+        return self._of(self._storage.with_values(xp.cross(mine, theirs)))
+
+    def _sum_components(self, values: Array) -> Self:
+        """A scalar field with the sum over the components of ``values``, in their dtype."""
+        total = xp.sum(values, axis=-1, keepdims=True).astype(values.dtype, copy=False)
+        return self._of(self._storage.with_values(total))
 
     def dot(self, other: Self) -> Self:
         """Return the pointwise dot product as a scalar field."""
         self._check_field_compatibility(other)
-        result = self._like(
-            num_components=1, dtype=xp.result_type(self.dtype, other.dtype)
-        )
-        result.local_with_halos[..., 0] = xp.sum(
-            self.local_with_halos * other.local_with_halos, axis=-1
-        )
-        return result
+        product = self._storage.values * other._storage.values
+        return self._sum_components(product)
 
     def magnitude(self) -> Self:
         """Return the pointwise vector magnitude as a scalar field."""
-        result = self._like(num_components=1, dtype=float)
-        result.local_with_halos[..., 0] = xp.sqrt(
-            xp.sum(self.local_with_halos * self.local_with_halos, axis=-1)
-        )
-        return result
+        values = self._storage.values
+        total = self._sum_components(values * values)._storage
+        return self._of(total.with_values(xp.sqrt(total.values)))
 
     # I/O ---------------------------------------------------------------------#
 
@@ -1414,15 +1086,15 @@ class Field(Grid):
         """
         array = self.evaluate(name="field")
         array.attrs.update(
-            lower_bound=[float(v) for v in self.lower_bound],
-            upper_bound=[float(v) for v in self.upper_bound],
-            periodic=[int(flag) for flag in _periodic_flags(self.periodic, self.ndim)],
+            lower_bound=[float(v) for v in self.mesh.lower_bound],
+            upper_bound=[float(v) for v in self.mesh.upper_bound],
+            periodic=[int(flag) for flag in self.mesh.periodic],
             num_components=self.num_components,
         )
-        if self.mpi_rank == 0:
+        if self.mesh.mpi_rank == 0:
             array.to_netcdf(file_path)
-        if self.mpi_size > 1:
-            self.comm.Barrier()  # pyright: ignore[reportOptionalMemberAccess]
+        if self.mesh.mpi_size > 1:
+            self.mesh.comm.Barrier()  # pyright: ignore[reportOptionalMemberAccess]
 
     @classmethod
     def load(
@@ -1459,24 +1131,29 @@ class Field(Grid):
     # Properties --------------------------------------------------------------#
 
     @property
+    def mesh(self) -> UniformMesh:
+        """The mesh the field lives on, shared with other fields."""
+        return cast("UniformMesh", self._storage.mesh)
+
+    @property
+    def ndim(self) -> int:
+        """Return the number of axes of the mesh."""
+        return self._storage.mesh.ndim
+
+    @property
     def dtype(self) -> Any:
         """Return the data type."""
-        return self._dtype
+        return self._storage.values.dtype
 
     @property
     def num_components(self) -> int:
         """Return the number of field components."""
-        return self._num_components
+        return int(self._storage.values.shape[-1])
 
     @property
     def field_data(self) -> DistributedArray:
         """Return the distributed array holding the field."""
-        return self._field_data
-
-    @property
-    def num_ghost_points(self) -> int:
-        """Return the number of halo nodes on each side of a rank's block."""
-        return self._num_ghost_points
+        return self._uniform.array
 
     # Python protocols --------------------------------------------------------#
 
@@ -1493,22 +1170,11 @@ class Field(Grid):
         """Apply NumPy/CuPy ufuncs elementwise to field data."""
         if method != "__call__":
             return NotImplemented
-        if kwargs.get("out") is not None:
+        if kwargs.pop("out", None) is not None:
             return NotImplemented
 
-        template = next((item for item in inputs if isinstance(item, Field)), self)
-        darray_inputs = []
-        for item in inputs:
-            if isinstance(item, Field):
-                template._check_field_compatibility(item)
-                darray_inputs.append(template._aligned_data(item))
-            else:
-                darray_inputs.append(template._coerce_operand(item))
-
-        result = getattr(ufunc, method)(*darray_inputs, **kwargs)
-        if isinstance(result, tuple):
-            return tuple(template._new_with_data(item) for item in result)
-        return template._new_with_data(result)
+        op = functools.partial(ufunc, **kwargs) if kwargs else ufunc
+        return self._elementwise(op, *inputs)
 
     def __getitem__(self, index: IndexLike) -> Any:
         """Return global node values (``field_data[index]``)."""
@@ -1576,11 +1242,11 @@ class Field(Grid):
 
     def __neg__(self) -> Self:
         """Return a field with all components negated."""
-        return self._new_with_data(-self.field_data)
+        return self._elementwise(operator.neg, self)
 
     def __abs__(self) -> Self:
         """Return absolute field values."""
-        return self._new_with_data(abs(self.field_data))
+        return self._elementwise(operator.abs, self)
 
     def __lt__(self, other: Any) -> Self:
         """Compare field data elementwise."""
@@ -1610,12 +1276,13 @@ class Field(Grid):
 
     def __repr__(self) -> str:
         """Return the developer-facing string representation."""
+        mesh = self.mesh
         return (
             f"{type(self).__name__}(ndim={self.ndim}, "
-            f"num_gridpoints={self.num_gridpoints}, "
+            f"num_gridpoints={mesh.num_gridpoints}, "
             f"num_components={self.num_components}, "
-            f"lower_bound={tuple(float(v) for v in self.lower_bound)}, "
-            f"upper_bound={tuple(float(v) for v in self.upper_bound)}, "
+            f"lower_bound={tuple(float(v) for v in mesh.lower_bound)}, "
+            f"upper_bound={tuple(float(v) for v in mesh.upper_bound)}, "
             f"distributed={self.distributed})"
         )
 
@@ -1623,6 +1290,6 @@ class Field(Grid):
         """Return a summary of the field and this rank's block."""
         return (
             f"{self!r}\n"
-            f"rank {self.mpi_rank}: stored block {self.local_with_halos.shape}, "
-            f"index bounds {self.proc_index_bounds}"
+            f"rank {self.mesh.mpi_rank}: stored block {self.local_with_halos.shape}, "
+            f"index bounds {self.mesh.proc_index_bounds}"
         )

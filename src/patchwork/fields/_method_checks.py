@@ -253,17 +253,20 @@ def gradient_problem() -> ConvergenceProblem:
     ``(2 pi)^3 h^2 / 6`` to leading order.
     """
     from patchwork.fields.field import Field
+    from patchwork.fields.uniform import UniformMesh
 
     def error(spacing: float) -> float:
         n = round(1.0 / spacing)
         field = Field(
-            ndim=1,
-            lower_bound=(0.0,),
-            upper_bound=(1.0,),
-            num_gridpoints=(n,),
-            periodic=True,
+            UniformMesh(
+                ndim=1,
+                lower_bound=(0.0,),
+                upper_bound=(1.0,),
+                num_gridpoints=(n,),
+                periodic=True,
+            )
         )
-        x = np.asarray(field.get_grid_points()[0])
+        x = np.asarray(field.mesh.get_grid_points()[0])
         field.set_field_data(np.sin(2 * np.pi * x))
         derivative = np.asarray(field.gradient().to_numpy())[:, 0]
         return float(np.max(np.abs(derivative - 2 * np.pi * np.cos(2 * np.pi * x))))
@@ -351,14 +354,17 @@ def axial_potential_rules() -> dict[str, Rule]:
 def _field_1d(values: Any, upper: float, periodic: bool) -> Any:
     """A one-component 1D `Field` on ``[0, upper]`` holding ``values``."""
     from patchwork.fields.field import Field
+    from patchwork.fields.uniform import UniformMesh
 
     values = np.asarray(values, dtype=float)
     field = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(upper,),
-        num_gridpoints=(values.size,),
-        periodic=periodic,
+        UniformMesh(
+            ndim=1,
+            lower_bound=(0.0,),
+            upper_bound=(upper,),
+            num_gridpoints=(values.size,),
+            periodic=periodic,
+        )
     )
     field.set_field_data(values)
     return field
@@ -453,9 +459,12 @@ def density_rules() -> dict[str, Rule]:
 
     def total(q_1: float, q_2: float) -> float:
         from patchwork.fields.field import Field
+        from patchwork.fields.uniform import UniformMesh
 
         field = Field(
-            ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=NODES
+            UniformMesh(
+                ndim=1, lower_bound=(0.0,), upper_bound=(1.0,), num_gridpoints=NODES
+            )
         )
         field.deposit_density(np.array([[0.03, 0.61]]), np.array([[q_1, q_2]]))
         volumes = field.node_volumes().to_numpy()

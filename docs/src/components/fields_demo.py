@@ -8,7 +8,7 @@ NumPy versions of the kernels; `run` takes the values of the controls.
 
 import numpy as np
 
-from patchwork import LINEAR, QUADRATIC, Field
+from patchwork import LINEAR, QUADRATIC, Field, UniformMesh
 
 LENGTH = 2 * np.pi
 AMPLITUDE = 0.5
@@ -43,20 +43,22 @@ def run(markers=10_000, nodes=32, weighting="linear", passes=0):
     markers, nodes, passes = int(markers), int(nodes), int(passes)
     positions = _sample(markers, np.random.default_rng(1))
     density = Field(
-        ndim=1,
-        lower_bound=(0.0,),
-        upper_bound=(LENGTH,),
-        num_gridpoints=nodes,
-        periodic=True,
+        UniformMesh(
+            ndim=1,
+            lower_bound=(0.0,),
+            upper_bound=(LENGTH,),
+            num_gridpoints=nodes,
+            periodic=True,
+        )
     )
     density.deposit_density(
         positions[np.newaxis], np.full(markers, LENGTH / markers), WEIGHTINGS[weighting]
     )
     if passes > 0:
         density.smooth_binomial(passes=passes)
-    (x,) = density.get_grid_points()
+    (x,) = density.mesh.get_grid_points()
     values = density.to_numpy()[:, 0]
-    total = float(values.sum() * density.grid_spacing[0])
+    total = float(values.sum() * density.mesh.grid_spacing[0])
     error = float(np.sqrt(np.mean((values - _density(x)) ** 2)))
     fine = np.linspace(0.0, LENGTH, 400)
     return {

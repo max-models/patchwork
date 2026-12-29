@@ -25,7 +25,7 @@ class Bounds(NamedTuple):
 
 
 class BlockGrid(NamedTuple):
-    """The grid of one rank's stored block, as the kernels see it (`Field.block_grid`).
+    """The grid of one rank's stored block, as the kernels see it (`UniformMesh.block_grid`).
 
     ``geometry`` is the same grid as the kernels' trailing arguments, Python
     scalars: ``(*lower, *cell_size, *num_nodes, *periodic)``, one entry per axis
@@ -56,7 +56,7 @@ class BlockGrid(NamedTuple):
 
         For running a weighting on an array that is not a field's stored block
         (`Weighting.scatter_block`). The arguments may be sequences or
-        arrays on either side (a `Field.block_grid` on the GPU holds CuPy
+        arrays on either side (a `UniformMesh.block_grid` on the GPU holds CuPy
         arrays). ``periodic`` defaults to bounded axes; ``clamped`` marks bounded axes
         with clamped spline knots (none by default).
         """
