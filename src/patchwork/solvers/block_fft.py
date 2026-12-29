@@ -44,7 +44,7 @@ from typing import Any
 
 import mpiarray as mpa
 import numpy as np
-import scipy.fft
+import scipy
 import scope_profiler as sp
 from methodcard import method
 

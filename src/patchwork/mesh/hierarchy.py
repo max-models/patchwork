@@ -2114,6 +2114,8 @@ class AMRHierarchy:
             )
         if conservative and centering != "cell":
             raise ValueError("a conservative field must be cell-centered")
+        # loads the kernels of the halos now, so that the first exchange does not wait for them
+        import patchwork.mesh.halos  # noqa: F401
         from patchwork.mesh.schedules import checked_components
 
         checked_components(num_components)

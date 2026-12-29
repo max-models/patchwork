@@ -54,8 +54,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import cunumpy as xp
 import numpy as np
-import scipy.fft
-import scipy.linalg
+import scipy
 import scipy.sparse as sparse
 import scipy.sparse.linalg
 from methodcard import method
