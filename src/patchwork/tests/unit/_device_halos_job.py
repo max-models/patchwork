@@ -174,11 +174,7 @@ def options() -> int:
     both(quadratic, 1e-13, "quadratic")
     both(lambda: weighted(geometry="cylindrical"), 1e-13, "r-z")
     both(
-        lambda: weighted(
-            map="annulus",
-            bounds=((1.0, 2.0), (0.0, 1.0)),
-            periodic=(False, False),
-        ),
+        lambda: weighted(map="annulus", bounds=((1.0, 2.0), (0.0, 1.0))),
         1e-13,
         "annulus",
     )

@@ -354,7 +354,11 @@ def test_the_volumes_are_those_of_the_composite_nodes(kind: str, placed: str) ->
         options: dict[str, Any] = (
             {"axis_nodes": [np.linspace(0.0, 1.0, 9) ** 1.5, None]}
             if kind == "graded"
-            else {"map": "annulus", "bounds": ((1.0, 2.0), (0.0, 1.0))}
+            else {
+                "map": "annulus",
+                "bounds": ((1.0, 2.0), (0.0, 1.0)),
+                "periodic": (False, False),
+            }
         )
         mesh = AMRHierarchy(base_shape=(8, 8), comm=COMM, **options)
         mesh.add_patch(level=1, box=((4, 12), (4, 12)), ranks=0)
