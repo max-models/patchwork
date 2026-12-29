@@ -176,6 +176,14 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Mapped space assembly evaluates only the map derivatives a block needs, and building the
+  boundary nodes skips the empty boundary pieces instead of integrating them. On a refined 3D
+  annulus (568 cells) the consistent node mass falls from 4.1 to 0.66 ms (6 times), the face
+  mass from 6.0 to 2.2 ms (2.7 times), the edge mass from 6.9 to 6.0 ms (1.15 times), the
+  cell volumes from 3.7 to 0.27 ms (14 times) and `CompositeNodes` setup from 9.7 to 3.5 ms
+  (2.8 times); mapped `project` of the nodes falls from 10.7 to 7.7 ms and of the faces from
+  7.6 to 5.1 ms, and `CurlCurl` setup from 37.5 to 29.5 ms, with the same masses and
+  projections.
 - `project` solves the mass system with a Jacobi-preconditioned conjugate gradient and falls back
   to the sparse LU. On the mapped annulus it is 1.2 to 1.5 times faster at 512 cells in 2D and
   1.9 to 2.8 times faster at 1031 cells in 3D, where the edges go from 47 to 17 ms.
