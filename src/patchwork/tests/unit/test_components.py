@@ -24,7 +24,7 @@ from patchwork import (
     plot_patches,
 )
 from patchwork.mesh import halos
-from patchwork.mesh.schedules import FieldStorage
+from patchwork.mesh.schedules import HierarchyStorage
 from patchwork.tests.unit._components_job import (
     CASES,
     COMPONENTS,
@@ -170,7 +170,7 @@ def test_one_component_gives_the_scalar_values() -> None:
         mesh.restrict(name)
         mesh.exchange_halos(name)
         mesh.accumulate_halos(name)
-    assert np.array_equal(mesh.storage("one").values[:, 0], mesh.storage("u").values)
+    assert np.array_equal(mesh.storage("one").values, mesh.storage("u").values)
     assert mesh.integral("one").tolist() == [mesh.integral("u")]
     x, y, q = np.random.default_rng(4).uniform(0.1, 0.9, (3, 50))
     assert mesh.interpolate(x, y, "one").shape == (1, 50)
@@ -178,9 +178,7 @@ def test_one_component_gives_the_scalar_values() -> None:
     for charge in (q, q[None]):
         mesh.deposit(x, y, charge, "one")
         mesh.deposit(x, y, q, "u")
-        assert np.array_equal(
-            mesh.storage("one").values[:, 0], mesh.storage("u").values
-        )
+        assert np.array_equal(mesh.storage("one").values, mesh.storage("u").values)
 
 
 def test_the_charges_of_a_deposit_have_a_row_per_component() -> None:
@@ -335,7 +333,7 @@ def test_unregistered_storages_leave_nothing_behind() -> None:
     alive = [
         x
         for x in gc.get_objects()
-        if type(x) is FieldStorage and x.name is None and x._hierarchy() is mesh
+        if type(x) is HierarchyStorage and x.name is None and x._mesh() is mesh
     ]
     assert not alive
 

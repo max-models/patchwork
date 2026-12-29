@@ -240,17 +240,11 @@ def test_solves_with_ratios_per_axis_on_several_ranks() -> None:
         ("gather", 0),
         *(
             pytest.param(place, rank, marks=pytest.mark.slow)
-            for place in [
-                "open",
-                "mesh",
-                "dataset",
-                "block",
-                "close",
-                "20000",
-                "gather",
-            ]
+            for place in ["open", "dataset", "block", "close", "20000", "gather"]
             for rank in [0, 1]
-            if (place, rank) not in [("block", 1), ("gather", 0)]
+            # rank 0 meets the limit when it writes the description, and every rank raises:
+            # test_output.py::test_a_description_that_cannot_be_written
+            if (place, rank) not in [("block", 1), ("gather", 0), ("20000", 0)]
         ),
     ],
 )

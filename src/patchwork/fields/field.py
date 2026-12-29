@@ -1,6 +1,8 @@
 """A field on the nodes of a mesh, split over MPI ranks, with gather and scatter.
 
 `Field` has a mesh (`Field.mesh`), which several fields share, and the values on its nodes.
+On a `patchwork.AMRHierarchy` they are the arrays of its patches, for the algebra
+(operators, ufuncs, `Field.cross`, `Field.dot`, `Field.magnitude`) and `Field.on_patch`.
 On a `patchwork.UniformMesh` they are an `mpiarray.DistributedArray` of shape
 ``num_gridpoints + (num_components,)``: the grid axes are split over the ranks' process
 grid with ``num_ghost_points`` halo nodes, the component axis is never split. On it:
@@ -23,7 +25,7 @@ from __future__ import annotations
 
 import functools
 import operator
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 import cunumpy as xp
 import mpiarray as mpa
@@ -46,6 +48,8 @@ if TYPE_CHECKING:
     from simgeometry.shapes import Shape
     from typing_extensions import Self
 
+    from patchwork.mesh.hierarchy import Patch
+
 __all__ = ["BlockGrid", "Field"]
 
 
@@ -60,14 +64,25 @@ def _marker_dtype(array: Array) -> type:
 class Field:
     """Values on the nodes of a mesh, split over MPI ranks as the mesh is.
 
-    ``mesh`` is a `patchwork.UniformMesh` (or another `patchwork.fields.mesh.Mesh`). A
+    ``mesh`` is a `patchwork.UniformMesh`, a `patchwork.AMRHierarchy` or another
+    `patchwork.fields.mesh.Mesh`. A
     field refers to it and does not change it, so fields share one mesh; everything about
     the grid (bounds, spacing, node coordinates, index ranges, communicator) is there.
-    `on_grid` and `from_array` make the mesh too.
+    `on_grid` and `from_array` make a uniform mesh too.
 
-    Fields combine when their meshes are the same object or equal; otherwise the error
-    names the difference. A field with one component broadcasts over the components of
-    another.
+    Fields combine when their meshes are the same object, or equal uniform grids; otherwise
+    the error names the difference. A field with one component broadcasts over the
+    components of another.
+
+    On a hierarchy the operators, ufuncs, `cross`, `dot` and `magnitude` act on the nodes of
+    all patches of the rank at once. The halo nodes of a result mean nothing until
+    `fill_halos`. With a ``name`` the field is registered on the hierarchy, as with
+    `patchwork.AMRHierarchy.allocate_field`, and `patchwork.AMRHierarchy.field` returns it:
+    ``regrid`` moves it to the new hierarchy, and it gets the patches that ``add_patch``
+    adds. A field without a name, as every result of an operation, is temporary: it stays
+    on the patches it was made on, and raises ``RuntimeError`` once a patch was added. What
+    needs the whole grid as one array (`set_field_data`, `sum`, `gather`, `evaluate`,
+    ...) raises ``NotImplementedError`` there; the methods of the hierarchy take `storage`.
 
     Examples:
     --------
@@ -75,14 +90,23 @@ class Field:
     >>> phi = Field(mesh)
     >>> phi.set_field_data(np.zeros((33, 33)))
     >>> values = phi.gather(np.array([[0.5], [0.25]]))  # (1, 1)
+
+    >>> mesh = AMRHierarchy(base_shape=(32, 32))
+    >>> mesh.add_patch(level=1, box=((16, 48), (16, 48)))
+    >>> E, B = (Field(mesh, 3, name=name) for name in "EB")
+    >>> drift = E.cross(B)
     """
 
     __array_priority__ = 1000
 
     def __init__(
-        self, mesh: Mesh, num_components: int = 1, dtype: type = float
+        self,
+        mesh: Mesh,
+        num_components: int = 1,
+        dtype: type = float,
+        name: str | None = None,
     ) -> None:
-        """Create a zero field on ``mesh``."""
+        """Create a zero field on ``mesh``, registered there if it has a ``name``."""
         if not isinstance(mesh, Mesh):
             raise TypeError(
                 f"a Field needs a mesh such as UniformMesh, got {type(mesh).__name__}; "
@@ -90,9 +114,7 @@ class Field:
             )
         if num_components < 1:
             raise ValueError(f"num_components must be >= 1, got {num_components}")
-        self._storage: FieldStorage = mesh.create_storage(
-            num_components, xp.dtype(dtype)
-        )
+        self._storage = mesh.create_storage(num_components, xp.dtype(dtype), name)
 
     @classmethod
     def _of(cls, storage: FieldStorage) -> Self:
@@ -102,13 +124,34 @@ class Field:
         return field
 
     @property
+    def _storage(self) -> FieldStorage:
+        """The values on the mesh as it is now."""
+        return self._held.current()
+
+    @_storage.setter
+    def _storage(self, storage: FieldStorage) -> None:
+        self._held = storage
+        # a hierarchy's storage does not keep it alive, as the hierarchy keeps storages
+        self._mesh = storage.mesh
+
+    @property
+    def storage(self) -> FieldStorage:
+        """The values as the mesh stores them.
+
+        The methods of an `AMRHierarchy` take it instead of a field's name, for a
+        field that has none too: ``mesh.interpolate(x, y, field.storage)``.
+        """
+        return self._storage
+
+    @property
     def _uniform(self) -> UniformStorage:
         """The storage, for what only a uniform grid has."""
-        if not isinstance(self._storage, UniformStorage):
-            raise TypeError(
-                f"only for a field on a UniformMesh, not on a {type(self.mesh).__name__}"
+        storage = self._storage
+        if not isinstance(storage, UniformStorage):
+            raise NotImplementedError(
+                f"only for a field on a UniformMesh, not on {type(self.mesh).__name__}"
             )
-        return self._storage
+        return storage
 
     def set_node_cuts(self, cuts: Any) -> None:
         """Move this field to blocks cut at ``cuts`` (``None``: the even split); collective.
@@ -200,9 +243,11 @@ class Field:
     def _like(self, num_components: int | None = None, dtype: Any = None) -> Self:
         """A zero field of this type on the same mesh."""
         return self._of(
-            self._storage.mesh.create_storage(
-                self.num_components if num_components is None else num_components,
-                self.dtype if dtype is None else dtype,
+            self._storage.like(
+                num_components=(
+                    self.num_components if num_components is None else num_components
+                ),
+                dtype=self.dtype if dtype is None else dtype,
             )
         )
 
@@ -246,12 +291,22 @@ class Field:
           shape, or the grid's for one ``component``) is copied block by block,
           halo nodes included, without communication;
         - an array of the stored block's shape (`local_with_halos`) is copied as is.
+
+        A field on a hierarchy takes a scalar only; `on_patch` gives the arrays to fill.
         """
         if component is not None and not 0 <= component < self.num_components:
             raise IndexError(
                 f"component {component} is out of range for a field with "
                 f"{self.num_components} components"
             )
+        if xp.isscalar(data):
+            values = self._storage.values
+            if component is None:
+                values[...] = data
+            else:
+                values[..., component] = data
+            return
+        num_gridpoints = self._uniform.mesh.num_gridpoints
         if isinstance(data, DistributedArray):
             target = self.local_with_halos
             if component is not None:
@@ -263,13 +318,6 @@ class Field:
                 )
             target[...] = data.local_with_halos
             return
-        if xp.isscalar(data):
-            if component is None:
-                self.local_with_halos[...] = data
-            else:
-                self.local_with_halos[..., component] = data
-            return
-
         data = xp.asarray(data, dtype=self.dtype)
 
         if component is None and data.shape == self.field_data.shape:
@@ -279,11 +327,11 @@ class Field:
         if (
             component is None
             and self.num_components == 1
-            and data.shape == self.mesh.num_gridpoints
+            and data.shape == num_gridpoints
         ):
             component = 0
 
-        if component is not None and data.shape == self.mesh.num_gridpoints:
+        if component is not None and data.shape == num_gridpoints:
             stored = self.local_with_halos
             own = self.field_data.local.shape[:-1]
             if own == stored.shape[:-1] == data.shape:
@@ -303,7 +351,7 @@ class Field:
         if target.shape != data.shape:
             raise ValueError(
                 f"Expected data of shape {self.field_data.shape} (global), "
-                f"{self.mesh.num_gridpoints} (one component) or {target.shape} (stored "
+                f"{num_gridpoints} (one component) or {target.shape} (stored "
                 f"block), got {data.shape}"
             )
         target[...] = data
@@ -321,7 +369,7 @@ class Field:
         """
         if isinstance(coordinate, int):
             coordinate = (coordinate,)
-        source = self.field_data.gather() if gathered else self.local_with_halos
+        source = self.to_ndarray() if gathered else self.local_with_halos
         if coordinate is not None:
             if len(coordinate) != self.ndim:
                 raise ValueError(
@@ -345,12 +393,13 @@ class Field:
         if isinstance(index, int):
             index = (index,)
         self._check_index(index, component)  # pyright: ignore[reportArgumentType]
+        mesh = self._uniform.mesh
         local_index = []
         for d in range(self.ndim):
-            lower, upper = self.mesh.proc_index_bounds[d]
+            lower, upper = mesh.proc_index_bounds[d]
             if not lower <= index[d] < upper:  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
                 return
-            local_index.append(index[d] - lower + self.mesh.num_ghost_points)  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
+            local_index.append(index[d] - lower + mesh.num_ghost_points)  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
         self.local_with_halos[tuple(local_index) + (component,)] = value
 
     def get_value(self, index: IndexLike, component: int = 0) -> Any:
@@ -358,20 +407,21 @@ class Field:
         if isinstance(index, int):
             index = (index,)
         self._check_index(index, component)  # pyright: ignore[reportArgumentType]
+        mesh = self._uniform.mesh
         owns = True
         local_index = []
         for d in range(self.ndim):
-            low, high = self.mesh.proc_index_bounds[d]
+            low, high = mesh.proc_index_bounds[d]
             if not low <= index[d] < high:  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
                 owns = False
                 break
-            local_index.append(index[d] - low + self.mesh.num_ghost_points)  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
+            local_index.append(index[d] - low + mesh.num_ghost_points)  # pyright: ignore[reportIndexIssue, reportOperatorIssue]
         value = (
             self.local_with_halos[tuple(local_index) + (component,)] if owns else 0.0
         )
-        if self.mesh.mpi_size > 1:
+        if mesh.mpi_size > 1:
             # only the owner contributes a value
-            value = self.mesh.comm.allreduce(value, op=MPI.SUM)  # pyright: ignore[reportOptionalMemberAccess]
+            value = mesh.comm.allreduce(value, op=MPI.SUM)  # pyright: ignore[reportOptionalMemberAccess]
         return value
 
     def set_inside(self, shape: Shape, value: float, component: int = 0) -> None:
@@ -382,7 +432,7 @@ class Field:
         """
         if not 0 <= component < self.num_components:
             raise IndexError(f"invalid component {component}")
-        grid = self.mesh.block_grid(cpu=True)
+        grid = self._uniform.mesh.block_grid(cpu=True)
         lower = grid.bounds.lower_bound
         axes = [
             lower[d] + grid.grid_spacing[d] * np.arange(grid.num_gridpoints[d])
@@ -396,19 +446,22 @@ class Field:
 
     def to_ndarray(self) -> Array:
         """Return the global field data, ``num_gridpoints + (ncomp,)`` (collective)."""
-        return self.field_data.gather()
+        return self._uniform.array.gather()
 
     def to_numpy(self) -> np.ndarray:
         """Return the gathered field data as a ``numpy.ndarray`` (collective)."""
-        return self.field_data.to_numpy()
+        return self._uniform.array.to_numpy()
 
     def to_cupy(self) -> Array:
         """Return the gathered field data on the active cunumpy backend (collective)."""
-        return xp.asarray(self.field_data.gather())
+        return xp.asarray(self.to_ndarray())
 
     @property
     def local(self) -> Array:
-        """This rank's nodes, without halo nodes: a writable view."""
+        """This rank's nodes, without halo nodes: a writable view.
+
+        On a hierarchy with one patch on every rank; `on_patch` on any other.
+        """
         return self.field_data.local
 
     @property
@@ -416,9 +469,18 @@ class Field:
         """This rank's stored block, halo nodes included: a writable view.
 
         This is the array the kernels read and write, on the grid of
-        `UniformMesh.block_grid`.
+        `UniformMesh.block_grid`. On a hierarchy as `local`.
         """
         return self.field_data.local_with_halos
+
+    def on_patch(self, patch: Patch) -> DistributedArray:
+        """Return the array on one ``patch`` of the hierarchy, components last.
+
+        A view, on a rank that holds the patch: write its own points with
+        ``field.on_patch(patch).local[...] = values``, then `fill_halos` where the
+        halos are needed.
+        """
+        return self._storage.on_patch(patch)
 
     def node_volumes(self) -> Self:
         """Return the volume each node collects in a deposit, as a one-component field.
@@ -429,16 +491,20 @@ class Field:
         volumes is the total deposited. The halo nodes are filled from the
         neighbouring ranks; those beyond a bounded domain edge stay zero.
         """
-        return self._of(self._storage.mesh.node_volumes(self.dtype))
+        return self._of(self._storage.node_volumes())
 
     def component(self, component: int) -> DistributedArray:
         """Return one component as a distributed array sharing this field's storage."""
         if not 0 <= component < self.num_components:
             raise IndexError(f"invalid component {component}")
+        storage = self._uniform
         return DistributedArray(
-            self.mesh.layout(1),
-            self.local_with_halos[..., component : component + 1],
+            storage.mesh.layout(1), storage.values[..., component : component + 1]
         )
+
+    def _reduced(self, component: int | None) -> DistributedArray:
+        """What a reduction runs on: the field or one component."""
+        return self._uniform.array if component is None else self.component(component)
 
     # Halos -------------------------------------------------------------------#
 
@@ -453,7 +519,11 @@ class Field:
         ),
     )
     def fill_halos(self) -> None:
-        """Fill the halo nodes from the neighbouring ranks (``update_halos``)."""
+        """Fill the halo nodes from the neighbouring ranks (``update_halos``).
+
+        On a hierarchy from the other patches and the level below
+        (`patchwork.AMRHierarchy.exchange_halos`).
+        """
         self._storage.fill_halos()
 
     @method(
@@ -488,7 +558,7 @@ class Field:
         component: int | None = None,
     ) -> Any:
         """Sum the field over all ranks, optionally for one component."""
-        data = self.field_data if component is None else self.component(component)
+        data = self._reduced(component)
         return self._global_reduction(data.sum(axis=axis))
 
     def mean(
@@ -497,7 +567,7 @@ class Field:
         component: int | None = None,
     ) -> Any:
         """Return the mean over all ranks, optionally for one component."""
-        data = self.field_data if component is None else self.component(component)
+        data = self._reduced(component)
         return self._global_reduction(data.mean(axis=axis))
 
     def min(
@@ -506,7 +576,7 @@ class Field:
         component: int | None = None,
     ) -> Any:
         """Return the minimum over all ranks, optionally for one component."""
-        data = self.field_data if component is None else self.component(component)
+        data = self._reduced(component)
         return self._global_reduction(data.min(axis=axis))
 
     def max(
@@ -515,7 +585,7 @@ class Field:
         component: int | None = None,
     ) -> Any:
         """Return the maximum over all ranks, optionally for one component."""
-        data = self.field_data if component is None else self.component(component)
+        data = self._reduced(component)
         return self._global_reduction(data.max(axis=axis))
 
     @staticmethod
@@ -596,7 +666,7 @@ class Field:
 
         target = self if in_place else self.copy()
         kernel = self._resolve_smoothing_kernel(filter_name=filter_name)
-        periodic = target.mesh.periodic
+        periodic = target._uniform.mesh.periodic
         comp_indices = (
             [component] if component is not None else list(range(target.num_components))
         )
@@ -653,7 +723,7 @@ class Field:
         radius = int(kernel.size // 2)
         work = mpa.zeros(
             dtype=float,
-            layout=self.mesh.layout(self.num_components, halo=radius),
+            layout=self._uniform.mesh.layout(self.num_components, halo=radius),
         )
         work.local[...] = field_data.local
         interior = work.layout.interior
@@ -766,6 +836,7 @@ class Field:
         """
         from patchwork.fields.evaluate import evaluate_field
 
+        self._uniform  # noqa: B018  # raises on a hierarchy
         return evaluate_field(
             self,
             {"x": x, "y": y, "z": z},
@@ -804,6 +875,7 @@ class Field:
         """
         from patchwork.fields.evaluate import plot_field
 
+        self._uniform  # noqa: B018  # raises on a hierarchy
         return plot_field(
             self,
             {"x": x, "y": y, "z": z},
@@ -980,26 +1052,14 @@ class Field:
         """
         if not isinstance(other, Field):
             raise TypeError(f"expected a Field, got {type(other).__name__}")
-        mesh, theirs = self._storage.mesh, other._storage.mesh
-        difference = None if theirs is mesh else mesh.mismatch(theirs)
+        difference = self._storage.mismatch(other._storage)
         if difference is not None:
-            raise ValueError(f"the fields are on different meshes: {difference}")
+            raise ValueError(f"the fields do not lie on the same nodes: {difference}")
         if components and self.num_components != other.num_components:
             raise ValueError(
                 f"the fields need the same number of components, not "
                 f"{self.num_components} and {other.num_components}"
             )
-
-    def _stretched(self, num_components: int) -> FieldStorage:
-        """The storage, a single component broadcast to ``num_components``.
-
-        A read-only view then, for the operand of an elementwise operation.
-        """
-        if self.num_components == num_components:
-            return self._storage
-        values = self._storage.values
-        shape = (*values.shape[:-1], num_components)
-        return self._storage.with_values(xp.broadcast_to(values, shape))
 
     def _elementwise(self, op: Any, *operands: Any) -> Any:
         """Apply ``op`` to fields, scalars and arrays; the result is a field, or several.
@@ -1020,10 +1080,7 @@ class Field:
                 )
         result = template._storage.elementwise(
             op,
-            *(
-                item._stretched(count) if isinstance(item, Field) else item
-                for item in operands
-            ),
+            *(item._storage if isinstance(item, Field) else item for item in operands),
         )
         if isinstance(result, tuple):
             return tuple(template._of(item) for item in result)
@@ -1043,7 +1100,7 @@ class Field:
                     f"cannot update a field with {self.num_components} components "
                     f"by one with {other.num_components}"
                 )
-            other = other._stretched(self.num_components)
+            other = other._storage
         self._storage.update(op, other)
         return self
 
@@ -1131,14 +1188,19 @@ class Field:
     # Properties --------------------------------------------------------------#
 
     @property
-    def mesh(self) -> UniformMesh:
+    def mesh(self) -> Any:
         """The mesh the field lives on, shared with other fields."""
-        return cast("UniformMesh", self._storage.mesh)
+        return self._mesh
+
+    @property
+    def name(self) -> str | None:
+        """The name under which the mesh keeps the field, None for a temporary one."""
+        return self._held.name
 
     @property
     def ndim(self) -> int:
         """Return the number of axes of the mesh."""
-        return self._storage.mesh.ndim
+        return self._mesh.ndim
 
     @property
     def dtype(self) -> Any:
@@ -1152,8 +1214,11 @@ class Field:
 
     @property
     def field_data(self) -> DistributedArray:
-        """Return the distributed array holding the field."""
-        return self._uniform.array
+        """Return the distributed array holding the field.
+
+        On a hierarchy that of the patch, where every rank holds one.
+        """
+        return self._storage.block
 
     # Python protocols --------------------------------------------------------#
 
@@ -1178,11 +1243,11 @@ class Field:
 
     def __getitem__(self, index: IndexLike) -> Any:
         """Return global node values (``field_data[index]``)."""
-        return self.field_data[index]
+        return self._uniform.array[index]
 
     def __setitem__(self, index: IndexLike, value: Any) -> None:
         """Set global node values (``field_data[index] = value``)."""
-        self.field_data[index] = value
+        self._uniform.array[index] = value
 
     def __add__(self, other: Any) -> Self:
         """Return the element-wise sum with a scalar, an array or a compatible field."""
@@ -1277,6 +1342,8 @@ class Field:
     def __repr__(self) -> str:
         """Return the developer-facing string representation."""
         mesh = self.mesh
+        if not isinstance(mesh, UniformMesh):
+            return f"{type(self).__name__}({self._held!r})"
         return (
             f"{type(self).__name__}(ndim={self.ndim}, "
             f"num_gridpoints={mesh.num_gridpoints}, "
@@ -1288,6 +1355,8 @@ class Field:
 
     def __str__(self) -> str:
         """Return a summary of the field and this rank's block."""
+        if not isinstance(self.mesh, UniformMesh):
+            return repr(self)
         return (
             f"{self!r}\n"
             f"rank {self.mesh.mpi_rank}: stored block {self.local_with_halos.shape}, "

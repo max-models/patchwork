@@ -35,7 +35,7 @@ compiled kernels, takes the general path: rows from ``mesh_schedules`` and
 `mpiarray.IndexPlan`.
 
 A field with components keeps them next to each other at every point
-(`schedules.FieldStorage`). Its schedule is that of a scalar field with every index
+(`schedules.HierarchyStorage`). Its schedule is that of a scalar field with every index
 multiplied by the number of components: a weighted sum runs once per component, on the
 arrays from that component on, so each gets what a scalar field would get, to the bit.
 Copies and messages take all components at once, so there are as many messages as for
@@ -728,7 +728,7 @@ class _DeviceRows:
     The launch is bound to the field's flat array once and again when that array is
     another one (after `AMRHierarchy.add_patch`, a regrid, swapped time levels). One
     launch is kept per pair of field and source: the fields of one geometry share a
-    schedule. An unregistered field (`schedules.FieldStorage`) is bound at every launch.
+    schedule. An unregistered field (`schedules.HierarchyStorage`) is bound at every launch.
     `make` gives None where the kernel does not apply.
     """
 
@@ -1679,7 +1679,7 @@ class HaloExchange:
     ) -> None:
         """Find where every halo point comes from.
 
-        A field is given by name or by storage (`schedules.FieldStorage`).
+        A field is given by name or by storage (`schedules.HierarchyStorage`).
 
         With ``level``, only for the patches of that level; with ``below``,
         interpolating field ``below`` of the level below instead of ``name``.
@@ -2404,7 +2404,7 @@ class Restriction:
     def __init__(self, hierarchy: AMRHierarchy, name: FieldLike) -> None:
         """Find the fine points of every coarse point under a finer patch.
 
-        The field is given by name or by storage (`schedules.FieldStorage`).
+        The field is given by name or by storage (`schedules.HierarchyStorage`).
         """
         spec = self._spec = field_spec(hierarchy, name)
         self._hierarchy = hierarchy
