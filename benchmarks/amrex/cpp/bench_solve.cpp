@@ -19,8 +19,6 @@
 #include <AMReX_ParmParse.H>
 #include <AMReX_iMultiFab.H>
 
-#include <sys/resource.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -40,12 +38,6 @@ double now() {
     return std::chrono::duration<double>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
-}
-
-double peak_mb() {
-    rusage usage{};
-    getrusage(RUSAGE_SELF, &usage);
-    return usage.ru_maxrss / 1024.0;
 }
 
 AMREX_GPU_HOST_DEVICE Real gaussian(Real x, Real y, Real z, Real c = 0.5) {
@@ -263,9 +255,7 @@ int main(int argc, char* argv[]) {
             unknowns += rhs[lev].boxArray().numPts();
         }
 
-        // the largest peak of one rank
-        double peak = peak_mb();
-        ParallelDescriptor::ReduceRealMax(peak);
+        const double peak = bench::peak_mb();
 
         amrex::Print() << "{\"code\": \"amrex\", \"mode\": \"" << mode
                        << "\", \"ndim\": " << AMREX_SPACEDIM << ", \"n_cell\": " << n_cell
