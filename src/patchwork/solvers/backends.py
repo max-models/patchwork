@@ -1370,7 +1370,7 @@ class AutoBackend(Backend):
             return multigrid, f"distributed-multigrid on {size} ranks"
         from patchwork.solvers.multigrid import MultigridBackend  # noqa: PLC0415
 
-        if size == 1 and MultigridBackend().unsupported(system) is None:
+        if not self.distributed and MultigridBackend().unsupported(system) is None:
             return MultigridBackend(), f"multigrid: {reason}"
         # geometric multigrid refuses it (mapped patches): PETSc on several ranks
         from patchwork.solvers.distributed import has_petsc  # noqa: PLC0415
