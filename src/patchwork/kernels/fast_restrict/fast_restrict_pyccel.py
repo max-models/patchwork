@@ -10,6 +10,7 @@ def fast_restrict(
     slabs: "int[:]",
     data: "float[:]",
     only_fine_level: int,
+    components: int,
 ) -> None:
     """Restrict the flat ``data`` field in place; the C++ implementation is used."""
     raise NotImplementedError("the compiled fast_restrict kernel is unavailable")

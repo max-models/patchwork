@@ -625,7 +625,10 @@ class CompositeCells:
 
     # Fields on the patches -----------------------------------------------------#
     def from_patches(self, name: str) -> np.ndarray:
-        """The values of the cell-centered field ``name`` on the leaf cells (collective)."""
+        """The values of the cell-centered field ``name`` on the leaf cells (collective).
+
+        ``(n,)``, or ``(n, components)`` for a field with ``num_components``.
+        """
         hierarchy = self.hierarchy
         patches = hierarchy.patches
         result = None
@@ -634,7 +637,8 @@ class CompositeCells:
             mine = self.patch == number
             origin = np.array([lo for lo, _ in patch.box])
             if result is None:
-                result = np.zeros(self.num_cells, dtype=values.dtype)
+                components = values.shape[hierarchy.ndim :]
+                result = np.zeros((self.num_cells, *components), dtype=values.dtype)
             result[mine] = values[tuple((self.index[mine] - origin).T)]
         assert result is not None
         return result
@@ -651,7 +655,7 @@ class CompositeCells:
                 continue
             array = patch.field(name)
             mine = self.patch == number
-            bounds = array.layout.index_bounds
+            bounds = array.layout.index_bounds[: hierarchy.ndim]  # not the components
             index = (self.index[mine] - np.array([lo for lo, _ in patch.box])).T
             block = np.ones(index.shape[1], dtype=bool)
             for values_, (b0, b1) in zip(index, bounds, strict=True):

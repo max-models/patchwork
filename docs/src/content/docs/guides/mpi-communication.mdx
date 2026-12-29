@@ -76,6 +76,10 @@ halo cells (or nodes) around the array. `gather(patch, name)` returns the whole 
 patch on every rank, or on `root` only: it is collective over the hierarchy, as the first rank
 of the patch broadcasts the array (`bcast`) or sends it to `root` (`send`/`recv`).
 
+With `num_components=n` the array has a last axis of `n` values per point, which is never split
+and has no halo. The exchanges below then move all components of a point together: as many
+messages as for a scalar field, `n` times as long.
+
 ## Blocks and the two kinds of halo
 
 ![A 12 by 8 patch with halo 1 split over three ranks: the blocks, the halo at the patch walls filled by the index plan, the halo between blocks filled by update_halos, and the storage of the middle rank](/patchwork/figures/mpi/blocks.svg)

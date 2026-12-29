@@ -216,8 +216,8 @@ def main() -> None:
     # the accumulation plan moves only the shared-node rows, not fields or markers
     schedule = mesh._schedules[("accumulate", "rho")]
     plan = schedule._distributed_plan_cpu()
-    rows, neighbours = plan[4], plan[6]
-    local_moves = int(plan[1].size)
+    rows, neighbours = plan[3], plan[5]
+    local_moves = int(plan[0].size)
     remote_rows = int(rows.shape[0])
     remote_bytes = int(rows.nbytes)
     check(rows.dtype == np.float64, f"remote rows dtype is {rows.dtype}")

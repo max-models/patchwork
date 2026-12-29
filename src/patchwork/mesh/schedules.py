@@ -8,7 +8,9 @@ order). This module turns those rows into what a rank executes:
 - `flat_field`: the storage of every patch of a field that the rank holds, one
   after the other in one flat array (each patch's array then lives there, see
   `mpiarray.DistributedArray.use_storage`), so that a schedule is a few gathers and
-  scatters over all patches at once instead of a loop over them;
+  scatters over all patches at once instead of a loop over them. A field with
+  components has them next to each other at every point: the rows count points, and
+  `component_rows` turns them into the indices of the values (`FieldStorage`);
 - `Placement`: for points of patches, the rank that holds them and their index in
   that rank's flat array;
 - `geometry`: the kernel's rows for a field.
@@ -18,11 +20,12 @@ Moving values between ranks is `mpiarray.IndexPlan`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import weakref
 from math import prod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import cunumpy as xp
+import mpiarray as mpa
 import numpy as np
 
 from patchwork.kernels import fast_restrict as _fast_restrict
@@ -101,7 +104,11 @@ except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy/Python fallba
     pass
 
 if TYPE_CHECKING:
-    from patchwork.mesh.hierarchy import AMRHierarchy
+    from types import EllipsisType
+
+    from mpiarray import DistributedArray
+
+    from patchwork.mesh.hierarchy import AMRHierarchy, Patch
 
 # A pre-faulted workspace for the first fast schedule build, so the measured
 # first call does not pay page faults on its output arrays.
@@ -122,28 +129,251 @@ except Exception:  # noqa: BLE001
 _NO_SIZES = np.zeros(6, dtype=np.int64)
 
 
-@dataclass
-class FlatField:
-    """The storage of a field's patches on this rank, one after the other.
+def checked_components(count: Any) -> None:
+    """Raise ``ValueError`` unless ``count`` is None or an integer of at least 1."""
+    if count is None:
+        return
+    if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or count < 1:
+        raise ValueError(
+            f"num_components must be None or an integer >= 1, got {count!r}"
+        )
 
-    ``data`` is the flat array (NumPy or CuPy); ``offsets[p]`` is where patch ``p``
-    (numbered as `AMRHierarchy.patches`) starts in it, ``-1`` where this rank does
-    not hold the patch.
+
+def _hashable(value: Any) -> Any:
+    try:
+        hash(value)
+    except TypeError:
+        return repr(value)
+    return value
+
+
+def _geometry_of(spec: dict[str, Any]) -> tuple:
+    return (spec["centering"], _hashable(spec["halo"]), _hashable(spec["split"]))
+
+
+def field_layout(
+    hierarchy: AMRHierarchy, spec: dict[str, Any], patch: Patch, *, points: bool = False
+) -> mpa.Layout:
+    """The layout of a field with the options ``spec`` on a ``patch`` this rank holds.
+
+    The components are a last axis that is never split and has no halo; with ``points``
+    the layout is that of the points alone, as of a scalar field. Kept per shape, ranks
+    and options. Not collective.
+    """
+    count = None if points else spec.get("num_components")
+    key = (*_geometry_of(spec), count, patch.shape, patch.ranks)
+    found = hierarchy._point_layouts.get(key)
+    if found is None:
+        nodal = staggering(spec["centering"], hierarchy.ndim)
+        shape = tuple(n + on for n, on in zip(patch.shape, nodal, strict=True))
+        found = mpa.Layout(
+            shape, comm=patch.comm, split=spec["split"], halo=spec["halo"]
+        )
+        if count is not None:
+            found = mpa.Layout(
+                (*shape, int(count)),
+                comm=patch.comm,
+                # as resolved for the points: an axis counted from the end is one of theirs
+                split=found.split or None,
+                halo=(*found.halo, 0),
+            )
+        hierarchy._point_layouts[key] = found
+    return found
+
+
+class FieldStorage:
+    """The values of a field on this rank: one flat array over all its patches.
+
+    `AMRHierarchy.storage` gives that of a registered field, `like` makes one of the same
+    points that is registered nowhere, for an intermediate result. Every operation of
+    `AMRHierarchy` that takes the name of a field takes a storage instead.
+
+    ``data`` is the flat 1D array (NumPy or CuPy); ``offsets[p]`` is the first *point* of
+    patch ``p`` (numbered as `AMRHierarchy.patches`) in it, ``-1`` where this rank does not
+    hold the patch. A patch's points are its own and its halo, in C order. A field with
+    components has them one after the other at every point, so a value is at
+    ``point * components + component``; `values` is ``data`` with the components on an axis
+    of their own. ``spec`` are the options of `AMRHierarchy.allocate_field`, ``name`` the
+    field's name, None for an unregistered one.
+
+    A registered field's storage is made again when a patch is added: an operation given
+    the old one takes the present one of that name. An unregistered one is of no use then,
+    and raises ``RuntimeError``.
     """
 
-    data: Any
-    offsets: np.ndarray
+    __slots__ = (
+        "__weakref__",
+        "_arrays",
+        "_hierarchy",
+        "components",
+        "data",
+        "name",
+        "offsets",
+        "spec",
+    )
+
+    def __init__(
+        self,
+        hierarchy: AMRHierarchy,
+        spec: dict[str, Any],
+        data: Any,
+        offsets: np.ndarray,
+        name: str | None = None,
+    ) -> None:
+        """Wrap ``data``; see the class docstring."""
+        # weak: the hierarchy keeps the storages of its fields
+        self._hierarchy = weakref.ref(hierarchy)
+        self.spec = spec
+        self.data = data
+        self.offsets = offsets
+        self.name = name
+        #: the values per point: 1 for a scalar field and for ``num_components=1``
+        self.components = int(spec.get("num_components") or 1)
+        self._arrays: dict[int, DistributedArray] | None = None
+
+    @property
+    def hierarchy(self) -> AMRHierarchy:
+        """The hierarchy whose patches the values are on."""
+        found = self._hierarchy()
+        if found is None:
+            raise RuntimeError("the hierarchy of this field no longer exists")
+        return found
+
+    @property
+    def num_components(self) -> int | None:
+        """The length of the component axis, or None for a scalar field, which has none."""
+        return self.spec.get("num_components")
+
+    @property
+    def points(self) -> int:
+        """The points of the field on this rank, halos included: 0 without a patch."""
+        if not (self.offsets >= 0).any():
+            return 0
+        return int(self.data.size) // self.components
+
+    @property
+    def values(self) -> Any:
+        """A view of every value on this rank: ``(points,)``, or ``(points, components)``."""
+        held = self.data[: self.points * self.components]
+        if self.num_components is None:
+            return held
+        return held.reshape(-1, self.components)
+
+    def like(
+        self,
+        data: Any = None,
+        *,
+        num_components: int | None | EllipsisType = ...,
+        dtype: Any = None,
+    ) -> FieldStorage:
+        """An unregistered storage on the same points, zero or with ``data``.
+
+        ``data`` has the shape of `values`; it is used as it is, not copied, where it is
+        contiguous. Its type is that of the new field unless ``dtype`` is given.
+        ``num_components`` is by default this field's. A conservative field gives an
+        ordinary one. Not collective, no loop over the patches.
+        """
+        count = self.num_components if num_components is ... else num_components
+        checked_components(count)
+        points = self.points
+        shape = (points,) if count is None else (points, count)
+        if data is None:
+            kind = self.data.dtype if dtype is None else np.dtype(dtype)
+            data = xp.zeros(max(points, 1) * (count or 1), dtype=kind)
+        else:
+            if tuple(data.shape) != shape:
+                raise ValueError(
+                    f"the values of this field have shape {shape}, got {tuple(data.shape)}"
+                )
+            if dtype is not None:
+                data = data.astype(dtype, copy=False)
+            if points:
+                data = xp.get_array_module(data).ascontiguousarray(data).reshape(-1)
+            else:  # never empty, as the storage of a registered field
+                data = xp.zeros(count or 1, dtype=data.dtype)
+        spec = {
+            **self.spec,
+            "dtype": data.dtype,
+            "conservative": False,
+            "num_components": count,
+            "units": None,
+            "long_name": None,
+        }
+        return FieldStorage(self.hierarchy, spec, data, self.offsets)
+
+    def component(self, number: int) -> FieldStorage:
+        """A copy of one component as an unregistered scalar storage."""
+        return self.like(
+            self.data[number :: self.components][: self.points].copy(),
+            num_components=None,
+        )
+
+    def set_component(self, number: int, values: FieldStorage) -> None:
+        """Write a scalar storage on the same points into one component."""
+        self.data[number :: self.components] = values.data
+
+    def array(self, patch: Patch) -> DistributedArray:
+        """The field on one ``patch`` this rank holds, as a view: `Patch.field` by storage."""
+        if self.name is not None:
+            return patch.field(self.name)
+        if self._arrays is None:
+            hierarchy = flat_field(self.hierarchy, self).hierarchy  # checks it
+            self._arrays = {}
+            for number, one in enumerate(hierarchy.patches):
+                if one.is_local:
+                    layout = field_layout(hierarchy, self.spec, one)
+                    shape = tuple(
+                        hi - lo + 2 * h
+                        for (lo, hi), h in zip(
+                            layout.index_bounds, layout.halo, strict=True
+                        )
+                    )
+                    start = int(self.offsets[number]) * self.components
+                    view = self.data[start : start + prod(shape)].reshape(shape)
+                    self._arrays[id(one)] = mpa.DistributedArray(layout, view)
+        try:
+            return self._arrays[id(patch)]
+        except KeyError:
+            raise RuntimeError(
+                f"this rank holds no part of the level-{patch.level} patch {patch.box}, "
+                "or it is not a patch of the field's hierarchy"
+            ) from None
+
+    def __repr__(self) -> str:
+        """The name, the points on this rank and the options of the field."""
+        name = "unregistered" if self.name is None else repr(self.name)
+        return (
+            f"FieldStorage({name}, points={self.points}, "
+            f"num_components={self.num_components}, centering={self.spec['centering']!r})"
+        )
 
 
-def flat_field(hierarchy: AMRHierarchy, name: str) -> FlatField:
-    """The flat array of field ``name`` on this rank, made on first use and kept.
+#: What the operations of `AMRHierarchy` take as a field: its name or its storage.
+FieldLike: TypeAlias = "str | FieldStorage"
+
+
+def flat_field(hierarchy: AMRHierarchy, name: FieldLike) -> FieldStorage:
+    """The storage of field ``name`` on this rank, made on first use and kept.
 
     Moves the storage of every patch this rank holds into it (the arrays stay the
-    same objects); made again after `AMRHierarchy.add_patch`. Not collective.
+    same objects); made again after `AMRHierarchy.add_patch`. Not collective. A storage
+    is checked instead: the present one if it is of a registered field.
     """
+    if isinstance(name, FieldStorage):
+        if name.hierarchy is not hierarchy:
+            raise ValueError("the field is on another hierarchy")
+        if name.name is None:
+            if name.offsets.size != len(hierarchy.patches):
+                raise RuntimeError(
+                    "this field was made before a patch was added to its hierarchy"
+                )
+            return name
+        name = name.name
     found = hierarchy._flats.get(name)
     if found is not None:
         return found
+    spec = field_spec(hierarchy, name)
+    count = int(spec.get("num_components") or 1)
     patches = hierarchy.patches
     offsets = np.full(len(patches), -1, dtype=np.int64)
     arrays: list[tuple[int, Any, tuple[int, ...], int]] = []
@@ -153,20 +383,36 @@ def flat_field(hierarchy: AMRHierarchy, name: str) -> FlatField:
             array = patch.field(name)
             shape = array.local_with_halos.shape
             size = prod(shape)
-            offsets[number] = total
+            offsets[number] = total // count
+            arrays.append((total, array, shape, size))
             total += size
-            arrays.append((number, array, shape, size))
-    dtype = hierarchy._field_specs[name]["dtype"]
-    data = xp.zeros(max(total, 1), dtype=dtype)
+    data = xp.zeros(max(total, count), dtype=spec["dtype"])
     # Touch the zeroed buffer now: a lazy calloc'd array faults its pages in
     # the first schedule execution instead of here, where the field is made.
     data.fill(0)
-    for number, array, shape, size in arrays:
-        start = int(offsets[number])
+    for start, array, shape, size in arrays:
         array.use_storage(data[start : start + size].reshape(shape))
-    found = FlatField(data, offsets)
+    found = FieldStorage(hierarchy, spec, data, offsets, name)
     hierarchy._flats[name] = found
     return found
+
+
+def field_spec(hierarchy: AMRHierarchy, name: FieldLike) -> dict[str, Any]:
+    """The options of a field given by name or storage (`AMRHierarchy.allocate_field`)."""
+    if isinstance(name, FieldStorage):
+        return flat_field(hierarchy, name).spec
+    try:
+        return hierarchy._field_specs[name]
+    except KeyError as exc:
+        raise KeyError(f"hierarchy has no field {name!r}") from exc
+
+
+def point_layout(hierarchy: AMRHierarchy, field: FieldLike, patch: Patch) -> mpa.Layout:
+    """The layout of the points of ``field`` on a ``patch`` this rank holds."""
+    spec = field_spec(hierarchy, field)
+    if isinstance(field, str) and spec.get("num_components") is None:
+        return patch.field(field).layout
+    return field_layout(hierarchy, spec, patch, points=True)
 
 
 def _padded(values: tuple, fill: int) -> np.ndarray:
@@ -362,9 +608,9 @@ class Placement:
     communicator if a patch is on several ranks (one ``allgather`` of the blocks).
     """
 
-    def __init__(self, hierarchy: AMRHierarchy, name: str) -> None:
+    def __init__(self, hierarchy: AMRHierarchy, name: FieldLike) -> None:
         """Find the blocks of the field's patches."""
-        spec = hierarchy._field_specs[name]
+        spec = field_spec(hierarchy, name)
         _, boxes, _, first_ranks, shared, _ = _patch_meta(hierarchy)
         patches = hierarchy.patches
         self.rank = hierarchy.comm.Get_rank()
@@ -383,7 +629,7 @@ class Placement:
             for number in self.shared:
                 patch = patches[number]
                 if patch.is_local:
-                    layout = patch.field(name).layout
+                    layout = point_layout(hierarchy, name, patch)
                     mine.append(
                         (
                             number,
@@ -501,27 +747,36 @@ class Placement:
         return row[order], rank[order], flat[order]
 
 
-def _hashable(value: Any) -> Any:
-    try:
-        hash(value)
-    except TypeError:
-        return repr(value)
-    return value
+def geometry_key(hierarchy: AMRHierarchy, name: FieldLike) -> tuple:
+    """What the places of a field's points depend on: its centering, halo and split."""
+    return _geometry_of(field_spec(hierarchy, name))
 
 
-def placement(hierarchy: AMRHierarchy, name: str) -> Placement:
+def component_rows(
+    components: int, scaled: tuple[Any, ...], repeated: tuple[Any, ...] = ()
+) -> tuple[Any, ...]:
+    """Rows of points as rows of values: every row ``components`` times, one per component.
+
+    The indices ``scaled`` become those of the values, the columns ``repeated`` are
+    repeated. The components of a point stay next to each other.
+    """
+    if components == 1:
+        return (*scaled, *repeated)
+    each = np.arange(components)
+    return (
+        *((np.asarray(i)[:, None] * components + each).reshape(-1) for i in scaled),
+        *(np.repeat(np.asarray(column), components) for column in repeated),
+    )
+
+
+def placement(hierarchy: AMRHierarchy, name: FieldLike) -> Placement:
     """The placement of field ``name``'s points, cached on the hierarchy per geometry.
 
     Fields with the same centering, halo and split share one `Placement`: their
     patches have the same local block shapes and flat-array offsets. Cleared with
     the other schedules when a patch is added.
     """
-    spec = hierarchy._field_specs[name]
-    key = (
-        spec["centering"],
-        _hashable(spec["halo"]),
-        _hashable(spec["split"]),
-    )
+    key = geometry_key(hierarchy, name)
     cache = getattr(hierarchy, "_placements", None)
     if cache is None:
         cache = {}
@@ -571,13 +826,13 @@ def fast_fingerprint(hierarchy: AMRHierarchy) -> tuple:
 
 def fast_geometry(
     hierarchy: AMRHierarchy,
-    name: str,
-    below: str | None = None,
+    name: FieldLike,
+    below: FieldLike | None = None,
 ) -> dict[str, np.ndarray]:
     """Halo and restriction rows with final ranks and flat indices, by C++ if available."""
-    spec = hierarchy._field_specs[name]
+    spec = field_spec(hierarchy, name)
     below = name if below is None else below
-    source = hierarchy._field_specs[below]
+    source = field_spec(hierarchy, below)
     width = int(spec["halo"])
     source_width = int(source["halo"])
     key = (
@@ -766,12 +1021,11 @@ def fast_geometry(
     return result
 
 
-def field_key(hierarchy: AMRHierarchy, name: str) -> tuple:
-    """The geometry a field's schedules depend on, not its name or values."""
-    spec = hierarchy._field_specs[name]
+def field_key(hierarchy: AMRHierarchy, name: FieldLike) -> tuple:
+    """What a field's schedules depend on, not its name or values."""
+    spec = field_spec(hierarchy, name)
     return (
-        spec["centering"],
-        _hashable(spec["halo"]),
-        _hashable(spec["split"]),
+        *_geometry_of(spec),
         str(np.dtype(spec["dtype"])),
+        spec.get("num_components"),
     )
