@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 
+import cunumpy as xp
 import numpy as np
 import pytest
 
@@ -283,3 +284,56 @@ def test_move_finds_every_patch(largest, keep, without, new_levels) -> None:
             rtol=0.0,
             atol=1e-13,  # of values up to 1; an extrapolated one can be near zero
         )
+
+
+@pytest.mark.parametrize("without", [None, 1])
+@pytest.mark.parametrize(("largest", "keep"), [(5, 0.6), (60, 0.1)])
+def test_numpy_move_matches_the_cpp_version(largest, keep, without) -> None:
+    """The NumPy transfer kernel gives the C++ one's field, patch by patch."""
+    host = transfer_cells_2d.kernel.host_kernel.kernel
+    if not host.available("cpp"):
+        pytest.skip("no C++ compiler")
+    assert host.available("numpy")
+    rng = np.random.default_rng(int(largest + 10 * keep))
+    base = (30, 47)
+    shapes = [(base[0] * 2**level, base[1] * 2**level) for level in range(3)]
+    old = _mesh(rng, shapes, largest, keep, without)
+    new = _mesh(rng, shapes[:2], largest, keep)
+    values = [rng.random(shape) for shape in shapes]
+    halos = ((1, 2), (2, 0))
+
+    def offsets(boxes, halo):
+        sizes = (boxes[:, 1] - boxes[:, 0] + 2 * halo[0]) * (
+            boxes[:, 3] - boxes[:, 2] + 2 * halo[1]
+        )
+        return np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+
+    from_, to = offsets(old[0], halos[0]), offsets(new[0], halos[1])
+    source = np.full(from_[-1], np.nan)
+    for p, ((x0, x1, y0, y1), level) in enumerate(zip(*old, strict=True)):
+        block = source[from_[p] : from_[p + 1]].reshape(x1 - x0 + 2 * halos[0][0], -1)
+        block[
+            halos[0][0] : halos[0][0] + x1 - x0,
+            halos[0][1] : halos[0][1] + y1 - y0,
+        ] = values[level][x0:x1, y0:y1]
+    results = {}
+    for version in ("cpp", "numpy"):
+        target = np.full(to[-1], np.nan)
+        with xp.kernels.use_host_kernel_implementation(version):
+            assert transfer_cells_2d.kernel.selected() == version
+            transfer_cells_2d.kernel(
+                source,
+                target,
+                *old,
+                from_[:-1],
+                *halos[0],
+                *new,
+                to[:-1],
+                *halos[1],
+                *base,
+                2,
+            )
+        results[version] = target
+    np.testing.assert_allclose(
+        results["numpy"], results["cpp"], rtol=0.0, atol=1e-13, equal_nan=True
+    )

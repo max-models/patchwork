@@ -6,6 +6,7 @@ the regridded patches are spread over the ranks there are.
 
 from __future__ import annotations
 
+import cunumpy as xp
 import numpy as np
 import pytest
 from maybempi import MPI
@@ -965,6 +966,40 @@ def test_regrid_fields_by_centering_match_the_reference(
     _assert_same_patches_and_fields(fast, slow, ("f",))
     if conservative:
         assert fast.integral("f") == pytest.approx(slow.integral("f"), rel=1e-13, abs=0)
+
+
+def test_regrid_uses_the_numpy_transfer_kernel_without_a_compiler() -> None:
+    """The transfer calls the kernel dispatcher, which falls back to the NumPy version."""
+    from patchwork.kernels.transfer_cells_2d import kernel
+    from patchwork.mesh import transfer as transfer_module
+
+    def build():
+        mesh = AMRHierarchy(base_shape=(16, 16), comm=WORLD, placement="balanced")
+        mesh.add_patch(level=1, box=((4, 20), (6, 22)))
+        mesh.allocate_field("f", halo=1, centering="cell", conservative=False)
+        for patch in mesh.local_patches:
+            coordinates = patch.local_coordinates(mesh, "f")
+            patch.field("f").local[...] = (
+                np.sin(2.0 * coordinates[0] + 0.3 * coordinates[1]) + patch.level
+            )
+        return mesh
+
+    old = build()
+    tags = function_tags(
+        old,
+        lambda x, y: (x - 0.55) ** 2 + (y - 0.45) ** 2 < 0.06,
+        levels=3,
+    )
+    expected = old.regrid(tags, max_patch_size=12)
+    new = old.regrid(tags, max_patch_size=12)
+    for patch in new.local_patches:
+        patch.field("f").local[...] = np.nan
+    transfer_module._TRANSFER_KERNEL = None
+    with xp.kernels.use_host_kernel_implementation("numpy"):
+        assert transfer_module.transfer_cells_2d(old, new, ["f"])
+        assert kernel.selected() == "numpy"
+    assert transfer_module._TRANSFER_KERNEL is kernel
+    _assert_same_patches_and_fields(expected, new, ("f",))
 
 
 def test_quadtree_boxes_match_with_packed_tags_and_repeated_regrid() -> None:
