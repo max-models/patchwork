@@ -1073,6 +1073,21 @@ class NodalPoisson:
         others = (self._tensor.shape[1] - 1) * smallest
         return float(((trace - others) / smallest).max())
 
+    def _uniform_coefficient(self) -> float | None:
+        """The coefficient if it is one number everywhere, else ``None`` (`LinearSystem.coefficient`)."""
+        value = 1.0
+        if self._tensor is not None and self._tensor.size:
+            first = float(self._tensor.flat[0])
+            if (self._tensor != first * np.eye(self._tensor.shape[1])).any():
+                return None
+            value *= first
+        if self._edge_scale is not None and self._edge_scale.size:
+            root = float(self._edge_scale.flat[0])
+            if root == 0.0 or (self._edge_scale != root).any():
+                return None
+            value *= root**2
+        return value
+
     def _react(self, change: SystemChange | None = None) -> None:
         """`matrix` and the lift: `stiffness` plus the reaction, if any; set up the backend.
 
@@ -1107,6 +1122,7 @@ class NodalPoisson:
             mass=self.mass,
             reaction=self._reaction is not None,
             anisotropy=self._anisotropy(),
+            coefficient=self._uniform_coefficient(),
         )
         reason = self.backend.unsupported(self.system)
         if reason is not None:
@@ -1804,6 +1820,7 @@ class NodalPoisson:
             mass=self.mass,
             reaction=self._reaction is not None,
             anisotropy=self._anisotropy(),
+            coefficient=self._uniform_coefficient(),
         )
         reason = self.backend.unsupported(self.system)
         if reason is not None:

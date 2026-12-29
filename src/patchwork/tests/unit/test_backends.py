@@ -10,6 +10,8 @@ from patchwork import (
     AMRHierarchy,
     AutoBackend,
     Backend,
+    CompositeEdges,
+    CompositeNodes,
     Dirichlet,
     EmbeddedDirichlet,
     EmbeddedNeumann,
@@ -305,6 +307,82 @@ def test_a_line_is_factorized_as_a_tridiagonal_matrix(body: bool) -> None:
         < 1e-12 * np.abs(expected).max()
     )
     assert isinstance(NodalPoisson(_mesh((40,)), backend="auto").solver, TridiagonalLU)
+
+
+@pytest.mark.parametrize("cells", [2, 3, 4])
+def test_a_line_with_a_few_unknowns_next_to_a_body(cells: int) -> None:
+    body = EmbeddedDirichlet(lambda points: points[0] > 0.9, 2.0)  # one cut edge
+    solver = NodalPoisson(_mesh((cells,)), embedded=[body])
+    assert solver.free.size == cells - 1
+    if cells > 2:  # the row next to the body
+        assert solver.matrix[-1, -2] != solver.matrix[-2, -1]
+    exact = 2.0 / 0.9 * solver.nodes.coordinates[solver.free, 0]
+    assert solver.solve(np.zeros(cells + 1))[solver.free] == pytest.approx(exact)
+
+
+COEFFICIENTS = {
+    "number": lambda n: {"coefficient": 4.0},
+    "same per cell": lambda n: {"coefficient": np.full(n.cell_corners.shape[0], 0.5)},
+    "varying": lambda n: {"coefficient": 1.0 + np.arange(n.cell_corners.shape[0])},
+    "per axis": lambda n: {
+        "coefficient": np.tile(1.0 + np.arange(n.ndim), (n.cell_corners.shape[0], 1))
+    },
+}
+
+
+@pytest.mark.parametrize("name", COEFFICIENTS)
+@pytest.mark.parametrize("backend", ["auto", "fft"])
+@pytest.mark.parametrize("shape", [(9,), (9, 6), (6, 5, 4)])
+def test_the_fft_does_not_drop_a_coefficient(shape, backend, name) -> None:
+    mesh = _mesh(shape)
+    nodes = CompositeNodes(mesh)
+    options = COEFFICIENTS[name](nodes)
+    faces = {"x_lower": Dirichlet(1.0), "x_upper": Dirichlet(-0.5)}
+    source = np.random.default_rng(5).standard_normal(nodes.num_nodes)
+    expected = NodalPoisson(mesh, nodes=nodes, faces=faces, **options).solve(source)
+    varies = name == "varying" or (name == "per axis" and len(shape) > 1)
+
+    if backend == "fft" and varies:
+        with pytest.raises(ValueError, match="one number everywhere"):
+            NodalPoisson(mesh, nodes=nodes, faces=faces, backend=backend, **options)
+        return
+    solver = NodalPoisson(mesh, nodes=nodes, faces=faces, backend=backend, **options)
+
+    if len(shape) > 1:
+        assert isinstance(solver.solver, FFTSolver) is not varies
+    assert solver.solve(source) == pytest.approx(expected, rel=1e-10)
+    # a coefficient that is set later, and one that is taken away
+    later = NodalPoisson(mesh, nodes=nodes, faces=faces, backend=backend)
+    plain = later.solve(source)
+    later.set_coefficient(**options)
+    assert later.solve(source) == pytest.approx(expected, rel=1e-10)
+    later.set_coefficient(None)
+    assert later.solve(source) == pytest.approx(plain, rel=1e-10)
+
+
+def test_the_fft_takes_a_constant_edge_coefficient_and_refuses_another() -> None:
+    mesh = _mesh((8, 7))
+    nodes = CompositeNodes(mesh)
+    edges = CompositeEdges(nodes)
+    source = np.random.default_rng(6).standard_normal(nodes.num_nodes)
+    values = np.full(edges.num_edges, 3.0)
+    solver = NodalPoisson(
+        mesh, nodes=nodes, edges=edges, backend="fft", edge_coefficient=values
+    )
+    plain = NodalPoisson(mesh, nodes=nodes).solve(source)
+    assert solver.solve(source) == pytest.approx(plain / 3.0, rel=1e-10)
+    values[4] = 2.0
+    with pytest.raises(ValueError, match="one number everywhere"):
+        solver.set_coefficient(edge_coefficient=values)
+
+
+def test_a_periodic_box_takes_a_constant_coefficient() -> None:
+    mesh = _mesh((8, 6), (True, True))
+    source = np.random.default_rng(7).standard_normal(48)
+    plain = NodalPoisson(mesh, backend="fft").solve(source)
+    for backend in ("fft", "auto"):
+        scaled = NodalPoisson(mesh, backend=backend, coefficient=8.0).solve(source)
+        assert scaled == pytest.approx(plain / 8.0, rel=1e-10)
 
 
 def test_a_periodic_line_with_a_body_is_not_tridiagonal() -> None:
