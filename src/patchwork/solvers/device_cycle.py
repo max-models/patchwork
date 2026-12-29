@@ -3,8 +3,10 @@
 The operators, transfers and work vectors of every level are on the device, and the cycle is
 a fixed list of kernel launches, bound once: a smoothing step is one launch
 (``csr_chebyshev``), so are the residual, the restriction and the interpolation
-(``csr_combine``). The coarsest level is a product with its dense inverse; one too large for
-that is solved on the host, and only its vector is copied.
+(``csr_combine``). The launches of the way down and of the way up are each one CUDA graph
+(``cunumpy.cuda.capture_graph``), replayed with one launch instead of one per kernel from
+Python. Between them the coarsest level is a product with its dense inverse; one too large
+for that is solved on the host, and only its vector is copied.
 """
 
 from __future__ import annotations
@@ -69,6 +71,24 @@ class DeviceCycle:
         """A launch with one thread per row of the last argument."""
         return kernel.cuda_kernel.bind(*arguments, n_threads=int(arguments[-1].size))
 
+    def _down_step(self) -> None:
+        """The way down on the vector in `_input`, into the coarsest right-hand side."""
+        module = self._module
+        self._right_hand_sides[0][...] = self._input
+        for (scaled, right_hand_side, (d, x)), launches in zip(
+            self._scaled, self._down, strict=True
+        ):
+            # the first step from zero needs no product
+            module.multiply(scaled, right_hand_side, out=d)
+            x[...] = d
+            for launch in launches:
+                launch.launch()
+
+    def _up_step(self) -> None:
+        """The way up from `_coarse`, into `_result`."""
+        for launch in self._up:
+            launch.launch()
+
     def __init__(
         self,
         levels: Sequence[Any],
@@ -129,6 +149,12 @@ class DeviceCycle:
             below = x
         self._up = [launch for launches in up for launch in launches]
         self._result = below
+        self._input = module.zeros_like(self._right_hand_sides[0])
+        # The launches of each way are a graph: one replay instead of a launch per kernel
+        # from Python. The coarsest level lies between them, as a cuBLAS product or a host
+        # solve, neither of which captures.
+        self._graph_down = xp.cuda.capture_graph(self._down_step)
+        self._graph_up = xp.cuda.capture_graph(self._up_step)
 
     def product(self, x: Any, out: Any) -> Any:
         """``out = A x`` with the finest operator."""
@@ -139,21 +165,12 @@ class DeviceCycle:
 
     def __call__(self, b: Any) -> Any:
         """The cycle applied to the device vector ``b``, a new vector."""
-        module = self._module
-        self._right_hand_sides[0][...] = b
-        for (scaled, right_hand_side, (d, x)), launches in zip(
-            self._scaled, self._down, strict=True
-        ):
-            # the first step from zero needs no product
-            module.multiply(scaled, right_hand_side, out=d)
-            x[...] = d
-            for launch in launches:
-                launch.launch()
+        self._input[...] = b
+        self._graph_down.launch()
         last = self._right_hand_sides[-1]
         if callable(self._coarsest):
             self._coarse[...] = xp.to_cupy(self._coarsest(xp.to_numpy(last)))
         else:
             self._coarse[...] = self._coarsest @ last
-        for launch in self._up:
-            launch.launch()
+        self._graph_up.launch()
         return self._result.copy()
