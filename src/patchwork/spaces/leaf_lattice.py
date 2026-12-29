@@ -113,7 +113,7 @@ class LeafLattice:
         self.cells = np.asarray(hierarchy.level_shape(self.finest), dtype=np.int64)
         self.periodic = tuple(bool(p) for p in hierarchy.periodic)
         patches = hierarchy.patches
-        ratio = int(hierarchy.refinement_ratio)
+        ratio = hierarchy.uniform_ratio("LeafLattice")
         self.levels = np.array([patch.level for patch in patches], dtype=np.int64)
         self.spans = ratio ** (self.finest - self.levels)
         boxes = np.array([patch.box for patch in patches], dtype=np.int64)

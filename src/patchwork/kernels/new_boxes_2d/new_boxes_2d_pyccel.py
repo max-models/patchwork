@@ -57,7 +57,7 @@ def new_boxes_2d(
         level_tags = arrays.get(level, np.zeros(shape, dtype=bool)).copy()
         if level + 1 in grown:
             finer = rg._grow(grown[level + 1], nesting, periodic, outside=False)
-            level_tags |= rg._coarsen(finer, ratio)
+            level_tags |= rg._coarsen(finer, (ratio, ratio))
         grown[level] = rg._grow(level_tags, buffer, periodic, outside=False) & domain
     covered = np.ones(tuple(int(n) for n in shapes[0]), dtype=bool)
     for level in range(top):

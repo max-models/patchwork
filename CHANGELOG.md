@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Refinement ratios per axis and per level: `AMRHierarchy(refinement_ratio=(2, 1))` refines only across the first axis,
+  `[2, (4, 1)]` gives the ratio of each level. Halos, restriction, regrid, markers on patches, output and time steps take
+  them; `level_ratio` and `level_scale` give them per axis. The composite spaces and the solvers still need one ratio for
+  all axes and levels and refuse others when they are built.
 - `FluxSurfacePoisson`: `-div(eps grad phi) + kappa (phi - <phi>) = rho` on a mesh along flux surfaces (`FluxSurfaceMap`), with
   `<phi>` the average over a surface and the volume of the torus. This is the gyrokinetic field equation of long waves with
   adiabatic electrons on a poloidal plane. The averages are unknowns of one sparse LU. New tutorial `Flux surface averages`.

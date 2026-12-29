@@ -384,7 +384,7 @@ class CompositeNodes:
 
     def _next_to_finer(self, cells: np.ndarray, span: int, level: int) -> np.ndarray:
         """Which of the leaf ``cells`` of ``level`` touch a finer patch (at a corner too)."""
-        ndim, ratio = self.ndim, self.hierarchy.refinement_ratio
+        ndim, ratio = self.ndim, self.hierarchy.uniform_ratio("CompositeNodes")
         # cells of this level under a finer patch
         shape = tuple(int(n) for n in self.hierarchy.level_shape(level))
         covered = np.zeros(shape, dtype=bool)
@@ -447,7 +447,7 @@ class CompositeNodes:
             return None
         ndim = self.ndim
         corners = _corner_offsets(ndim)  # (2**ndim, ndim)
-        ratio = self.hierarchy.refinement_ratio
+        ratio = self.hierarchy.uniform_ratio("CompositeNodes")
         slaves, masters, weights, spans = [], [], [], []
         candidates = np.flatnonzero(self.cell_span > 1)
         if change is not None:
@@ -729,7 +729,7 @@ class CompositeNodes:
     def _find_boundary_nodes(self) -> None:
         """The node numbers on every part of the boundary, without its pieces."""
         hierarchy = self.hierarchy
-        base_span = hierarchy.refinement_ratio**self._finest
+        base_span = hierarchy.uniform_ratio("CompositeNodes") ** self._finest
         domain = np.zeros(hierarchy.level_shape(0), dtype=bool)
         for patch in hierarchy.patches_at_level(0):
             domain[tuple(slice(i0, i1) for i0, i1 in patch.box)] = True
@@ -774,7 +774,7 @@ class CompositeNodes:
         # the base cells in the domain: the leaf cells tile them, so a lattice
         # cell is in a leaf cell where its base cell is in the domain
         hierarchy = self.hierarchy
-        base_span = hierarchy.refinement_ratio**self._finest
+        base_span = hierarchy.uniform_ratio("CompositeNodes") ** self._finest
         domain = np.zeros(hierarchy.level_shape(0), dtype=bool)
         for patch in hierarchy.patches_at_level(0):
             domain[tuple(slice(i0, i1) for i0, i1 in patch.box)] = True
@@ -1094,7 +1094,7 @@ class CompositeNodes:
             starts = np.searchsorted(
                 self.cell_patch, np.arange(len(patches) + 1), side="left"
             )
-            ratio = self.hierarchy.refinement_ratio
+            ratio = self.hierarchy.uniform_ratio("CompositeNodes")
             for number, patch in enumerate(patches):
                 first, last = int(starts[number]), int(starts[number + 1])
                 if first == last:
@@ -1225,7 +1225,9 @@ class CompositeNodes:
             if key not in self._patch_nodes:
                 groups.setdefault((patch.level, patch.node_shape), []).append(key)
         for (level, shape), members in groups.items():
-            span = self.hierarchy.refinement_ratio ** (self._finest - level)
+            span = self.hierarchy.uniform_ratio("CompositeNodes") ** (
+                self._finest - level
+            )
             lower = np.array([[lo for lo, _ in box] for _, box in members])
             index = boxes_cells(lower, shape)
             nodes = self._lookup(*(along * span for along in index))
@@ -1502,7 +1504,7 @@ class CompositeNodes:
         C order with `level_shape`. It prolongs a field known on the
         uniform grid of ``level`` (e.g. the base grid) to every node.
         """
-        span = self.hierarchy.refinement_ratio ** (self._finest - level)
+        span = self.hierarchy.uniform_ratio("CompositeNodes") ** (self._finest - level)
         cells = self.hierarchy.level_shape(level)
         lower, fraction = [], []
         for axis in range(self.ndim):
@@ -1842,7 +1844,7 @@ class CompositeNodes:
         """The nodes of a level's lattice outside the domain; None if there are none."""
         if level not in self._outside:
             hierarchy = self.hierarchy
-            scale = hierarchy.refinement_ratio**level
+            scale = hierarchy.uniform_ratio("CompositeNodes") ** level
             cells = np.zeros(hierarchy.level_shape(level), dtype=bool)
             for patch in hierarchy.patches_at_level(0):
                 cells[tuple(slice(lo * scale, hi * scale) for lo, hi in patch.box)] = (
@@ -1908,7 +1910,7 @@ class CompositeNodes:
 
     def _sample_scalar(self, arrays: Sequence[np.ndarray], level: int) -> np.ndarray:
         """`sample_patches` of one value per node."""
-        ratio = self.hierarchy.refinement_ratio
+        ratio = self.hierarchy.uniform_ratio("CompositeNodes")
         patches = self.hierarchy.patches
         # zero where the domain does not fill its rectangle
         current = np.zeros(self.level_shape(0), dtype=arrays[0].dtype)

@@ -60,6 +60,7 @@ inline void each_point(const Box& b, F&& visit) {
 struct Level {
     i64 first = 0, count = 0;  // the level's patches: first .. first + count
     i64 shape[D3] = {1, 1, 1};  // cells of the level
+    i64 scale[D3] = {1, 1, 1};  // cells of the level in one of the base
     i64 size[D3] = {1, 1, 1};   // bin extent per axis
     i64 nbins[D3] = {1, 1, 1};
     std::vector<i64> start, members;  // the bins as CSR: patch positions in the level
@@ -69,7 +70,8 @@ struct Level {
 };
 
 struct Mesh {
-    i64 ndim, ratio, width, source_width;
+    i64 ndim, width, source_width;
+    const i64* ratios;  // (levels, 3): cells of a level along one of the level below
     const i64* levels;
     const i64* boxes;
     i64 npatches;
@@ -78,6 +80,8 @@ struct Mesh {
     std::vector<Level> level;
     std::vector<uint8_t> domain;  // the base cells of the level-0 patches
     bool whole = true;
+
+    const i64* ratio(i64 l) const { return ratios + D3 * l; }
 
     Box own(i64 p) const {
         Box b;
@@ -119,12 +123,12 @@ struct Mesh {
             if (L.count == 0) L.first = p;
             ++L.count;
         }
-        i64 scale = 1;
-        for (i64 l = 0; l <= top; ++l, scale *= ratio) {
+        for (i64 l = 0; l <= top; ++l) {
             Level& L = level[l];
             i64 total = 1;
             for (int k = 0; k < D3; ++k) {
-                L.shape[k] = k < ndim ? base[k] * scale : 1;
+                if (l > 0 && k < ndim) L.scale[k] = level[l - 1].scale[k] * ratio(l)[k];
+                L.shape[k] = k < ndim ? base[k] * L.scale[k] : 1;
                 i64 extent = 0;  // the mean extent of the level's patches, rounded up
                 for (i64 m = 0; m < L.count; ++m) {
                     Box b = own(L.first + m);
@@ -155,10 +159,12 @@ struct Mesh {
             // shifts by periods on the periodic axes, axis 0 slowest: more than one period
             // where the halo (or the coarse points the interpolation of the level above
             // looks for, `reach` beyond the domain) is wider than the axis
-            const i64 reach = std::max(width, (width + ratio - 1) / ratio + 3);
             i64 periods[D3];
-            for (int k = 0; k < D3; ++k)
+            for (int k = 0; k < D3; ++k) {
+                const i64 r = ratio(std::min(l + 1, top))[k];
+                const i64 reach = std::max(width, (width + r - 1) / r + 3);
                 periods[k] = periodic[k] ? (L.shape[k] + nodal[k] + reach - 1) / L.shape[k] : 0;
+            }
             for (i64 a = -periods[0]; a <= periods[0]; ++a)
                 for (i64 c = -periods[1]; c <= periods[1]; ++c)
                     for (i64 d = -periods[2]; d <= periods[2]; ++d) {
@@ -210,7 +216,6 @@ struct Mesh {
                 if (!periodic[k] && (x[k] < 0 || x[k] >= L.shape[k] + nodal[k])) return false;
             return true;
         }
-        i64 scale = L.shape[0] / base[0];
         Box whole_box{{0, 0, 0}, {base[0], base[1], base[2]}};
         for (int c = 0; c < 8; ++c) {
             bool valid = true;
@@ -228,7 +233,7 @@ struct Mesh {
                     valid = false;
                     break;
                 }
-                cell[k] = floordiv(v, scale);
+                cell[k] = floordiv(v, L.scale[k]);
                 if (k >= ndim) cell[k] = 0;
             }
             if (valid && domain[index_in(whole_box, cell)]) return true;
@@ -236,10 +241,11 @@ struct Mesh {
         return false;
     }
 
-    // where fine index `f` of axis `k` sits in the cells (or nodes) of the level below
-    double position(i64 f, int k) const {
-        if (nodal[k]) return static_cast<double>(f) / static_cast<double>(ratio);
-        return (static_cast<double>(f) + 0.5) / static_cast<double>(ratio) - 0.5;
+    // where index `f` of level `l` along axis `k` sits in the cells (or nodes) of the level below
+    double position(i64 l, i64 f, int k) const {
+        const double r = static_cast<double>(ratio(l)[k]);
+        if (nodal[k]) return static_cast<double>(f) / r;
+        return (static_cast<double>(f) + 0.5) / r - 0.5;
     }
 };
 
@@ -267,7 +273,6 @@ bool in_domain_dim(const Mesh& mesh, i64 l, const i64* x) {
                 return false;
         return true;
     }
-    i64 scale = L.shape[0] / mesh.base[0];
     Box whole_box{{0, 0, 0}, {mesh.base[0], mesh.base[1], mesh.base[2]}};
     for (int c = 0; c < (1 << D); ++c) {
         bool valid = true;
@@ -285,7 +290,7 @@ bool in_domain_dim(const Mesh& mesh, i64 l, const i64* x) {
                 valid = false;
                 break;
             }
-            cell[k] = k < D ? floordiv(v, scale) : 0;
+            cell[k] = k < D ? floordiv(v, L.scale[k]) : 0;
         }
         if (valid && mesh.domain[index_in(whole_box, cell)]) return true;
     }
@@ -295,7 +300,6 @@ bool in_domain_dim(const Mesh& mesh, i64 l, const i64* x) {
 template <int D, bool Q>
 void halos_dim(Mesh& mesh, i64 only_level, Outputs& out) {
     const i64 w = mesh.width;
-    const i64 r = mesh.ratio;
     constexpr i64 corners = i64(1) << D;
     constexpr i64 points = (D == 1 ? 3 : (D == 2 ? 9 : 27));
     std::vector<i64> candidates, from_patch, from_index, coarse_patch, coarse_index, slot_of;
@@ -358,6 +362,7 @@ void halos_dim(Mesh& mesh, i64 only_level, Outputs& out) {
             coarse_found = true;
             for (int k = 0; k < D3; ++k) {
                 if (k < D) {
+                    const i64 r = mesh.ratio(l)[k];
                     buffer.lo[k] = floordiv(own.lo[k] - w, r) - 2;
                     buffer.hi[k] = floordiv(own.hi[k] + w - 1, r) + 3;
                 } else {
@@ -446,7 +451,7 @@ void halos_dim(Mesh& mesh, i64 only_level, Outputs& out) {
                     i64 lower[D3] = {0, 0, 0}, first[D3] = {0, 0, 0};
                     double fraction[D3] = {0.0, 0.0, 0.0}, lagrange[D3][3] = {};
                     for (int k = 0; k < D; ++k) {
-                        double at = mesh.position(x[k], k);
+                        double at = mesh.position(l, x[k], k);
                         i64 low = static_cast<i64>(std::floor(at));
                         i64 count = mesh.level[l - 1].shape[k] + mesh.nodal[k];
                         lower[k] = low;
@@ -562,17 +567,17 @@ void halos(Mesh& mesh, i64 quadratic, i64 only_level, Outputs& out) {
 }
 
 void restriction(Mesh& mesh, Outputs& out) {
-    const i64 r = mesh.ratio;
     const int D = static_cast<int>(mesh.ndim);
     std::vector<i64> candidates;
     for (i64 f = 0; f < mesh.npatches; ++f) {
         const i64 l = mesh.levels[f];
         if (l == 0) continue;
+        const i64* r = mesh.ratio(l);
         const Box fine_store = mesh.storage(f, mesh.width);
         Box under = mesh.own(f);
         for (int k = 0; k < D; ++k) {
-            under.lo[k] = mesh.boxes[(f * D3 + k) * 2] / r;
-            under.hi[k] = mesh.boxes[(f * D3 + k) * 2 + 1] / r + mesh.nodal[k];
+            under.lo[k] = mesh.boxes[(f * D3 + k) * 2] / r[k];
+            under.hi[k] = mesh.boxes[(f * D3 + k) * 2 + 1] / r[k] + mesh.nodal[k];
         }
         mesh.near(l - 1, under, candidates);
         const Level& C = mesh.level[l - 1];
@@ -593,12 +598,12 @@ void restriction(Mesh& mesh, Outputs& out) {
                     out.restrict_target[3 * n] = c;
                     out.restrict_target[3 * n + 1] = index_in(their_store, y);
                     out.restrict_target[3 * n + 2] = f;
-                    // the fine points: the coinciding one along nodal axes, r along the others
+                    // the fine points: the coinciding one along nodal axes, r[k] along the others
                     i64 lo[D3], hi[D3];
                     for (int k = 0; k < D3; ++k) {
                         i64 back = y[k] - shift[k];
-                        lo[k] = k < D ? back * r : back;
-                        hi[k] = (k < D && !mesh.nodal[k]) ? lo[k] + r : lo[k] + 1;
+                        lo[k] = k < D ? back * r[k] : back;
+                        hi[k] = (k < D && !mesh.nodal[k]) ? lo[k] + r[k] : lo[k] + 1;
                     }
                     i64 m = 0;
                     i64 x[D3];
@@ -616,7 +621,8 @@ void restriction(Mesh& mesh, Outputs& out) {
 
 extern "C" void mesh_schedules(
     int64_t what, int64_t ndim, int64_t* levels, const int64_t* levels_shape, int64_t* boxes,
-    const int64_t* boxes_shape, int64_t ratio, int64_t* base_shape, const int64_t* base_shape_shape,
+    const int64_t* boxes_shape, int64_t* ratios, const int64_t* ratios_shape, int64_t* base_shape,
+    const int64_t* base_shape_shape,
     int64_t* periodic, const int64_t* periodic_shape, int64_t* nodal, const int64_t* nodal_shape,
     int64_t width, int64_t source_width, int64_t quadratic, int64_t only_level, int64_t* counts,
     const int64_t* counts_shape, int64_t* same, const int64_t* same_shape, int64_t* interp_target,
@@ -625,6 +631,7 @@ extern "C" void mesh_schedules(
     const int64_t* slots_shape, int64_t* restrict_target, const int64_t* restrict_target_shape,
     int64_t* restrict_samples, const int64_t* restrict_samples_shape) {
     (void)boxes_shape;
+    (void)ratios_shape;
     (void)base_shape_shape;
     (void)periodic_shape;
     (void)nodal_shape;
@@ -634,7 +641,7 @@ extern "C" void mesh_schedules(
     (void)restrict_target_shape;
     Mesh mesh;
     mesh.ndim = ndim;
-    mesh.ratio = ratio;
+    mesh.ratios = ratios;
     mesh.width = width;
     mesh.source_width = source_width;
     mesh.levels = levels;

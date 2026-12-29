@@ -47,6 +47,7 @@ from patchwork.mesh.hierarchy import (
     staggering,
 )
 from patchwork.mesh.mapping import MAPS
+from patchwork.mesh.ratios import stored_ratio
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -751,7 +752,7 @@ def load(
             header = _read_header(handle, path)
             specs = _read_specs(header, path, fields)
             options = {
-                "refinement_ratio": header["refinement_ratio"],
+                "refinement_ratio": stored_ratio(header["refinement_ratio"]),
                 "periodic": header["periodic"],
                 "placement": _loaded_placement(header, placement, size),
                 "max_cells_per_rank": header["max_cells_per_rank"],
@@ -878,14 +879,17 @@ def _composite(
     blocks: Sequence[np.ndarray],
     patches: Sequence[Patch],
     shape: tuple[int, ...],
-    ratios: Sequence[int],
+    ratios: Sequence[tuple[int, ...]],
 ) -> np.ndarray:
     """The cells of patches of several levels, coarse to fine, on one grid of ``shape``.
 
-    ``ratios`` are the cells of that grid along one cell of each patch. NaN where no patch is.
+    ``ratios`` are the cells of that grid along one cell of each patch, per axis. NaN
+    where no patch is.
     """
     places = [
-        tuple(slice(lo * ratio, hi * ratio) for lo, hi in patch.box)
+        tuple(
+            slice(lo * r, hi * r) for (lo, hi), r in zip(patch.box, ratio, strict=True)
+        )
         for patch, ratio in zip(patches, ratios, strict=True)
     ]
     covered = np.zeros(shape, dtype=bool)
@@ -897,7 +901,7 @@ def _composite(
     joined = np.zeros(shape + blocks[0].shape[len(shape) :], dtype=dtype)
     for place, block, ratio in zip(places, blocks, ratios, strict=True):
         for axis in range(len(shape)):
-            block = np.repeat(block, ratio, axis=axis)
+            block = np.repeat(block, ratio[axis], axis=axis)
         joined[place] = block
     if not covered.all():
         joined[~covered] = np.nan
@@ -971,7 +975,7 @@ def to_xarray(
         if spec["units"] is not None:
             attrs["units"] = spec["units"]
         if composite:
-            ratios = [hierarchy.refinement_ratio ** (level - p.level) for p in patches]
+            ratios = [hierarchy.level_scale(level, p.level) for p in patches]
             values = _composite(blocks, patches, hierarchy.level_shape(level), ratios)
         else:
             values = _joined(blocks, patches, box) if len(patches) > 1 else blocks[0]

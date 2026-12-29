@@ -106,6 +106,7 @@ except Exception:  # noqa: BLE001 -- no compiled kernel: the NumPy/Python fallba
     pass
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from types import EllipsisType
 
     from mpiarray import DistributedArray
@@ -888,6 +889,15 @@ def _select_geometry(
     return result
 
 
+def sample_count(hierarchy: AMRHierarchy, nodal: Sequence[bool], level: int) -> int:
+    """How many points of ``level`` a point below them is the mean of (`Restriction`)."""
+    return prod(
+        ratio
+        for ratio, on_nodes in zip(hierarchy.level_ratio(level), nodal, strict=True)
+        if not on_nodes
+    )
+
+
 def geometry(
     hierarchy: AMRHierarchy,
     centering: str,
@@ -910,8 +920,12 @@ def geometry(
     ndim = hierarchy.ndim
     nodal = staggering(centering, ndim)
     columns = (3 if quadratic else 2) ** ndim
-    ratio = hierarchy.refinement_ratio
-    samples = ratio ** (ndim - sum(nodal))
+    # the most fine points of a coarse one: a level with fewer leaves the last columns
+    per_level = [
+        sample_count(hierarchy, nodal, fine)
+        for fine in range(1, max(hierarchy.max_level, 1) + 1)
+    ]
+    samples = max(per_level)
     if not halos and not restriction:
         return _empty_geometry(columns, samples)
     key = (
@@ -939,7 +953,14 @@ def geometry(
     chosen = np.ones(len(patches), dtype=bool) if level is None else levels == level
     halo_points = int(np.sum((np.prod(store, axis=1) - np.prod(own, axis=1))[chosen]))
     nodal_axes = sum(nodal)
-    under = np.prod(boxes[:, :, 1] - boxes[:, :, 0], axis=1) // ratio**ndim
+    # row l: the ratio of level l to the one below (level 0 has none), three axes
+    ratios = np.ones((int(levels.max(initial=0)) + 1, 3), dtype=np.int64)
+    for fine in range(1, ratios.shape[0]):
+        ratios[fine, :ndim] = hierarchy.level_ratio(fine)
+    under = (
+        np.prod(boxes[:, :, 1] - boxes[:, :, 0], axis=1)
+        // (np.prod(ratios, axis=1)[levels])
+    )
     restricted = int(np.sum(under[levels > 0])) * 2 ** (nodal_axes + 1) + 1
     capacity = [halo_points, halo_points, halo_points * columns, restricted]
     arguments = (
@@ -947,7 +968,7 @@ def geometry(
         ndim,
         levels,
         boxes,
-        ratio,
+        ratios,
         _padded(hierarchy.base_shape, 1),
         _padded(tuple(int(p) for p in hierarchy.periodic), 0),
         _padded(tuple(int(n) for n in nodal), 0),
@@ -970,6 +991,9 @@ def geometry(
                 (max(capacity[3], 1), samples), dtype=np.int64
             ),
         }
+        if min(per_level) < samples:
+            # the columns that a level with fewer samples leaves
+            outputs["restrict_samples"].fill(-1)
         kernel(*arguments, counts, *outputs.values())
         if all(int(c) <= max(k, 1) for c, k in zip(counts, capacity, strict=True)):
             break
@@ -1197,7 +1221,8 @@ def fast_capable(hierarchy: AMRHierarchy) -> bool:
         return cached[1]
     result = True
     if (
-        any(hierarchy.periodic)
+        not isinstance(hierarchy.refinement_ratio, int)
+        or any(hierarchy.periodic)
         or hierarchy.cylindrical
         or hierarchy.mapped
         or hierarchy.graded
@@ -1251,7 +1276,7 @@ def fast_geometry(
         raise LookupError("the fast schedules kernel is unavailable")
     patches, boxes, levels_per_patch, first_ranks, _, _ = _patch_meta(hierarchy)
     ndim = hierarchy.ndim
-    ratio = hierarchy.refinement_ratio
+    ratio = hierarchy.uniform_ratio("the fast schedule")
     nodal_tuple = staggering(spec["centering"], ndim)
     source_nodal_tuple = (
         nodal_tuple if below == name else staggering(source["centering"], ndim)

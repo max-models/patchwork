@@ -71,7 +71,7 @@ class StaggeredTransfer:
         self._find = find
         self.measure = measure
         self.reduction = reduction
-        self._ratio = int(hierarchy.refinement_ratio)
+        self._ratio = hierarchy.uniform_ratio("the transfer between spaces")
         self._finest = max(patch.level for patch in hierarchy.patches)
         self._maps: dict[tuple, sparse.csr_matrix] = {}
         self._reads: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
