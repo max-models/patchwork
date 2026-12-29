@@ -32,6 +32,7 @@ from patchwork.mesh.embedded import (
     measure_boxes,
 )
 from patchwork.spaces.cells import CompositeCells
+from patchwork.spaces.leaves import span_along
 
 
 class CutCellGeometry:
@@ -93,7 +94,7 @@ class CutCellGeometry:
         )
         upper = np.stack(
             [
-                self._positions[axis][lattice[:, axis] + span]
+                self._positions[axis][lattice[:, axis] + span_along(span, axis)]
                 for axis in range(self.hierarchy.ndim)
             ],
             axis=1,

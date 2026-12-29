@@ -28,6 +28,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -39,6 +40,7 @@ from methodcard import ConvergenceProblem, Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import (
+    AutoBackend,
     Backend,
     DeviceOperators,
     FFTSolver,
@@ -69,6 +71,7 @@ from patchwork.spaces.boundaries import (
 )
 from patchwork.spaces.distributed_nodes import DistributedNodes
 from patchwork.spaces.ghosts import ghost_extension
+from patchwork.spaces.leaves import span_along
 from patchwork.spaces.mapped import (
     centered_stiffness_blocks as mapped_centered_stiffness_blocks,
 )
@@ -171,6 +174,8 @@ def _on_own_part(
         and backend_of(backend).distributed
         and not hierarchy.mapped
         and not hierarchy.graded
+        # `DistributedNodes` takes one refinement ratio for all axes and levels
+        and isinstance(hierarchy.refinement_ratio, int)
         and mass == "lumped"
         and metric == "cartesian"
         # an array is given in the numbering of the whole mesh
@@ -654,12 +659,15 @@ class NodalPoisson:
         assert self._owner is not None
         flat = nodes.cell_corners.reshape(-1)
         count = np.bincount(flat, minlength=n)
-        smallest = np.full(n, np.iinfo(np.int64).max)
-        largest = np.zeros(n, dtype=np.int64)
-        spans = np.repeat(nodes.cell_span, corners)
+        spans = np.repeat(nodes.cell_span, corners, axis=0)
+        smallest = np.full((n, *spans.shape[1:]), np.iinfo(np.int64).max)
+        largest = np.zeros(smallest.shape, dtype=np.int64)
         np.minimum.at(smallest, flat, spans)
         np.maximum.at(largest, flat, spans)
-        regular = (count == corners) & (smallest == largest) & ~nodes.hanging
+        alike = smallest == largest
+        if alike.ndim > 1:  # one span per axis
+            alike = alike.all(axis=1)
+        regular = (count == corners) & alike & ~nodes.hanging
         if self.metric == "cylindrical":
             regular &= nodes.coordinates[:, 0] > 0.0
         cut_nodes = np.unique(outside[regular[outside]])
@@ -673,8 +681,8 @@ class NodalPoisson:
             [
                 np.stack(
                     [
-                        nodes.arm_lengths(cut_nodes, axis, -span),
-                        nodes.arm_lengths(cut_nodes, axis, span),
+                        nodes.arm_lengths(cut_nodes, axis, -span_along(span, axis)),
+                        nodes.arm_lengths(cut_nodes, axis, span_along(span, axis)),
                     ]
                 )
                 for axis in range(ndim)
@@ -688,7 +696,7 @@ class NodalPoisson:
         for axis in range(ndim):
             for side, sign in enumerate((-1, 1)):
                 step = np.zeros((cut_nodes.size, ndim), dtype=np.int64)
-                step[:, axis] = sign * span
+                step[:, axis] = sign * span_along(span, axis)
                 there = nodes.lattice[cut_nodes] + step
                 neighbour[axis, side] = nodes._lookup(*there.T)
         # the cut edges from a regular node: the arm they shorten
@@ -1254,7 +1262,7 @@ class NodalPoisson:
         if self._extrapolates or old._extrapolates:
             return None  # a ghost may take its value from beyond the cells of a row
         nodes = cast(CompositeNodes, self.nodes)
-        cells = np.zeros(nodes.cell_span.size, dtype=bool)
+        cells = np.zeros(nodes.cell_patch.size, dtype=bool)
         for new_values, old_values in (
             (self._tensor, old._tensor),
             (self._edge_scale, old._edge_scale),
@@ -2267,6 +2275,12 @@ class NodalPoisson:
         self.metric = metric
         self.mass = mass
         self.backend = backend_of(backend)
+        if isinstance(self.backend, AutoBackend) and not isinstance(
+            hierarchy.refinement_ratio, int
+        ):
+            # no multigrid with split rows: every rank solves the whole system
+            self.backend = copy(self.backend)
+            self.backend.distributed = False
         self._distributed_local = _on_own_part(
             hierarchy,
             backend=self.backend,

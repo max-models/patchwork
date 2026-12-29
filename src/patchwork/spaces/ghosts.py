@@ -61,6 +61,7 @@ from patchwork.spaces.boundaries import (
     _surface_crossing,
     _surface_normals,
 )
+from patchwork.spaces.leaves import span_rows
 from patchwork.spaces.mass import corner_bits, smallest_eigenvalue
 from patchwork.spaces.moves import any_corner, columns_of, rows_with
 
@@ -200,11 +201,10 @@ def _domain(nodes: Any) -> Callable[[np.ndarray], np.ndarray]:
 def _near_the_edge(nodes: Any, cells: np.ndarray) -> np.ndarray:
     """The nodes (a mask) whose lines, normals and images may leave the domain."""
     corners = nodes.cell_corners[cells]
-    span = np.zeros(nodes.num_nodes, dtype=np.int64)
-    np.maximum.at(
-        span, corners.ravel(), np.repeat(nodes.cell_span[cells], corners.shape[1])
-    )
-    reach = 3 * span[:, None]
+    spans = nodes.cell_span[cells]
+    span = np.zeros((nodes.num_nodes, *spans.shape[1:]), dtype=np.int64)
+    np.maximum.at(span, corners.ravel(), np.repeat(spans, corners.shape[1], axis=0))
+    reach = 3 * span_rows(span)
     end = np.asarray(nodes._cells)
     return ((nodes.lattice < reach) | (nodes.lattice > end - reach)).any(axis=1)
 

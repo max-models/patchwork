@@ -10,6 +10,7 @@ operators on these cells are `patchwork.solvers.cell_operator.CellOperator`.
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +19,7 @@ import numpy as np
 from methodcard import method
 
 from patchwork.spaces.boundaries import EmbeddedDirichlet, EmbeddedFloating
-from patchwork.spaces.leaves import leaf_cells
+from patchwork.spaces.leaves import leaf_cells, span_along, span_rows
 from patchwork.spaces.moves import inverse
 
 if TYPE_CHECKING:
@@ -87,7 +88,7 @@ class CompositeCells:
         cells = sizes.prod(axis=1)
         key = (np.cumsum(cells) - cells - (first * steps).sum(axis=1))[patch]
         for axis in range(self.hierarchy.ndim):
-            key += lower[:, axis] // span * steps[patch, axis]
+            key += lower[:, axis] // span_along(span, axis) * steps[patch, axis]
         return key
 
     # The geometry of cells with the finest-lattice corners ``lattice`` and spans ``span``
@@ -96,7 +97,7 @@ class CompositeCells:
     ) -> tuple[np.ndarray, np.ndarray]:
         """The logical lower corners and spans of cells."""
         lower = np.asarray(self.hierarchy.lower_bound, dtype=float)
-        return lower + lattice * self._spacing, span[:, None] * self._spacing
+        return lower + lattice * self._spacing, span_rows(span) * self._spacing
 
     def _logical_centers(
         self, lattice: np.ndarray, span: np.ndarray
@@ -114,12 +115,12 @@ class CompositeCells:
             )
         centers = np.empty(lattice.shape)
         for axis, positions in enumerate(self._positions):
-            first = lattice[:, axis]
+            first, along = lattice[:, axis], span_along(span, axis)
             if hierarchy.axis_nodes[axis] is None:
                 lower = float(hierarchy.lower_bound[axis])
-                centers[:, axis] = lower + (first + 0.5 * span) * self._spacing[axis]
+                centers[:, axis] = lower + (first + 0.5 * along) * self._spacing[axis]
             else:
-                centers[:, axis] = 0.5 * (positions[first] + positions[first + span])
+                centers[:, axis] = 0.5 * (positions[first] + positions[first + along])
         return centers
 
     def _find_sizes(self, lattice: np.ndarray, span: np.ndarray) -> np.ndarray:
@@ -134,11 +135,11 @@ class CompositeCells:
             )
         sizes = np.empty(lattice.shape)
         for axis, positions in enumerate(self._positions):
-            first = lattice[:, axis]
+            first, along = lattice[:, axis], span_along(span, axis)
             if hierarchy.axis_nodes[axis] is None:
-                sizes[:, axis] = span * self._spacing[axis]
+                sizes[:, axis] = along * self._spacing[axis]
             else:
-                sizes[:, axis] = positions[first + span] - positions[first]
+                sizes[:, axis] = positions[first + along] - positions[first]
         return sizes
 
     def _find_volumes(self, lattice: np.ndarray, span: np.ndarray) -> np.ndarray:
@@ -193,7 +194,6 @@ class CompositeCells:
         With ``change`` (the old cells and the patches that moved since) the arrays
         that the old cells have are taken over outside the region of the move.
         """
-        hierarchy.uniform_ratio("CompositeCells")
         self.hierarchy = hierarchy
         finest = hierarchy.max_level
         self.mapped = bool(hierarchy.mapped)
@@ -220,12 +220,14 @@ class CompositeCells:
         if "count" not in self._cache:
             _, sizes = self._patch_boxes()
             hierarchy = self.hierarchy
-            cells = int(sizes.prod(axis=1).sum())
-            coarsest = [patch.level == 0 for patch in hierarchy.patches]
-            base = int(sizes[coarsest].prod(axis=1).sum())
+            cells = sizes.prod(axis=1)
+            levels = np.array([patch.level for patch in hierarchy.patches])
+            count = int(cells.sum())
             # a fine patch lies over whole cells of the level below
-            under = hierarchy.uniform_ratio("CompositeCells") ** hierarchy.ndim
-            self._cache["count"] = cells - (cells - base) // under
+            for level in range(1, hierarchy.max_level + 1):
+                under = math.prod(hierarchy.level_ratio(level))
+                count -= int(cells[levels == level].sum()) // under
+            self._cache["count"] = count
         return self._cache["count"]
 
     @property
@@ -239,15 +241,27 @@ class CompositeCells:
     def index(self) -> np.ndarray:
         """Level indices of every leaf cell, ``(n, ndim)``."""
         if "index" not in self._cache:
-            self._cache["index"] = self.lattice // self.span[:, None]
+            self._cache["index"] = self.lattice // span_rows(self.span)
         return self._cache["index"]
 
     @property
     def span(self) -> np.ndarray:
-        """Edge length of every leaf cell on the finest lattice, ``(n,)``."""
+        """Edge length of every leaf cell on the finest lattice, ``(n,)``.
+
+        ``(n, ndim)``, one per axis, where a level is refined more along one axis than
+        along another (`AMRHierarchy.isotropic`).
+        """
         if "span" not in self._cache:
             self._list()
         return self._cache["span"]
+
+    @property
+    def level(self) -> np.ndarray:
+        """Level of every leaf cell, ``(n,)``."""
+        if "level" not in self._cache:
+            levels = np.array([patch.level for patch in self.hierarchy.patches])
+            self._cache["level"] = levels[self.patch]
+        return self._cache["level"]
 
     @property
     def lattice(self) -> np.ndarray:
@@ -261,10 +275,7 @@ class CompositeCells:
         """The leaf cell over every finest-lattice cell, -1 outside the domain."""
         if "owner" not in self._cache:
             hierarchy = self.hierarchy
-            finest, ratio = (
-                hierarchy.max_level,
-                hierarchy.uniform_ratio("CompositeCells"),
-            )
+            finest = hierarchy.max_level
             shape = hierarchy.level_shape(finest)
             small = int(np.prod(shape)) < np.iinfo(np.int32).max
             owner = np.full(
@@ -273,11 +284,13 @@ class CompositeCells:
             # level by level: the cells of one below their children, then its leaves
             for level in range(finest + 1):
                 if level:
-                    for axis in range(hierarchy.ndim):
+                    for axis, ratio in enumerate(hierarchy.level_ratio(level)):
                         owner = np.repeat(owner, ratio, axis=axis)
-                span = ratio ** (finest - level)
-                mine = np.flatnonzero(self.span == span)
-                owner[tuple(self.lattice[mine].T // span)] = mine
+                spans = hierarchy.level_scale(finest, level)
+                mine = np.flatnonzero(self.level == level)
+                # one number at a time: an array of them would widen the 32-bit lattice
+                corner = self.lattice[mine].T
+                owner[tuple(x // s for x, s in zip(corner, spans, strict=True))] = mine
             self._cache["owner"] = owner
         return self._cache["owner"]
 

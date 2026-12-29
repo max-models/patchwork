@@ -102,7 +102,7 @@ def why_assembled(solver: NodalPoisson) -> str | None:
         return "the stencil is that of the lumped scheme in Cartesian coordinates"
     if any(nodes is not None for nodes in hierarchy.axis_nodes):
         return "the cells of a graded axis differ"
-    if hierarchy.max_level and not np.all(np.asarray(hierarchy.refinement_ratio) == 2):
+    if hierarchy.max_level and hierarchy.refinement_ratio != 2:
         return "the levels are not refined by two"
     if solver._embedded or solver._pinned.size:
         return "bodies and pinned nodes have rows of their own"

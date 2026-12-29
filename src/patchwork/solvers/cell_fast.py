@@ -132,6 +132,8 @@ def central_nested_eligible(
         return False
     if component != "scalar" or hierarchy.ndim != 2:
         return False
+    if hierarchy.refinement_ratio != 2:
+        return False
     if hierarchy.mapped or hierarchy.graded or hierarchy.cylindrical:
         return False
     if any(bool(flag) for flag in hierarchy.periodic):

@@ -171,7 +171,7 @@ class Backend:
     """
 
     name: ClassVar[str] = ""
-    distributed: ClassVar[bool] = False
+    distributed: bool = False
     #: Whether its solver takes a CuPy right-hand side and solves on the device;
     #: the others get it copied to the host and back.
     device: ClassVar[bool] = False
@@ -1139,7 +1139,7 @@ class FFTBackend(Backend):
             return "the 'fft' backend needs a uniform mesh: no graded axis"
         if getattr(hierarchy, "mapped", False):
             return "the 'fft' backend needs a uniform mesh: no coordinate map"
-        if nodes.cell_span.size != int(np.prod(hierarchy.level_shape(0))):
+        if nodes.cell_patch.size != int(np.prod(hierarchy.level_shape(0))):
             return "the 'fft' backend needs a domain that fills its box"
         if getattr(hierarchy, "geometry", "cartesian") != "cartesian":
             return "the 'fft' backend needs Cartesian coordinates"
@@ -1291,7 +1291,8 @@ class AutoBackend(Backend):
     distributed backend: `"distributed-multigrid"` for every system the
     geometric multigrid supports, else PETSc (mapped patches). When PETSc or
     pyamg is missing, `resolve` falls back to the available distributed path
-    and its reason says so.
+    and its reason says so. Where refinement ratios differ between axes or levels
+    `NodalPoisson` sets ``distributed`` to false: then every rank solves the whole system.
     """
 
     name = "auto"
@@ -1350,7 +1351,9 @@ class AutoBackend(Backend):
     def resolve(self, system: LinearSystem) -> tuple[Backend, str]:
         """The backend ``system`` gets and why it was chosen."""
         comm = system.comm
-        size = 1 if comm is None else int(comm.Get_size())
+        ranks = 1 if comm is None else int(comm.Get_size())
+        # with all rows on every rank each solves by itself
+        size = ranks if self.distributed else 1
         if size == 1:
             direct = self._direct(system)
             if direct is not None:
@@ -1365,10 +1368,14 @@ class AutoBackend(Backend):
             if size == 1:
                 return multigrid, "distributed-multigrid on one rank (large mesh)"
             return multigrid, f"distributed-multigrid on {size} ranks"
+        from patchwork.solvers.multigrid import MultigridBackend  # noqa: PLC0415
+
+        if not self.distributed and MultigridBackend().unsupported(system) is None:
+            return MultigridBackend(), f"multigrid: {reason}"
         # geometric multigrid refuses it (mapped patches): PETSc on several ranks
         from patchwork.solvers.distributed import has_petsc  # noqa: PLC0415
 
-        if has_petsc():
+        if has_petsc() and size == ranks:
             if (
                 size > 1
                 and system.mass == "centered"

@@ -444,6 +444,7 @@ class CompositeEdges:
             raise NotImplementedError(
                 "the edge space is one-, two- or three-dimensional"
             )
+        nodes.hierarchy.uniform_ratio("CompositeEdges")
         self.nodes = nodes
         ndim = nodes.ndim
         offsets = corner_bits(ndim)

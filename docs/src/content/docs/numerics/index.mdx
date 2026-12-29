@@ -309,8 +309,10 @@ fill its rectangle); an unlisted face is grounded.
 - The non-cut cell operator has the LU only, on every rank; the cut-cell operator has the
   LU, GMRES, PETSc and row-distributed GMRES paths above.
 - A refinement ratio that differs between axes or levels (`refinement_ratio=(2, 1)`,
-  `[2, (4, 1)]`) works on the patches: halos, restriction, regrid, markers and output. The
-  composite spaces and the solvers on them take one ratio for all axes and levels and refuse others.
+  `[2, (4, 1)]`) works on the patches and in the nodal and cell spaces with their solvers. These
+  take one ratio for all axes and levels and refuse others: the edge and face spaces (and the
+  curl-curl solve on them), the `distributed-multigrid` backend and `solve_poisson`. On several
+  ranks `NodalPoisson` then sets up the whole system on every rank.
 - No non-rectangular patches.
 - The edge space is Cartesian only (1D, 2D, 3D); the nodal Poisson solve uses Cartesian control
   volumes also on an $(r, z)$ hierarchy.

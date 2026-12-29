@@ -216,6 +216,23 @@ def test_ratios_per_axis_and_level_on_several_ranks(ranks: int) -> None:
     assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
 
 
+def test_solves_with_ratios_per_axis_on_several_ranks() -> None:
+    """Both solvers give on three ranks what they give on one (see the job)."""
+    env = os.environ.copy()
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
+    job = Path(__file__).with_name("_mpi_ratio_solvers_job.py")
+    result = subprocess.run(
+        [MPIRUN, "-n", "3", "--oversubscribe", sys.executable, str(job)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=env,
+    )
+    assert "MPI_JOB_OK" in result.stdout, result.stdout[-2000:] + result.stderr[-2000:]
+
+
 @pytest.mark.parametrize(
     ("place", "rank"),
     [
