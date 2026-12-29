@@ -42,6 +42,7 @@ src/patchwork/
                          kernels and a Newton inverse from a lookup grid
     fast_inverse.py      FastInverse: what a hierarchy inverts a map with, its table corrected by the map after table_after points
     table.hpp            the shared host/device table evaluation, DF^-1 and Newton inverse header
+    core_disc.hpp        the shared host/device core-disc point and Jacobian header of `kernels/core_disc_map`
   time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
                          fill_patch, FluxRegister refluxing and a regrid hook
   spaces/                lowest-order de Rham complex on the leaf cells
