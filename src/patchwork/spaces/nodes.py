@@ -29,7 +29,7 @@ from patchwork._profiling import PROFILE_TAGS
 from patchwork.kernels import splice_cells
 from patchwork.kernels.splice_cells import splice_cells_numpy
 from patchwork.spaces.boundaries import INNER, faces_of
-from patchwork.spaces.leaves import leaf_cells
+from patchwork.spaces.leaves import boxes_cells, leaf_cells
 from patchwork.spaces.mapped import (
     cell_volumes as mapped_cell_volumes,
 )
@@ -959,8 +959,12 @@ class CompositeNodes:
                 )
         self._leaf_map: np.ndarray | None = None
         self._find_hanging_nodes(change)
+        self._num_patches = len(hierarchy.patches)
         self._patch_nodes: dict[tuple, np.ndarray] = {}
-        self._reads: list | None = None
+        self._reads: tuple[np.ndarray, np.ndarray] | None = None
+        self._reads_by_patch: list | None = None
+        # the flat indices of `from_patches`, by the halo and the side of the field
+        self._flat_reads: dict[tuple[int, bool], Any] = {}
         self._outside: dict[int, np.ndarray | None] = {}
         self._face_nodes: dict[str, np.ndarray] | None = None
         if coarse:
@@ -1141,64 +1145,76 @@ class CompositeNodes:
         Found at the first call for a patch and kept: a patch's nodes are the same
         as long as the hierarchy is.
         """
-        key = (patch.level, patch.box)
-        nodes = self._patch_nodes.get(key)
-        if nodes is None:
-            span = self.hierarchy.refinement_ratio ** (self._finest - patch.level)
-            index = np.meshgrid(
-                *(np.arange(lo, hi + 1) * span for lo, hi in patch.box), indexing="ij"
-            )
-            nodes = self._lookup(*index)
+        return self.nodes_of_patches([patch])[0]
+
+    def nodes_of_patches(self, patches: Sequence[Patch]) -> list[np.ndarray]:
+        """`patch_nodes` of each of ``patches``, as `DistributedNodes` gives them in one exchange.
+
+        The patches of one level and shape are looked up together.
+        """
+        keys = [(patch.level, patch.box) for patch in patches]
+        groups: dict[tuple, list[tuple]] = {}
+        for patch, key in zip(patches, keys, strict=True):
+            if key not in self._patch_nodes:
+                groups.setdefault((patch.level, patch.node_shape), []).append(key)
+        for (level, shape), members in groups.items():
+            span = self.hierarchy.refinement_ratio ** (self._finest - level)
+            lower = np.array([[lo for lo, _ in box] for _, box in members])
+            index = boxes_cells(lower, shape)
+            nodes = self._lookup(*(along * span for along in index))
             if (nodes < 0).any():
                 raise RuntimeError("a patch node is not a node of the composite mesh")
             nodes.flags.writeable = False
-            self._patch_nodes[key] = nodes
-        return nodes
+            self._patch_nodes.update(
+                zip(members, nodes.reshape(-1, *shape), strict=True)
+            )
+        return [self._patch_nodes[key] for key in keys]
 
-    def nodes_of_patches(self, patches: Sequence[Patch]) -> list[np.ndarray]:
-        """`patch_nodes` of each of ``patches``, as `DistributedNodes` gives them in one exchange."""
-        return [self.patch_nodes(patch) for patch in patches]
+    def _node_reads(self) -> tuple[np.ndarray, np.ndarray]:
+        """The patch every node's value is read from, and the node's index there.
 
-    def _patch_reads(self) -> list[tuple[np.ndarray, tuple[np.ndarray, ...]]]:
-        """For every patch, the nodes whose value `from_patches` takes from it.
-
-        One entry per patch of `AMRHierarchy.patches`: the node numbers and
-        where those nodes are in the patch's node array (one index array per axis).
-        A node shared by several patches is read from the finest, the last of that
-        level in the order of the patches; a node on a periodic seam that a patch
+        The patch as numbered in `AMRHierarchy.patches`, the index in its own nodes in
+        C order. A node shared by several patches is read from the finest, the last of
+        that level in the order of the patches; a node on a periodic seam that a patch
         holds twice, from the upper copy. Built at the first call.
         """
         if self._reads is None:
-            patches = self.hierarchy.patches
-            nodes = [self.patch_nodes(patch).reshape(-1) for patch in patches]
-            sizes = np.array([part.size for part in nodes])
-            every = np.concatenate(nodes)  # coarse to fine, C order in a patch
+            nodes = self.nodes_of_patches(self.hierarchy.patches)
+            every = np.concatenate([part.reshape(-1) for part in nodes])
             # the last copy of every node: the finest patch's, the upper on a seam
-            last = every.size - 1 - np.unique(every[::-1], return_index=True)[1]
-            if last.size != self.num_nodes:
+            last = np.full(self.num_nodes, -1, dtype=np.int64)
+            np.maximum.at(last, every, np.arange(every.size))
+            if (last < 0).any():
                 raise RuntimeError("a node of the composite mesh is in no patch")
-            starts = np.concatenate(([0], np.cumsum(sizes)))
+            starts = np.cumsum([0] + [part.size for part in nodes])
             holder = np.searchsorted(starts, last, side="right") - 1
+            self._reads = holder, last - starts[holder]
+        return self._reads
+
+    def _patch_reads(self) -> list[tuple[np.ndarray, tuple[np.ndarray, ...]]]:
+        """`_node_reads` by patch: the nodes read from it, and their indices per axis."""
+        if self._reads_by_patch is None:
+            holder, place = self._node_reads()
+            patches = self.hierarchy.patches
             order = np.argsort(holder, kind="stable")
             bounds = np.searchsorted(holder[order], np.arange(len(patches) + 1))
-            self._reads = []
-            for number, box in enumerate(patch.box for patch in patches):
-                chosen = last[order[bounds[number] : bounds[number + 1]]]
-                shape = tuple(hi - lo + 1 for lo, hi in box)
-                self._reads.append(
-                    (every[chosen], np.unravel_index(chosen - starts[number], shape))
-                )
-        return self._reads
+            parts = np.split(order, bounds[1:-1])
+            self._reads_by_patch = [
+                (part, np.unravel_index(place[part], patch.node_shape))
+                for part, patch in zip(parts, patches, strict=True)
+            ]
+        return self._reads_by_patch
 
     def to_patches(self, values: np.ndarray, name: str) -> None:
         """Write node values into the node-centered field ``name``.
 
         ``(n,)``, or ``(n, components)`` for a field with ``num_components``.
         """
-        for patch in self.hierarchy.local_patches:
+        patches = self.hierarchy.local_patches
+        for patch, nodes in zip(patches, self.nodes_of_patches(patches), strict=True):
             array = patch.field(name)
             block = tuple(slice(b0, b1) for b0, b1 in array.layout.index_bounds)
-            array.local[...] = values[self.patch_nodes(patch)][block]
+            array.local[...] = values[nodes][block]
 
     def from_patches(self, name: FieldLike) -> np.ndarray:
         """Node values ``(n,)`` of the node-centered field ``name`` (or its storage).
@@ -1206,20 +1222,46 @@ class CompositeNodes:
         A field with ``num_components`` gives ``(n, components)``.
 
         Where patches share a node the finest one's value is taken. Collective:
-        every patch array is gathered (on one rank, read in place). Which nodes come from which patch is found at the first call.
-        Fields on the device give a device array.
+        every patch array is gathered (on one rank, read in place, in one gather from
+        the field's flat array). Which nodes come from which patch is found at the first
+        call. Fields on the device give a device array.
         """
-        module, on_gpu = np, False
-        for patch in self.hierarchy.local_patches:
-            local = self.hierarchy._array(patch, name).local
-            module, on_gpu = xp.get_array_module(local), xp.is_gpu(local)
-            break
         hierarchy = self.hierarchy
+        if len(hierarchy.patches) != self._num_patches:
+            raise ValueError(
+                "the hierarchy has other patches than when it was numbered"
+            )
+        module, on_gpu = np, False
+        first = next((patch for patch in hierarchy.patches if patch.is_local), None)
+        if first is not None:
+            local = hierarchy._array(first, name).local
+            module, on_gpu = xp.get_array_module(local), xp.is_gpu(local)
         count = hierarchy.num_components(name)
         values = module.empty(
             self.num_nodes if count is None else (self.num_nodes, count)
         )
         serial = hierarchy.comm.Get_size() == 1
+        # a field without halos may not be in a flat array yet: moving it there would
+        # detach the views that the caller has of its patches
+        flat = None
+        if serial:
+            flat = (
+                hierarchy._flats.get(name)
+                if isinstance(name, str)
+                else hierarchy.storage(name)
+            )
+        if flat is not None:
+            from patchwork.mesh.schedules import placement  # noqa: PLC0415
+
+            where = placement(hierarchy, name)
+            key = (where.halo, bool(on_gpu))
+            if key not in self._flat_reads:
+                holder, place = self._node_reads()
+                index = flat.offsets[holder] + where.stored(holder, place)
+                self._flat_reads[key] = module.asarray(index)
+            read = flat.values[self._flat_reads[key]]  # with an axis of components
+            values[...] = read.reshape(values.shape)
+            return values
         for patch, (nodes, index) in zip(
             hierarchy.patches, self._patch_reads(), strict=True
         ):
