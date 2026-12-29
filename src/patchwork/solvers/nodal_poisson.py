@@ -28,6 +28,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -39,6 +40,7 @@ from methodcard import ConvergenceProblem, Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import (
+    AutoBackend,
     Backend,
     DeviceOperators,
     FFTSolver,
@@ -2144,6 +2146,12 @@ class NodalPoisson:
         self.metric = metric
         self.mass = mass
         self.backend = backend_of(backend)
+        if isinstance(self.backend, AutoBackend) and not isinstance(
+            hierarchy.refinement_ratio, int
+        ):
+            # no multigrid with split rows: every rank solves the whole system
+            self.backend = copy(self.backend)
+            self.backend.distributed = False
         self._distributed_local = _on_own_part(
             hierarchy,
             backend=self.backend,
