@@ -132,6 +132,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `import patchwork` loads the mesh, the spaces, the solvers and SciPy on first use. The kernels of the halos load
+  when a mesh allocates its first field, not at import: a code without patches does not load them.
 - `NodalPoisson(backend="multigrid")` assembles no matrix for the lumped scheme of a Cartesian hierarchy in 2D or 3D with one
   coefficient and no bodies: the operator and the coarse ones are stencils on the patches (`patchwork.solvers.stencil_multigrid`,
   the compiled kernels `stencil_*`), equal to the assembled operator to round-off. On three levels of 512² cells the setup is

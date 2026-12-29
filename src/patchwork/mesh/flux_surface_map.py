@@ -13,9 +13,8 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
+import scipy
 from methodcard import method
-from scipy.interpolate import NdBSpline, make_interp_spline
-from scipy.spatial import KDTree
 
 from patchwork.mesh.mapping import CoordinateMap, torus_jacobian
 from patchwork.mesh.polar_map import TURN, _in_turn, real_values
@@ -111,10 +110,14 @@ class FluxSurfaceMap(CoordinateMap):
         num_angle = points.shape[1]
         angles = TURN * np.arange(num_angle + 1) / num_angle
         closed = np.concatenate([points, points[:, :1]], axis=1)
-        around = make_interp_spline(angles, closed, k=3, axis=1, bc_type="periodic")
+        around = scipy.interpolate.make_interp_spline(
+            angles, closed, k=3, axis=1, bc_type="periodic"
+        )
         # the coefficients come with the interpolated axis first
-        along = make_interp_spline(labels, np.moveaxis(around.c, 0, 1), k=3, axis=0)
-        self._spline = NdBSpline((along.t, around.t), along.c, k=3)
+        along = scipy.interpolate.make_interp_spline(
+            labels, np.moveaxis(around.c, 0, 1), k=3, axis=0
+        )
+        self._spline = scipy.interpolate.NdBSpline((along.t, around.t), along.c, k=3)
         #: The centre $(R, Z)$ of the hole, about which the end surfaces are scaled.
         self.center = points[0].mean(axis=0)
 
@@ -156,7 +159,7 @@ class FluxSurfaceMap(CoordinateMap):
         self._start = np.stack(
             [grid_s[:, :-1].ravel(), grid_angle[:, :-1].ravel()], axis=-1
         )
-        self._tree = KDTree(self._at(*self._start.T))
+        self._tree = scipy.spatial.KDTree(self._at(*self._start.T))
 
     @classmethod
     def from_polarfeec(
@@ -315,7 +318,7 @@ class FluxSurfaceMap(CoordinateMap):
         even = TURN * np.arange(shape[1]) / shape[1]
         closed = np.append(angles, TURN)
         for row, values in enumerate(rate):
-            slope = make_interp_spline(
+            slope = scipy.interpolate.make_interp_spline(
                 closed, np.append(values, values[0]), k=3, bc_type="periodic"
             )
             slope.extrapolate = True  # the round-off of an end point is not outside

@@ -7,102 +7,226 @@ and `patchwork.solvers` (operators on the spaces and their backends). Their publ
 names are exported here.
 """
 
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
 import scope_profiler as sp
 
 from patchwork._profiling import PROFILE_TAGS
-from patchwork.fields import bsplines
-from patchwork.fields._types import BlockGrid, Bounds
-from patchwork.fields.edges import CUBIC_EDGES, QUADRATIC_EDGES, WHITNEY, EdgeWeighting
-from patchwork.fields.faces import FaceField
-from patchwork.fields.field import Field
-from patchwork.fields.line import LineGrid
-from patchwork.fields.prescribed import axial_potential, electric_field_from_potential
-from patchwork.fields.splines import CLAMPED_SPLINES, SPLINES, Splines, splines
-from patchwork.fields.uniform import UniformMesh
-from patchwork.fields.weighting import CUBIC, LINEAR, QUADRATIC, Weighting
-from patchwork.mesh import (
-    AMRHierarchy,
-    AnnulusMap,
-    ColellaMap,
-    CoordinateMap,
-    CoreDiscMap,
-    EmbeddedBody,
-    FluxRegister,
-    FluxSurfaceMap,
-    IdentityMap,
-    IndexBox,
-    Line,
-    Patch,
-    SquareRingMap,
-    TokamakMap,
-    box_costs,
-    box_surface_measures,
-    box_surface_quadrature,
-    cluster,
-    curve_ranks,
-    embedded_body,
-    from_simgeometry,
-    function_tags,
-    graded_nodes,
-    gradient_tags,
-    implicit_body,
-    knapsack_ranks,
-    marker_counts,
-    marker_tags,
-    measure_boxes,
-    membership_body,
-    plot_patches,
-    quadtree_boxes,
-)
-from patchwork.mesh.polar_map import PolarSplineMap
-from patchwork.solvers import (
-    AMGBackend,
-    AMGSolver,
-    AutoBackend,
-    Backend,
-    BlockFFT,
-    BlockFFTBackend,
-    BlockMultigrid,
-    BlockMultigridBackend,
-    BlockPoisson,
-    CellOperator,
-    CompositeMultigrid,
-    CurlCurl,
-    CutCellOperator,
-    DistributedMultigrid,
-    DistributedMultigridBackend,
-    FFTBackend,
-    FluxSurfacePoisson,
-    JoinedPoisson,
-    LinearSystem,
-    LineModes,
-    LUBackend,
-    MultigridBackend,
-    NodalPoisson,
-    PetscBackend,
-    PetscSystem,
-    PolarPoisson,
-    solve_nodal_poisson,
-    solve_poisson,
-)
-from patchwork.spaces import (
-    CompositeCells,
-    CompositeEdges,
-    CompositeFaces,
-    CompositeNodes,
-    CutCellGeometry,
-    Dirichlet,
-    EmbeddedDirichlet,
-    EmbeddedFloating,
-    EmbeddedNeumann,
-    FieldLines,
-    Neumann,
-    PolarIntegrals,
-    PolarSplines,
-    cell_body,
-    interpolate,
-    project,
-)
+
+if TYPE_CHECKING:
+    from patchwork.fields import bsplines
+    from patchwork.fields._types import BlockGrid, Bounds
+    from patchwork.fields.edges import (
+        CUBIC_EDGES,
+        QUADRATIC_EDGES,
+        WHITNEY,
+        EdgeWeighting,
+    )
+    from patchwork.fields.faces import FaceField
+    from patchwork.fields.field import Field
+    from patchwork.fields.line import LineGrid
+    from patchwork.fields.prescribed import (
+        axial_potential,
+        electric_field_from_potential,
+    )
+    from patchwork.fields.splines import CLAMPED_SPLINES, SPLINES, Splines, splines
+    from patchwork.fields.uniform import UniformMesh
+    from patchwork.fields.weighting import CUBIC, LINEAR, QUADRATIC, Weighting
+    from patchwork.mesh import (
+        AMRHierarchy,
+        AnnulusMap,
+        ColellaMap,
+        CoordinateMap,
+        CoreDiscMap,
+        EmbeddedBody,
+        FluxRegister,
+        FluxSurfaceMap,
+        IdentityMap,
+        IndexBox,
+        Line,
+        Patch,
+        SquareRingMap,
+        TokamakMap,
+        box_costs,
+        box_surface_measures,
+        box_surface_quadrature,
+        cluster,
+        curve_ranks,
+        embedded_body,
+        from_simgeometry,
+        function_tags,
+        graded_nodes,
+        gradient_tags,
+        implicit_body,
+        knapsack_ranks,
+        marker_counts,
+        marker_tags,
+        measure_boxes,
+        membership_body,
+        plot_patches,
+        quadtree_boxes,
+    )
+    from patchwork.mesh.polar_map import PolarSplineMap
+    from patchwork.solvers import (
+        AMGBackend,
+        AMGSolver,
+        AutoBackend,
+        Backend,
+        BlockFFT,
+        BlockFFTBackend,
+        BlockMultigrid,
+        BlockMultigridBackend,
+        BlockPoisson,
+        CellOperator,
+        CompositeMultigrid,
+        CurlCurl,
+        CutCellOperator,
+        DistributedMultigrid,
+        DistributedMultigridBackend,
+        FFTBackend,
+        FluxSurfacePoisson,
+        JoinedPoisson,
+        LinearSystem,
+        LineModes,
+        LUBackend,
+        MultigridBackend,
+        NodalPoisson,
+        PetscBackend,
+        PetscSystem,
+        PolarPoisson,
+        solve_nodal_poisson,
+        solve_poisson,
+    )
+    from patchwork.spaces import (
+        CompositeCells,
+        CompositeEdges,
+        CompositeFaces,
+        CompositeNodes,
+        CutCellGeometry,
+        Dirichlet,
+        EmbeddedDirichlet,
+        EmbeddedFloating,
+        EmbeddedNeumann,
+        FieldLines,
+        Neumann,
+        PolarIntegrals,
+        PolarSplines,
+        cell_body,
+        interpolate,
+        project,
+    )
+
+#: The submodules read as attributes, imported on first use too.
+_SUBMODULES = {
+    "bsplines": "patchwork.fields.bsplines",
+    "fields": "patchwork.fields",
+    "kernels": "patchwork.kernels",
+    "mesh": "patchwork.mesh",
+    "solvers": "patchwork.solvers",
+    "spaces": "patchwork.spaces",
+}
+
+#: The module of each public name, imported when the name is first read.
+_MODULES = {
+    "AMGBackend": "patchwork.solvers",
+    "AMGSolver": "patchwork.solvers",
+    "AMRHierarchy": "patchwork.mesh",
+    "AnnulusMap": "patchwork.mesh",
+    "AutoBackend": "patchwork.solvers",
+    "Backend": "patchwork.solvers",
+    "BlockFFT": "patchwork.solvers",
+    "BlockFFTBackend": "patchwork.solvers",
+    "BlockGrid": "patchwork.fields._types",
+    "BlockMultigrid": "patchwork.solvers",
+    "BlockMultigridBackend": "patchwork.solvers",
+    "BlockPoisson": "patchwork.solvers",
+    "Bounds": "patchwork.fields._types",
+    "CLAMPED_SPLINES": "patchwork.fields.splines",
+    "CUBIC": "patchwork.fields.weighting",
+    "CUBIC_EDGES": "patchwork.fields.edges",
+    "CellOperator": "patchwork.solvers",
+    "ColellaMap": "patchwork.mesh",
+    "CompositeCells": "patchwork.spaces",
+    "CompositeEdges": "patchwork.spaces",
+    "CompositeFaces": "patchwork.spaces",
+    "CompositeMultigrid": "patchwork.solvers",
+    "CompositeNodes": "patchwork.spaces",
+    "CoordinateMap": "patchwork.mesh",
+    "CoreDiscMap": "patchwork.mesh",
+    "CurlCurl": "patchwork.solvers",
+    "CutCellGeometry": "patchwork.spaces",
+    "CutCellOperator": "patchwork.solvers",
+    "Dirichlet": "patchwork.spaces",
+    "DistributedMultigrid": "patchwork.solvers",
+    "DistributedMultigridBackend": "patchwork.solvers",
+    "EdgeWeighting": "patchwork.fields.edges",
+    "EmbeddedBody": "patchwork.mesh",
+    "EmbeddedDirichlet": "patchwork.spaces",
+    "EmbeddedFloating": "patchwork.spaces",
+    "EmbeddedNeumann": "patchwork.spaces",
+    "FFTBackend": "patchwork.solvers",
+    "FaceField": "patchwork.fields.faces",
+    "Field": "patchwork.fields.field",
+    "FieldLines": "patchwork.spaces",
+    "FluxRegister": "patchwork.mesh",
+    "FluxSurfaceMap": "patchwork.mesh",
+    "FluxSurfacePoisson": "patchwork.solvers",
+    "IdentityMap": "patchwork.mesh",
+    "IndexBox": "patchwork.mesh",
+    "JoinedPoisson": "patchwork.solvers",
+    "LINEAR": "patchwork.fields.weighting",
+    "LUBackend": "patchwork.solvers",
+    "Line": "patchwork.mesh",
+    "LineGrid": "patchwork.fields.line",
+    "LineModes": "patchwork.solvers",
+    "LinearSystem": "patchwork.solvers",
+    "MultigridBackend": "patchwork.solvers",
+    "Neumann": "patchwork.spaces",
+    "NodalPoisson": "patchwork.solvers",
+    "Patch": "patchwork.mesh",
+    "PetscBackend": "patchwork.solvers",
+    "PetscSystem": "patchwork.solvers",
+    "PolarIntegrals": "patchwork.spaces",
+    "PolarPoisson": "patchwork.solvers",
+    "PolarSplineMap": "patchwork.mesh.polar_map",
+    "PolarSplines": "patchwork.spaces",
+    "QUADRATIC": "patchwork.fields.weighting",
+    "QUADRATIC_EDGES": "patchwork.fields.edges",
+    "SPLINES": "patchwork.fields.splines",
+    "Splines": "patchwork.fields.splines",
+    "SquareRingMap": "patchwork.mesh",
+    "TokamakMap": "patchwork.mesh",
+    "UniformMesh": "patchwork.fields.uniform",
+    "WHITNEY": "patchwork.fields.edges",
+    "Weighting": "patchwork.fields.weighting",
+    "axial_potential": "patchwork.fields.prescribed",
+    "box_costs": "patchwork.mesh",
+    "box_surface_measures": "patchwork.mesh",
+    "box_surface_quadrature": "patchwork.mesh",
+    "cell_body": "patchwork.spaces",
+    "cluster": "patchwork.mesh",
+    "curve_ranks": "patchwork.mesh",
+    "electric_field_from_potential": "patchwork.fields.prescribed",
+    "embedded_body": "patchwork.mesh",
+    "from_simgeometry": "patchwork.mesh",
+    "function_tags": "patchwork.mesh",
+    "graded_nodes": "patchwork.mesh",
+    "gradient_tags": "patchwork.mesh",
+    "implicit_body": "patchwork.mesh",
+    "interpolate": "patchwork.spaces",
+    "knapsack_ranks": "patchwork.mesh",
+    "marker_counts": "patchwork.mesh",
+    "marker_tags": "patchwork.mesh",
+    "measure_boxes": "patchwork.mesh",
+    "membership_body": "patchwork.mesh",
+    "plot_patches": "patchwork.mesh",
+    "project": "patchwork.spaces",
+    "quadtree_boxes": "patchwork.mesh",
+    "solve_nodal_poisson": "patchwork.solvers",
+    "solve_poisson": "patchwork.solvers",
+    "splines": "patchwork.fields.splines",
+}
 
 # patchwork's profiling regions are off unless an application enables the tag
 sp.register_opt_in_tag(*PROFILE_TAGS)
@@ -210,3 +334,19 @@ __all__ = [
     "solve_nodal_poisson",
     "solve_poisson",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Import a public name on first use, so that importing the package stays fast."""
+    if name in _SUBMODULES:
+        value = import_module(_SUBMODULES[name])
+    elif name in _MODULES:
+        value = getattr(import_module(_MODULES[name]), name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_MODULES, *_SUBMODULES})
