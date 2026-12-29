@@ -41,6 +41,7 @@ src/patchwork/
     faces.py             CompositeFaces (H(div), Raviart-Thomas), curl, divergence
     cells.py             CompositeCells (L2, Q0), cell_body, deposit/gather (Q0, cut_cells=)
     polar.py             PolarSplines: splines on a disc-like domain with an axis, deposit and gather
+    field_lines.py       FieldLines: poloidal planes of a torus joined along B, derivative, deposit and gather
     polar_integrals.py   PolarIntegrals: mass matrices and loads of the polar splines
     projections.py       interpolate (de Rham interpolants), project (L2 projection)
     cut_cells.py         CutCellGeometry: cut-cell volume fractions, face apertures, centroids, interface measures/quadrature, markers
@@ -170,6 +171,9 @@ the leaf cells (cells not covered by a finer patch):
   `evaluate`, `gather`, `gather_gradient`; `evaluation`, `edge_evaluation` (matrices at logical points).
   `PolarIntegrals` (`spaces/polar_integrals.py`): `mass(form)`, `volumes`, `load(f)` and their factors;
   `net_charge(f)`, the integral of a function that may jump, with a bound of its error.
+- `FieldLines` (`spaces/field_lines.py`), on a `FluxSurfaceMap` with a straight field line angle, not on a hierarchy:
+  values `(planes, surfaces, angles)`; `derivative` (b . grad half-way between planes), `derivative_transpose`; markers in
+  $(s, \theta, \varphi)$ with `deposit`, `gather`, `gather_gradient`; `pitch`, `shear`, `volumes`.
 - `CompositeCells` (`spaces/cells.py`): leaf cells, volumes, `faces(axis)`,
   `boundary(axis)`, `face_metric`, `locate`, `evaluate`, `from_patches`,
   `to_patches`, `deposit` / `gather` (Q0 markers, with `cut_cells=` and MPI `comm`);
@@ -412,7 +416,8 @@ arrays); `*_line_1d` (node and
 edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometry`); and the host-only
 `scatter_rows_2d` (C, Pyccel, NumPy) and `scatter_rows_3d` (C++, NumPy), not in the catalog. Nor is
 `push_polar_covectors` (C++, NumPy, CUDA), which turns the logical field at the markers of `PolarSplines`
-into the physical one.
+into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `gather_line_gradient`
+(C++, NumPy, CUDA; the markers of `FieldLines`, with the shared `field_line_cell`).
 
 ### Fields objects
 

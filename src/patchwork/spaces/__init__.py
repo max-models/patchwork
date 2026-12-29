@@ -12,6 +12,7 @@ interpolants, and `project`, the L² projection), `transfer` moves edge and
 face values to and from the patch fields.
 `polar` (`PolarSplines`) is a space of its own, not on a hierarchy: smooth splines of degree
 2 or 3 on a disc-like domain with an axis; `polar_integrals` has its mass matrices and loads.
+`field_lines` (`FieldLines`) holds fields on the poloidal planes of a torus and joins them along B.
 The spaces build on `patchwork.mesh`; the solvers (`patchwork.solvers`) on them.
 """
 
@@ -26,6 +27,7 @@ from patchwork.spaces.cells import CompositeCells, cell_body
 from patchwork.spaces.cut_cells import CutCellGeometry
 from patchwork.spaces.edges import CompositeEdges
 from patchwork.spaces.faces import CompositeFaces
+from patchwork.spaces.field_lines import FieldLines
 from patchwork.spaces.nodes import CompositeNodes
 from patchwork.spaces.polar import PolarSplines
 from patchwork.spaces.polar_integrals import PolarIntegrals
@@ -41,6 +43,7 @@ __all__ = [
     "EmbeddedDirichlet",
     "EmbeddedFloating",
     "EmbeddedNeumann",
+    "FieldLines",
     "Neumann",
     "PolarIntegrals",
     "PolarSplines",

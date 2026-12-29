@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FieldLines`: fields on a few poloidal planes of a torus, joined along the magnetic field lines. `derivative` is the
+  second-order derivative along B with its transpose, `deposit`, `gather` and `gather_gradient` move markers between two planes
+  to where their line meets them (kernels in C++, CUDA and NumPy). `FluxSurfaceMap.straight_field_lines(field)` gives the map
+  the angle in which the lines are straight, `field_line_pitch` their pitch. New tutorial `Planes along field lines`.
 - `FluxSurfacePoisson`: `-div(eps grad phi) + kappa (phi - <phi>) = rho` on a mesh along flux surfaces (`FluxSurfaceMap`), with
   `<phi>` the average over a surface and the volume of the torus. This is the gyrokinetic field equation of long waves with
   adiabatic electrons on a poloidal plane. The averages are unknowns of one sparse LU. New tutorial `Flux surface averages`.
