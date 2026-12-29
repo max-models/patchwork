@@ -393,24 +393,44 @@ def test_what_the_solver_refuses() -> None:
         FluxSurfacePoisson(slab((4, 4)), coefficient=1.0, reaction=1.0)
 
 
-def test_device_arrays_give_a_device_potential() -> None:
-    """On the emulated CuPy: a source and a charge there, the potential of the host."""
-    code = """
+DEVICE = """
 import cunumpy as xp, numpy as np
-from patchwork import AMRHierarchy, FluxSurfacePoisson
-mesh = AMRHierarchy((6, 8), ((0.0, 1.0), (0.0, 2.0)), periodic=(False, True))
-solver = FluxSurfacePoisson(mesh, coefficient=1.0, reaction=2.0, toroidal=False)
-source = np.random.default_rng(0).normal(size=solver.nodes.num_nodes)
-host = solver.solve(source)
-for given in ({"source": source}, {"charge": source * solver.volumes}):
-    found = solver.solve(**{name: xp.to_cupy(value) for name, value in given.items()})
-    assert xp.is_gpu(found)
-    np.testing.assert_allclose(xp.to_numpy(found), host, rtol=1e-12)
+from patchwork import FluxSurfacePoisson, Dirichlet, Neumann
+from patchwork.tests.unit.test_flux_surface_poisson import mesh_of, slab, solovev
+torus = mesh_of(solovev(), (12, 40))
+varied = lambda r, z: 3.0 + np.sin(4.0 * r) + z**2
+wall = {"x_upper": Dirichlet(lambda r, z: r * z)}
+for mesh, settings in (
+    (slab((6, 8)), {"reaction": 2.0, "toroidal": False}),
+    (torus, {"reaction": varied, "faces": wall}),
+    (torus, {"reaction": varied, "averaged": False, "faces": {"x_lower": Neumann()}}),
+    (torus, {"reaction": varied, "saturation": varied}),
+    (torus, {"reaction": varied, "saturation": varied, "averaged": False}),
+):
+    solver = FluxSurfacePoisson(mesh, coefficient=lambda r, z: 1.0 + 0.2 * r, **settings)
+    source = np.random.default_rng(0).normal(size=(3, solver.nodes.num_nodes))
+    host = np.stack([solver.solve(plane) for plane in source])
+    np.testing.assert_allclose(solver.solve(source), host, rtol=1e-12)
+    size = np.abs(host).max()
+    for first in (source, source[0]):  # copies the factors
+        solver.solve(xp.to_cupy(first))
+    given = xp.to_cupy(source), xp.to_cupy(source * solver.volumes)
+    with xp.profiling.assert_no_transfers():
+        found = [
+            solver.solve(given[0]), solver.solve(charge=given[1]), solver.solve(given[0][1])
+        ]
+    assert all(xp.is_gpu(phi) for phi in found)
+    for phi, exact in zip(found, (host, host, host[1])):
+        np.testing.assert_allclose(xp.to_numpy(phi), exact, rtol=0, atol=1e-11 * size)
 print("DEVICE_OK")
 """
+
+
+def test_a_device_solves_every_plane_without_the_host() -> None:
+    """On the emulated CuPy: the potentials of the host, with every form of the operator."""
     environment = {**os.environ, "CUNUMPY_FAKE_CUPY": "1", "CUNUMPY_BACKEND": "cupy"}
     done = subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", DEVICE],
         capture_output=True,
         text=True,
         env=environment,
@@ -418,3 +438,15 @@ print("DEVICE_OK")
         check=False,
     )
     assert "DEVICE_OK" in done.stdout, done.stderr[-3000:]
+
+
+def test_planes_are_checked() -> None:
+    solver = FluxSurfacePoisson(
+        slab((4, 6)), coefficient=1.0, reaction=2.0, toroidal=False
+    )
+    count = solver.nodes.num_nodes
+    assert solver.solve(charge=np.zeros((0, count))).shape == (0, count)
+    with pytest.raises(ValueError, match="expected charges on the"):
+        solver.solve(charge=np.zeros((2, count - 1)))
+    with pytest.raises(ValueError, match="potential of one plane"):
+        solver.solve(np.zeros((2, count)), potential="phi")

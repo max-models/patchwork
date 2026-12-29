@@ -149,6 +149,7 @@ class FieldLines:
         self.volumes = area * rings * np.prod(self.cell_size)
         self._turning = turning  # d phi / d length
         self._twist = np.stack([self.pitch, self.shear])
+        self._device = xp.memory.DeviceCopies()
         # where the line through a node of the middle surface meets both planes, in cells
         self._stencils = []
         for side in (-0.5, 0.5):
@@ -223,9 +224,15 @@ class FieldLines:
         dtype = np.float32 if single else np.float64
         return module.stack([module.atleast_1d(p).astype(dtype) for p in points])
 
-    def _grid(self, module: Any) -> tuple[Any, ...]:
-        """The last arguments of the kernels."""
-        twist = module.asarray(self._twist)
+    def kernel_arguments(self, markers: Any) -> tuple[Any, ...]:
+        """The last arguments of the kernels, on the device if the array ``markers`` is there.
+
+        ``(twist, lower, size_s, size_angle, size_plane, degree)``, also for the kernels of
+        other packages on `patchwork/kernels/field_line_markers`.
+        """
+        twist = self._twist
+        if xp.is_gpu(markers):
+            twist = self._device.get("twist", twist)
         return (twist, self._lower, *self.cell_size, self.degree)
 
     def deposit(self, *points: Any, charges: Any) -> Any:
@@ -245,7 +252,9 @@ class FieldLines:
         total = module.zeros(self.shape)
         if count:
             charges = module.ascontiguousarray(module.broadcast_to(charges, (count,)))
-            scatter_field_lines(positions, charges, total, *self._grid(module))
+            scatter_field_lines(
+                positions, charges, total, *self.kernel_arguments(positions)
+            )
         return total
 
     def gather(self, values: Any, *points: Any) -> Any:
@@ -255,7 +264,9 @@ class FieldLines:
         result = module.zeros(positions.shape[1], dtype=positions.dtype)
         values = self._field(module.asarray(values))
         if result.size:
-            gather_field_lines(positions, values, result, *self._grid(module))
+            gather_field_lines(
+                positions, values, result, *self.kernel_arguments(positions)
+            )
         return result
 
     def gather_gradient(self, values: Any, *points: Any) -> Any:
@@ -269,7 +280,9 @@ class FieldLines:
         result = module.zeros(positions.shape, dtype=positions.dtype)
         values = self._field(module.asarray(values))
         if positions.shape[1]:
-            gather_line_gradient(positions, values, result, *self._grid(module))
+            gather_line_gradient(
+                positions, values, result, *self.kernel_arguments(positions)
+            )
         return result
 
     def __repr__(self) -> str:

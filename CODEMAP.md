@@ -433,7 +433,7 @@ edge kernels on a line of sorted nodes, their last arguments a `LineGrid.geometr
 `scatter_rows_2d` (C, Pyccel, NumPy) and `scatter_rows_3d` (C++, NumPy), not in the catalog. Nor is
 `push_polar_covectors` (C++, NumPy, CUDA), which turns the logical field at the markers of `PolarSplines`
 into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `gather_line_gradient`
-(C++, NumPy, CUDA; the markers of `FieldLines`, with the shared `field_line_cell`).
+(C++, NumPy, CUDA; the markers of `FieldLines`, with the shared `field_line_cell` and, per point, `field_line_markers`).
 
 ### Fields objects
 
