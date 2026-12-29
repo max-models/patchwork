@@ -24,13 +24,15 @@ WORLD = MPI.COMM_WORLD
 SIZE = WORLD.Get_size()
 RANK = WORLD.Get_rank()
 
-#: Fields of every kind of centering, type, halo and split.
+#: Fields of every kind of centering, type, halo, split and number of components.
 FIELDS = {
     "n": {"conservative": True, "units": "m^-3", "long_name": "Density"},
     "phi": {"centering": "node", "halo": 2, "dtype": np.float32},
     "flux/x": {"centering": "x-face", "split": 1},
     "a": {"centering": "x-edge", "dtype": complex, "split": None},
     "count": {"dtype": np.int64, "halo": 0},
+    "velocity": {"num_components": 3},
+    "e": {"centering": "node", "num_components": 2, "split": 1},
 }
 #: Level, box and ranks (one, some or all) of the fine patches.
 PATCHES = (
@@ -55,6 +57,8 @@ def values(patch, name: str) -> np.ndarray:
             strict=True,
         )
     )
+    if "num_components" in kind:
+        shape += (kind["num_components"],)
     dtype = np.dtype(kind.get("dtype", float))
     if dtype.kind == "i":
         return random.integers(-(2**62), 2**62, shape)
@@ -113,7 +117,7 @@ def differences(mesh: AMRHierarchy) -> list[str]:
 def fail_at(place: str, rank: int) -> None:
     """Let this ``rank`` fail in one of the steps of a save by all ranks.
 
-    ``open``, ``mesh``, ``dataset``, ``block`` or ``close``; ``gather`` for a save by rank 0
+    ``open``, ``dataset``, ``block`` or ``close`` of the file of all ranks; ``gather`` for a save by rank 0
     (an h5py without MPI); or a number: the largest file, in bytes, that the system lets the
     rank write.
     """
@@ -129,14 +133,13 @@ def fail_at(place: str, rank: int) -> None:
         return
     owner, method = {
         "open": (h5py.File, "__init__"),
-        "mesh": (h5py.Group, "create_group"),
         "dataset": (h5py.Group, "create_dataset"),
         "block": (h5py.Dataset, "__setitem__"),
         "close": (h5py.File, "close"),
         "gather": (output, "_own_blocks"),
     }[place]
     open_file, real = h5py.File.__init__, getattr(owner, method)
-    # not `File.driver`, which is collective; the check before has a file in memory
+    # not `File.driver`, which is collective; the description is in a file in memory before
     together = []
 
     def opening(self, *args, **kwargs):
