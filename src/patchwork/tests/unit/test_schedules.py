@@ -389,6 +389,95 @@ def test_the_fast_restriction_conserves_cell_integrals(ndim):
     assert np.sum(values) == pytest.approx(2**ndim * (after - before), rel=1e-14)
 
 
+def _ratio_mesh(ndim: int, ratio, levels: int = 1) -> AMRHierarchy:
+    """One whole base patch and one or two nested finer patches for any ratio."""
+    mesh = AMRHierarchy(
+        base_shape=(8,) * ndim,
+        bounds=((0.0, 1.0),) * ndim,
+        base_boxes=[tuple((0, 8) for _ in range(ndim))],
+        refinement_ratio=ratio,
+    )
+    r1 = mesh.level_ratio(1)
+    box1 = tuple((2 * r1[k], 5 * r1[k]) for k in range(ndim))
+    mesh.add_patch(level=1, box=box1)
+    if levels > 1:
+        r2 = mesh.level_ratio(2)
+        lo = tuple(box1[k][0] * r2[k] + r2[k] for k in range(ndim))
+        hi = tuple(lo[k] + 2 * r2[k] for k in range(ndim))
+        mesh.add_patch(level=2, box=tuple(zip(lo, hi, strict=True)))
+    return mesh
+
+
+@pytest.mark.skipif(
+    any(
+        kernel.selected() != "cpp"
+        for kernel in (
+            schedules._fast_schedules.kernel,
+            schedules._fast_schedule_sizes.kernel,
+            halos._fast_restrict_kernel,
+            halos._fast_restrict_plan_kernel,
+        )
+    ),
+    reason="no C++ compiler",
+)
+@pytest.mark.parametrize(
+    ("ndim", "ratio", "levels"),
+    [
+        (1, 3, 1),
+        (2, 3, 1),
+        (2, (2, 3), 1),
+        (3, (2, 3, 4), 1),
+        (2, [2, 3], 2),
+        (2, [(2, 3), (3, 2)], 2),
+        (3, [(2, 3, 2), (2, 2, 3)], 2),
+    ],
+)
+@pytest.mark.parametrize("centering", ["cell", "node"])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_the_fast_path_takes_ratios_per_axis_and_per_level(
+    ndim, ratio, levels, centering, dtype, monkeypatch
+):
+    def run():
+        mesh = _ratio_mesh(ndim, ratio, levels)
+        mesh.allocate_field("u", halo=1, centering=centering, dtype=dtype)
+        for number, patch in enumerate(mesh.patches):
+            values = patch.field("u").local_with_halos
+            values[...] = (
+                np.random.default_rng(number).random(values.shape).astype(dtype)
+            )
+        mesh.restrict("u")
+        mesh.exchange_halos("u")
+        return [np.array(p.field("u").local_with_halos) for p in mesh.patches]
+
+    mesh = _ratio_mesh(ndim, ratio, levels)
+    assert schedules.fast_capable(mesh)
+    fast = run()
+    with monkeypatch.context() as context:
+        context.setattr(halos, "fast_capable", lambda hierarchy: False)
+        general = run()
+    tolerance = 1e-5 if dtype == np.float32 else 1e-13
+    for one, other in zip(fast, general, strict=True):
+        np.testing.assert_allclose(one, other, rtol=0, atol=tolerance)
+
+
+@pytest.mark.parametrize(
+    ("ndim", "ratio"),
+    [(2, 3), (2, (2, 3)), (3, 3), (3, (2, 3, 4))],
+)
+def test_the_fast_restriction_conserves_with_ratios_per_axis(ndim, ratio):
+    mesh = _ratio_mesh(ndim, ratio)
+    mesh.allocate_field("u", halo=1, centering="cell")
+    coarse = mesh.patches_at_level(0)[0]
+    fine = mesh.patches_at_level(1)[0]
+    values = np.random.default_rng(3).random(fine.shape)
+    fine.field("u").local[...] = values
+    before = float(np.sum(np.asarray(coarse.field("u").local)))
+    mesh.restrict("u")
+    after = float(np.sum(np.asarray(coarse.field("u").local)))
+    volume = int(np.prod(mesh.level_ratio(1)))
+    assert float(np.sum(values)) == pytest.approx(volume * (after - before), rel=1e-13)
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.int64])
 def test_the_fast_path_keeps_the_general_path_values_for_other_dtypes(
     dtype, monkeypatch

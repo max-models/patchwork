@@ -44,11 +44,12 @@ try:
     _fast_restrict.kernel.selected()
     _fast_schedule_sizes.kernel.selected()
     _size_out = np.zeros(6, dtype=np.int64)
+    _warm_ratios = np.array([[1, 1, 1], [2, 2, 2]], dtype=np.int64)
     _fast_schedule_sizes.kernel(
         1,
         np.array([0], dtype=np.int64),
         np.array([0, 2, 0, 1, 0, 1], dtype=np.int64),
-        2,
+        _warm_ratios,
         np.zeros(3, dtype=np.int64),
         1,
         1,
@@ -77,7 +78,7 @@ try:
                 _dim,
                 _levels,
                 _boxes,
-                2,
+                _warm_ratios,
                 _base,
                 _node,
                 1,
@@ -1221,8 +1222,7 @@ def fast_capable(hierarchy: AMRHierarchy) -> bool:
         return cached[1]
     result = True
     if (
-        not isinstance(hierarchy.refinement_ratio, int)
-        or any(hierarchy.periodic)
+        any(hierarchy.periodic)
         or hierarchy.cylindrical
         or hierarchy.mapped
         or hierarchy.graded
@@ -1233,6 +1233,17 @@ def fast_capable(hierarchy: AMRHierarchy) -> bool:
         result = not shared and whole
     hierarchy._fast_capable_flag = (signature, result)
     return result
+
+
+def ratio_table(hierarchy: AMRHierarchy, top: int | None = None) -> np.ndarray:
+    """The ratios of ``hierarchy`` as a ``(levels, 3)`` table, row 0 unused."""
+    if top is None:
+        top = hierarchy.max_level
+    ndim = hierarchy.ndim
+    ratios = np.ones((max(int(top), 0) + 1, 3), dtype=np.int64)
+    for fine in range(1, ratios.shape[0]):
+        ratios[fine, :ndim] = hierarchy.level_ratio(fine)
+    return ratios
 
 
 def fast_fingerprint(hierarchy: AMRHierarchy) -> tuple:
@@ -1276,7 +1287,7 @@ def fast_geometry(
         raise LookupError("the fast schedules kernel is unavailable")
     patches, boxes, levels_per_patch, first_ranks, _, _ = _patch_meta(hierarchy)
     ndim = hierarchy.ndim
-    ratio = hierarchy.uniform_ratio("the fast schedule")
+    ratios = ratio_table(hierarchy, int(levels_per_patch.max(initial=0)))
     nodal_tuple = staggering(spec["centering"], ndim)
     source_nodal_tuple = (
         nodal_tuple if below == name else staggering(source["centering"], ndim)
@@ -1285,7 +1296,13 @@ def fast_geometry(
         raise ValueError("fields of different centerings cannot share halo geometry")
     nodal_padded = _padded(nodal_tuple, 0)
     columns = 2**ndim
-    samples = ratio ** (ndim - int(sum(nodal_tuple)))
+    samples = max(
+        (
+            sample_count(hierarchy, nodal_tuple, fine)
+            for fine in range(1, ratios.shape[0])
+        ),
+        default=1,
+    )
     field_flat = flat_field(hierarchy, name)
     offsets = field_flat.offsets
     source_offsets = flat_field(hierarchy, below).offsets
@@ -1297,7 +1314,7 @@ def fast_geometry(
         ndim,
         levels_per_patch,
         boxes_flat,
-        ratio,
+        ratios,
         nodal_padded,
         width,
         source_width,
@@ -1359,7 +1376,7 @@ def fast_geometry(
             ndim,
             levels_per_patch,
             boxes_flat,
-            ratio,
+            ratios,
             base_shape,
             nodal_padded,
             width,
@@ -1438,6 +1455,20 @@ def fast_geometry(
         result["restrict_sample_flat"] = restrict_samples[
             : restrict_n * samples * 2
         ].reshape(restrict_n, samples, 2)[:, :, 1]
+    if restrict_n:
+        # levels of different ratios take fewer fine points than the widest: repeat
+        # the first sample in the columns they leave, which weight zero cancels
+        levels_here = result["restrict_target"][:, -1]
+        flat_samples = result["restrict_sample_flat"]
+        rank_samples = result.get("restrict_sample_rank")
+        for level in np.unique(levels_here).tolist():
+            used = sample_count(hierarchy, nodal_tuple, int(level))
+            if used >= samples:
+                continue
+            rows = np.flatnonzero(levels_here == level)
+            flat_samples[rows, used:] = flat_samples[rows, :1]
+            if rank_samples is not None:
+                rank_samples[rows, used:] = rank_samples[rows, :1]
     cache[key] = result
     return result
 

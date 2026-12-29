@@ -5,7 +5,7 @@ def fast_restrict_plan(
     ndim: int,
     levels: "int[:]",
     boxes: "int[:]",
-    ratio: int,
+    ratios: "int[:,:]",
     base_shape: "int[:]",
     nodal: "int[:]",
     width: int,
