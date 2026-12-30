@@ -11,6 +11,7 @@ import pytest
 from patchwork import (
     AMRHierarchy,
     AnnulusMap,
+    ColellaMap,
     CoordinateMap,
     CoreDiscMap,
     Dirichlet,
@@ -107,6 +108,45 @@ def test_the_table_matches_the_map_and_its_inverse(name, exact, cells) -> None:
     back_exact = table.inverse(tuple(exact_physical))
     difference = wrap_difference(table, np.stack(back_exact), points)
     assert np.max(np.abs(difference)) < 1e-6
+
+
+def test_the_jacobian_is_continuous_over_the_cell_faces_but_not_over_kinks() -> None:
+    """``DF`` has one value on each cell face and the periodic seam; a kink keeps its jump."""
+
+    def jumps(table: TableMap, axis: int) -> np.ndarray:
+        """The largest jump of ``DF`` over each cell face, the seam last."""
+        lower, upper = table.bounds[axis]
+        faces = np.linspace(lower, upper, table.cells[axis] + 1)[1:]
+        low, high = table.bounds[1 - axis]
+        along = np.linspace(low + 0.031, high - 0.047, 41)
+        shift = 1e-13 * (upper - lower)
+        first = np.where(faces == upper, lower, faces) + shift
+        sides = []
+        for side in (faces - shift, first):
+            point = np.meshgrid(side, along, indexing="ij")
+            sides.append(table.jacobian(tuple(point if axis == 0 else point[::-1])))
+        return np.abs(sides[0] - sides[1]).max(axis=(0, 1, 3))
+
+    for source, cells in (
+        (DShapedRing(), (16, 32)),
+        (ColellaMap(2, amplitude=0.1), (24, 24)),
+        (CoreDiscMap(2), (24, 24)),
+        (SquareRingMap(), (16, 32)),
+        (AnnulusMap(2), (4, 8)),
+    ):
+        table = TableMap(source, cells=cells, lookup_size=32)
+        for axis in range(2):
+            lower, upper = table.bounds[axis]
+            faces = np.linspace(lower, upper, cells[axis] + 1)[1:]
+            kink = np.zeros(cells[axis], dtype=bool)
+            for line in table.kinks[axis]:
+                kink |= np.isclose(faces, line)
+                kink[-1] |= bool(np.isclose(line, lower))
+            jump = jumps(table, axis)
+            if not table.periodic[axis]:
+                jump, kink = jump[:-1], kink[:-1]  # the last face is a wall
+            assert np.all(jump[~kink] < 1e-10), type(source).__name__
+            assert np.all(jump[kink] > 1e-3), type(source).__name__
 
 
 def test_the_table_of_a_flux_surface_map() -> None:

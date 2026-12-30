@@ -36,6 +36,34 @@ from patchwork.maps.mapping import (
 #: The nodes of the cubic interpolation inside each cell. They stay just inside
 #: the cell faces so a map evaluated on a kink is taken on the cell's side.
 _SAMPLE_NODES = np.array([1.0e-9, 0.25, 0.75, 1.0 - 1.0e-9])
+#: The value and slope at both ends of a cell, ``(f(0), f'(0), f(1), f'(1))``, from the
+#: coefficients of its cubic, and the coefficients from them (Hermite).
+_ENDS = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [1, 1, 1, 1], [0, 1, 2, 3]], dtype=float)
+_HERMITE = np.array(
+    [[1, 0, 0, 0], [0, 1, 0, 0], [-3, -2, 3, -1], [2, 1, -2, 1]], dtype=float
+)
+
+
+def _join_cells(
+    coefficients: np.ndarray, axis: int, faces: np.ndarray, seam: bool
+) -> np.ndarray:
+    """The cubics along ``axis`` with one value and one slope at each of ``faces``.
+
+    ``coefficients`` is ``(nx, ny, 4, 4, 2)``. The two cells of face ``f`` (between the
+    cells ``f - 1`` and ``f``) take the mean of their values and slopes there; at the
+    periodic ``seam`` only the slopes, since the coordinates may differ by a period. The
+    errors of the two slopes have opposite signs, so the mean is the better one.
+    """
+    ends = np.moveaxis(coefficients, (axis, 2 + axis), (0, -1)) @ _ENDS.T
+    before, after = ends[faces - 1], ends[faces]
+    value = 0.5 * (before[..., 2] + after[..., 0])
+    slope = 0.5 * (before[..., 3] + after[..., 1])
+    ends[faces - 1, ..., 2], ends[faces, ..., 0] = value, value
+    ends[faces - 1, ..., 3], ends[faces, ..., 1] = slope, slope
+    if seam:
+        slope = 0.5 * (ends[-1, ..., 3] + ends[0, ..., 1])
+        ends[-1, ..., 3], ends[0, ..., 1] = slope, slope
+    return np.moveaxis(ends @ _HERMITE.T, (0, -1), (axis, 2 + axis))
 
 
 def _cells_of(cells: int | tuple[int, int]) -> tuple[int, int]:
@@ -55,6 +83,9 @@ def _cells_of(cells: int | tuple[int, int]) -> tuple[int, int]:
 @register_map("table")
 class TableMap(CoordinateMap):
     r"""A 2D map stored as one bicubic polynomial of $F$ per cell.
+
+    $F$ and $DF$ are continuous over the cell faces, except across the kinks: a solver
+    that iterates over $DF$ converges to round-off also where its points cross a face.
 
     The table is built deterministically from `physical` alone on a uniform
     grid of ``cells`` cells over ``bounds``. A `CoordinateMap` source gives its
@@ -108,6 +139,19 @@ class TableMap(CoordinateMap):
         coefficients = np.einsum(
             "pi,qj,aibjc->abpqc", vandermonde, vandermonde, stacked, optimize=True
         )
+        # The polynomials of neighbouring cells differ by the interpolation error, so DF
+        # would jump at the cell faces: they are joined there, except at the kinks.
+        for axis, cells in enumerate(self._cells):
+            lower, upper = self._bounds[axis]
+            kinks = {
+                round((line - lower) / (upper - lower) * cells) % cells
+                for line in self._kinks[axis]
+            }
+            faces = np.array(
+                [face for face in range(1, cells) if face not in kinks], dtype=np.int64
+            )
+            seam = self._periodic[axis] and 0 not in kinks
+            coefficients = _join_cells(coefficients, axis, faces, seam)
         flat = np.ascontiguousarray(coefficients, dtype=np.float64).reshape(-1)
         if not np.isfinite(flat).all():
             raise ValueError("the table coefficients are not finite")

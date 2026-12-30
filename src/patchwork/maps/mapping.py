@@ -315,7 +315,7 @@ class CoordinateMap:
     number of logical and physical axes (they are the same). ``bounds`` is the
     logical box of the map, ``periodic`` marks the logical axes that close,
     ``kinks`` lists on each axis the lines where the Jacobian jumps (they must
-    be cell faces) and ``singular_corners`` marks the four degenerate corners
+    be cell faces; the lower bound of a periodic axis stands for a jump at its seam) and ``singular_corners`` marks the four degenerate corners
     of the core-disc maps. An empty declaration takes the unit box and no
     periodic or kink lines. A hierarchy inverts a 2D map, also as the ``inner``
     of another, by a compiled table once it was asked for ``table_after`` points,
@@ -1386,7 +1386,7 @@ class SquareRingMap(CoordinateMap):
         self.center = (float(center[0]), float(center[1]))
         self.bounds = ((0.0, 2.0), (0.0, 4.0))
         self.periodic = (False, True)
-        self.kinks = ((1.0,), (1.0, 2.0, 3.0))
+        self.kinks = ((1.0,), (0.0, 1.0, 2.0, 3.0))
 
     @staticmethod
     def _turn(side: np.ndarray, x: Any, y: Any) -> tuple[Any, Any]:
