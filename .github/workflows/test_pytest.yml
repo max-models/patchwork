@@ -53,6 +53,9 @@ jobs:
         ~/.cache/cunumpy
       # as in the mpirun jobs: builds for all runners, not one per processor model
       light-env: PATCHWORK_C_FLAGS=-O3 -march=x86-64-v3
+      # the threshold is for all jobs together: see "coverage" below, which runs Python 3.12
+      python-versions: '["3.10", "3.11", "3.13"]'
+      pytest-args: --cov-fail-under=0
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
@@ -82,13 +85,20 @@ jobs:
               test_distributed_nodal_3d.py
               test_owned.py
           - group: mesh
-            tests: test_mpi.py
+            tests: >-
+              test_mpi.py
+              test_components.py::test_the_same_on_several_ranks
+              test_mapped_markers.py::test_the_ranks_give_what_one_rank_gives
+              test_regrid_device.py::test_the_same_on_several_ranks
           - group: solvers
             tests: >-
               test_distributed_multigrid.py::test_the_ranks_give_what_the_serial_multigrid_gives
               test_distributed_multigrid.py::test_the_ranks_agree_with_single_precision_values_in_the_serial_cycle
               test_distributed_multigrid.py::test_no_rank_sets_up_the_whole_mesh
               test_distributed_transfers.py
+              test_polar_poisson.py::test_the_cycle_on_ranks_gives_that_of_one
+              test_polar_splines.py::test_ranks_give_the_deposit_of_one
+              test_stencil_multigrid.py::test_every_rank_has_the_solution
               test_reuse.py::test_rebuild_on_placed_hierarchies_under_mpi
               test_joined_poisson.py::test_several_ranks_give_what_one_rank_gives
               test_threads.py::test_the_kernels_used_between_ranks_start_the_threads_too
@@ -145,12 +155,29 @@ jobs:
           # on one machine the shared-memory transport of ob1 is all the tests need
           OMPI_MCA_pml: ob1
           OMPI_MCA_osc: ^ucx
+          LEVEL: ${{ needs.plan.outputs.level }}
           SELECT: ${{ needs.plan.outputs.level == 'full' && 'slow or not slow' || 'not slow' }}
           TESTS: ${{ matrix.tests }}
         run: |
           python -c "from petsc4py import PETSc; print(PETSc.Sys.getVersion())"
+          run="python"
+          if [ "$LEVEL" = full ]; then
+            run="python -m coverage run --rcfile=$GITHUB_WORKSPACE/pyproject.toml"
+            export COVERAGE_FILE="$GITHUB_WORKSPACE/coverage-data/.coverage"
+            mkdir -p "$GITHUB_WORKSPACE/coverage-data"
+          fi
           cd src/patchwork/tests/unit
-          python -m pytest -ra -m "$SELECT" --durations=20 $TESTS
+          $run -m pytest -ra -m "$SELECT" --durations=20 $TESTS
+
+      - name: Keep the coverage of the ranks
+        if: needs.plan.outputs.level == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-mpirun-${{ matrix.group }}
+          path: coverage-data
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 5
 
   # The same fields and kernel tests under mpiexec: the parallel ones check that fields and
   # deposits do not depend on the number of ranks. A light run has only those (marked "mpi").
@@ -203,6 +230,55 @@ jobs:
       - name: Run the MPI example
         run: mpiexec -n ${{ matrix.ranks }} --oversubscribe .venv/bin/python examples/mpi/deposit_on_ranks.py
 
+  # The serial tests on Python 3.12, and their coverage together with that of the ranks: at
+  # least the fail_under of pyproject.toml. Only in full runs.
+  coverage:
+    name: coverage of all jobs
+    needs: [plan, mpirun]
+    if: ${{ !cancelled() && needs.plan.outputs.level == 'full' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install project
+        run: uv sync --extra test
+
+      - name: Run all tests with coverage
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          COVERAGE_CORE: sysmon
+        run: uv run pytest -n logical --durations=20 --cov --cov-fail-under=0 --cov-report=
+
+      - name: Get the coverage of the ranks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-mpirun-*
+          path: coverage-data
+
+      - name: Combine and compare with the threshold
+        run: |
+          uv run coverage combine --append coverage-data/*
+          uv run coverage xml --fail-under=0
+          uv run coverage report
+
+      - name: Upload coverage to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.xml
+          flags: all-jobs
+          fail_ci_if_error: false
+
   # PyPI rejects a release whose metadata has a direct reference (name @ git+...), so a pull
   # request to main fails here instead of the release after the merge.
   no-direct-references:
@@ -228,7 +304,7 @@ jobs:
   # The one check that a PR into devel requires: it fails unless every job above passed.
   tests-ok:
     if: always()
-    needs: [plan, pytest, mpirun, mpi, no-direct-references]
+    needs: [plan, pytest, mpirun, mpi, coverage, no-direct-references]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -240,6 +316,7 @@ jobs:
           MAY_SKIP: >-
             no-direct-references
             ${{ needs.plan.outputs.touched == 'false' && 'mpirun' || '' }}
+            ${{ needs.plan.outputs.level != 'full' && 'coverage' || '' }}
             ${{ needs.plan.outputs.level == 'none' && 'pytest mpi' || '' }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
@@ -250,7 +327,7 @@ jobs:
   # An issue when the full tests of devel fail, closed when they pass again.
   report:
     if: always() && github.event_name != 'pull_request' && !contains(fromJSON('["light", "none"]'), needs.plan.outputs.level)
-    needs: [plan, pytest, mpirun, mpi, no-direct-references]
+    needs: [plan, pytest, mpirun, mpi, coverage, no-direct-references]
     permissions:
       actions: read
       issues: write

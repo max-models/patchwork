@@ -27,7 +27,6 @@ from patchwork.kernels.cell_level_setup import kernel as level_setup_kernel
 from patchwork.kernels.cell_solve import kernel as solve_kernel
 from patchwork.kernels.cell_solve.cell_solve_numpy import coarsest_solve
 from patchwork.kernels.cell_transfer import kernel as transfer_kernel
-from patchwork.kernels.cell_vector import kernel as vector_kernel
 from patchwork.kernels.csr_apply import kernel as csr_apply
 from patchwork.kernels.csr_smooth import kernel as csr_smooth
 from patchwork.solvers.warm_start import SolutionHistory
@@ -1333,105 +1332,6 @@ class CompiledCellSolver:
         """Solve for a leaf-cell integrated load ``V f``; the leaf solution."""
         self.prepare_rhs(load)
         return self.solve_prepared()
-
-    def _true_residual(self, b: np.ndarray, x: np.ndarray) -> float:
-        """The norm of ``b - A x`` over the whole dense layout."""
-        self._apply_outer(x, self._t)
-        np.subtract(b, self._t, out=self._t)
-        return float(np.linalg.norm(self._t))
-
-    def _bicgstab(self, b: np.ndarray) -> np.ndarray:
-        """Right-preconditioned BiCGStab from zero, in double precision."""
-        m = self.m
-        x = self._x
-        r = self._r
-        p = self._p
-        v = self._v
-        z = self._z
-        t = self._t
-        x.fill(0.0)
-        self.iterations = 0
-        self.residuals = []
-        self.last_residual = 1.0
-        bnorm = float(np.linalg.norm(b))
-        if bnorm == 0.0:
-            self.last_residual = 0.0
-            return x
-        r[:] = b
-        rho = 1.0
-        alpha = 1.0
-        omega = 1.0
-        failed = False
-        while self.iterations < self.max_iterations:
-            self.iterations += 1
-            rho_new = float(_ddot(b, r))
-            if not np.isfinite(rho_new) or rho_new == 0.0:
-                failed = True
-                break
-            if self.iterations == 1:
-                p[:] = r
-            else:
-                if omega == 0.0 or not np.isfinite(omega):
-                    failed = True
-                    break
-                beta = (rho_new / rho) * (alpha / omega)
-                if not np.isfinite(beta):
-                    failed = True
-                    break
-                vector_kernel(r, p, v, p, beta, -beta * omega, 0.0, m, 0)
-            self._precondition(p, z)
-            self._apply_outer(z, v)
-            denom = float(_ddot(b, v))
-            if denom == 0.0 or not np.isfinite(denom):
-                failed = True
-                break
-            alpha = rho_new / denom
-            # x += alpha z; r becomes the intermediate residual s.
-            if alpha != 0.0:
-                _daxpy(z, x, a=alpha)
-            vector_kernel(r, v, t, r, -alpha, 0.0, 0.0, m, 1)
-            # q = M^{-1} s in z, t = A q.
-            self._precondition(r, z)
-            self._apply_outer(z, t)
-            tt = float(_ddot(t, t))
-            if tt == 0.0 or not np.isfinite(tt):
-                failed = True
-                break
-            ts = float(_ddot(t, r))
-            omega = ts / tt
-            if not np.isfinite(omega):
-                failed = True
-                break
-            if omega != 0.0:
-                _daxpy(z, x, a=omega)
-            vector_kernel(r, t, t, r, -omega, 0.0, 0.0, m, 1)
-            rho = rho_new
-            if omega == 0.0:
-                failed = True
-                break
-            rnorm = float(np.linalg.norm(r))
-            if rnorm <= self.rtol * bnorm:
-                t_norm = self._true_residual(b, x)
-                self.residuals.append(t_norm / bnorm)
-                self.last_residual = t_norm / bnorm
-                if t_norm <= self.rtol * bnorm:
-                    return x
-                # Drop the accumulated residual and restart from the true one.
-                r[:] = t
-                p.fill(0.0)
-                v.fill(0.0)
-                rho = alpha = omega = 1.0
-        if self.last_residual > self.rtol:
-            if failed and self.iterations < self.max_iterations:
-                return self._gmres_right(b, self.max_iterations - self.iterations)
-            t_norm = self._true_residual(b, x)
-            self.last_residual = t_norm / bnorm
-            self.residuals.append(self.last_residual)
-            raise NotConvergedError(
-                f"the multigrid solve did not converge in {self.max_iterations} "
-                f"iterations (relative residual {self.last_residual:.2e})"
-            )
-        return x
 
     def apply_leaf(self, u: np.ndarray) -> np.ndarray:
         """The assembled operator applied to a leaf-cell vector."""

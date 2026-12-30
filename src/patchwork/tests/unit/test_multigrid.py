@@ -1065,3 +1065,31 @@ def test_a_forked_child_solves_after_a_threaded_solve() -> None:
         check=False,
     )
     assert "FORKED 0" in done.stdout, done.stderr
+
+
+@pytest.mark.parametrize("strong", [0, 1])
+@pytest.mark.parametrize("far", [0, 10**7])
+def test_the_strong_axis_is_found_on_a_dense_and_on_a_sparse_lattice(
+    strong: int, far: int
+) -> None:
+    """Two blocks of cells next to each other (looked up in a table) or 10^7 cells apart
+    (looked up by sorting): the axis with the 100 times stronger coupling, or none."""
+    from scipy import sparse
+
+    from patchwork.solvers.multigrid import _line_axis
+
+    n = 12
+    line = sparse.diags([-1.0, 2.0, -1.0], [-1, 0, 1], shape=(n, n))
+    one = sparse.identity(n)
+    x, y = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+    block = np.stack([x.ravel(), y.ravel()], axis=1)
+    coordinates = np.concatenate([block, block + [n + 1 + far, 0]])
+    order = np.random.default_rng(0).permutation(len(coordinates))
+
+    def axis(along_x: float, along_y: float) -> int | None:
+        part = along_x * sparse.kron(line, one) + along_y * sparse.kron(one, line)
+        matrix = sparse.block_diag([part, part]).tocsr()[order][:, order]
+        return _line_axis(matrix, coordinates[order])
+
+    assert axis(*((100.0, 1.0) if strong == 0 else (1.0, 100.0))) == strong
+    assert axis(1.0, 1.0) is None

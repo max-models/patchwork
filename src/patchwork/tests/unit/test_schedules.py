@@ -695,6 +695,17 @@ FIRST_CALL_TARGET = {1: 1.0e-3, 4: 5.0e-3}
 MARGIN = 1.5
 
 
+def _timing_environment() -> dict[str, str]:
+    """One thread: the targets are for the schedules, not for starting the OpenMP threads.
+
+    Without the coverage of processes that tests start (``patch`` in pyproject.toml): its
+    tracer would be timed too.
+    """
+    env = os.environ | {"OMP_NUM_THREADS": "1"}
+    env.pop("COVERAGE_PROCESS_CONFIG", None)
+    return env
+
+
 def _assert_near_the_target(found: list[dict], ranks: int) -> None:
     """The fastest run: other jobs on the machine only add time."""
     for name in ("schedule_build_s", "first_call_s"):
@@ -705,8 +716,7 @@ def _assert_near_the_target(found: list[dict], ranks: int) -> None:
 @pytest.mark.slow
 @pytest.mark.parametrize(("ndim", "n", "tile"), [(2, 128, 4), (3, 32, 4)])
 def test_the_fresh_process_first_call_is_near_the_target(ndim, n, tile):
-    # one thread: the targets are for the schedules, not for starting the OpenMP threads
-    env = os.environ | {"OMP_NUM_THREADS": "1"}
+    env = _timing_environment()
     found = []
     for _ in range(3):
         result = subprocess.run(
@@ -741,7 +751,7 @@ MPIRUN = shutil.which("mpirun")
 @pytest.mark.skipif(MPIRUN is None, reason="needs mpirun")
 @pytest.mark.parametrize(("ndim", "n", "tile"), [(2, 128, 4), (3, 32, 4)])
 def test_the_fresh_process_first_call_is_near_the_target_on_four_ranks(ndim, n, tile):
-    env = os.environ | {"OMP_NUM_THREADS": "1"}
+    env = _timing_environment()
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT="1", OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1")
     env.setdefault("OMPI_MCA_btl", "self,vader")
