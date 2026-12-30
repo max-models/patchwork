@@ -181,6 +181,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `interpolate` evaluates its Gauss points and the map's Jacobian in one call per axis
+  instead of one Python call per point, and mapped faces take the cofactor column from the
+  Jacobian rather than calling `cofactor()`, which formed it twice. On refined 3D meshes with
+  4912 faces it falls from 16.8 to 6.6 ms on the annulus and from 17.8 to 7.4 ms on Colella,
+  on Cartesian 3D faces from 2.7 to 1.5 ms, and mapped edges by 1.2 to 1.7 times, with the
+  same values.
 - Mapped space assembly evaluates only the map derivatives a block needs, and building the
   boundary nodes skips the empty boundary pieces instead of integrating them. On a refined 3D
   annulus (568 cells) the consistent node mass falls from 4.1 to 0.66 ms (6 times), the face
