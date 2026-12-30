@@ -477,6 +477,125 @@ def test_a_body_across_a_mapped_and_a_cartesian_block(mass):
     assert np.log2(errors[0] / errors[1]) / 2.0 > 1.7
 
 
+# Cylindrical (r, z) blocks -----------------------------------------------------#
+def rz_halves(n=8, **sides):
+    """Two radial halves of the cylinder r < 1, 0 < z < 1, cut at r = 0.5."""
+    outer = {"y_lower": Dirichlet(0.0), "y_upper": Dirichlet(0.0)}
+    inner = {"y_lower": Dirichlet(0.0), "y_upper": Dirichlet(0.0)}
+    return [
+        AMRHierarchy((n, 2 * n), ((0.0, 0.5), (0.0, 1.0)), geometry="cylindrical"),
+        AMRHierarchy((n, 2 * n), ((0.5, 1.0), (0.0, 1.0)), geometry="cylindrical"),
+    ], [inner, outer | {"x_upper": Dirichlet(0.0)}]
+
+
+def test_cylindrical_halves_are_one_mesh():
+    """Joined r-z halves give the potential of the whole cylinder as one mesh."""
+    meshes, conditions = rz_halves()
+    whole = AMRHierarchy((16, 16), ((0.0, 1.0),) * 2, geometry="cylindrical")
+    single = NodalPoisson(
+        whole,
+        metric="cylindrical",
+        faces={"x_upper": Dirichlet(0.0), **conditions[0]},
+        mass="lumped",
+    )
+    joined = JoinedPoisson(meshes, HALVES, faces=conditions, mass="lumped")
+    assert joined.num_unknowns == single.free.size
+    expected = single.solve(np.ones(single.nodes.num_nodes))
+    found = joined.solve([np.ones(block.nodes.num_nodes) for block in joined.blocks])
+    table = {
+        tuple(np.round(point, 9)): value
+        for point, value in zip(single.nodes.coordinates, expected, strict=True)
+    }
+    for block, potential in zip(joined.blocks, found, strict=True):
+        there = [table[tuple(np.round(point, 9))] for point in block.nodes.coordinates]
+        np.testing.assert_allclose(potential, there, atol=1.0e-12)
+    # doubling the coefficient halves the potential
+    joined.set_coefficient([2.0, 2.0])
+    again = joined.solve([np.ones(block.nodes.num_nodes) for block in joined.blocks])
+    np.testing.assert_allclose(again[0], 0.5 * found[0], rtol=1.0e-12)
+
+
+@pytest.mark.parametrize("refine", [False, True])
+def test_cylindrical_second_order_across_a_refined_join(refine):
+    """phi = (1 - r^2) sin(pi z) converges at second order with one side finer."""
+    errors = []
+    for n in (16, 32):
+        meshes, conditions = rz_halves(n)
+        if refine:
+            meshes[1] = AMRHierarchy(
+                (2 * n, 4 * n),
+                ((0.5, 1.0), (0.0, 1.0)),
+                geometry="cylindrical",
+            )
+        solver = JoinedPoisson(meshes, HALVES, faces=conditions, mass="lumped")
+        points = [block.nodes.coordinates.T for block in solver.blocks]
+        sources = [
+            (4.0 + np.pi**2 * (1.0 - r * r)) * np.sin(np.pi * z) for r, z in points
+        ]
+        found = solver.solve(sources)
+        total = 0.0
+        for block, potential, (r, z) in zip(solver.blocks, found, points, strict=True):
+            exact = (1.0 - r * r) * np.sin(np.pi * z)
+            total += (block.volumes * (potential - exact) ** 2).sum()
+        errors.append(np.sqrt(total))
+    assert errors[1] < 4.0e-4
+    assert np.log2(errors[0] / errors[1]) > 1.9
+
+
+def test_cylindrical_body_across_a_join():
+    """A body whose surface crosses the join differs from the uncut mesh at second order."""
+    center, radius = (0.4, 0.5), 0.2
+
+    def inside(points):
+        return np.hypot(points[0] - center[0], points[1] - center[1]) < radius
+
+    body = [EmbeddedDirichlet(inside, 1.0)]
+    faces = {"x_upper": Dirichlet(0.0), "y_lower": Neumann(), "y_upper": Neumann()}
+    differences = []
+    for n in (16, 32):
+        meshes, conditions = rz_halves(n)
+        conditions[0].update({"y_lower": Neumann(), "y_upper": Neumann()})
+        conditions[1].update({"y_lower": Neumann(), "y_upper": Neumann()})
+        solver = JoinedPoisson(
+            meshes, HALVES, faces=conditions, embedded=[body, body], mass="lumped"
+        )
+        found = solver.solve(
+            [np.zeros(block.nodes.num_nodes) for block in solver.blocks]
+        )
+        whole = AMRHierarchy((2 * n, 2 * n), ((0.0, 1.0),) * 2, geometry="cylindrical")
+        single = NodalPoisson(whole, metric="cylindrical", embedded=body, faces=faces)
+        expected = single.solve(np.zeros(single.nodes.num_nodes))
+        table = {
+            tuple(np.round(point, 9)): value
+            for point, value in zip(single.nodes.coordinates, expected, strict=True)
+        }
+        worst = 0.0
+        for block, potential in zip(solver.blocks, found, strict=True):
+            there = np.array(
+                [table[tuple(np.round(point, 9))] for point in block.nodes.coordinates]
+            )
+            worst = max(worst, float(np.abs(potential - there).max()))
+        differences.append(worst)
+    assert differences[1] < 1.0e-4
+    assert differences[0] > 5.0 * differences[1]
+
+
+def test_cylindrical_joins_are_checked():
+    """Cylindrical blocks are not mixed; the axis is no join; the mass is lumped."""
+    meshes, conditions = rz_halves()
+    cartesian = AMRHierarchy((8, 8), ((0.0, 1.0),) * 2)
+    with pytest.raises(NotImplementedError, match="all cylindrical"):
+        JoinedPoisson([meshes[0], cartesian], HALVES, mass="lumped")
+    with pytest.raises(ValueError, match="axis"):
+        JoinedPoisson(
+            [meshes[0], meshes[1]],
+            [((0, "x_lower"), (1, "x_upper"))],
+            mass="lumped",
+        )
+    with pytest.raises(ValueError, match="lumped"):
+        JoinedPoisson(meshes, HALVES, faces=conditions)
+
+
 # What is refused ----------------------------------------------------------------#
 def test_what_does_not_fit_is_refused():
     """Every mistake in the blocks or the joins names itself."""

@@ -119,6 +119,7 @@ def _along(
     assumptions=(
         r"$A_b$, $r_b$ the operator and the right-hand side of `NodalPoisson` on block $b$, the join a face without flux; $g_b$ the prescribed values that nodes of a join hang from",
         "2D; the nodes of the coarser side of every join coincide with nodes of the finer one",
+        r"the blocks are all Cartesian or mapped, or all cylindrical $(r, z)$ blocks with the cylindrical metric and lumped mass",
         "every rank holds all the nodes and factorizes the joint matrix (SuperLU)",
     ),
     components=(NodalPoisson,),
@@ -136,6 +137,13 @@ class JoinedPoisson:
     join. The potential is then continuous and what flows out of one block flows
     into the other to round-off. At the end of a join on a wall every block has its own
     prescribed value, so give both blocks the same one.
+
+    The blocks may all be axisymmetric ``(r, z)`` hierarchies
+    (``geometry="cylindrical"``), which are solved with the cylindrical metric
+    and ``mass="lumped"``; they cannot be mixed with Cartesian or mapped blocks,
+    and the axis ``x_lower`` of a block that reaches it is no join. A radial
+    split joins ``x_upper`` of the inner block to ``x_lower`` of the outer one,
+    and an axial split cuts at a radius above zero.
 
     ``faces``, ``coefficient`` and ``embedded`` have one entry per block, each
     as `NodalPoisson` takes it (``None``: its default, so a face that is
@@ -363,8 +371,12 @@ class JoinedPoisson:
             raise ValueError("a joined problem needs at least one hierarchy")
         if any(hierarchy.ndim != 2 for hierarchy in hierarchies):
             raise NotImplementedError("the joins are lines: 2D hierarchies only")
-        if any(hierarchy.cylindrical for hierarchy in hierarchies):
-            raise NotImplementedError("the joined blocks are Cartesian or mapped")
+        cylindrical = [bool(hierarchy.cylindrical) for hierarchy in hierarchies]
+        if any(cylindrical) and not all(cylindrical):
+            raise NotImplementedError(
+                "the joined blocks are all cylindrical or all Cartesian or mapped"
+            )
+        metric = "cylindrical" if cylindrical[0] else "cartesian"
         ranks = [1 if h.comm is None else h.comm.Get_size() for h in hierarchies]
         if len(set(ranks)) > 1:
             raise ValueError(f"the blocks are on different numbers of ranks: {ranks}")
@@ -381,6 +393,14 @@ class JoinedPoisson:
             if not 0 <= block < count:
                 raise ValueError(f"there is no block {block} among {count}")
             for face in _faces_of(side):
+                if (
+                    metric == "cylindrical"
+                    and hierarchies[block].on_axis
+                    and face == "x_lower"
+                ):
+                    raise ValueError(
+                        f"x_lower is the axis of cylindrical block {block}: it is no join"
+                    )
                 if face in conditions[block]:
                     raise ValueError(
                         f"{face} of block {block} is joined: it takes no condition "
@@ -394,6 +414,7 @@ class JoinedPoisson:
                 coefficient=None if coefficient is None else coefficient[b],
                 embedded=() if embedded is None else (embedded[b] or ()),
                 mass=mass,
+                metric=metric,
                 backend=_Part(),
             )
             for b, hierarchy in enumerate(hierarchies)
