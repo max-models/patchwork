@@ -94,15 +94,15 @@ distributed array with halo nodes. It interpolates the field at marker
 positions (`Field.gather`) and deposits marker values onto the nodes
 (`Field.scatter`) with linear (cloud-in-cell), quadratic or cubic
 B-spline weights, or a weighting of your own, through kernels compiled
-as C++ (CPU, OpenMP), CUDA (CuPy arrays) or Metal (Apple-silicon GPUs),
-with NumPy versions as the fallback. `Weighting` holds a pair of deposit
-and gather kernels; `splines(p)` returns the matching node and edge
-weightings for any degree, `edge_weighting` (`WHITNEY`) handles edge
-fields and current paths, `LineGrid` lines of graded nodes, and
-`FaceField` a divergence-free magnetic field on faces from its vector
-potential. Fields support arithmetic and ufuncs, gradients, smoothing,
-reductions, `deposit_density` with `node_volumes`, evaluation to xarray,
-plotting through plasma-plots and NetCDF export/load:
+as C++ (CPU, OpenMP) or CUDA (CuPy arrays), with NumPy versions as the
+fallback. `Weighting` holds a pair of deposit and gather kernels;
+`splines(p)` returns the matching node and edge weightings for any
+degree, `edge_weighting` (`WHITNEY`) handles edge fields and current
+paths, `LineGrid` lines of graded nodes, and `FaceField` a
+divergence-free magnetic field on faces from its vector potential.
+Fields support arithmetic and ufuncs, gradients, smoothing, reductions,
+`deposit_density` with `node_volumes`, evaluation to xarray, plotting
+through plasma-plots and NetCDF export/load:
 
 ``` python
 import numpy as np
@@ -331,12 +331,11 @@ python examples/two_level_mesh.py
 ```
 
 The `plot` extra installs Matplotlib and plasma-plots, `mpi` mpi4py for
-runs under `mpiexec`, `gpu` CuPy for the CUDA kernels, `metal` MLX for
-the Apple-silicon kernels, and `hdf5` h5py for
-`AMRHierarchy.save`/`load`. The `test`, `docs` and `dev` extras install
-the test runner, documentation tooling and linters. Pyccel and xarray
-are core requirements; the CPU kernels compile on first use and cache
-under `~/.cache/patchwork/kernels` (`PATCHWORK_KERNEL_CACHE`);
+runs under `mpiexec`, `gpu` CuPy for the CUDA kernels, and `hdf5` h5py
+for `AMRHierarchy.save`/`load`. The `test`, `docs` and `dev` extras
+install the test runner, documentation tooling and linters. Pyccel and
+xarray are core requirements; the CPU kernels compile on first use and
+cache under `~/.cache/patchwork/kernels` (`PATCHWORK_KERNEL_CACHE`);
 `PATCHWORK_OPENMP=0` builds them serial, and
 `cunumpy.kernels.set_host_kernel_implementation("numpy")` runs the NumPy
 versions without a compiler:

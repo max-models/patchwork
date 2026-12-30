@@ -413,9 +413,9 @@ src/patchwork/fields/
   _profiling.py          PROFILE_TAGS = ("patchwork",), the opt-in scope-profiler tag
   kernels/
     __init__.py          KERNEL_PACKAGE = cunumpy.kernels.KernelPackage("patchwork")
-    catalog.py           KERNEL_NAMES, KERNELS (KernelCatalog), METAL_KERNEL_NAMES, metal_kernel()
+    catalog.py           KERNEL_NAMES, KERNELS (KernelCatalog)
     <name>/              one folder per kernel: __init__.py, <name>_cpp.cpp, <name>_pyccel.py,
-                         <name>_numpy.py, <name>_cuda.cu, and for some <name>_metal.py
+                         <name>_numpy.py, <name>_cuda.cu
     linear_cell*.{py,cuh}, quadratic_cell.{py,cuh}, spline_cell*.{py,cuh},
     spline_edges*.{py,cuh}, whitney_cell*.{py,cuh}, line_cell*.{py,cuh}, spline_forms.py
                          shared per-axis cell/weight arithmetic: *_pyccel.py inlined into the
@@ -428,9 +428,8 @@ src/patchwork/fields/
     deposit_nodes.hpp, block_rows.hpp, csr_rows.hpp, threads.hpp, multiply_add.hpp
                          C++: the deposit on composite nodes, stencils on blocks, sparse rows
     patch_bins.hpp       C++: the 2D patches of a level over a rectangle (`transfer_cells_2d`)
-    _metal_grid.py       Metal (MLX) helpers: float32 cell header, scatter with float atomics
   tests/unit/            Field, weightings, edges, splines, clamped, density, evaluate, method cards
-  tests/kernels/         catalog/Pyccel builds, C++ against NumPy, CUDA emulated on the CPU, Metal, threaded and C scatters
+  tests/kernels/         catalog/Pyccel builds, C++ against NumPy, CUDA emulated on the CPU, threaded and C scatters
   tests/parallel/        test_field_mpi.py: results independent of the number of ranks
 examples/                mpi/deposit_on_ranks.py
 tutorials/               notebooks on fields: markers/ (deposits, gathers, filters), applied_fields/, kernels/ (and MPI),
@@ -469,7 +468,7 @@ into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `
 | `LineGrid` | `line.py` | A line of sorted nodes with any spacing, bounded or periodic, for the `*_line_1d` kernels | `from_nodes`, `geometry`, `num_cells`, `num_nodes` |
 | `FaceField` | `faces.py` | The mean normal component of a field on every face, `num_nodes + (3,)`, with zero discrete divergence; plain arrays, no MPI | `from_vector_potential`, `component`, `centres`, `fluxes`, `divergence`, `lines` |
 | `bsplines` | `bsplines.py` | Module of clamped 1D spline FE tools (NumPy/SciPy sparse) | `clamped_knots`, `num_functions`, `evaluate`, `quadrature`, `mass_matrix`, `incidence` |
-| `KERNELS`, `metal_kernel` | `kernels/catalog.py` | Every kernel by name; the Metal version of one | |
+| `KERNELS` | `kernels/catalog.py` | Every kernel by name | |
 | `axial_potential`, `electric_field_from_potential` | `prescribed.py` | Piecewise-linear potential table along one axis; E = -grad(phi) as a `Field` | |
 
 ### How the fields fit together
@@ -506,12 +505,11 @@ into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `
    when it does not fit), `_scatter_linear_2d`/`_scatter_linear_3d` route one-component host
    deposits to `scatter_rows_2d`/`scatter_rows_3d` (C++) when that version is selected, and the
    3D linear kernels take the field as rows `(nx*ny*nz, ncomp)` (`_rows`). The linear kernels
-   take float32 markers as they are (`_marker_dtype`); the others get float64 copies. Metal versions are
-   not dispatched automatically: get them with `catalog.metal_kernel(name)`.
+   take float32 markers as they are (`_marker_dtype`); the others get float64 copies.
 6. **Threading.** The C++ and Pyccel scatters split markers into contiguous chunks per OpenMP thread,
    each depositing into its own buffer (a band of x-rows/planes when markers are sorted by
    cell), summed in thread order: no atomics, reproducible per thread count. Below
-   `MIN_PARALLEL_SCATTER` (`MIN_PARALLEL_MARKERS` in Pyccel; 20000) they run serially. CUDA uses atomic adds; Metal float32 atomics.
+   `MIN_PARALLEL_SCATTER` (`MIN_PARALLEL_MARKERS` in Pyccel; 20000) they run serially. CUDA uses atomic adds.
 7. **Edges and splines.** Edge fields are plain arrays, not `Field`s: a code (patchwork,
    picnic's implicit movers) gets a `Splines` with `splines(p)`, and calls
    `shape.nodes.scatter_block`, `shape.edges.deposit_paths_block`, `shape.edges.gather_block`
@@ -534,7 +532,7 @@ into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `
   `test_cuda_emulated.py` compare them.
 - Optimise one kernel on the CPU: `kernels/<name>/<name>_cpp.cpp` and its header.
 - Add a kernel: a new folder `kernels/<name>/` with `__init__.py` and the versions, add the
-  name to `KERNEL_NAMES` in `kernels/catalog.py` (and the Metal exclusion list if needed).
+  name to `KERNEL_NAMES` in `kernels/catalog.py`.
 - Add a weighting: `Weighting(name, scatter={...}, gather={...}, halo, degree)` in
   `weighting.py`; to pair it with edges, a `Splines` in `splines.py`.
 - Degree 0 or higher-degree splines: `kernels/spline_cell*.{py,cuh}` (degrees 0-3), `SPLINES`
@@ -559,7 +557,6 @@ into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `
   the storage say what an exchange or a deposit still has to do.
 - xarray output, plotting: `evaluate.py`; files: `Field.export`, `Field.load` (NetCDF, or HDF5 of `mesh/output.py` on patches).
 - Prescribed potentials: `prescribed.py`.
-- Metal kernels: `kernels/<name>/<name>_metal.py`, `kernels/_metal_grid.py`.
 - Method cards (equations, assumptions, references attached with `@method`): decorators in
   `field.py`, `weighting.py`, `edges.py`, `splines.py`, the `kernels/*_cell.py` files; their
   checks in `_method_checks.py`.
@@ -571,7 +568,7 @@ into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `
   `unit/` (Field API, weightings, edges, spline edges and forms, clamped splines, density,
   evaluate, prescribed, periodic layout, profiling, method cards via
   `methodcard.testing.method_suite`, the PyPI dependency script), `kernels/` (catalog and
-  Pyccel builds, CUDA kernels compiled as C++ with stubs and run on the CPU, Metal kernels,
+  Pyccel builds, CUDA kernels compiled as C++ with stubs and run on the CPU,
   threaded scatter), `parallel/test_field_mpi.py` (marked `mpi`; run with
   `mpiexec -n 2 python -m pytest --with-mpi`). CI runs serially and under `mpiexec -n 2` and
   `-n 4`, plus `examples/mpi/deposit_on_ranks.py` under MPI.
@@ -610,8 +607,6 @@ into the physical one, and are `scatter_field_lines`, `gather_field_lines` and `
   included as `"patchwork/kernels/<x>.cuh"`, relative to the source root, C++ ones as
   `"patchwork/kernels/<x>.hpp"`. The wheel ships the `*.hpp`, `*.cuh`, `*.cu` and `*_cpp.cpp`
   sources (`package-data` in `pyproject.toml`).
-- Metal computes in float32 (relative error about 1e-5) and is only for the linear and
-  quadratic node kernels.
 - The `*_pyccel.py` inline helpers (`linear_cell_pyccel.py`) have no local variables on
   purpose (Pyccel would share them between OpenMP threads) and use comparisons instead of
   `min`/`max`; `spline_cell_pyccel.py` is a plain function for the same reason.

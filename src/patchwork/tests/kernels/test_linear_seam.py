@@ -1,7 +1,7 @@
 """The linear cell at the seam of a periodic axis, in every version of the kernels.
 
 Round-off wraps a position just below 0 to the period itself: the marker is then at the end
-of the last cell (fraction 1), so its weight is on node 0. The CUDA and Metal headers are
+of the last cell (fraction 1), so its weight is on node 0. The CUDA header is
 compiled as C++ and checked on the CPU, without a launch on a device.
 """
 
@@ -15,22 +15,12 @@ import numpy as np
 import pytest
 
 import patchwork
-from patchwork.kernels._metal_grid import CELL_HEADER
 from patchwork.kernels.catalog import KERNELS
 from patchwork.kernels.linear_cell import linear_cell
 
 NUM = 8
 COMPILER = shutil.which("c++")
 CUDA_HEADER = Path(patchwork.__file__).parent / "kernels" / "linear_cell.cuh"
-
-METAL_STUBS = """
-#include <cmath>
-#define thread
-namespace metal {
-inline float floor(float x) { return std::floor(x); }
-inline float clamp(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
-}
-"""
 
 
 def _seam(dtype) -> tuple[np.ndarray, np.ndarray]:
@@ -83,9 +73,7 @@ int main(int argc, char** argv) {{
 
 
 def _header(version: str) -> tuple[str, str, str]:
-    """The source, the element type and the output arguments of a GPU header."""
-    if version == "metal":
-        return METAL_STUBS + CELL_HEADER, "float", "left, right, fraction"
+    """The source, the element type and the output arguments of the CUDA header."""
     source = "#include <cmath>\n#define __device__\n#define __forceinline__ inline\n"
     real = version.split("-")[1]
     return source + CUDA_HEADER.read_text(), real, "&left, &right, &fraction"
@@ -112,7 +100,7 @@ def test_numpy_cell(dtype):
 
 
 @pytest.mark.skipif(COMPILER is None, reason="no C++ compiler")
-@pytest.mark.parametrize("version", ["cuda-double", "cuda-float", "metal"])
+@pytest.mark.parametrize("version", ["cuda-double", "cuda-float"])
 def test_gpu_headers(tmp_path, version):
     source, real, call = _header(version)
     rel, node = _seam(np.float64 if real == "double" else np.float32)
@@ -137,7 +125,7 @@ def test_numpy_cell_beyond_a_float32_axis_with_more_cells_than_float32_counts():
 
 
 @pytest.mark.skipif(COMPILER is None, reason="no C++ compiler")
-@pytest.mark.parametrize("version", ["cuda-double", "cuda-float", "metal"])
+@pytest.mark.parametrize("version", ["cuda-double", "cuda-float"])
 def test_gpu_headers_of_a_nonfinite_position(tmp_path, version):
     """The nodes stay on the grid; a CPU turns the NaN into the smallest integer."""
     source, real, call = _header(version)

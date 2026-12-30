@@ -50,8 +50,6 @@ petsc = [ "petsc4py" ]
 plot = [ "matplotlib>=3.10", "plasma-plots[plotly]>=0.2.5" ]
 # the CUDA kernels of fields and markers on the GPU
 gpu = [ "cupy-cuda12x" ]
-# the Metal kernels on Apple-silicon Macs
-metal = [ "mlx; sys_platform == 'darwin' and platform_machine == 'arm64'" ]
 # AMRHierarchy.save and load
 hdf5 = [ "h5py" ]
 dev = [

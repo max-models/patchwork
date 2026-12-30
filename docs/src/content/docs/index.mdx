@@ -19,7 +19,7 @@ hero:
 - **mpiarray fields.** Allocate cell-centered patch fields with halo storage. The same API works in serial without MPI.
 - **Composite solves.** Solve Poisson and diffusion problems across all levels, by LU, multigrid or FFT, or distributed over the ranks with PETSc.
 - **Markers.** Deposit, gather and migrate particles on the patches.
-- **Fields on uniform grids.** [`Field`](/patchwork/fields/) with compiled C++, CUDA and Metal gather and scatter kernels, B-spline weightings, splines, edge currents, graded lines and face fields.
+- **Fields on uniform grids.** [`Field`](/patchwork/fields/) with compiled C++ and CUDA gather and scatter kernels, B-spline weightings, splines, edge currents, graded lines and face fields.
 - **Patch plots.** Plot the active grid at each level or color patches by a field.
 
 How the ranks exchange halos, restrict, deposit and regrid is in [MPI communication](/patchwork/guides/mpi-communication/), and every

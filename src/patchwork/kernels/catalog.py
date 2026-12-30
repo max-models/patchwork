@@ -7,7 +7,6 @@ Every kernel ``<name>`` lives in its own folder::
     patchwork/kernels/<name>/<name>_pyccel.py   def <name>(...)               CPU, compiled with Pyccel
     patchwork/kernels/<name>/<name>_cuda.cu     __global__ void <name>(...)   GPU, compiled with NVRTC
     patchwork/kernels/<name>/<name>_numpy.py    def <name>(...)               CPU, without a compiler
-    patchwork/kernels/<name>/<name>_metal.py    def <name>(...)               Apple-silicon GPU, float32
 
 All versions take the same arguments, so a call site is the same on every device::
 
@@ -25,20 +24,19 @@ CUDA sources include patchwork's headers relative to the source root:
 
 The ``scatter_patches_1d/2d/3d`` kernels are the linear deposit into the flat node arrays
 of a set of patches at once, described by a finest-lattice patch map and per-patch block
-metadata (C++, Pyccel, NumPy and CUDA; no Metal version yet). ``gather_patches_1d/2d/3d``
+metadata (C++, Pyccel, NumPy and CUDA). ``gather_patches_1d/2d/3d``
 are their transpose: the linear gather from the same flat arrays at the markers. Their
 ``*_patches_spline_*`` counterparts (host C++ and NumPy) deposit and gather the same arrays
 with B-spline degrees 2 and 3, folding the stencil at the block edges.
 
 The kernels are the linear (``*_linear_*``), quadratic (``*_quadratic_*``) and spline
-(``*_spline_*``: B-splines of degree 0 to 3, chosen by their last argument ``degree``;
-no Metal version yet) deposits and gathers of `patchwork.fields.weighting`, and the edge gathers
+(``*_spline_*``: B-splines of degree 0 to 3, chosen by their last argument ``degree``)
+deposits and gathers of `patchwork.fields.weighting`, and the edge gathers
 (``gather_edges_*``) and path deposits (``deposit_paths_*``) of `patchwork.fields.edges` (edge
-fields ``num_nodes + (ndim,)``, paths ``(ndim, N)``, charges ``(N,)``; no Metal version
-yet). The quadratic and spline ones (the latter with ``degree`` after the geometry), the
-1D and 2D linear gathers and the 2D linear deposit take the arguments of the weighting
-kernel convention; the linear 1D deposit takes one component (``(N,)`` markers, an
-``(nx,)`` grid) and the linear 3D kernels the grid as rows ``(nx * ny * nz, ncomp)``.
+fields ``num_nodes + (ndim,)``, paths ``(ndim, N)``, charges ``(N,)``). The quadratic
+and spline ones (the latter with ``degree`` after the geometry), the 1D and 2D linear
+gathers and the 2D linear deposit take the arguments of the weighting kernel convention;
+the linear 1D deposit takes one component (``(N,)`` markers, an ``(nx,)`` grid) and the linear 3D kernels the grid as rows ``(nx * ny * nz, ncomp)``.
 
 The kernels ``*_line_1d`` are the linear node and edge ones on a line of sorted nodes
 with any spacing: the arrays of their uniform counterparts (``scatter_linear_1d``,
@@ -56,12 +54,10 @@ fields are ``num_gridpoints + (ncomp,)``; the linear 3D kernels take them flatte
 from __future__ import annotations
 
 import importlib
-from collections.abc import Callable
 
 import cunumpy as xp
-from cunumpy.kernels import metal_available
 
-__all__ = ["KERNELS", "KERNEL_NAMES", "METAL_KERNEL_NAMES", "metal_kernel"]
+__all__ = ["KERNELS", "KERNEL_NAMES"]
 
 #: The kernels, by name.
 KERNEL_NAMES = (
@@ -122,43 +118,3 @@ KERNELS = xp.kernels.KernelCatalog(
         for name in KERNEL_NAMES
     }
 )
-
-#: The kernels with a Metal version (``<name>/<name>_metal.py``): the linear and
-#: quadratic node weightings', not yet the spline ones (``*_spline_*``), the edge ones
-#: (``gather_edges_*``, ``deposit_paths_*``) or those of a line (``*_line_1d``).
-METAL_KERNEL_NAMES = tuple(
-    name
-    for name in KERNEL_NAMES
-    if not name.startswith(
-        (
-            "gather_edges",
-            "deposit_paths",
-            "gather_spline",
-            "scatter_spline",
-            "gather_forms",
-            "scatter_forms",
-            "gather_line_",  # with the underscore: gather_linear_* has one
-            "scatter_line_",
-            "scatter_patches",
-            "gather_patches",
-        )
-    )
-)
-
-
-def metal_kernel(name: str) -> Callable[..., None]:
-    """Return the Metal version of kernel ``name``: a function with the Pyccel arguments.
-
-    Needs MLX and a Metal GPU (``pip install 'patchwork[metal]'``); the arrays are NumPy
-    arrays, computed in float32 and written back into the output arrays.
-
-    Raises:
-        KeyError: If the kernel has no Metal version.
-        RuntimeError: If there is no usable Metal GPU.
-    """
-    if name not in METAL_KERNEL_NAMES:
-        raise KeyError(f"{name!r} has no Metal version; have {METAL_KERNEL_NAMES}")
-    if not metal_available():
-        raise RuntimeError("Metal kernels need MLX and a Metal GPU (patchwork[metal])")
-    module = importlib.import_module(f"{_PACKAGE}.{name}.{name}_metal")
-    return getattr(module, name)
