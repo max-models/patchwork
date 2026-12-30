@@ -28,6 +28,7 @@ import numpy as np
 from patchwork.kernels.core_disc_map import kernel as _core_disc_map
 from patchwork.kernels.map_points import KINDS as _KINDS
 from patchwork.kernels.map_points import kernel as _map_points
+from patchwork.kernels.torus_points import kernel as _torus_points
 
 
 def _declared_bounds(mapping: Any, ndim: int) -> tuple[tuple[float, float], ...]:
@@ -655,6 +656,17 @@ def torus_jacobian(poloidal: np.ndarray, radius: Any, angle: Any) -> np.ndarray:
     return jacobian
 
 
+def _torus(given: tuple[Any, ...], to_plane: bool) -> tuple[Any, ...]:
+    r"""The points $(x, y, z)$ of $(R, Z, \varphi)$, or the other way, for arrays that broadcast."""
+    module = xp.get_array_module(*given)
+    rows = module.broadcast_arrays(*(_real(module, values) for values in given))
+    points = module.stack([values.ravel() for values in rows])
+    values = module.empty(points.shape, dtype=float)
+    if points.shape[1]:
+        _torus_points(points, values, int(to_plane))
+    return tuple(row.reshape(rows[0].shape)[()] for row in values)
+
+
 class Torus(CoordinateMap):
     r"""A 2D map of the poloidal plane bent into a torus along a periodic third axis.
 
@@ -688,20 +700,12 @@ class Torus(CoordinateMap):
         r"""The torus point $(R\cos\varphi, -R\sin\varphi, Z)$."""
         module = xp.get_array_module(*logical)
         values = module.broadcast_arrays(*(_real(module, value) for value in logical))
-        radius, height = self.inner.physical((values[0], values[1]))
-        angle = values[2]
-        return radius * module.cos(angle), -radius * module.sin(angle), height
+        return _torus((*self.inner.physical((values[0], values[1])), values[2]), False)
 
     def _to_inner(self, physical: tuple[Any, ...]) -> tuple[tuple, tuple]:
         """The physical points of ``inner``, and the toroidal angle."""
-        module = xp.get_array_module(*physical)
-        x, y, height = module.broadcast_arrays(
-            *(_real(module, value) for value in physical)
-        )
-        turn = 2.0 * np.pi
-        angle = module.mod(module.arctan2(-y, x), turn)
-        angle = module.where(angle >= turn, 0.0, angle)
-        return (module.hypot(x, y), height), (angle,)
+        radius, height, angle = _torus(physical, True)
+        return (radius, height), (angle,)
 
     def inverse(self, physical: tuple[Any, ...]) -> tuple[Any, ...]:
         r"""The poloidal point of $R = \sqrt{x^2+y^2}$, then the toroidal angle."""
@@ -1198,10 +1202,12 @@ class CoreDiscMap(CoordinateMap):
         target_x, target_y = target_x / beyond, target_y / beyond
         ur, vr = np.clip(u, c, 1.0), np.clip(v, -c, 1.0)
         best = None
-        active = np.ones(np.shape(ur), dtype=bool)
+        # the core has a closed form (below), and is no part of the block: Newton would never end
+        in_core = (np.abs(x) <= a) & (np.abs(y) <= a)
+        active = np.array(~in_core)
         for scale in (1.0, 0.7, 0.4, 0.15):
             if best is not None:
-                bad = best[2] > 1e-12
+                bad = (best[2] > 1e-12) & ~in_core
                 if not bad.any():
                     break
                 start_u = c + (1.0 - c) * scale * (0.5 + 0.5 * np.sign(ur))
@@ -1232,8 +1238,6 @@ class CoreDiscMap(CoordinateMap):
                     np.minimum(error, best[2]),
                 )
         ur, vr = best[0], best[1]
-        # the core: the point is in it when both coordinates are within the square
-        in_core = (np.abs(x) <= a) & (np.abs(y) <= a)
         u_full = cq * ur - sq * vr
         v_full = sq * ur + cq * vr
         u_core, v_core = x * c / a, y * c / a
