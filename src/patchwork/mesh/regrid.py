@@ -492,6 +492,27 @@ def function_tags(
     return tags
 
 
+def _count_markers_2d(
+    hierarchy: AMRHierarchy, points: np.ndarray, level: int
+) -> np.ndarray | None:
+    """The compiled ``marker_count_2d`` histogram of the points, or None to fall back."""
+    if hierarchy.ndim != 2 or hierarchy.graded or hierarchy.mapped:
+        return None
+    nx, ny = (int(n) for n in hierarchy.level_shape(level))
+    dx, dy = (float(s) for s in hierarchy.spacing(level))
+    x0, y0 = (float(bounds[0]) for bounds in hierarchy.bounds)
+    x1, y1 = x0 + nx * dx, y0 + ny * dy
+    flat = np.zeros(nx * ny, dtype=np.float64)
+    if points.shape[1]:
+        try:
+            from patchwork.kernels.marker_count_2d import kernel as marker_count_2d
+
+            marker_count_2d(points[0], points[1], x0, x1, y0, y1, dx, dy, nx, ny, flat)
+        except Exception:  # noqa: BLE001 -- no compiler: use the general histogram
+            return None
+    return flat.reshape(nx, ny)
+
+
 def marker_counts(
     hierarchy: AMRHierarchy, *coordinates: Any, levels: int
 ) -> dict[int, np.ndarray]:
@@ -522,9 +543,11 @@ def marker_counts(
         return counts
     # one histogram on the finest level; a coarser cell is the sum of its fine cells
     top = levels - 1
-    edges = [hierarchy.node_positions(top, axis) for axis in range(points.shape[0])]
-    found, _ = np.histogramdd(points.T, bins=edges)
-    mine = np.ascontiguousarray(found)
+    mine = _count_markers_2d(hierarchy, points, top)
+    if mine is None:
+        edges = [hierarchy.node_positions(top, axis) for axis in range(points.shape[0])]
+        found, _ = np.histogramdd(points.T, bins=edges)
+        mine = np.ascontiguousarray(found)
     everyone = np.empty_like(mine)
     hierarchy.comm.Allreduce(mine, everyone, op=MPI.SUM)
     for level in range(top, -1, -1):
