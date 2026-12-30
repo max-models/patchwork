@@ -30,7 +30,7 @@ from patchwork.solvers.backends import (
     _superlu,
 )
 from patchwork.solvers.nodal_poisson import NodalPoisson
-from patchwork.spaces.boundaries import Dirichlet, Neumann
+from patchwork.spaces.boundaries import Dirichlet, Neumann, _evaluate
 from patchwork.spaces.nodes import CompositeNodes
 
 if TYPE_CHECKING:
@@ -173,6 +173,65 @@ class _AveragedLU:
         ]
 
 
+class _CoupledLU:
+    """The LU of a surface average whose coupling to the unknowns is a general sparse matrix.
+
+    Used on refined hierarchies, where the interpolation of hanging nodes mixes the
+    unknowns of a surface and its neighbours: ``coupling`` is the transposed interpolation
+    of the reaction weights, one column per surface with a non-zero weight. The average
+    unknowns of the joint system are eliminated by the LU. On the device
+    `FluxSurfacePoisson` copies the right-hand side to the host and back, as the
+    factorization is a host sparse LU.
+    """
+
+    device = False
+
+    def __init__(
+        self,
+        matrix: sparse.csr_matrix,
+        coupling: sparse.csr_matrix,
+        total: np.ndarray,
+        average_rhs: np.ndarray,
+    ) -> None:
+        """Factorize the joint matrix of ``matrix``, its coupling to the averages and ``total``.
+
+        ``average_rhs`` is the right-hand side of the average unknowns from the prescribed
+        values on the Dirichlet faces.
+        """
+        self._size = int(np.shape(matrix)[0])
+        self._surfaces = int(total.size)
+        self._average_rhs = np.asarray(average_rhs, dtype=float)
+        if self._surfaces:
+            joint = sparse.bmat(
+                [
+                    [matrix, -coupling],
+                    [-coupling.T.tocsr(), sparse.diags(total)],
+                ]
+            )
+        else:
+            joint = matrix
+        self._factor = _superlu(sparse.csc_matrix(joint))
+
+    def _solve_host(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """Solve on the host, with the averages' right-hand sides."""
+        if self._surfaces:
+            trailing = right_hand_side.shape[1:]
+            rest = np.broadcast_to(
+                self._average_rhs.reshape((self._surfaces, *[1] * len(trailing))),
+                (self._surfaces, *trailing),
+            )
+            right_hand_side = np.concatenate([right_hand_side, rest])
+        return self._factor.solve(right_hand_side)[: self._size]
+
+    def solve(self, right_hand_side: Any) -> Any:
+        """The potential at the unknowns, for ``(n,)`` or ``(n, count)`` values."""
+        if xp.is_gpu(right_hand_side):
+            module = xp.get_array_module(right_hand_side)
+            host = xp.to_numpy(right_hand_side)
+            return module.asarray(self._solve_host(host))
+        return self._solve_host(np.asarray(right_hand_side))
+
+
 class _SaturatedLU(_AveragedLU):
     """The LU of the operator whose polarization is ``K (1 + C K)^-1``, times ``1 + K C``.
 
@@ -247,12 +306,89 @@ class _AveragedBackend(Backend):
         weight: np.ndarray,
         limit: np.ndarray | None = None,
         averaged: bool = True,
+        refined: bool = False,
     ) -> None:
         self._surface, self._weight, self._limit = surface, weight, limit
         self._averaged = averaged
+        self._refined = refined
 
-    def setup(self, system: LinearSystem) -> _AveragedLU | _SaturatedLU:
+    def _coupling(
+        self, system: LinearSystem
+    ) -> tuple[sparse.csr_matrix, np.ndarray, np.ndarray]:
+        """The coupling of every surface average to the unknowns of ``system``.
+
+        The weight of a hanging node joins the unknowns its interpolation reads, so
+        that the average is that of the conforming field; a surface without any weight
+        on the unknowns is left out. Also returns the averages' right-hand side from the
+        values prescribed on the Dirichlet faces.
+        """
+        nodes = system.nodes
+        free = system.unknowns
+        count = int(nodes.num_nodes)
+        if not self._averaged:
+            return (
+                sparse.csr_matrix((free.size, 0)),
+                np.zeros(0),
+                np.zeros(0),
+            )
+        fixed = np.zeros(count, dtype=bool)
+        values = np.zeros(count)
+        decided = np.zeros(count, dtype=bool)
+        coordinates = nodes.coordinates.T
+        for face, condition in system.faces.items():
+            if not isinstance(condition, Dirichlet):
+                continue
+            on_face = nodes.face_nodes(face)
+            fixed[on_face] = True
+            chosen = on_face[~decided[on_face]]
+            values[chosen] = _evaluate(condition.value, *coordinates[:, chosen])
+            decided[chosen] = True
+        fixed &= ~nodes.hanging
+        fixed_values = np.where(fixed, values, 0.0)
+        weights = np.where(fixed, 0.0, self._weight)
+        surfaces = int(self._surface.max()) + 1
+        totals = np.bincount(self._surface, weights=weights, minlength=surfaces)
+        active = totals > 0.0
+        columns_of = np.full(surfaces, -1, dtype=np.int64)
+        columns_of[active] = np.arange(int(active.sum()), dtype=np.int64)
+        total = totals[active]
+        place = np.full(count, -1, dtype=np.int64)
+        place[free] = np.arange(free.size, dtype=np.int64)
+        rows = [place[free]]
+        columns = [columns_of[self._surface[free]]]
+        data = [weights[free]]
+        hanging = np.flatnonzero(nodes.hanging)
+        reduction = nodes.reduction.tocsr()
+        if hanging.size:
+            chosen = reduction[hanging]
+            lengths = np.diff(chosen.indptr)
+            which = np.repeat(np.arange(hanging.size), lengths)
+            target = place[chosen.indices]
+            keep = target >= 0
+            rows.append(target[keep])
+            columns.append(columns_of[self._surface[hanging[which[keep]]]])
+            data.append(chosen.data[keep] * weights[hanging[which[keep]]])
+        coupling = sparse.csr_matrix(
+            sparse.coo_matrix(
+                (np.concatenate(data), (np.concatenate(rows), np.concatenate(columns))),
+                shape=(free.size, total.size),
+            )
+        )
+        coupling.sum_duplicates()
+        coupling.eliminate_zeros()
+        conforming_fixed = reduction @ fixed_values
+        average_rhs = np.bincount(
+            self._surface,
+            weights=weights * conforming_fixed,
+            minlength=surfaces,
+        )[active]
+        return coupling, total, average_rhs
+
+    def setup(self, system: LinearSystem) -> _AveragedLU | _SaturatedLU | _CoupledLU:
         """Factorize the operator of ``system`` with the averages."""
+        if self._refined:
+            coupling, total, average_rhs = self._coupling(system)
+            return _CoupledLU(system.matrix, coupling, total, average_rhs)
         rows = system.unknowns
         given = system.matrix, self._surface[rows], self._weight[rows], self._averaged
         if self._limit is None:
@@ -275,9 +411,9 @@ class _AveragedBackend(Backend):
         r"where $\kappa$ is constant on a surface, as $n_0$ and $T_e$ are, $\langle\phi\rangle$ is the usual average over the volume between two surfaces; else $\kappa$ weights it, so that the reaction has no net charge on any surface and the operator stays symmetric",
         r"$K$ is the stiffness of the bilinear elements with $2\pi R\,\varepsilon$ at the cell centres, the other terms are lumped on the nodes",
         r"with `saturation` the matrix is multiplied by $1 + K\Lambda^{-1}$, which keeps its stencil but not its symmetry, and the end surfaces are grounded or without flux; the Padé form is within 7 % of $1 - \Gamma_0$ at any wavelength",
-        "one level: the average over a surface does not cross refined patches",
+        "refined patches use the average of the conforming field: the weights of hanging nodes join the nodes they interpolate from; a surface that exists only in a part of the domain is averaged there",
         "at least one of the two end surfaces has a prescribed potential",
-        "every rank solves the whole plane, on the host by a sparse LU, on a device by a block LU over the surfaces",
+        "every rank solves the whole plane, on the host by a sparse LU; on a device by a block LU over the surfaces, which needs one level (a refined mesh factorizes on the host)",
     ),
     references=(
         "[Dorland and Hammett, Phys. Fluids B 5, 812 (1993)](https://doi.org/10.1063/1.860934): the electrons do not answer the average over a flux surface",
@@ -312,14 +448,23 @@ class FluxSurfacePoisson:
     mean over the planes with the average, and what every plane differs from it without. A
     plane solved by itself with the average takes a wave $m = 0, n \neq 0$ for a zonal flow.
 
+    Refined hierarchies are supported, with any refinement ratio; ``saturation`` takes
+    one level for now. The average is taken over the conforming field: a hanging node's
+    weight joins the nodes it interpolates from. On a refined mesh ``surface`` numbers
+    the surfaces that have nodes, from the inside; a patch that does not cover the whole
+    periodic axis leaves surfaces that exist only over its part of it, averaged there.
+
     The first `solve` factorizes the operator, every other one costs two triangular solves. CuPy
     charges have factors of their own on the device, with a dense block per surface
-    (``24 surfaces angles^2`` bytes); give all planes in one call there.
+    (``24 surfaces angles^2`` bytes); give all planes in one call there. A refined mesh
+    factorizes on the host and moves device charges there and back.
 
     Attributes:
         nodes: The `CompositeNodes` of the hierarchy.
         volumes: The volume that belongs to every node, over the ring with ``toroidal``.
         surface: The number of the flux surface of every node, from the inside.
+        surface_lattice: The finest-lattice coordinate along the first axis of every
+            surface, in the order of `surface`.
         poisson: The `NodalPoisson` underneath.
     """
 
@@ -365,10 +510,8 @@ class FluxSurfacePoisson:
                 f"second, periodic axis; got {hierarchy.ndim} axes, periodic "
                 f"{tuple(hierarchy.periodic)}"
             )
-        if hierarchy.max_level > 0:
-            raise NotImplementedError(
-                "the average over a flux surface takes one level, not a refined mesh"
-            )
+        if hierarchy.max_level > 0 and saturation is not None:
+            raise NotImplementedError("saturation takes one level, not a refined mesh")
         conditions = {
             face: (faces or {}).get(face, Dirichlet(0.0))
             for face in ("x_lower", "x_upper")
@@ -400,10 +543,13 @@ class FluxSurfacePoisson:
                         "without flux"
                     )
         self.nodes = nodes = CompositeNodes(hierarchy)
-        self.surface = nodes.lattice[:, 0].astype(np.int64)
-        surfaces, around = (int(n) for n in hierarchy.base_shape)
-        if nodes.num_nodes != (surfaces + 1) * around:
+        if nodes.face_pieces("inner")[0].size:
             raise ValueError("the mesh must be the whole rectangle of its two axes")
+        labels, surface = np.unique(
+            nodes.lattice[:, 0].astype(np.int64), return_inverse=True
+        )
+        self.surface = surface.astype(np.int64)
+        self.surface_lattice = labels
         self.toroidal, self.averaged = bool(toroidal), bool(averaged)
         rings, cell_rings = np.ones(nodes.num_nodes), np.ones(len(nodes.cell_corners))
         if self.toroidal:
@@ -430,7 +576,13 @@ class FluxSurfacePoisson:
             faces=conditions,
             coefficient=across * cell_rings,
             reaction=self.reaction * rings,
-            backend=_AveragedBackend(self.surface, self._weight, limit, self.averaged),
+            backend=_AveragedBackend(
+                self.surface,
+                self._weight,
+                limit,
+                self.averaged,
+                refined=hierarchy.max_level > 0,
+            ),
         )
 
     def surface_average(self, values: np.ndarray) -> np.ndarray:
@@ -461,6 +613,20 @@ class FluxSurfacePoisson:
             raise ValueError(
                 f"expected charges on the {self.nodes.num_nodes} nodes, got {charge.shape}"
             )
+        solver = self.poisson.solver
+        hanging = (
+            np.flatnonzero(self.nodes.hanging) if self.nodes.hanging.any() else None
+        )
+        if xp.is_gpu(charge) and hanging is not None:
+            host_charge = xp.to_numpy(charge)
+            found = np.tile(self.poisson._values, (charge.shape[0], 1))
+            if charge.shape[0] and solver is not None:
+                rhs = self.poisson.integral_load @ host_charge.T
+                rhs = rhs + self.poisson._constant[:, None]
+                found[:, self.poisson.free] = solver.solve(rhs).T
+            interpolation = self.nodes.reduction.tocsr()[hanging]
+            found[:, hanging] = found @ interpolation.T
+            return xp.asarray(found)
         fixed, lift, free = (
             self._device.array(name, host) if xp.is_gpu(charge) else host
             for name, host in (
@@ -470,9 +636,15 @@ class FluxSurfacePoisson:
             )
         )
         found = module.tile(fixed, (charge.shape[0], 1))
-        solver = self.poisson.solver
         if charge.shape[0] and solver is not None:
-            found[:, free] = solver.solve((charge[:, free] + lift).T).T
+            if not xp.is_gpu(charge):
+                rhs = self.poisson.integral_load @ charge.T + lift[:, None]
+                found[:, free] = solver.solve(rhs).T
+            else:
+                found[:, free] = solver.solve((charge[:, free] + lift).T).T
+        if hanging is not None and not xp.is_gpu(found):
+            interpolation = self.nodes.reduction.tocsr()[hanging]
+            found[:, hanging] = found @ interpolation.T
         return found
 
     def solve(

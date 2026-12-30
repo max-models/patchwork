@@ -7,6 +7,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `FluxSurfacePoisson` on refined hierarchies, with any per-axis refinement ratio and
+  mapped flux surfaces: the average is that of the conforming field, hanging nodes' weights
+  joining the unknowns they interpolate from. `surface_lattice` gives the finest-lattice
+  coordinate of each surface; `saturation` still takes one level. The refined manufactured
+  torus converges at second order, also with ratio `(3, 2)`.
 - `CutCellGeometry` on mapped hierarchies: body fractions, face apertures, centroids,
   interface measures and marker membership are integrated in the map's logical coordinates
   weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella

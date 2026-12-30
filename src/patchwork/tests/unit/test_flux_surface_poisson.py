@@ -219,6 +219,94 @@ def test_a_charge_constant_on_the_surfaces_gets_no_response() -> None:
     np.testing.assert_allclose(*found, rtol=1e-11, atol=1e-14)
 
 
+def test_a_refined_slab_solves_and_keeps_the_surface_averages_exact() -> None:
+    """A patch across part of the periodic axis, refined in both directions."""
+    mesh = slab((4, 8))
+    mesh.add_patch(level=1, box=((0, 8), (2, 6)))  # full x, partial y
+    solver = FluxSurfacePoisson(
+        mesh,
+        coefficient=lambda x, y: 1.0 + 0.2 * x,
+        reaction=lambda x, y: 2.0 + y,
+        toroidal=False,
+    )
+    count = solver.nodes.num_nodes
+    rng = np.random.default_rng(3)
+    potential = rng.random(count)
+    x = solver.nodes.coordinates[:, 0]
+    # x is constant on a surface, so its average there is x itself
+    average_x = solver.surface_average(x)
+    np.testing.assert_allclose(average_x[solver.surface], x, atol=1e-14)
+    # a linear potential satisfies the reaction-free part and has no average response
+    linear = FluxSurfacePoisson(
+        mesh,
+        coefficient=1.0,
+        reaction=5.0,
+        toroidal=False,
+        faces={"x_lower": Dirichlet(0.0), "x_upper": Dirichlet(1.0)},
+    )
+    found = linear.solve(np.zeros(count))
+    np.testing.assert_allclose(found, x, atol=1e-12)
+    # the weighted mean of the response vanishes on every surface
+    response = solver.response(potential)
+    weighted = np.bincount(solver.surface, weights=solver.volumes * response)
+    np.testing.assert_allclose(weighted, 0.0, atol=1e-11 * solver.volumes.sum())
+    # several planes at once and the unaveraged reaction agree with the one-plane solve
+    single = solver.solve(potential)
+    planes = solver.solve(np.stack([potential, -2.0 * potential]))
+    np.testing.assert_allclose(planes[0], single, atol=1e-12)
+    np.testing.assert_allclose(planes[1], -2.0 * single, atol=1e-12)
+    plain = FluxSurfacePoisson(
+        mesh,
+        coefficient=lambda x, y: 1.0 + 0.2 * x,
+        reaction=lambda x, y: 2.0 + y,
+        toroidal=False,
+        averaged=False,
+    )
+    plain_found = plain.solve(potential)
+    assert np.isfinite(plain_found).all()
+    np.testing.assert_allclose(
+        plain.solve(2.0 * potential), 2.0 * plain_found, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("ratio", [2, (3, 2)], ids=["isotropic", "per-axis"])
+def test_a_refined_flux_surface_solve_is_second_order(ratio) -> None:
+    mapping, given = solovev(), problem()
+    errors = []
+    sizes = (12, 24) if ratio == (3, 2) else (16, 32)
+    for n in sizes:
+        mesh = AMRHierarchy(
+            (n, 4 * n),
+            mapping.bounds,
+            periodic=mapping.periodic,
+            map=mapping,
+            refinement_ratio=ratio,
+        )
+        rs, rt = ratio if isinstance(ratio, tuple) else (ratio, ratio)
+        # a patch over the middle half of the surfaces and the whole angle
+        quarter = rs * (n // 4)
+        mesh.add_patch(level=1, box=((quarter, 3 * quarter), (0, 4 * rt * n)))
+        exact = Dirichlet(given["phi"])
+        solver = FluxSurfacePoisson(
+            mesh,
+            coefficient=given["polarization"],
+            reaction=given["electrons"],
+            faces={"x_lower": exact, "x_upper": exact},
+        )
+        points = solver.nodes.coordinates.T
+        phi = given["phi"](*points)
+        low, high = mapping.bounds[0]
+        finest = int(mesh.level_shape(mesh.max_level)[0])
+        labels = low + solver.surface_lattice * (high - low) / finest
+        average = exact_average(mapping, given["phi"], labels)
+        source = -given["divergence"](*points)
+        source += given["electrons"](*points) * (phi - average[solver.surface])
+        found = solver.solve(source)
+        weights = solver.volumes
+        errors.append(np.sqrt(np.average((found - phi) ** 2, weights=weights)))
+    assert errors[0] / errors[1] > 3.5, errors
+
+
 def test_the_response_has_no_net_charge_on_any_surface() -> None:
     """In the torus, with a reaction that varies along the surfaces, for any potential."""
     solver = FluxSurfacePoisson(
@@ -385,8 +473,8 @@ def test_what_the_solver_refuses() -> None:
         )
     refined = slab((8, 8))
     refined.add_patch(level=1, box=((4, 12), (4, 12)))
-    with pytest.raises(NotImplementedError, match="not a refined mesh"):
-        FluxSurfacePoisson(refined, **given)
+    with pytest.raises(NotImplementedError, match="saturation takes one level"):
+        FluxSurfacePoisson(refined, saturation=1.0, **given)
     with pytest.raises(ValueError, match="second, periodic axis"):
         FluxSurfacePoisson(AMRHierarchy((4, 4)), **given)
     with pytest.raises(ValueError, match="needs R > 0"):
@@ -395,7 +483,7 @@ def test_what_the_solver_refuses() -> None:
 
 DEVICE = """
 import cunumpy as xp, numpy as np
-from patchwork import FluxSurfacePoisson, Dirichlet, Neumann
+from patchwork import AMRHierarchy, FluxSurfacePoisson, Dirichlet, Neumann
 from patchwork.tests.unit.test_flux_surface_poisson import mesh_of, slab, solovev
 torus = mesh_of(solovev(), (12, 40))
 varied = lambda r, z: 3.0 + np.sin(4.0 * r) + z**2
@@ -422,6 +510,22 @@ for mesh, settings in (
     assert all(xp.is_gpu(phi) for phi in found)
     for phi, exact in zip(found, (host, host, host[1])):
         np.testing.assert_allclose(xp.to_numpy(phi), exact, rtol=0, atol=1e-11 * size)
+refined = AMRHierarchy((4, 8), periodic=(False, True))
+refined.add_patch(1, ((0, 8), (2, 6)))
+solver = FluxSurfacePoisson(
+    refined, coefficient=1.0, reaction=2.0, toroidal=False
+)
+source = np.random.default_rng(1).normal(size=solver.nodes.num_nodes)
+host = solver.solve(source)
+size = np.abs(host).max()
+found = solver.solve(xp.to_cupy(source))
+assert xp.is_gpu(found)
+np.testing.assert_allclose(xp.to_numpy(found), host, rtol=0, atol=1e-11 * size)
+planes = solver.solve(xp.to_cupy(np.stack([source, 2.0 * source])))
+assert xp.is_gpu(planes)
+np.testing.assert_allclose(
+    xp.to_numpy(planes), np.stack([host, 2.0 * host]), rtol=0, atol=1e-11 * size
+)
 print("DEVICE_OK")
 """
 
