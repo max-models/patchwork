@@ -7,6 +7,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `CellOperator` on non-orthogonal maps takes hierarchies where a patch leaves a coarse strip
+  one cell wide at a wall, at a corner or beside another patch, as adaptive regrids often
+  make; it refused them. The tangential difference takes the finer or coarser cells across
+  the strip there: exact for linear fields on affine maps, conservative and second order on
+  Colella, core-disc, tokamak, Miller and square-ring maps, also extruded to 3D.
 - The compiled `map_table_geometry` kernel (C++, CUDA and NumPy) evaluates the determinant,
   metric, inverse metric and cofactor of a `TableMap` in one pass over its polynomials:
   `TableMap.cofactor` is 2.2 times faster (120 to 54 ns per point of 100,000), `metric` 1.2
