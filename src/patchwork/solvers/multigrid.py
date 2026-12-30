@@ -101,7 +101,7 @@ from patchwork.solvers.device_cycle import DeviceCycle, fits
 from patchwork.solvers.reuse import LevelChange
 from patchwork.solvers.warm_start import SolutionHistory
 from patchwork.spaces.boundaries import Dirichlet
-from patchwork.spaces.mass import index_type
+from patchwork.spaces.mass import corner_bits, index_type
 from patchwork.spaces.moves import (
     NodeChange,
     columns_of,
@@ -524,17 +524,31 @@ def _unknowns(nodes: CompositeNodes, system: LinearSystem) -> np.ndarray:
     return np.nonzero(keep)[0]
 
 
-def _logical_evaluation(nodes: CompositeNodes, points: np.ndarray) -> sparse.csr_matrix:
-    """``nodes.evaluation`` of logical ``points`` ``(ndim, k)``, without inverting a map."""
+def _logical_evaluation(
+    nodes: CompositeNodes, points: np.ndarray, columns: np.ndarray | None = None
+) -> sparse.csr_matrix:
+    """``nodes.evaluation`` of logical ``points`` ``(ndim, k)``, without inverting a map.
+
+    ``columns`` keeps only those node columns, numbered in that order.
+    """
     leaf, fraction, inside = nodes.point_cells(points, logical=True)
     corners, weights = nodes._corner_weights(leaf, fraction, inside)
-    keep = weights != 0.0
+    if columns is None:
+        keep = weights != 0.0
+        target = corners
+        width = nodes.num_nodes
+    else:
+        place = np.full(nodes.num_nodes, -1, dtype=np.int64)
+        place[columns] = np.arange(columns.size, dtype=np.int64)
+        target = place[corners]
+        keep = (weights != 0.0) & (target >= 0)
+        width = columns.size
     indptr = np.zeros(points.shape[1] + 1, dtype=np.int64)
     np.cumsum(keep.sum(axis=1), out=indptr[1:])
-    integer = index_type(max(nodes.num_nodes, int(indptr[-1])))
+    integer = index_type(max(width, points.shape[1], int(indptr[-1])))
     matrix = sparse.csr_matrix(
-        (weights[keep], corners[keep].astype(integer), indptr.astype(integer)),
-        shape=(points.shape[1], nodes.num_nodes),
+        (weights[keep], target[keep].astype(integer), indptr.astype(integer)),
+        shape=(points.shape[1], width),
     )
     matrix.sum_duplicates()
     return matrix
@@ -548,41 +562,120 @@ def _mapped_keys(lattice: np.ndarray, shape: np.ndarray) -> np.ndarray:
     return keys
 
 
+def _uniform_mapped_prolongation(
+    coarse: CompositeNodes,
+    coarse_unknowns: np.ndarray,
+    fine: CompositeNodes,
+    fine_unknowns: np.ndarray,
+    scale: np.ndarray,
+) -> sparse.csr_matrix | None:
+    """The mapped prolongation of two full uniform nested node lattices.
+
+    Every fine unknown is at a logical lattice point ``lattice / scale`` of the
+    coarse uniform grid, so its multilinear weights come from integer division
+    rather than from `point_cells`. ``None`` if either node set is not the full
+    lattice rectangle (refined patches or gaps).
+    """
+    cshape = np.where(coarse._periodic, coarse._cells, coarse._cells + 1)
+    cshape = np.asarray(cshape, dtype=np.int64)
+    fshape = np.where(fine._periodic, fine._cells, fine._cells + 1)
+    fshape = np.asarray(fshape, dtype=np.int64)
+    if (
+        int(cshape.prod(dtype=np.int64)) != coarse.num_nodes
+        or int(fshape.prod(dtype=np.int64)) != fine.num_nodes
+    ):
+        return None
+    ndim = fine.ndim
+    lattice = np.asarray(fine.lattice[fine_unknowns], dtype=np.int64)
+    quot = lattice // scale
+    rem = lattice % scale
+    for axis in range(ndim):
+        if not fine._periodic[axis]:
+            coarse_cells = int(np.asarray(coarse._cells)[axis])
+            over = quot[:, axis] == coarse_cells
+            if over.any():
+                quot[over, axis] -= 1
+                rem[over, axis] = scale[axis]
+    fraction = rem / scale[None, :]
+    bits = corner_bits(ndim).astype(np.int64)
+    count = lattice.shape[0]
+    width = coarse_unknowns.size
+    place = np.full(coarse.num_nodes, -1, dtype=np.int64)
+    place[coarse_unknowns] = np.arange(width, dtype=np.int64)
+    corners_per = 1 << ndim
+    weights = np.empty((count, corners_per))
+    columns = np.empty((count, corners_per), dtype=np.int64)
+    for b in range(corners_per):
+        weight = np.ones(count)
+        flat = np.zeros(count, dtype=np.int64)
+        for axis in range(ndim):
+            high = int(bits[b, axis])
+            index = quot[:, axis] + high
+            if coarse._periodic[axis]:
+                cells = int(np.asarray(coarse._cells)[axis])
+                index = np.where(index >= cells, index - cells, index)
+            flat = flat * int(cshape[axis]) + index
+            weight *= fraction[:, axis] if high else 1.0 - fraction[:, axis]
+        weights[:, b] = weight
+        columns[:, b] = place[flat]
+    keep = (weights != 0.0) & (columns >= 0)
+    indptr = np.zeros(count + 1, dtype=np.int64)
+    np.cumsum(keep.sum(axis=1), out=indptr[1:])
+    integer = index_type(max(width, count, int(indptr[-1])))
+    matrix = sparse.csr_matrix(
+        (weights[keep], columns[keep].astype(integer), indptr.astype(integer)),
+        shape=(count, width),
+    )
+    matrix.sum_duplicates()
+    return matrix
+
+
 def _mapped_prolongation(
     coarse: CompositeNodes,
     coarse_unknowns: np.ndarray,
     fine: CompositeNodes,
     fine_unknowns: np.ndarray,
-    filled: sparse.csr_matrix,
+    filled: sparse.csr_matrix | None,
 ) -> sparse.csr_matrix:
     """`prolongation` on a mapped hierarchy: shared nodes keep their value.
 
     A fine unknown at a coarse unknown is that coarse unknown alone; only the
     other fine unknowns are evaluated at their logical positions. Falls back to
     evaluating every fine unknown if the lattices are not nested on the same grid.
+    ``filled`` is ``None`` when the coarse reduction is the identity (no hanging
+    nodes), so only the coarse unknowns are evaluated.
     """
-    if 2 * coarse_unknowns.size < fine_unknowns.size:
+
+    def at_rows(rows: np.ndarray | None) -> sparse.csr_matrix:
+        chosen = fine_unknowns if rows is None else fine_unknowns[rows]
         logical = (
-            fine._origin[:, None]
-            + fine.lattice[fine_unknowns].T * fine._spacing[:, None]
+            fine._origin[:, None] + fine.lattice[chosen].T * fine._spacing[:, None]
         )
+        if filled is None:
+            return _logical_evaluation(coarse, logical, coarse_unknowns)
         return sparse.csr_matrix(_logical_evaluation(coarse, logical) @ filled)
+
+    if filled is not None and 2 * coarse_unknowns.size < fine_unknowns.size:
+        return at_rows(None)
     steps = coarse._spacing / fine._spacing
     whole = np.rint(steps)
     scale = whole.astype(np.int64)
     shape = np.asarray(fine._cells, dtype=np.int64) + 1
-    if not (
+    nested = bool(
         np.all(np.abs(steps - whole) < 1.0e-9)
         and np.all(whole > 0.0)
         and np.array_equal(np.asarray(coarse._cells) * scale, fine._cells)
         and np.array_equal(coarse._origin, fine._origin)
         and int(shape.prod(dtype=np.int64)) < (1 << 62)
-    ):
-        logical = (
-            fine._origin[:, None]
-            + fine.lattice[fine_unknowns].T * fine._spacing[:, None]
+    )
+    if nested and filled is None:
+        uniform = _uniform_mapped_prolongation(
+            coarse, coarse_unknowns, fine, fine_unknowns, scale
         )
-        return sparse.csr_matrix(_logical_evaluation(coarse, logical) @ filled)
+        if uniform is not None:
+            return uniform
+    if 2 * coarse_unknowns.size < fine_unknowns.size or not nested:
+        return at_rows(None)
     fine_keys = _mapped_keys(fine.lattice[fine_unknowns], shape)
     coarse_keys = _mapped_keys(coarse.lattice[coarse_unknowns] * scale, shape)
     ordered = bool(coarse_keys.size < 2 or (np.diff(coarse_keys) > 0).all())
@@ -602,11 +695,7 @@ def _mapped_prolongation(
     data = [np.ones(int(match.sum()))]
     unmatched = np.flatnonzero(~match)
     if unmatched.size:
-        logical = (
-            fine._origin[:, None]
-            + fine.lattice[fine_unknowns[unmatched]].T * fine._spacing[:, None]
-        )
-        rest = sparse.csr_matrix(_logical_evaluation(coarse, logical) @ filled)
+        rest = at_rows(unmatched)
         rest.sort_indices()
         counts = np.diff(rest.indptr)
         rows.append(np.repeat(unmatched, counts))
@@ -629,11 +718,11 @@ def _prolongation_with(
     filled: sparse.csr_matrix | None,
 ) -> sparse.csr_matrix:
     """The prolongation matrix from the coarse function ``filled``."""
-    assert filled is not None
     if fine.mapped and coarse.mapped and fine.hierarchy.map is coarse.hierarchy.map:
         return _mapped_prolongation(
             coarse, coarse_unknowns, fine, fine_unknowns, filled
         )
+    assert filled is not None
     points = fine.coordinates[fine_unknowns].T
     return sparse.csr_matrix(coarse.evaluation(points) @ filled)
 
@@ -654,9 +743,17 @@ def prolongation(
     On a mapped hierarchy the fine unknowns' logical positions are their lattice
     positions, so no map is inverted.
     """
-    if filled is None:
-        filled = coarse.reduction[:, coarse_unknowns]
-    matrix = _prolongation_with(coarse, coarse_unknowns, fine, fine_unknowns, filled)
+    mapped = (
+        fine.mapped and coarse.mapped and fine.hierarchy.map is coarse.hierarchy.map
+    )
+    if filled is None and mapped and not coarse.hanging.any():
+        matrix = _prolongation_with(coarse, coarse_unknowns, fine, fine_unknowns, None)
+    else:
+        if filled is None:
+            filled = coarse.reduction[:, coarse_unknowns]
+        matrix = _prolongation_with(
+            coarse, coarse_unknowns, fine, fine_unknowns, filled
+        )
     # the round-off weights of a fine node on a coarse one would widen the stencils
     matrix.data[np.abs(matrix.data) < ROUND_OFF_WEIGHT] = 0.0
     matrix.eliminate_zeros()

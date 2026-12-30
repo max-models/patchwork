@@ -1336,6 +1336,15 @@ class NodalPoisson:
         self, rows: tuple[np.ndarray, sparse.csr_matrix] | None = None
     ) -> None:
         """Set the rows ``T^T A T`` of the unknowns that this rank holds, and their walls."""
+        if self._extension is None and not self._has_hanging and not self._embedded:
+            # no hanging nodes or bodies: T is the identity, so the reduced rows
+            # are this rank's rows of the operator themselves
+            operator, _ = self._operator(self._cells)
+            held = sparse.csr_matrix(operator[self.rows])
+            self._wall = sparse.csr_matrix((self.rows.size, 1))
+            self.stiffness = held[:, self._unknowns].tocsr()
+            self._stiffness_lift = held[:, self._fixed_nodes].tocsr()
+            return
         mine, pick = self._rows_of_unknowns() if rows is None else rows
         operator, wall = self._operator(self._cells)
         extension = self.nodes.reduction if self._extension is None else self._extension
