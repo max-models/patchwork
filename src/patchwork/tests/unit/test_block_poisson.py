@@ -435,6 +435,8 @@ def test_the_block_multigrid_graph_gives_the_gpu_solution(periodic: bool) -> Non
     assert xp.is_gpu(device)
     if not periodic:
         assert system._graph is not None and system._graph[0].captured
+        assert system._cg is not None
+        assert system._cg["down"].captured and system._cg["up"].captured
     assert system._coarsest.on_device
     np.testing.assert_allclose(
         xp.to_numpy(device), expected, rtol=0, atol=1e-8 * abs(expected).max()
@@ -450,6 +452,55 @@ def test_the_block_multigrid_graph_gives_the_gpu_solution(periodic: bool) -> Non
         expected_other,
         rtol=0,
         atol=1e-8 * abs(expected_other).max(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("shape", "coarsest_nodes", "levels"), [((33, 33), 2000, 1), ((65, 65), 300, 3)]
+)
+def test_the_block_multigrid_captures_its_device_cg(
+    shape: tuple[int, ...], coarsest_nodes: int, levels: int
+) -> None:
+    """One rank on the real GPU: each CG step is two captured graphs, one or more levels."""
+    cupy = pytest.importorskip("cupy")
+    if "fake" in cupy.__version__:
+        pytest.skip("cunumpy's fake CuPy makes no CUDA graphs")
+    try:
+        if not cupy.cuda.runtime.getDeviceCount():
+            pytest.skip("no CUDA device")
+    except cupy.cuda.runtime.CUDARuntimeError:
+        pytest.skip("no CUDA device")
+    if not xp.is_gpu(xp.zeros(1)):
+        pytest.skip("run with CUNUMPY_BACKEND=cupy")
+    from scipy.sparse.linalg import spsolve
+
+    faces = {
+        "x_lower": Dirichlet(0.5),
+        "x_upper": Dirichlet(-0.5),
+        "y_lower": Dirichlet(0.5),
+        "y_upper": Neumann(-0.2),
+    }
+    block = BlockPoisson(
+        _layout(shape),
+        ((0.0, 1.0), (0.0, 1.0)),
+        faces=faces,
+        backend=BlockMultigridBackend(coarsest_nodes=coarsest_nodes),
+    )
+    system = block.system
+    assert len(system.levels) == levels
+    x, y = np.meshgrid(
+        np.linspace(0, 1, shape[0]), np.linspace(0, 1, shape[1]), indexing="ij"
+    )
+    source = np.exp(-((x - 0.4) ** 2 + (y - 0.6) ** 2) / 0.02)
+    result = block.solve(xp.asarray(source))
+    assert xp.is_gpu(result)
+    assert system._cg is not None
+    assert system._cg["down"].captured and system._cg["up"].captured
+    expected = spsolve(
+        block.matrix.tocsc(), np.asarray(block.right_hand_side(source)).ravel()
+    ).reshape(shape)
+    np.testing.assert_allclose(
+        xp.to_numpy(result), expected, rtol=0, atol=1e-8 * abs(expected).max()
     )
 
 

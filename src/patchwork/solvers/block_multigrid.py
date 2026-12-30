@@ -925,7 +925,7 @@ class _Coarsest:
     assumptions=(
         "a uniform grid split into blocks (an mpiarray layout); the rows reach the next nodes only (a coarse level's up to two)",
         "a level is coarsened while every block keeps a node along every axis and it has more than COARSEST_NODES nodes",
-        "every vector the size of a block; on the device with CuPy (one rank: dense coarsest inverse and down/up CUDA graphs, else the coarsest solve on the host)",
+        "every vector the size of a block; on the device with CuPy (one rank: dense coarsest inverse and captured down/up CUDA graphs and CG steps, else the coarsest solve on the host)",
         "point (Jacobi) smoothing: strong anisotropy slows it down",
     ),
     references=(
@@ -1013,6 +1013,7 @@ class BlockMultigrid:
         self._graph: Any = None
         self._graph_checked = False
         self._work: Any = None
+        self._cg: dict[str, Any] | None = None
 
     @staticmethod
     def _dot(a: Any, b: Any) -> Any:
@@ -1142,18 +1143,137 @@ class BlockMultigrid:
             self._directions[device] = module.zeros(int(np.prod(stencil.box)))
         return self._directions[device]
 
+    def _build_device_cg(self, module: Any) -> dict[str, Any]:
+        """The buffers of the captured device CG and its two captured steps.
+
+        A step is split at the coarsest product: the product and the descent of
+        the V-cycle (one graph), then the coarsest product on the host stream,
+        then the ascent and the direction update (a second graph).
+        """
+        level = self.levels[0]
+        stencil = level.stencil
+        size = level.rows.local
+        single = len(self.levels) == 1
+        if not single:
+            self._device_graph(module.zeros(size))  # the V-cycle's buffers
+        box = self._direction_box(True)
+        image = level.buffer("image", True)
+        zero = module.zeros(())
+        state: dict[str, Any] = {
+            "single": single,
+            "box": box,
+            "x": module.zeros(size),
+            "residual": module.zeros(size),
+            "direction": module.zeros(size),
+            "z": module.zeros(size) if single else self._graph_output,
+            "image": image,
+            "product": module.zeros(size),
+            "update": module.zeros(size),
+            "rz": zero,
+            "curvature": zero.copy(),
+            "rr": zero.copy(),
+            "next_rz": zero.copy(),
+            "alpha": zero.copy(),
+            "beta": zero.copy(),
+        }
+        x, residual, direction = state["x"], state["residual"], state["direction"]
+        product, update = state["product"], state["update"]
+        rz, curvature = state["rz"], state["curvature"]
+        rr, next_rz = state["rr"], state["next_rz"]
+        alpha, beta = state["alpha"], state["beta"]
+        z = state["z"]
+
+        def down() -> None:
+            """The product, the alpha update and the descent to the coarsest level."""
+            stencil.product(box, image)
+            xp.multiply(direction, image, out=product)
+            xp.sum(product, out=curvature)
+            xp.divide(rz, curvature, out=alpha)
+            xp.multiply(alpha, direction, out=update)
+            xp.add(x, update, out=x)
+            xp.multiply(alpha, image, out=update)
+            xp.subtract(residual, update, out=residual)
+            if not single:
+                self._graph_input[...] = residual
+                self._graph_step_down()
+
+        def up() -> None:
+            """The ascent, the dot products and the beta update of the direction."""
+            if not single:
+                self._graph_step_up()
+            xp.multiply(residual, residual, out=product)
+            xp.sum(product, out=rr)
+            xp.multiply(residual, z, out=product)
+            xp.sum(product, out=next_rz)
+            xp.divide(next_rz, rz, out=beta)
+            xp.multiply(beta, direction, out=update)
+            xp.add(z, update, out=direction)
+            interior = stencil.interior(box)
+            interior[...] = direction.reshape(interior.shape)
+            rz[...] = next_rz
+
+        state["down"] = xp.cuda.capture_graph(down)
+        state["up"] = xp.cuda.capture_graph(up)
+        return state
+
+    def _device_conjugate_gradients(self, b: Any, x: Any, reference: float) -> Any:
+        """Preconditioned CG on the device with every step two CUDA graphs.
+
+        One rank, a dense coarsest inverse and no ghost exchange: the scalars of
+        the recurrence stay on the device and the host reads only ``r @ r`` once
+        per iteration, for the convergence test.
+        """
+        module = xp.get_array_module(b)
+        if self._cg is None:
+            self._cg = self._build_device_cg(module)
+        state = self._cg
+        stencil, box = self.levels[0].stencil, state["box"]
+        x_buf = state["x"]
+        residual = state["residual"]
+        direction = state["direction"]
+        x_buf[...] = x
+        residual[...] = b - self.product(x_buf)
+        direction[...] = self._precondition_direct(residual)
+        interior = stencil.interior(box)
+        interior[...] = direction.reshape(interior.shape)
+        rr, rz = self._sum(
+            self._dot(residual, residual), self._dot(residual, direction)
+        )
+        if self._converged(0, float(np.sqrt(rr)), reference):
+            return x_buf.copy()
+        state["rz"][...] = rz
+        down, up = state["down"], state["up"]
+        for iteration in range(1, self.max_iterations + 1):
+            down.launch()
+            if state["single"]:
+                state["z"][...] = self._coarsest.solve(residual)
+            else:
+                last = self.levels[-1]
+                solution = self._coarsest.solve(last.buffer("rhs", True))
+                target = last.stencil.interior(last.stencil.boxes(True)[0])
+                target[...] = solution.reshape(target.shape)
+            up.launch()
+            if self._converged(
+                iteration, float(np.sqrt(float(state["rr"]))), reference
+            ):
+                return x_buf.copy()
+        raise self._failed()
+
     def _conjugate_gradients(self, b: Any, x: Any, reference: float) -> Any:
         """Preconditioned CG from ``x``.
 
         The vector updates of a step are ``block_cg`` passes, which also keep
         the direction in a box of the finest level: its product needs only the
-        ghost cells.
+        ghost cells. On the device of one rank with a dense coarsest inverse,
+        the whole step is two captured graphs (`_device_conjugate_gradients`).
         """
         from patchwork.kernels.block_cg import kernel
 
         level = self.levels[0]
         stencil = level.stencil
         device = bool(xp.is_gpu(b))
+        if device and self._graph_capable() and self._coarsest.on_device:
+            return self._device_conjugate_gradients(b, x, reference)
         shape, ghost = stencil._arguments(device)[:2]
         box = self._direction_box(device)
         image = level.buffer("image", device)
