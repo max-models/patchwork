@@ -566,6 +566,101 @@ def test_a_non_orthogonal_cell_operator_converges_with_other_refinement_ratios(
     assert errors[0] / errors[1] > 3.5
 
 
+@pytest.mark.parametrize("ratio", [2, (2, 3)], ids=["2", "2x3"])
+def test_a_non_orthogonal_cell_operator_converges_with_a_one_cell_coarse_strip(
+    ratio: int | tuple[int, int],
+) -> None:
+    """A patch leaving one coarse cell at each wall keeps second order."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(0.7 * x + 0.3 * y)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return ((0.7**2 + 0.3**2) + 1.0) * exact(x, y)
+
+    x_ratio, y_ratio = (ratio, ratio) if isinstance(ratio, int) else ratio
+    errors = []
+    for n in (8, 16):
+        mesh = AMRHierarchy(
+            (n, n),
+            ((0.0, 1.0), (0.0, 1.0)),
+            refinement_ratio=ratio,
+            map="colella",
+        )
+        mesh.add_patch(
+            level=1,
+            box=((x_ratio, (n - 1) * x_ratio), (0, n * y_ratio)),
+        )
+        faces = {f"{a}_{e}": Dirichlet(exact) for a in "xy" for e in ("lower", "upper")}
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(points[:, 0], points[:, 1])
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.5
+
+
+@pytest.mark.parametrize("name", ["colella", "core_disc", "tokamak"])
+def test_a_non_orthogonal_cell_operator_solves_after_adaptive_regrid(name: str) -> None:
+    """Regridding a non-orthogonal map to a one-cell coarse strip keeps second order."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(0.7 * x + 0.3 * y)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return ((0.7**2 + 0.3**2) + 1.0) * exact(x, y)
+
+    errors = []
+    for n in (12, 24):
+        mesh = AMRHierarchy((n, n), ((0.0, 1.0), (0.0, 1.0)), map=name)
+        mesh.allocate_field("u", halo=1)
+        for patch in mesh.patches:
+            patch.field("u").local[...] = 2.0
+        points = np.meshgrid(
+            *((np.arange(k) + 0.5) / n for k in mesh.level_shape(0)), indexing="ij"
+        )
+        refined = mesh.regrid({0: np.abs(points[0] - 0.5) < 0.36})
+        assert refined.max_level == 1
+        faces = {f"{a}_{e}": Dirichlet(exact) for a in "xy" for e in ("lower", "upper")}
+        solver = CellOperator(refined, reaction=1.0, faces=faces, backend="lu")
+        assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+        centres = solver.cells.centers
+        difference = solver.solve(source) - exact(centres[:, 0], centres[:, 1])
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.5
+
+
+def test_a_3d_non_orthogonal_cell_operator_converges_with_a_one_cell_coarse_strip() -> (
+    None
+):
+    """A 3D patch leaving one coarse cell at each x wall keeps second order."""
+
+    def exact(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return np.sin(0.2 * x + 0.15 * y + 0.4 * z)
+
+    k2 = 0.2**2 + 0.15**2 + 0.4**2
+
+    def source(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return (k2 + 1.0) * exact(x, y, z)
+
+    errors = []
+    for n in (4, 8):
+        mesh = AMRHierarchy((n, n, n), map="colella")
+        mesh.add_patch(1, ((2, 2 * n - 2), (0, 2 * n), (0, 2 * n)))
+        faces = {face: Dirichlet(exact) for face in faces_of(3)}
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(
+            points[:, 0], points[:, 1], points[:, 2]
+        )
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.5
+
+
 def test_a_non_orthogonal_cell_operator_reuses_geometry(monkeypatch) -> None:
     """A new coefficient and a fresh operator reuse the face geometry."""
     from patchwork.solvers.cell_operator import CellOperator as Operator

@@ -2330,7 +2330,10 @@ class CellOperator:
         the fine face midpoint (the symmetric coarse-fine treatment), so its
         normal equation is the difference of the fine cell and that interpolated
         coarse value over the vector from the interpolated coarse centre to the
-        fine centre. Periodic axes wrap both the face and the tangential stencil.
+        fine centre. A cell without a same-level tangential neighbour along one
+        side averages its finer leaf cells across that face instead, so a
+        one-cell coarse strip at a wall or beside a patch keeps the equation.
+        Periodic axes wrap both the face and the tangential stencil.
         """
         cells = self.cells
         hierarchy = cells.hierarchy
@@ -2387,14 +2390,75 @@ class CellOperator:
             entry_col.append(cells_here[keep])
             entry_weight.append(weights[keep])
 
+        spans = [span_along(cells.span, axis) for axis in range(ndim)]
+        finer_cache: dict[
+            tuple[int, int, int], tuple[np.ndarray, np.ndarray] | None
+        ] = {}
+
+        def finer_side(
+            cell_index: int, other: int, sign: int
+        ) -> tuple[np.ndarray, np.ndarray] | None:
+            """The finer leaf cells across one side of a face, averaged over the face.
+
+            Returns ``(cells, weights)`` with weights summing to one, or ``None``
+            when the side has no finer neighbour.
+            """
+            key = (cell_index, other, sign)
+            if key in finer_cache:
+                return finer_cache[key]
+            if cells.level[cell_index] == hierarchy.max_level:
+                finer_cache[key] = None
+                return None
+            step = spans[other][cell_index]
+            lattice_cell = cells.lattice[cell_index]
+            coordinate = int(lattice_cell[other]) + (step if sign > 0 else -1)
+            size_other = owner.shape[other]
+            result: tuple[np.ndarray, np.ndarray] | None = None
+            if hierarchy.periodic[other]:
+                coordinate %= size_other
+            elif coordinate < 0 or coordinate >= size_other:
+                finer_cache[key] = None
+                return None
+            ranges: list[np.ndarray] = []
+            for axis in range(ndim):
+                if axis == other:
+                    ranges.append(np.array([coordinate], dtype=np.int64))
+                    continue
+                length = int(spans[axis][cell_index])
+                positions = int(lattice_cell[axis]) + np.arange(
+                    length, dtype=np.int64
+                )
+                if hierarchy.periodic[axis]:
+                    positions %= owner.shape[axis]
+                else:
+                    keep = (positions >= 0) & (positions < owner.shape[axis])
+                    positions = positions[keep]
+                if not positions.size:
+                    finer_cache[key] = None
+                    return None
+                ranges.append(positions)
+            neighbours = owner[np.ix_(*ranges)].reshape(-1)
+            neighbours = neighbours[neighbours >= 0]
+            if neighbours.size:
+                unique, counts = np.unique(neighbours, return_counts=True)
+                finer = cells.level[unique] > cells.level[cell_index]
+                if np.any(finer):
+                    unique = unique[finer]
+                    weights = counts[finer].astype(float)
+                    weights /= weights.sum()
+                    result = (unique, weights)
+            finer_cache[key] = result
+            return result
+
         def tangential_side(
             cell: np.ndarray, other: int
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             """The tangential difference and its stencil at each cell's own level.
 
-            Returns the vector across the stencil, its two columns and weights of
-            the field difference, and which cells have no same-level neighbour
-            along ``other`` in either direction.
+            Returns the vector across the stencil, its columns and weights of
+            the field difference, and which cells have no neighbour along
+            ``other`` in either direction. A side without a same-level neighbour
+            uses the average of the finer leaf cells across that face.
             """
             count = cell.size
             tang_cells = np.repeat(cell[:, None], 2, axis=1)
@@ -2457,6 +2521,81 @@ class CellOperator:
                 tang_weights[minus_only, 0] = 1.0
                 tang_cells[minus_only, 1] = minus[minus_only]
                 tang_weights[minus_only, 1] = -1.0
+            need = np.flatnonzero(~(has_plus & has_minus))
+            if need.size:
+                combined: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+                width = 2
+                for position in need:
+                    index = int(position)
+                    global_index = int(cell[index])
+                    plus_terms = None
+                    minus_terms = None
+                    if has_plus[index]:
+                        plus_terms = (
+                            np.array([plus[index]], dtype=np.int64),
+                            np.ones(1),
+                        )
+                    else:
+                        plus_terms = finer_side(global_index, other, 1)
+                    if has_minus[index]:
+                        minus_terms = (
+                            np.array([minus[index]], dtype=np.int64),
+                            np.ones(1),
+                        )
+                    else:
+                        minus_terms = finer_side(global_index, other, -1)
+                    if plus_terms is not None and minus_terms is not None:
+                        plus_cells, plus_weights = plus_terms
+                        minus_cells, minus_weights = minus_terms
+                        columns = np.concatenate((plus_cells, minus_cells))
+                        weights = np.concatenate((plus_weights, -minus_weights))
+                        vector = (
+                            plus_weights @ cells.centers[plus_cells]
+                            - minus_weights @ cells.centers[minus_cells]
+                        )
+                    elif plus_terms is not None:
+                        plus_cells, plus_weights = plus_terms
+                        columns = np.concatenate(
+                            (plus_cells, np.array([global_index], dtype=np.int64))
+                        )
+                        weights = np.concatenate((plus_weights, np.array([-1.0])))
+                        vector = (
+                            plus_weights @ cells.centers[plus_cells]
+                            - cells.centers[global_index]
+                        )
+                    elif minus_terms is not None:
+                        minus_cells, minus_weights = minus_terms
+                        columns = np.concatenate(
+                            (minus_cells, np.array([global_index], dtype=np.int64))
+                        )
+                        weights = np.concatenate((-minus_weights, np.array([1.0])))
+                        vector = (
+                            cells.centers[global_index]
+                            - minus_weights @ cells.centers[minus_cells]
+                        )
+                    else:
+                        difference[position] = 0.0
+                        tang_cells[position] = 0
+                        tang_weights[position] = 0.0
+                        missing[position] = True
+                        continue
+                    missing[position] = False
+                    difference[position] = vector
+                    width = max(width, columns.size)
+                    combined.append((position, columns, weights, vector))
+                if combined:
+                    cells_width = np.zeros((count, width), dtype=np.int64)
+                    weights_width = np.zeros((count, width))
+                    cells_width[:, :2] = tang_cells
+                    weights_width[:, :2] = tang_weights
+                    for position, columns, weights, vector in combined:
+                        cells_width[position] = 0
+                        weights_width[position] = 0.0
+                        cells_width[position, : columns.size] = columns
+                        weights_width[position, : columns.size] = weights
+                        difference[position] = vector
+                    tang_cells = cells_width
+                    tang_weights = weights_width
             return difference, tang_cells, tang_weights, missing
 
         def tangential_face(
@@ -2467,11 +2606,15 @@ class CellOperator:
             high_vec, high_cells, high_weights, high_missing = tangential_side(
                 high, other
             )
-            if np.any(low_missing & high_missing):
-                raise NotImplementedError(
-                    "a non-orthogonal mapped CellOperator needs at least two cells "
-                    "along every axis at each face"
-                )
+            width = max(low_cells.shape[1], high_cells.shape[1])
+            if low_cells.shape[1] < width:
+                pad = width - low_cells.shape[1]
+                low_cells = np.pad(low_cells, ((0, 0), (0, pad)))
+                low_weights = np.pad(low_weights, ((0, 0), (0, pad)))
+            if high_cells.shape[1] < width:
+                pad = width - high_cells.shape[1]
+                high_cells = np.pad(high_cells, ((0, 0), (0, pad)))
+                high_weights = np.pad(high_weights, ((0, 0), (0, pad)))
             both = ~low_missing & ~high_missing
             share_low = np.where(both, 0.5, 1.0) * ~low_missing
             share_high = np.where(both, 0.5, 1.0) * ~high_missing
