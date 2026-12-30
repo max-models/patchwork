@@ -54,9 +54,11 @@ step: `NodalPoisson.set_reaction`, `CompositeMultigrid.update_diagonal`) gets it
 coarse operator from a precomputed linear map of the diagonal change, not from a
 new Galerkin product.
 
-Mapped patches are supported too: the coarse spaces keep their map, so the
-prolongation between levels is the mapped linear interpolation, and a coarse
-base level is halved only while the map's kinks remain cell faces.
+Mapped patches are supported too: the coarse spaces keep their map and their
+patches, shrink the base cells and every patch box together, and coarsen the
+strongly coupled map axes first, so the physical cell aspect ratio approaches
+one on the coarse grids; an axis shrinks only while the map's kinks remain cell
+faces and the patch boxes stay aligned.
 
 A refined patch is a level of the multigrid: the refinement is what the
 coarse levels remove first, so the number of iterations does not grow with
@@ -134,6 +136,11 @@ LINE_POWER_ITERATIONS = 12
 #: The ratio of the strongest lattice-axis coupling to the next one from which the
 #: Chebyshev smoother solves along lines instead of by point Jacobi.
 LINE_ANISOTROPY = 40.0
+
+#: A mapped hierarchy is geometrically coarsened only when its strongest axis couples
+#: more than this times its weakest, and an axis coarsens when its coupling is at least
+#: this fraction of the strongest one: the strong directions coarsen first.
+COARSENING_ANISOTROPY = 4.0
 
 #: The largest padding ratio of the line arrays; more ragged levels keep point smoothing.
 LINE_PADDING = 4.0
@@ -243,42 +250,221 @@ def _rebuilt(
     return new
 
 
-def _halved(hierarchy: AMRHierarchy) -> AMRHierarchy | None:
-    """The base level of ``hierarchy`` coarsened by two; ``None`` if its boxes do not allow it.
+def _kinks_on_faces(
+    hierarchy: AMRHierarchy, coarse_shape: tuple[int, ...], factors: tuple[int, ...]
+) -> bool:
+    """Whether every kink of the map along a coarsened axis is a coarse cell face."""
+    if not hierarchy.mapped:
+        return True
+    kinks: tuple = getattr(hierarchy.map, "kinks", ())
+    for axis, lines in enumerate(kinks):
+        if factors[axis] == 1:
+            continue
+        lower, upper = hierarchy.bounds[axis]
+        for position in lines:
+            index = (position - lower) / (upper - lower) * coarse_shape[axis]
+            if abs(index - round(index)) > 1.0e-9:
+                return False
+    return True
 
-    Every axis must have an even number of cells and keep at least two, and every
-    bound of every base box must be even. Boxes that fill the rectangle may have odd
-    bounds (a grid split over ranks): the coarse level is then one box.
+
+def _coarsened(
+    hierarchy: AMRHierarchy, factors: tuple[int, ...]
+) -> AMRHierarchy | None:
+    """The base level of ``hierarchy`` coarsened by ``factors``; ``None`` if not allowed.
+
+    Every coarsened axis divides the cell count, keeps at least two cells, and divides
+    every bound of every base box. Boxes that fill the rectangle may have odd bounds
+    (a grid split over ranks): the coarse level is then one box. On a mapped hierarchy
+    every kink of the map must still be a cell face of the coarser lattice.
     """
     patches = hierarchy.patches_at_level(0)
     shape = hierarchy.base_shape
-    if any(n % 2 or n < 4 for n in shape):
+    if any(
+        f != 1 and (n % f or n // f < 2) for n, f in zip(shape, factors, strict=True)
+    ):
         return None
     boxes = [patch.box for patch in patches]
     base = [
-        (tuple((lo // 2, hi // 2) for lo, hi in patch.box), patch.ranks)
+        (
+            tuple(
+                (lo // f, hi // f)
+                for (lo, hi), f in zip(patch.box, factors, strict=True)
+            ),
+            patch.ranks,
+        )
         for patch in patches
     ]
-    if any(bound % 2 for box in boxes for pair in box for bound in pair):
+    if any(
+        bound % f
+        for box in boxes
+        for pair, f in zip(box, factors, strict=True)
+        for bound in pair
+        if f != 1
+    ):
         cells = sum(int(np.prod([hi - lo for lo, hi in box])) for box in boxes)
         if cells != int(np.prod(shape)):
             return None
-        base = [(tuple((0, n // 2) for n in shape), patches[0].ranks)]
+        base = [
+            (
+                tuple((0, n // f) for n, f in zip(shape, factors, strict=True)),
+                patches[0].ranks,
+            )
+        ]
     # a graded axis keeps every other base node
     axis_nodes = tuple(
-        None if nodes is None else nodes[::2] for nodes in hierarchy.axis_nodes
+        None if nodes is None else nodes[::f]
+        for nodes, f in zip(hierarchy.axis_nodes, factors, strict=True)
     )
-    coarse_shape = tuple(n // 2 for n in shape)
-    if hierarchy.mapped:
-        # every kink of the map must still be a cell face of the coarser lattice
-        kinks: tuple = getattr(hierarchy.map, "kinks", ())
-        for axis, lines in enumerate(kinks):
-            lower, upper = hierarchy.bounds[axis]
-            for position in lines:
-                index = (position - lower) / (upper - lower) * coarse_shape[axis]
-                if abs(index - round(index)) > 1.0e-9:
-                    return None
+    coarse_shape = tuple(n // f for n, f in zip(shape, factors, strict=True))
+    if not _kinks_on_faces(hierarchy, coarse_shape, factors):
+        return None
     return _rebuilt(hierarchy, coarse_shape, base, [], axis_nodes)
+
+
+def _map_axis_strengths(hierarchy: AMRHierarchy) -> np.ndarray | None:
+    r"""The relative nearest-neighbour coupling of a mapped base level along each axis.
+
+    The finite-volume coupling along an axis is the physical face area over the
+    physical node distance, the integral of $\\det(DF)\\,(DF^{-1}DF^{-\\top})_{aa}$
+    over a logical cell. Sampled at a few cell centres of the base level, it costs a
+    few hundred map evaluations and distinguishes the strong directions of a stretched
+    map (the toroidal axis of a torus, the radial axis of an annulus).
+    """
+    mapping = hierarchy.map
+    if mapping is None:
+        return None
+    shape = np.asarray(hierarchy.base_shape, dtype=int)
+    ndim = shape.size
+    bounds = hierarchy.bounds
+    spans = np.array([upper - lower for lower, upper in bounds], dtype=float)
+    spacing = spans / shape
+    axes = []
+    for axis in range(ndim):
+        count = min(int(shape[axis]), 4)
+        fractions = (np.linspace(0.0, int(shape[axis]) - 1, count) + 0.5) / int(
+            shape[axis]
+        )
+        axes.append(bounds[axis][0] + fractions * spans[axis])
+    grid = np.meshgrid(*axes, indexing="ij")
+    points = tuple(np.ravel(part) for part in grid)
+    try:
+        jacobian = np.asarray(mapping.jacobian(points), dtype=float)
+        jacobian = jacobian.reshape(ndim, ndim, -1).transpose(2, 0, 1)
+        metric = np.einsum("nai,naj->nij", jacobian, jacobian)
+        determinant = np.linalg.det(jacobian)
+        inverse = np.linalg.inv(metric)
+    except (TypeError, ValueError, np.linalg.LinAlgError):
+        return None
+    volume = float(np.prod(spacing))
+    strengths = np.array(
+        [
+            np.mean(determinant * inverse[:, axis, axis]) * volume / spacing[axis] ** 2
+            for axis in range(ndim)
+        ]
+    )
+    if not np.all(np.isfinite(strengths)) or not strengths.max() > 0.0:
+        return None
+    return strengths
+
+
+def _geometrically_coarsened(
+    hierarchy: AMRHierarchy, factors: tuple[int, ...]
+) -> AMRHierarchy | None:
+    """A whole composite hierarchy coarsened by ``factors``, keeping its patches.
+
+    The base cells and every patch box shrink by the same factors along each axis, so
+    the refinement levels and their boxes stay aligned; ``None`` when a box does not
+    divide or a map kink falls off the coarse lattice.
+    """
+    shape = hierarchy.base_shape
+    if any(
+        f != 1 and (n % f or n // f < 2) for n, f in zip(shape, factors, strict=True)
+    ):
+        return None
+    for patch in hierarchy.patches:
+        if patch.level == 0:
+            continue
+        ratio = hierarchy.level_ratio(patch.level)
+        if any(
+            bound % (f * r)
+            for pair, f, r in zip(patch.box, factors, ratio, strict=True)
+            for bound in pair
+            if f != 1
+        ):
+            return None
+    coarse_shape = tuple(n // f for n, f in zip(shape, factors, strict=True))
+    if not _kinks_on_faces(hierarchy, coarse_shape, factors):
+        return None
+
+    def divided(box: Any) -> Any:
+        return tuple(
+            (lo // f, hi // f) for (lo, hi), f in zip(box, factors, strict=True)
+        )
+
+    base = [
+        (divided(patch.box), patch.ranks) for patch in hierarchy.patches_at_level(0)
+    ]
+    patches = [
+        (patch.level, divided(patch.box), patch.ranks)
+        for patch in hierarchy.patches
+        if patch.level > 0
+    ]
+    axis_nodes = tuple(
+        None if nodes is None else nodes[::f]
+        for nodes, f in zip(hierarchy.axis_nodes, factors, strict=True)
+    )
+    return _rebuilt(hierarchy, coarse_shape, base, patches, axis_nodes)
+
+
+def _node_estimate(hierarchy: AMRHierarchy) -> int:
+    """A rough count of the nodes of a hierarchy: its base nodes and its patches' nodes."""
+    count = int(np.prod([n + 1 for n in hierarchy.base_shape]))
+    return count + sum(
+        int(np.prod(patch.node_shape)) for patch in hierarchy.patches if patch.level > 0
+    )
+
+
+def _geometric_coarser_hierarchies(
+    hierarchy: AMRHierarchy, unknowns: int
+) -> list[AMRHierarchy] | None:
+    """The whole mapped hierarchy coarsened anisotropically, keeping its patches.
+
+    Coarsens the strongly coupled axes first while the map stretches the domain, so
+    the physical cell aspect ratio approaches one on the coarse grids and a point
+    smoother works there. Isotropic maps keep the level-dropping sequence; ``None``
+    if the hierarchy is not mapped or cannot coarsen.
+    """
+    if not hierarchy.mapped:
+        return None
+    strengths = _map_axis_strengths(hierarchy)
+    if strengths is None:
+        return None
+    if strengths.max() <= COARSENING_ANISOTROPY * strengths.min():
+        return None
+    ndim = len(strengths)
+    result: list[AMRHierarchy] = []
+    current = hierarchy
+    while _node_estimate(current) > unknowns:
+        strong = strengths >= strengths.max() / COARSENING_ANISOTROPY
+        if not strong.any():
+            strong[:] = True
+        factors = tuple(2 if flag else 1 for flag in strong)
+        coarser = _geometrically_coarsened(current, factors)
+        if coarser is None and not all(factor == 2 for factor in factors):
+            factors = (2,) * ndim
+            coarser = _geometrically_coarsened(current, factors)
+        if coarser is None:
+            break
+        for axis in range(ndim):
+            if factors[axis] == 2:
+                strengths[axis] /= 2.0
+                for other in range(ndim):
+                    if other != axis:
+                        strengths[other] *= 2.0
+        result.append(coarser)
+        current = coarser
+    return result or None
 
 
 def without_finest(hierarchy: AMRHierarchy, top: int) -> AMRHierarchy:
@@ -298,7 +484,7 @@ def coarser_hierarchies(
     """The hierarchies of the coarse spaces of the multigrid, from the finest down.
 
     First ``hierarchy`` without its finest level, then without the next, down
-    to its base level; then the base level coarsened by two (`_halved`)
+    to its base level; then the base level coarsened by two (`_coarsened`)
     while it has more than ``unknowns`` nodes and its boxes allow it.
     ``hierarchy`` itself is not in the list.
     """
@@ -307,12 +493,26 @@ def coarser_hierarchies(
     ]
     current = result[-1] if result else hierarchy
     while int(np.prod([n + 1 for n in current.base_shape])) > unknowns:
-        coarser = _halved(current)
+        coarser = _coarsened(current, (2,) * len(current.base_shape))
         if coarser is None:
             break
         result.append(coarser)
         current = coarser
     return result
+
+
+def multigrid_hierarchies(
+    hierarchy: AMRHierarchy, unknowns: int = COARSEST_UNKNOWNS
+) -> list[AMRHierarchy]:
+    """The coarse spaces of the nodal multigrid.
+
+    A stretched mapped hierarchy is coarsened geometrically with its patches kept
+    (`_geometric_coarser_hierarchies`); others use `coarser_hierarchies`.
+    """
+    geometric = _geometric_coarser_hierarchies(hierarchy, unknowns)
+    if geometric is not None:
+        return geometric
+    return coarser_hierarchies(hierarchy, unknowns)
 
 
 def _unknowns(nodes: CompositeNodes, system: LinearSystem) -> np.ndarray:
@@ -1659,7 +1859,15 @@ class CompositeMultigrid(VCycle):
         the last hierarchy (`_lattice_levels`).
         """
         fine, fine_unknowns = system.nodes, np.asarray(system.unknowns)
-        self.hierarchies = coarser_hierarchies(fine.hierarchy, self._coarsest_unknowns)
+        geometric = _geometric_coarser_hierarchies(
+            fine.hierarchy, self._coarsest_unknowns
+        )
+        self._geometric = geometric is not None
+        self.hierarchies = (
+            geometric
+            if geometric is not None
+            else coarser_hierarchies(fine.hierarchy, self._coarsest_unknowns)
+        )
         interpolations: list[sparse.csr_matrix] = []
         for hierarchy in self.hierarchies:
             coarse = CompositeNodes(hierarchy, coarse=True)
@@ -1821,6 +2029,11 @@ class CompositeMultigrid(VCycle):
         #: The nodes and unknowns of the coarse spaces, the finest first: what a
         #: solver on a moved hierarchy takes over.
         self._spaces: list[tuple[CompositeNodes, np.ndarray]] = []
+        #: Whether the coarse spaces are the geometrically coarsened mapped hierarchies.
+        self._geometric = False
+        dropped_move = _moved is not None and getattr(_moved[0], "_geometric", False)
+        if dropped_move:
+            _moved = None
         changes: list[LevelChange] = []
         points: list[np.ndarray] = []
         if _moved is None:
@@ -1856,6 +2069,13 @@ class CompositeMultigrid(VCycle):
         self.coarse_rows: list[int] = []
         if _moved is None:
             self.update(system)
+            if dropped_move and self.interpolations:
+                # a move of a geometrically coarsened mapped hierarchy rebuilds every
+                # coarse operator rather than keeping rows of the old ones
+                self.coarse_rows = [
+                    int(np.shape(level.matrix)[0]) for level in self.levels[1:]
+                ]
+                self.coarse_rows.append(int(np.shape(self._coarsest_operator)[0]))
         else:
             self._take_moved(system, _moved[0], changes, points)
 

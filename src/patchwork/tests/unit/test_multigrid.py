@@ -12,11 +12,14 @@ import pytest
 from patchwork import (
     AMRHierarchy,
     CompositeNodes,
+    CoreDiscMap,
     Dirichlet,
     EmbeddedDirichlet,
     MultigridBackend,
     Neumann,
     NodalPoisson,
+    Shaped,
+    Torus,
 )
 from patchwork.solvers.multigrid import (
     _orphans,
@@ -141,6 +144,38 @@ def test_mapped_coarse_hierarchies_keep_the_map_and_its_kinks() -> None:
         assert all(hierarchy.map is mesh.map for hierarchy in hierarchies)
         assert all(hierarchy.mapped for hierarchy in hierarchies)
         assert hierarchies[-1].base_shape == last
+
+
+def test_a_stretched_map_coarsens_its_strong_axes_and_keeps_patches() -> None:
+    torus = Torus(Shaped(CoreDiscMap(2), major_radius=1.0, minor_radius=0.5))
+    mesh = AMRHierarchy((12, 12, 6), refinement_ratio=2, map=torus)
+    mesh.add_patch(level=1, box=((8, 16), (8, 16), (4, 8)))
+    solver = NodalPoisson(mesh, backend="multigrid")
+    assert [h.base_shape for h in solver.solver.hierarchies] == [(6, 6, 6)]
+    assert all(h.max_level == 1 for h in solver.solver.hierarchies)
+    source = np.cos(3.0 * solver.nodes.coordinates[:, 0])
+    exact = NodalPoisson(mesh).solve(source)
+    assert np.allclose(solver.solve(source), exact, atol=1e-8 * abs(exact).max())
+    assert solver.solver.iterations <= 12
+
+
+def test_a_moved_geometrically_coarsened_mesh_matches_a_fresh_solver() -> None:
+    torus = Torus(Shaped(CoreDiscMap(2), major_radius=1.0, minor_radius=0.5))
+
+    def mesh(box):
+        refined = AMRHierarchy((24, 24, 12), refinement_ratio=2, map=torus)
+        refined.add_patch(level=1, box=box)
+        return refined
+
+    old = NodalPoisson(mesh(((16, 32), (16, 32), (8, 16))), backend="multigrid")
+    assert old.solver._geometric
+    moved = old.rebuild(mesh(((20, 36), (16, 32), (8, 16))))
+    fresh = NodalPoisson(mesh(((20, 36), (16, 32), (8, 16))), backend="multigrid")
+    source = np.cos(3.0 * fresh.nodes.coordinates[:, 0])
+    assert moved.assembled_rows < fresh.assembled_rows
+    assert moved.solver.coarse_rows
+    assert np.allclose(moved.solve(source), fresh.solve(source), atol=1e-8)
+    assert moved.solver.iterations <= fresh.solver.iterations + 1
 
 
 def test_mapped_hierarchies_match_the_lu() -> None:
