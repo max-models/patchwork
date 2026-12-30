@@ -4608,14 +4608,19 @@ class AMRHierarchy:
         module = xp.get_array_module(found)
         on_gpu = xp.is_gpu(found)
         inside = module.flatnonzero(found >= 0)
-        numbers = _patches_with_markers(found[inside], len(patches))
+        all_inside = inside.size == found.size
+        numbers = _patches_with_markers(
+            found if all_inside else found[inside], len(patches)
+        )
         blocks = []
         offset = 0
-        first = np.zeros((len(patches), ndim), dtype=np.int64)  # level index
-        count = np.ones((len(patches), ndim), dtype=np.int64)
-        strides = np.zeros((len(patches), ndim), dtype=np.int64)
+        # axis-major per-patch tables: a marker's row is then one `take` into a
+        # (ndim, markers) array, the contiguous layout the kernels read
+        first = np.empty((ndim, len(patches)), dtype=np.int64)  # level index
+        count = np.ones((ndim, len(patches)), dtype=np.int64)
+        strides = np.zeros((ndim, len(patches)), dtype=np.int64)
         start = np.zeros(len(patches), dtype=np.int64)
-        scale = np.ones((len(patches), ndim))
+        scale = np.ones((ndim, len(patches)))
         for number in numbers.tolist():
             patch = patches[number]
             array = self._array(patch, name)
@@ -4624,7 +4629,7 @@ class AMRHierarchy:
             blocks.append((number, offset, storage))
             stride = 1
             for axis in range(ndim - 1, -1, -1):
-                strides[number, axis] = stride
+                strides[axis, number] = stride
                 stride *= storage.shape[axis]
             begin = offset
             for axis in range(ndim):
@@ -4633,29 +4638,32 @@ class AMRHierarchy:
                 if degree > 1:  # the block of `_patch_block`
                     lower = max(0, -stored)
                     upper = min(upper, patch.node_shape[axis] - stored)
-                first[number, axis] = patch.box[axis][0] + stored + lower
-                count[number, axis] = upper - lower
-                begin += lower * strides[number, axis]
+                first[axis, number] = patch.box[axis][0] + stored + lower
+                count[axis, number] = upper - lower
+                begin += lower * strides[axis, number]
             start[number] = begin
-            scale[number] = 1.0 / np.asarray(self.spacing(patch.level), dtype=float)
+            scale[:, number] = 1.0 / np.asarray(self.spacing(patch.level), dtype=float)
             offset += storage.size
-        owner = found[inside]
+        owner = found if all_inside else found[inside]
         origin = np.asarray(self.lower_bound, dtype=float)
         if on_gpu:
             first, count, strides, start, scale = (
                 module.asarray(a) for a in (first, count, strides, start, scale)
             )
+        scale_m = module.take(scale, owner, axis=1)
+        first_m = module.take(first, owner, axis=1)
         rel = module.empty((ndim, inside.size))
         for axis in range(ndim):
-            rel[axis] = (wrapped[axis][inside] - origin[axis]) * scale[
-                owner, axis
-            ] - first[owner, axis]
+            row = rel[axis]
+            source = wrapped[axis] if all_inside else wrapped[axis][inside]
+            module.subtract(source, origin[axis], out=row)
+            module.multiply(row, scale_m[axis], out=row)
+            module.subtract(row, first_m[axis], out=row)
         return (
             inside,
             rel,
-            # copies, not views: the transpose of one column has a stride Pyccel rejects
-            count[owner].T.copy(),
-            strides[owner].T.copy(),
+            module.take(count, owner, axis=1),
+            module.take(strides, owner, axis=1),
             start[owner],
             blocks,
             offset,
@@ -4765,11 +4773,14 @@ class AMRHierarchy:
                     )
                 return
         found, cell, wrapped = self._cells(flat, logical)
-        wrong = (found >= 0) & (self._owners(found, cell, name) != self.comm.Get_rank())
-        if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):
-            raise ValueError(
-                "markers must be on the rank that owns them (see owner and migrate)"
+        if self.comm.Get_size() > 1:
+            wrong = (found >= 0) & (
+                self._owners(found, cell, name) != self.comm.Get_rank()
             )
+            if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):
+                raise ValueError(
+                    "markers must be on the rank that owns them (see owner and migrate)"
+                )
         if reset:
             for patch in self.local_patches:
                 self._array(patch, name).local_with_halos[...] = 0.0
@@ -4799,8 +4810,15 @@ class AMRHierarchy:
             )
             buffer = module.zeros(total)
             if inside.size:  # Pyccel's slices refuse empty arrays
+                values = charge if inside.size == size else charge[inside]
                 scatter_blocks(
-                    rel, count, stride, base, charge[inside], shape.degree, buffer
+                    rel,
+                    count,
+                    stride,
+                    base,
+                    module.ascontiguousarray(values),
+                    shape.degree,
+                    buffer,
                 )
             for _, offset, storage in blocks:
                 storage += buffer[offset : offset + storage.size].reshape(storage.shape)
@@ -5002,11 +5020,14 @@ class AMRHierarchy:
                     )
                 return values.reshape(shape)
         found, cell, wrapped = self._cells(flat, logical)
-        wrong = (found >= 0) & (self._owners(found, cell, name) != self.comm.Get_rank())
-        if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):
-            raise ValueError(
-                "markers must be on the rank that owns them (see owner and migrate)"
+        if self.comm.Get_size() > 1:
+            wrong = (found >= 0) & (
+                self._owners(found, cell, name) != self.comm.Get_rank()
             )
+            if self.comm.allreduce(int(wrong.sum()), op=MPI.SUM):
+                raise ValueError(
+                    "markers must be on the rank that owns them (see owner and migrate)"
+                )
         values = module.zeros(flat[0].size)
         patches = self.patches
         if _built_in(weights) and weights.degree == 1:  # all patches in one pass
@@ -5034,12 +5055,17 @@ class AMRHierarchy:
             buffer = module.empty(total)
             for _, offset, storage in blocks:
                 buffer[offset : offset + storage.size] = storage.reshape(-1)
-            gathered = module.zeros(inside.size)
+            if inside.size == flat[0].size:
+                values = module.empty(inside.size)
+                gathered = values
+            else:
+                gathered = module.zeros(inside.size)
             if inside.size:  # Pyccel's slices refuse empty arrays
                 gather_blocks(
                     rel, count, stride, base, weights.degree, buffer, gathered
                 )
-            values[inside] = gathered
+            if gathered is not values:
+                values[inside] = gathered
             if times is not None:
                 _share_time(times, patches, found[inside], time.perf_counter() - begin)
             return values.reshape(shape)
