@@ -173,6 +173,33 @@ def test_mapped_hierarchies_match_the_lu() -> None:
         assert multigrid.solver.num_levels >= 2, name
 
 
+def test_the_annulus_takes_line_smoothing() -> None:
+    mesh = AMRHierarchy(base_shape=(32, 32), map="annulus")
+    solver = NodalPoisson(mesh, backend="multigrid")
+    assert solver.solver.levels[0]._lines is not None
+    assert solver.solver.levels[0]._lines.axis == 0
+    assert solver.solver.iterations <= 15
+    source = _source(solver)
+    exact = NodalPoisson(mesh).solve(source)
+    assert np.allclose(solver.solve(source), exact, atol=1e-8 * abs(exact).max())
+    assert solver.solver.iterations <= 15
+
+
+def test_an_isotropic_box_keeps_point_smoothing() -> None:
+    solver = NodalPoisson(_nested(32, 1), backend="multigrid")
+    assert all(level._lines is None for level in solver.solver.levels)
+
+
+def test_a_refined_annulus_takes_line_smoothing() -> None:
+    mesh = _nested(32, 1, map="annulus")
+    solver = NodalPoisson(mesh, backend="multigrid")
+    assert solver.solver.levels[0]._lines is not None
+    source = _source(solver)
+    exact = NodalPoisson(mesh).solve(source)
+    assert np.allclose(solver.solve(source), exact, atol=1e-8 * abs(exact).max())
+    assert solver.solver.iterations <= 20
+
+
 @pytest.mark.parametrize("name", ["annulus", "tokamak", "core_disc"])
 def test_mapped_prolongation_matches_the_physical_inverse_map(name: str) -> None:
     mesh = _nested(24, 1, map=name)
