@@ -27,6 +27,7 @@ from patchwork import (
     CoreDiscMap,
     Dirichlet,
     FluxSurfaceMap,
+    FluxSurfaceTorus,
     IdentityMap,
     MillerMap,
     NodalPoisson,
@@ -100,7 +101,8 @@ def _analytic_map(domain: str, ndim: int):
         return MillerMap(2)
     if domain == "square_ring":
         return SquareRingMap()
-    return FluxSurfaceMap(*_solovev(), ndim=ndim)
+    plane = FluxSurfaceMap(*_solovev())
+    return plane if ndim == 2 else FluxSurfaceTorus(plane)
 
 
 def _base_shape(domain: str, dims: int, n: int) -> tuple[int, ...]:

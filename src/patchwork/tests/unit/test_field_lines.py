@@ -9,7 +9,13 @@ import numpy as np
 import pytest
 from cunumpy.kernel_testing import emulate_cuda_kernel
 
-from patchwork import AMRHierarchy, FieldLines, FluxSurfaceMap, FluxSurfacePoisson
+from patchwork import (
+    AMRHierarchy,
+    FieldLines,
+    FluxSurfaceMap,
+    FluxSurfacePoisson,
+    FluxSurfaceTorus,
+)
 from patchwork.kernels.gather_field_lines import kernel as gather_kernel
 from patchwork.kernels.gather_line_gradient import kernel as gradient_kernel
 from patchwork.kernels.scatter_field_lines import kernel as scatter_kernel
@@ -30,12 +36,11 @@ def circular(r, z):
     return -z * rate, MAJOR / r, (r - MAJOR) * rate
 
 
-def circles(ndim: int = 2, surfaces: int = 33, angles: int = 128) -> FluxSurfaceMap:
+def circles(ndim: int = 2, surfaces: int = 33, angles: int = 128):
     s = np.linspace(0.2, 1.0, surfaces)[:, None]
     angle = TURN * np.arange(angles) / angles
-    return FluxSurfaceMap(
-        s[:, 0], MAJOR + s * np.cos(angle), s * np.sin(angle), ndim=ndim
-    )
+    plane = FluxSurfaceMap(s[:, 0], MAJOR + s * np.cos(angle), s * np.sin(angle))
+    return plane if ndim == 2 else FluxSurfaceTorus(plane)
 
 
 @pytest.fixture(scope="module")
