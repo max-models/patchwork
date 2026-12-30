@@ -85,6 +85,7 @@ import scipy.sparse as sparse
 import scipy.sparse.linalg
 import scope_profiler as sp
 from methodcard import method
+from scipy.linalg import lapack
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import (
@@ -798,8 +799,8 @@ class _Lines:
     """Direct tridiagonal solves along the lattice lines of one level.
 
     Every line holds the unknowns with the same other lattice coordinates, ordered
-    along ``axis``. Their tridiagonal blocks are factored as one block-diagonal
-    sparse matrix, renumbered line by line.
+    along ``axis``. Renumbered line by line their blocks form one tridiagonal
+    matrix (zero between lines), which LAPACK factors and solves in linear time.
     """
 
     def __init__(
@@ -807,15 +808,20 @@ class _Lines:
         axis: int,
         index: np.ndarray,
         selection: np.ndarray,
-        block: sparse.csc_matrix,
+        lower: np.ndarray,
+        diagonal: np.ndarray,
+        upper: np.ndarray,
     ) -> None:
-        """Factor the block diagonal matrix of the lines."""
+        """Factor the tridiagonal matrix of the lines."""
         self.axis = axis
         self.index = index
         self.size = int(selection.size)
         self.selection = selection
         self.rows, self.length = index.shape
-        self._factor = sparse.linalg.splu(block)
+        factor = lapack.dgttrf(lower, diagonal, upper)  # pyright: ignore[reportAttributeAccessIssue]
+        if factor[-1] != 0:
+            raise np.linalg.LinAlgError("singular tridiagonal line block")
+        self._factor = factor[:5]
 
     @classmethod
     def of(
@@ -824,7 +830,7 @@ class _Lines:
         """The lines of ``matrix`` along ``axis``, or ``None`` if too ragged."""
         coords = np.asarray(coordinates, dtype=np.int64)
         size = int(np.shape(matrix)[0])
-        if coords.ndim != 2 or coords.shape[0] != size:
+        if coords.ndim != 2 or coords.shape[0] != size or size < 2:
             return None
         try:
             shifted, strides = _lattice_keys(coords)
@@ -836,8 +842,7 @@ class _Lines:
         order = np.lexsort((along, line_key))
         line_sorted = line_key[order]
         boundary = np.ones(size, dtype=bool)
-        if size > 1:
-            boundary[1:] = line_sorted[1:] != line_sorted[:-1]
+        boundary[1:] = line_sorted[1:] != line_sorted[:-1]
         starts = np.flatnonzero(boundary)
         counts = np.diff(np.concatenate((starts, [size])))
         rows = starts.size
@@ -858,38 +863,28 @@ class _Lines:
         left = index[:, :-1]
         right = index[:, 1:]
         together = (left >= 0) & (right >= 0)
-        row_parts = [np.arange(size)]
-        column_parts = [np.arange(size)]
-        value_parts = [diagonal]
+        lower = np.zeros(size - 1)
+        upper = np.zeros(size - 1)
         if together.any():
             rows_of = left[together]
             columns_of = right[together]
-            row_parts.extend((places[rows_of], places[columns_of]))
-            column_parts.extend((places[columns_of], places[rows_of]))
-            value_parts.extend(
-                (
-                    np.asarray(matrix[rows_of, columns_of]).ravel(),
-                    np.asarray(matrix[columns_of, rows_of]).ravel(),
-                )
-            )
-        block = sparse.csc_matrix(
-            (
-                np.concatenate(value_parts),
-                (np.concatenate(row_parts), np.concatenate(column_parts)),
-            ),
-            shape=(size, size),
-        )
-        if not np.all(np.isfinite(block.data)):
+            at = places[rows_of]
+            upper[at] = np.asarray(matrix[rows_of, columns_of]).ravel()
+            lower[at] = np.asarray(matrix[columns_of, rows_of]).ravel()
+        if not np.all(np.isfinite(lower)) or not np.all(np.isfinite(upper)):
             return None
         try:
-            return cls(axis, index, selection, block)
-        except RuntimeError:
+            return cls(axis, index, selection, lower, diagonal, upper)
+        except np.linalg.LinAlgError:
             return None
 
     def apply(self, vector: np.ndarray) -> np.ndarray:
         """``vector`` solved by the tridiagonal blocks of the lines."""
         result = np.empty(self.size)
-        result[self.selection] = self._factor.solve(vector[self.selection])
+        values = np.asarray(vector[self.selection], dtype=float)
+        result[self.selection] = lapack.dgttrs(  # pyright: ignore[reportAttributeAccessIssue]
+            *self._factor, values
+        )[0]
         return result
 
 
@@ -954,10 +949,6 @@ class _Level:
             self.lower = self.upper = 0.0
         elif bounds is not None:
             self.lower, self.upper = bounds
-        else:
-            self.lower, self.upper = _interval(
-                _largest_eigenvalue(matrix, lambda v: self.inverse_diagonal * v, seed)
-            )
         if estimate and coordinates is not None:
             axis = _line_axis(matrix, coordinates)
             if axis is not None:
@@ -967,6 +958,15 @@ class _Level:
                     self._line_lower, self._line_upper = _interval(
                         _largest_eigenvalue(matrix, lines.apply, seed)
                     )
+        if estimate and bounds is None:
+            if self._lines is None:
+                self.lower, self.upper = _interval(
+                    _largest_eigenvalue(
+                        matrix, lambda v: self.inverse_diagonal * v, seed
+                    )
+                )
+            else:
+                self.lower, self.upper = self._line_lower, self._line_upper
 
     def smooth(self, x: np.ndarray, b: np.ndarray, forward: bool = True) -> np.ndarray:
         """``steps`` Chebyshev iterations (or Gauss--Seidel sweeps) on ``A x = b`` from ``x``."""
