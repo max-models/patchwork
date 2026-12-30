@@ -361,6 +361,33 @@ class CompositeCells:
         result[finite] = found
         return result
 
+    def locate_logical(self, points: np.ndarray) -> np.ndarray:
+        """The leaf cell of every logical point ``(ndim, k)``; -1 outside the domain.
+
+        The inverse of `locate` on a mapped hierarchy: ``points`` are logical
+        coordinates already, so no map is inverted. A point on a face belongs to
+        the cell above it, the upper faces of the domain to the last cell.
+        """
+        points = np.asarray(points, dtype=float)
+        if points.ndim != 2 or points.shape[0] != self.hierarchy.ndim:
+            raise ValueError(
+                f"points must be ({self.hierarchy.ndim}, k), got {points.shape}"
+            )
+        finite = np.all(np.isfinite(points), axis=0)
+        result = np.full(points.shape[1], -1, dtype=np.int64)
+        if not np.any(finite):
+            return result
+        selected = points[:, finite]
+        lower = np.asarray(self.hierarchy.lower_bound, dtype=float)
+        shape = np.asarray(self.owner.shape)
+        lattice = np.floor((selected.T - lower) / self._spacing).astype(np.int64)
+        inside = np.all((lattice >= 0) & (lattice <= shape), axis=1)
+        lattice = np.minimum(lattice, shape - 1)
+        found = np.full(selected.shape[1], -1, dtype=np.int64)
+        found[inside] = self.owner[tuple(lattice[inside].T)]
+        result[finite] = found
+        return result
+
     def evaluate(self, value: CellValue, dtype: Any = float) -> np.ndarray:
         """A `CellValue` on the leaf cells, ``(n,)``."""
         if callable(value):
