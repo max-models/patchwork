@@ -731,6 +731,34 @@ def test_a_mapped_cell_operator_multigrid_matches_the_lu_in_3d(name: str) -> Non
     assert float(np.abs(found - direct).max()) < 1.0e-7 * scale
 
 
+def test_a_mapped_cell_multigrid_smooths_anisotropic_levels_along_lattice_lines() -> (
+    None
+):
+    """The annulus r/theta aspect ratio converges in a handful of iterations."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(0.7 * x + 0.3 * y)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return (0.7**2 + 0.3**2 + 1.0) * exact(x, y)
+
+    mesh = AMRHierarchy(
+        (32, 32),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    faces = {"x_lower": Dirichlet(exact), "x_upper": Dirichlet(exact)}
+    solver = CellOperator(
+        mesh, reaction=1.0, faces=faces, backend="multigrid", rtol=1.0e-10
+    )
+    found = solver.solve(source)
+    assert solver.iterations < 20
+    direct = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu").solve(source)
+    scale = max(float(np.abs(direct).max()), 1.0)
+    assert float(np.abs(found - direct).max()) < 1.0e-7 * scale
+
+
 def test_a_mapped_cell_operator_multigrid_handles_coarse_fine_faces_and_periodicity() -> (
     None
 ):
