@@ -181,6 +181,13 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Mapped mass blocks invert the symmetric metric in closed form instead of `np.linalg.inv` and
+  contract the quadrature points with `optimize=True`, and mapped `project` loads sum over the
+  quadrature points before scattering and skip the Jacobian on nodes. On a refined 3D annulus
+  (568 cells) the consistent edge mass falls from 5.1 to 2.2 ms, the face mass from 2.0 to
+  1.6 ms and the node mass from 1.0 to 0.7 ms; `project` of nodes falls from 7.8 to 3.4 ms at
+  order 4 and from 3.7 to 2.8 ms at order 3, of edges from 6.1 to 5.0 ms and of faces from 3.7
+  to 3.2 ms at order 3, with the same values and 2D edge mass from 1.0 to 0.6 ms.
 - `interpolate` evaluates its Gauss points and the map's Jacobian in one call per axis
   instead of one Python call per point, and mapped faces take the cofactor column from the
   Jacobian rather than calling `cofactor()`, which formed it twice. On refined 3D meshes with
