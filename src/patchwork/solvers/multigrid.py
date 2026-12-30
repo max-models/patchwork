@@ -2001,26 +2001,50 @@ class CompositeMultigrid(VCycle):
     def _device_conjugate_gradients(self, b: Any, norm: float) -> Any:
         """Preconditioned CG from zero on the device, for a CuPy ``b``."""
         module = xp.get_array_module(b)
-        product = self._device_product
+        from patchwork.kernels.csr_cg_step import MOST_ENTRIES  # noqa: PLC0415
+
+        on_device = self._on_device()
+        if (
+            on_device is None
+            or on_device._operator is None
+            or on_device._operator[2].size > MOST_ENTRIES
+        ):
+            product = self._device_product
+            x = module.zeros(b.size)
+            residual = b.copy()
+            z = self.cycle(residual)
+            direction = z.copy()
+            rz = residual @ z
+            for iteration in range(1, self.max_iterations + 1):
+                image = product(direction)
+                alpha = rz / (direction @ image)
+                x += alpha * direction
+                residual -= alpha * image
+                relative = float(module.linalg.norm(residual)) / norm
+                self.residuals.append(relative)
+                if relative <= self.rtol:
+                    self.iterations = iteration
+                    return x
+                z = self.cycle(residual)
+                rz_next = residual @ z
+                direction = z + (rz_next / rz) * direction
+                rz = rz_next
+            raise self._not_converged()
+        from patchwork.kernels.csr_cg_step import kernel
+
         x = module.zeros(b.size)
         residual = b.copy()
-        z = self.cycle(residual)
-        direction = z.copy()
-        rz = residual @ z
+        direction = module.zeros(b.size)
+        image = module.zeros(b.size)
+        sums = module.zeros(3)
         for iteration in range(1, self.max_iterations + 1):
-            image = product(direction)
-            alpha = rz / (direction @ image)
-            x += alpha * direction
-            residual -= alpha * image
-            relative = float(module.linalg.norm(residual)) / norm
+            z = on_device(residual)
+            kernel(*on_device._operator, 1, z, direction, image, x, residual, sums)
+            relative = float(np.sqrt(float(sums[2]))) / norm
             self.residuals.append(relative)
             if relative <= self.rtol:
                 self.iterations = iteration
                 return x
-            z = self.cycle(residual)
-            rz_next = residual @ z
-            direction = z + (rz_next / rz) * direction
-            rz = rz_next
         raise self._not_converged()
 
     def _gmres(self, b: np.ndarray, size: float, norm: float) -> np.ndarray:

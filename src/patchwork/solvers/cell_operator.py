@@ -849,9 +849,47 @@ class CellMultigrid:
         """Preconditioned CG from zero, on the device for a CuPy ``b``."""
         module = xp.get_array_module(b)
         cycle, product = self.vcycle, self.matrix.__matmul__
+        on_device = None
         if xp.is_gpu(b):
             cycle = self._device_vcycle()
             product = self._device_product(cycle)
+            on_device = cycle._on_device()
+        if on_device is not None and on_device._operator is not None:
+            from patchwork.kernels.csr_cg_step import (  # noqa: PLC0415
+                MOST_ENTRIES,
+                kernel,
+            )
+
+            if on_device._operator[2].size <= MOST_ENTRIES:
+                x = module.zeros_like(b)
+                residual = b.copy()
+                direction = module.zeros_like(b)
+                image = module.zeros_like(b)
+                sums = module.zeros(3)
+                for iteration in range(1, self.max_iterations + 1):
+                    z = on_device(residual)
+                    kernel(
+                        *on_device._operator, 1, z, direction, image, x, residual, sums
+                    )
+                    values = xp.to_numpy(sums)
+                    curvature, square = float(values[1]), float(values[2])
+                    if not np.isfinite(curvature) or curvature <= 0.0:
+                        raise NotConvergedError(
+                            "the multigrid-preconditioned CG solve broke down "
+                            f"(curvature {curvature!r}, relative residual "
+                            f"{self.last_residual:.2e})"
+                        )
+                    relative = float(np.sqrt(square)) / norm
+                    self.residuals.append(relative)
+                    self.iterations = iteration
+                    self.last_residual = relative
+                    if relative <= self.rtol:
+                        return x
+                raise NotConvergedError(
+                    "the multigrid solve did not converge in "
+                    f"{self.max_iterations} iterations "
+                    f"(relative residual {self.last_residual:.2e})"
+                )
         x = module.zeros_like(b)
         residual = b.copy()
         z = cycle.cycle(residual)

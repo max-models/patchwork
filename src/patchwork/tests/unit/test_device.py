@@ -24,6 +24,7 @@ from patchwork.kernels import (
     block_restrict,
     block_stencil,
     csr_apply,
+    csr_cg_step,
     csr_chebyshev,
     csr_combine,
     csr_relax,
@@ -63,6 +64,7 @@ def test_every_kernel_has_a_cuda_version() -> None:
         block_prolong,
         block_restrict,
         csr_apply,
+        csr_cg_step,
         csr_chebyshev,
         csr_combine,
         csr_relax,
@@ -322,6 +324,97 @@ def test_the_cuda_block_scatter_and_gather_give_what_the_host_ones_give(
         n_threads=rel.shape[1],
     )  # fmt: skip
     assert np.allclose(result, result_d, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+@pytest.mark.parametrize("rows", [1, 60, 300])
+def test_the_cuda_csr_cg_step_gives_what_the_host_one_gives(
+    rows: int, index: type
+) -> None:
+    """One CUDA CG step in a single block, in emulation, against the C++ one."""
+    rng = np.random.default_rng(21)
+    off = rng.uniform(-1.0, 0.0, max(rows - 1, 0))
+    diagonal = np.full(rows, 2.5)
+    matrix = (
+        np.diag(diagonal) + np.diag(off, -1) + np.diag(off, 1)
+        if rows > 1
+        else np.diag(diagonal)
+    )
+    import scipy.sparse as sparse
+
+    csr = sparse.csr_matrix(matrix)
+    ptr, idx = csr.indptr.astype(index), csr.indices.astype(index)
+    z, direction, image, x, residual = rng.normal(size=(5, rows))
+    sums = np.array([1.5, 0.0, 0.0])
+    host = (ptr.copy(), idx.copy(), csr.data.copy(), z.copy(), direction.copy(),
+            image.copy(), x.copy(), residual.copy(), sums.copy())  # fmt: skip
+    device = tuple(a.copy() for a in host)
+    csr_cg_step.kernel(*host[:3], 1, *host[3:])
+    arguments = (*device[:3], 1, *device[3:])
+    kernel_testing.emulate_cuda_kernel(
+        csr_cg_step.kernel.cuda_kernel.kernel_for(*arguments),
+        *arguments,
+        grid=1,
+        block=64,
+    )  # fmt: skip
+    for name, a, b in zip(
+        ("z", "direction", "image", "x", "residual", "sums"),
+        host[3:],
+        device[3:],
+        strict=True,
+    ):
+        scale = max(1.0, float(np.abs(a).max(initial=0.0)))
+        np.testing.assert_allclose(b, a, rtol=0, atol=1e-12 * scale, err_msg=name)
+
+
+def test_the_cuda_csr_cg_step_on_the_real_gpu_gives_what_the_host_one_gives() -> None:
+    """One CUDA CG step on the RTX against the C++ one, for both index types."""
+    cupy = pytest.importorskip("cupy")
+    if "fake" in cupy.__version__:
+        pytest.skip("cunumpy's fake CuPy cannot compile CUDA kernels")
+    try:
+        if not cupy.cuda.runtime.getDeviceCount():
+            pytest.skip("no CUDA device")
+    except cupy.cuda.runtime.CUDARuntimeError:
+        pytest.skip("no CUDA device")
+    import cunumpy as xp
+    import scipy.sparse as sparse
+
+    rng = np.random.default_rng(21)
+    rows = 300
+    off = rng.uniform(-1.0, 0.0, rows - 1)
+    csr = sparse.diags([off, np.full(rows, 2.5), off], [-1, 0, 1], format="csr")
+    z, direction, image, x, residual = rng.normal(size=(5, rows))
+    sums = np.array([1.5, 0.0, 0.0])
+    for index in (np.int32, np.int64):
+        arrays = (
+            csr.indptr.astype(index),
+            csr.indices.astype(index),
+            csr.data,
+            z,
+            direction,
+            image,
+            x,
+            residual,
+            sums,
+        )
+        host = tuple(a.copy() for a in arrays)
+        device = tuple(cupy.asarray(a) for a in arrays)
+        csr_cg_step.kernel(*host[:3], 1, *host[3:])
+        with xp.kernels.use_device_kernel_implementation("cuda"):
+            csr_cg_step.kernel(*device[:3], 1, *device[3:])
+        cupy.cuda.Stream.null.synchronize()
+        assert xp.is_gpu(device[-1])
+        for name, a, b in zip(
+            ("z", "direction", "image", "x", "residual", "sums"),
+            host[3:],
+            device[3:],
+            strict=True,
+        ):
+            scale = max(1.0, float(np.abs(a).max(initial=0.0)))
+            np.testing.assert_allclose(
+                cupy.asnumpy(b), a, rtol=0, atol=1e-9 * scale, err_msg=name
+            )
 
 
 @pytest.mark.parametrize("name", ["periodic", "3d", "even-body"])
