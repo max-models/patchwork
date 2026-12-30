@@ -135,7 +135,8 @@ try:
         3,
         np.array([0], dtype=np.int64),
         np.array([0, 1, 0, 1, 0, 1], dtype=np.int64),
-        2,
+        np.array([[1, 1, 1], [2, 2, 2]], dtype=np.int64),
+        1,
         1,
         np.array([-1], dtype=np.int64),
         np.zeros(1, dtype=np.float64),
@@ -2424,17 +2425,11 @@ class Restriction:
             sample_count(hierarchy, nodal, level) for level in range(1, max_level + 1)
         ]
         self._uniform = not (hierarchy.cylindrical or hierarchy.mapped)
-        self._structured_ok = bool(
-            self._uniform
-            and spec["centering"] == "cell"
-            and hierarchy.ndim == 3
-            and hierarchy.refinement_ratio == 2
-            and max_level == 1
-        )
+        self._structured_ok = bool(self._uniform and spec["centering"] == "cell")
         self._structured_kernel: Any = None
         self._structured_checked = False
         self._structured_boxes: Any = None
-        self._structured_count: tuple[int, bool] | None = None
+        self._structured_count: dict[int, tuple[int, bool]] = {}
         if max_level == 0:
             return  # no finer patch to restrict from
         comm = hierarchy.comm
@@ -2699,8 +2694,8 @@ class Restriction:
                 )
             )
 
-    def _apply_structured(self, data: Any, means: Any) -> bool:
-        """Average local fine patches with the structured kernel."""
+    def _apply_structured(self, data: Any, means: Any, fine_level: int) -> bool:
+        """Average local fine patches of ``fine_level`` with the structured kernel."""
         if (
             xp.get_backend() != "numpy"
             or not isinstance(data, np.ndarray)
@@ -2718,56 +2713,61 @@ class Restriction:
             return False
         if self._structured_boxes is None:
             _, boxes, levels, _, _, _ = _patch_meta(self._hierarchy)
+            top = int(levels.max(initial=0))
             self._structured_boxes = (
                 np.ascontiguousarray(levels, dtype=np.int64),
                 np.ascontiguousarray(boxes.reshape(-1), dtype=np.int64),
                 np.ascontiguousarray(self._offsets, dtype=np.int64),
+                np.ascontiguousarray(ratio_table(self._hierarchy, top), dtype=np.int64),
             )
-        levels, boxes_flat, offsets = self._structured_boxes
-        valid = self._structured_count
+        levels, boxes_flat, offsets, ratios = self._structured_boxes
+        valid = self._structured_count.get(fine_level)
         if valid is None:
             expected_remote = 0
-            valid_flag = True
+            valid_flag = 1 <= fine_level < ratios.shape[0]
             boxes = boxes_flat.reshape(-1, 6)
-            for f in range(len(levels) - 1, -1, -1):
-                if levels[f] == 0 or offsets[f] < 0:
-                    continue
-                lo0, hi0, lo1, hi1, lo2, hi2 = (int(v) for v in boxes[f])
-                if (
-                    (lo0 % 2)
-                    or (hi0 % 2)
-                    or (lo1 % 2)
-                    or (hi1 % 2)
-                    or (lo2 % 2)
-                    or (hi2 % 2)
-                ):
-                    valid_flag = False
-                    break
-                u0, u1, u2 = lo0 // 2, lo1 // 2, lo2 // 2
-                v0, v1, v2 = hi0 // 2, hi1 // 2, hi2 // 2
-                c = -1
-                for k in range(len(levels)):
-                    if levels[k] != 0:
+            if valid_flag:
+                r0, r1, r2 = (int(v) for v in ratios[fine_level])
+                coarse_level = fine_level - 1
+                for f in range(len(levels) - 1, -1, -1):
+                    if levels[f] != fine_level or offsets[f] < 0:
                         continue
-                    cl0, ch0, cl1, ch1, cl2, ch2 = (int(v) for v in boxes[k])
+                    lo0, hi0, lo1, hi1, lo2, hi2 = (int(v) for v in boxes[f])
                     if (
-                        cl0 <= u0
-                        and v0 <= ch0
-                        and cl1 <= u1
-                        and v1 <= ch1
-                        and cl2 <= u2
-                        and v2 <= ch2
+                        (lo0 % r0)
+                        or (hi0 % r0)
+                        or (lo1 % r1)
+                        or (hi1 % r1)
+                        or (lo2 % r2)
+                        or (hi2 % r2)
                     ):
-                        c = k
+                        valid_flag = False
                         break
-                if c < 0:
-                    valid_flag = False
-                    break
-                rows = (v0 - u0) * (v1 - u1) * (v2 - u2)
-                if offsets[c] < 0:
-                    expected_remote += rows
+                    u0, u1, u2 = lo0 // r0, lo1 // r1, lo2 // r2
+                    v0, v1, v2 = hi0 // r0, hi1 // r1, hi2 // r2
+                    c = -1
+                    for k in range(len(levels)):
+                        if levels[k] != coarse_level:
+                            continue
+                        cl0, ch0, cl1, ch1, cl2, ch2 = (int(v) for v in boxes[k])
+                        if (
+                            cl0 <= u0
+                            and v0 <= ch0
+                            and cl1 <= u1
+                            and v1 <= ch1
+                            and cl2 <= u2
+                            and v2 <= ch2
+                        ):
+                            c = k
+                            break
+                    if c < 0:
+                        valid_flag = False
+                        break
+                    rows = (v0 - u0) * (v1 - u1) * (v2 - u2)
+                    if offsets[c] < 0:
+                        expected_remote += rows
             valid = (expected_remote, valid_flag)
-            self._structured_count = valid
+            self._structured_count[fine_level] = valid
         expected_remote, valid_flag = valid
         if not valid_flag:
             return False
@@ -2786,7 +2786,8 @@ class Restriction:
                 self._hierarchy.ndim,
                 levels,
                 boxes_flat,
-                self._hierarchy.uniform_ratio("the structured restriction"),
+                ratios,
+                int(fine_level),
                 int(self._spec["halo"]),
                 offsets,
                 data,
@@ -2889,7 +2890,7 @@ class Restriction:
                 continue
             structured = False
             if self._structured_ok and remote is None:
-                structured = self._apply_structured(data, means)
+                structured = self._apply_structured(data, means, fine_level)
             if not structured:
                 self._average(means, data, mean)
                 self._average(data, data, local)

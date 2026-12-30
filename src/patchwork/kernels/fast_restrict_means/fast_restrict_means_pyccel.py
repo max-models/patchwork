@@ -5,12 +5,13 @@ def fast_restrict_means(
     ndim: int,
     levels: "int[:]",
     boxes: "int[:]",
-    ratio: int,
+    ratios: "int[:,:]",
+    fine_level: int,
     width: int,
     offsets: "int[:]",
     data: "float[:]",
     means: "float[:]",
     components: int,
 ) -> None:
-    """Average local fine patches into local coarse cells or into ``means``."""
+    """Average local fine patches of ``fine_level`` into coarse cells or ``means``."""
     raise NotImplementedError("the compiled fast_restrict_means kernel is unavailable")
