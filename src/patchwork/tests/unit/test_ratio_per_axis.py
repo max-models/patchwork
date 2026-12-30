@@ -319,10 +319,6 @@ def test_the_schedule_kernels_give_the_same_rows(
 )
 @every_case
 def test_regrid_covers_the_tags_with_nested_patches(shape, ratio, options) -> None:
-    if options.get("method") == "quadtree" and 3 in np.ravel(
-        levels_of(ratio, len(shape))
-    ):
-        options = {**options, "block_size": 6}
     mesh = AMRHierarchy(shape, refinement_ratio=ratio)
     tags = tag_disc(mesh)
     new = mesh.regrid(tags, **options)

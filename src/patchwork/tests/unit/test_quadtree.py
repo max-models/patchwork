@@ -68,6 +68,106 @@ def test_quadtree_patches_are_aligned_blocks_whose_parents_are_blocks(
         )
 
 
+@pytest.mark.parametrize(
+    ("shape", "ratio", "block_size"),
+    [
+        ((16,), 3, 18),
+        ((36, 36), 3, 18),
+        ((36, 36), (2, 3), 12),
+        ((24, 24), [2, 3], 12),
+        ((36, 36), (1, 3), 6),
+        ((12, 12, 12), 3, 12),
+        ((12, 12, 12), (2, 3, 2), 12),
+    ],
+)
+def test_quadtree_blocks_are_a_tree_for_any_ratio(shape, ratio, block_size) -> None:
+    ndim = len(shape)
+    mesh = AMRHierarchy(shape, refinement_ratio=ratio, periodic=(True,) * ndim)
+    if ndim == 1:
+
+        def tag(x):
+            return np.abs(x - 0.5) < 0.25
+
+    elif ndim == 2:
+
+        def tag(x, y):
+            return (np.abs(np.hypot(x - 0.5, y - 0.5) - 0.3) < 0.05) | (
+                np.abs(np.hypot(x - 0.25, y - 0.7) - 0.15) < 0.05
+            )
+
+    else:
+
+        def tag(x, y, z):
+            return (
+                np.abs(np.sqrt((x - 0.5) ** 2 + (y - 0.5) ** 2 + (z - 0.5) ** 2) - 0.32)
+                < 0.06
+            )
+
+    new = mesh.regrid(
+        function_tags(mesh, tag, levels=2), method="quadtree", block_size=block_size
+    )
+    assert new.max_level == 2
+    for level in range(1, new.max_level + 1):
+        boxes = boxes_of(new, level)
+        assert boxes
+        for box in boxes:
+            for (lo, hi), n in zip(box, new.level_shape(level), strict=True):
+                assert lo % block_size == 0
+                assert hi - lo <= block_size
+                assert hi == lo + block_size or hi == n
+    for level in range(2, new.max_level + 1):
+        ratio_level = new.level_ratio(level)
+        parents = {
+            tuple(lo // block_size for lo, _ in box): box
+            for box in boxes_of(new, level - 1)
+        }
+        for box in boxes_of(new, level):
+            index = tuple(lo // block_size for lo, _ in box)
+            parent_index = tuple(
+                m // r for m, r in zip(index, ratio_level, strict=True)
+            )
+            assert parent_index in parents
+            parent = parents[parent_index]
+            coarse = tuple(
+                (lo // r, hi // r) for (lo, hi), r in zip(box, ratio_level, strict=True)
+            )
+            assert all(
+                p_lo <= c_lo and c_hi <= p_hi
+                for (p_lo, p_hi), (c_lo, c_hi) in zip(parent, coarse, strict=True)
+            )
+            offsets = tuple(
+                m - p * r
+                for m, p, r in zip(index, parent_index, ratio_level, strict=True)
+            )
+            assert all(0 <= o < r for o, r in zip(offsets, ratio_level, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("shape", "ratio", "expected"),
+    [
+        ((16, 16), 2, 16),
+        ((16, 16), 3, 18),
+        ((16, 16), 4, 16),
+        ((16, 16), 5, 20),
+        ((16, 16), (2, 3), 18),
+        ((16, 16), (3, 2), 18),
+        ((16, 16), (1, 3), 18),
+        ((16, 16), [2, 5], 20),
+        ((16, 16), [(2, 3), (3, 2)], 18),
+        ((16, 16), [(2, 2), (4, 2)], 16),
+    ],
+)
+def test_quadtree_default_block_size_takes_any_ratio(shape, ratio, expected) -> None:
+    mesh = AMRHierarchy(shape, refinement_ratio=ratio)
+    tags = combine_tags(mesh, {0: np.ones(shape, dtype=bool)})
+    auto = quadtree_boxes(mesh, tags, buffer=0, nesting=0)
+    explicit = quadtree_boxes(mesh, tags, block_size=expected, buffer=0, nesting=0)
+    assert auto == explicit
+    if expected != 16:
+        with pytest.raises(ValueError, match="block_size must be a multiple"):
+            quadtree_boxes(mesh, tags, block_size=16, buffer=0, nesting=0)
+
+
 def test_quadtree_blocks_far_away_stay_when_a_tag_goes() -> None:
     mesh = AMRHierarchy(base_shape=(32, 32))
 

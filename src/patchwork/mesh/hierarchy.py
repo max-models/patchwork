@@ -3171,7 +3171,7 @@ class AMRHierarchy:
         tags: Mapping[int, Any],
         *,
         method: str = "cluster",
-        block_size: int = 16,
+        block_size: int | None = None,
         efficiency: float = 0.7,
         buffer: int = 1,
         nesting: int = 1,
@@ -3202,7 +3202,9 @@ class AMRHierarchy:
           octree in 3D), square patches of ``block_size`` cells of their level,
           aligned so that the blocks of a level are the children of those of the
           level below: more patches, all of one size, and a block is added or
-          removed without moving the others. ``efficiency`` and
+          removed without moving the others. ``block_size`` defaults to 16
+          rounded up to a multiple of every refinement ratio, so any ratio
+          works; if given, it must be such a multiple. ``efficiency`` and
           ``max_patch_size`` do not apply.
 
         A level also covers, with a margin, what the finer levels need, and
