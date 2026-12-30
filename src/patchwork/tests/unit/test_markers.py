@@ -432,6 +432,35 @@ def test_spline_deposits_keep_the_charge_and_interpolation_is_their_transpose(
     assert work == pytest.approx(float(charge @ values), rel=1e-12, abs=1e-10)
 
 
+@pytest.mark.parametrize("degree", [2, 3])
+def test_spline_patches_kernel_matches_the_block_kernel(degree, monkeypatch) -> None:
+    if SIZE != 1:
+        pytest.skip("the block kernel comparison is on one rank")
+    mesh = hierarchy(halo=2)
+    x, y, q, _ = markers(80)
+    mesh.deposit(x, y, q, "q", splines=degree)
+    fast = [np.array(p.field("q").local_with_halos) for p in mesh.local_patches]
+
+    spline_tables = mesh._spline_tables
+    monkeypatch.setattr(mesh, "_spline_tables", lambda name: None)
+    mesh.deposit(x, y, q, "q", splines=degree)
+    for got, expected in zip(fast, mesh.local_patches, strict=True):
+        np.testing.assert_allclose(
+            got, expected.field("q").local_with_halos, rtol=1e-13, atol=1e-13
+        )
+
+    rng = np.random.default_rng(12)
+    for patch in mesh.local_patches:
+        patch.field("q").local_with_halos[...] = rng.normal(
+            size=patch.field("q").local_with_halos.shape
+        )
+    mesh.exchange_halos("q")
+    old = mesh.interpolate(x, y, "q", splines=degree)
+    monkeypatch.setattr(mesh, "_spline_tables", spline_tables)
+    fast_gather = mesh.interpolate(x, y, "q", splines=degree)
+    np.testing.assert_allclose(fast_gather, old, rtol=1e-13, atol=1e-13)
+
+
 def test_a_constant_field_is_interpolated_exactly_with_every_degree() -> None:
     mesh = hierarchy(halo=2)
     for patch in mesh.local_patches:
