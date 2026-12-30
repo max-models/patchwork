@@ -320,7 +320,7 @@ def _spline_edges(name: str, degree: int) -> EdgeWeighting:
 #: half a cell, quadratic across). Its path deposit conserves `QUADRATIC`'s charge exactly:
 #: each path piece between the half-integer knot planes is integrated exactly by
 #: Gauss-Legendre quadrature (`patchwork.kernels.spline_edges`). The path deposit is serial
-#: on the CPU; no Metal kernels.
+#: on the CPU.
 QUADRATIC_EDGES = _spline_edges("quadratic", 2)
 
 #: The edge weighting that goes with `CUBIC` (quadratic along an edge, cubic across), as

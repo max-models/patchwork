@@ -186,8 +186,6 @@ def _scatter_linear_2d(
 
     One component of a C-contiguous field on the host goes to ``scatter_rows_2d`` when its
     C++ version is built (the markers' rows contiguous, no periodic branch in the cell),
-    or to its Metal version for float32 markers after ``cunumpy.kernels.use_metal()``
-    (from ``MIN_MARKERS`` markers on, on grids of at most ``SHARED_NODES`` nodes);
     otherwise to ``scatter_linear_2d``. Float32 markers go to the kernels as they are
     (no float64 copy), and on the GPU a float32 grid that fits 48 KiB of shared memory
     accumulates a block's grid there; markers of two element types are copied to float64.
@@ -199,22 +197,6 @@ def _scatter_linear_2d(
         and values.shape[0] == 1
         and field.flags.c_contiguous
     )
-    if one_row and positions.dtype == np.float32 and xp.kernels.metal_in_use():
-        from patchwork.kernels.scatter_rows_2d import scatter_rows_2d_metal
-
-        # a launch costs more than the C++ deposit of fewer markers, and a grid beyond
-        # the threadgroup memory takes atomics on the device, slow for crowded markers
-        if (
-            positions.shape[-1] >= scatter_rows_2d_metal.MIN_MARKERS
-            and field.size <= scatter_rows_2d_metal.SHARED_NODES
-        ):
-            scatter_rows_2d_metal.scatter_rows_2d(
-                *positions,
-                values[0],  # pyright: ignore[reportCallIssue]
-                field.reshape(-1),  # pyright: ignore[reportCallIssue]
-                *geometry,
-            )
-            return
     positions, values = _same_element_type(positions, values)
     if one_row and scatter_rows_2d.selected() == "cpp":
         scatter_rows_2d(
@@ -328,8 +310,7 @@ def _marker_dtype(kernel: Callable[..., None], positions: Array, other: Array) -
 
     Float32 for a kernel that takes float32 markers when ``positions`` and ``other``
     (the deposit's values, the gather's result) are both float32, so that neither is
-    copied; float64 otherwise. The Metal 2D deposit computes in float32, so there
-    float32 positions take float64 values to float32 too.
+    copied; float64 otherwise.
     """
     if getattr(positions, "dtype", None) != np.float32:
         return float
@@ -337,8 +318,6 @@ def _marker_dtype(kernel: Callable[..., None], positions: Array, other: Array) -
     if (base in _FLOAT32_SCATTERS or base in _FLOAT32_GATHERS) and getattr(
         other, "dtype", None
     ) == np.float32:
-        return np.float32
-    if kernel is _scatter_linear_2d and xp.kernels.metal_in_use():
         return np.float32
     return float
 
@@ -427,7 +406,7 @@ class Weighting:
             r"no division by the cell volume: a density is the deposit divided by $\prod_d h_d$, by the caller",
             "a marker whose values are all zero is skipped before its position is read",
             "the total holds at bounded edges too, where the weights fold onto the edge nodes",
-            "CPU threads deposit contiguous chunks of markers into buffers of their own, summed in thread order: no atomics, reproducible for a given thread count; CUDA uses atomic adds, Metal float32",
+            "CPU threads deposit contiguous chunks of markers into buffers of their own, summed in thread order: no atomics, reproducible for a given thread count; CUDA uses atomic adds",
         ),
         references=(
             "[Birdsall and Langdon, Plasma Physics via Computer Simulation (1991), ch. 8](https://doi.org/10.1201/9781315275048)",
@@ -588,7 +567,7 @@ class _WithDegree:
 #: ``(1 - d)^3 / 6``, ``(3 d^3 - 6 d^2 + 4) / 6``, ``(-3 d^3 + 3 d^2 + 3 d + 1) / 6`` and
 #: ``d^3 / 6`` for the fraction ``d`` of the cell. Smoother than `QUADRATIC` (continuous
 #: second derivative) for 4^ndim nodes per marker. On the spline kernels (degree 3),
-#: with the fold of `QUADRATIC` at bounded edges; no Metal kernels yet.
+#: with the fold of `QUADRATIC` at bounded edges.
 CUBIC = Weighting(
     "cubic",
     scatter={

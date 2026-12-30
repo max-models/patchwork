@@ -2,8 +2,8 @@
 
 Each kernel lives in a folder ``patchwork/kernels/<name>/`` with ``<name>_pyccel.py``
 (compiled with Pyccel on its first call, the build cached on disk), ``<name>_numpy.py``
-(used where Pyccel is not installed or the build fails) and, for many, a CUDA and a
-Metal version. All versions take the same arguments and give the same results. The
+(used where Pyccel is not installed or the build fails) and, for many, a CUDA
+version. All versions take the same arguments and give the same results. The
 field kernels and their catalogue are described in `patchwork.kernels.catalog`.
 """
 

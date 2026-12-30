@@ -470,6 +470,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (40,121 nodes) the setup falls from 0.138 to 0.0166 s (8.3 times) and a solve from 6.5 to
   5.5 ms (median of 5 alternating rounds).
 
+### Removed
+
+- The Metal kernels: `patchwork.kernels.catalog.metal_kernel`, `METAL_KERNEL_NAMES`, the `*_metal.py` modules and the
+  `metal` extra. `Field.scatter` and `CompositeNodes.deposit` no longer look at `cunumpy.kernels.use_metal()`: float32
+  markers on Apple-silicon Macs are deposited by the C++ kernels, as on other CPUs.
+
 ### Fixed
 
 - The table-map inverse starts Newton's method from an interior table sample, so points near the degenerate corners of the core disc and tokamak invert back instead of stalling at a corner where the Jacobian vanishes.

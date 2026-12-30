@@ -269,7 +269,7 @@ Positions are component-major, `(ndim, N)`, and marker values `(ncomp, N)`; a fi
 `num_gridpoints + (ncomp,)`. On a bounded axis the $N$ nodes span the domain,
 $h = (x^{\mathrm{hi}} - x^{\mathrm{lo}})/(N - 1)$; on a periodic one they cover $N$ cells,
 $h = (x^{\mathrm{hi}} - x^{\mathrm{lo}})/N$, and the last node neighbours the first. The compiled
-kernels (C++ and Pyccel with OpenMP, CUDA, a NumPy fallback, Metal in single precision) share the same
+kernels (C++ and Pyccel with OpenMP, CUDA, a NumPy fallback) share the same
 arithmetic.
 
 ## Not covered
@@ -278,8 +278,7 @@ arithmetic.
 - No normalisation of the deposit by the cell volume or by a species weight.
 - Only the gradient of a scalar field on the nodes, and the incidence $G$ and $G^\top$ of the
   edges: no curl.
-- Only B-spline weightings up to degree 3 are built in (no Metal kernels for the cubic one or
-  the spline edges, faces and cells; the spline path deposit is serial on the CPU), clamped
+- Only B-spline weightings up to degree 3 are built in (the spline path deposit is serial on the CPU), clamped
   axes only on plain arrays (no `Field` split over ranks), and no energy-conserving (non-adjoint) schemes; a weighting of your
   own is a pair of kernels.
 - Markers are not moved between ranks: each rank deposits and gathers its own, and wraps them on
@@ -289,7 +288,7 @@ arithmetic.
 
 ## Verification
 
-Besides the checks of the cards, the tests compare the C++, Pyccel, CUDA (emulated) and Metal
+Besides the checks of the cards, the tests compare the C++, Pyccel and CUDA (emulated)
 kernels with the NumPy ones, the deposit with the transpose of the gather, the OpenMP deposit
 with the serial one, the divergence of the path deposit with the change of the linear charge
 and its product with an edge field with the work along the paths, and, under `mpiexec`, the split deposit, gather, gradient and smoothing

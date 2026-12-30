@@ -30,7 +30,6 @@ patchwork
 | `petsc` | petsc4py, for `NodalPoisson(backend="petsc")`: the solve distributed over the ranks |
 | `plot` | matplotlib and plasma-plots, for `Field.plot` and `plot_patches` |
 | `gpu`  | CuPy, for the CUDA kernels of fields and markers on the GPU |
-| `metal` | MLX, for the Metal kernels on Apple-silicon Macs        |
 | `hdf5` | h5py, for `AMRHierarchy.save` and `load`: output and restart |
 | `test` | `pytest`, `pytest-mpi`, `coverage` and the test dependencies |
 | `docs` | the notebook runner and griffe for the API reference    |

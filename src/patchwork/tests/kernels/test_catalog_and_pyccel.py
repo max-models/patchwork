@@ -20,12 +20,7 @@ import numpy as np
 import pytest
 
 from patchwork import CUBIC, LINEAR, QUADRATIC, Field, UniformMesh
-from patchwork.kernels.catalog import (
-    KERNEL_NAMES,
-    KERNELS,
-    METAL_KERNEL_NAMES,
-    metal_kernel,
-)
+from patchwork.kernels.catalog import KERNEL_NAMES, KERNELS
 from patchwork.tests.kernels._serial import run_serial_python
 
 
@@ -48,7 +43,6 @@ def test_each_kernel_has_a_folder_with_all_versions(name):
     assert list(functions) == [name]
     assert re.search(rf"__global__\s+void\s+{name}\s*\(", cuda.read_text())
     assert (folder / f"{name}_numpy.py").is_file()
-    assert (folder / f"{name}_metal.py").is_file() == (name in METAL_KERNEL_NAMES)
 
 
 @pytest.mark.parametrize("name", KERNEL_NAMES)
@@ -69,11 +63,6 @@ def test_each_folder_declares_one_kernel_for_both_backends(name):
         else [param.name for param in cuda.signature]
     )
     assert kernel.host_parameters() == names
-
-
-def test_metal_kernel_rejects_unknown_names():
-    with pytest.raises(KeyError, match="no Metal version"):
-        metal_kernel("push_boris_1d")
 
 
 def _compiled(name):
