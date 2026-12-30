@@ -19,6 +19,7 @@ import numpy as np
 from scipy.spatial import KDTree
 
 from patchwork.kernels.map_table_eval import kernel as _map_table_eval
+from patchwork.kernels.map_table_geometry import kernel as _map_table_geometry
 from patchwork.kernels.map_table_inverse import kernel as _map_table_inverse
 from patchwork.kernels.map_table_inverse_jacobian import (
     kernel as _map_table_inverse_jacobian,
@@ -459,59 +460,104 @@ class TableMap(CoordinateMap):
             )
         return inverse.reshape((2, 2) + shape)
 
+    def _derived(self, logical: tuple[Any, ...]) -> tuple[Any, Any, tuple[int, ...]]:
+        """Evaluate det, metric, inverse metric and cofactor in one table pass."""
+        module, positions, shape, on_gpu = self._arrays(logical)
+        count = positions.shape[1]
+        packed = module.empty((11, count), dtype=float)
+        if count:
+            nx, ny, x_lo, y_lo, inv_x, inv_y, periodic_x, periodic_y = (
+                self._geometry_args()
+            )
+            _map_table_geometry(
+                self._device_table(on_gpu),
+                positions,
+                packed,
+                nx,
+                ny,
+                x_lo,
+                y_lo,
+                inv_x,
+                inv_y,
+                periodic_x,
+                periodic_y,
+            )
+        return module, packed, shape
+
+    def geometry(
+        self,
+        logical: tuple[Any, ...],
+        *,
+        metric: bool = True,
+        inverse_metric: bool = True,
+        cofactor: bool = True,
+    ) -> tuple[Any, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        r"""$\det DF$, the metric $G = DF^\top DF$, $G^{-1}$ and $\mathrm{cof}(DF)$.
+
+        All come from one pass over the table; ``None`` stands for what was not
+        asked. The shapes are ``shape`` for the determinant and
+        ``(2, 2) + shape`` for the matrices.
+        """
+        module, packed, shape = self._derived(logical)
+        rows = packed.reshape((11,) + shape)
+        metric_values = (
+            module.stack(
+                [
+                    module.stack([rows[1], rows[2]], axis=0),
+                    module.stack([rows[2], rows[3]], axis=0),
+                ],
+                axis=0,
+            )
+            if metric
+            else None
+        )
+        inverse_values = (
+            module.stack(
+                [
+                    module.stack([rows[4], rows[5]], axis=0),
+                    module.stack([rows[5], rows[6]], axis=0),
+                ],
+                axis=0,
+            )
+            if inverse_metric
+            else None
+        )
+        cofactor_values = rows[7:11].reshape((2, 2) + shape) if cofactor else None
+        return rows[0], metric_values, inverse_values, cofactor_values
+
     def det(self, logical: tuple[Any, ...]) -> Any:
         r"""$\det DF$ at the logical points from the table."""
-        jacobian = self.jacobian(logical)
-        return jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
+        _, packed, shape = self._derived(logical)
+        return packed[0].reshape(shape)
 
     def metric(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""The metric tensor $G = DF^\top DF$ from the table, ``(2, 2) + shape``."""
-        jacobian = self.jacobian(logical)
-        module = xp.get_array_module(jacobian)
-        g00 = jacobian[0, 0] ** 2 + jacobian[1, 0] ** 2
-        g01 = jacobian[0, 0] * jacobian[0, 1] + jacobian[1, 0] * jacobian[1, 1]
-        g11 = jacobian[0, 1] ** 2 + jacobian[1, 1] ** 2
+        module, packed, shape = self._derived(logical)
+        rows = packed.reshape((11,) + shape)
         return module.stack(
             [
-                module.stack([g00, g01], axis=0),
-                module.stack([g01, g11], axis=0),
+                module.stack([rows[1], rows[2]], axis=0),
+                module.stack([rows[2], rows[3]], axis=0),
             ],
             axis=0,
         )
 
     def inverse_metric(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$G^{-1}$ at the logical points from the table, ``(2, 2) + shape``."""
-        inverse = self.inverse_jacobian(logical)
-        module = xp.get_array_module(inverse)
-        g00 = inverse[0, 0] ** 2 + inverse[0, 1] ** 2
-        g01 = inverse[0, 0] * inverse[1, 0] + inverse[0, 1] * inverse[1, 1]
-        g11 = inverse[1, 0] ** 2 + inverse[1, 1] ** 2
+        module, packed, shape = self._derived(logical)
+        rows = packed.reshape((11,) + shape)
         return module.stack(
             [
-                module.stack([g00, g01], axis=0),
-                module.stack([g01, g11], axis=0),
+                module.stack([rows[4], rows[5]], axis=0),
+                module.stack([rows[5], rows[6]], axis=0),
             ],
             axis=0,
         )
 
     def cofactor(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$\mathrm{cof}(DF)$ at the logical points from the table, ``(2, 2) + shape``."""
-        determinant = self.det(logical)
-        inverse = self.inverse_jacobian(logical)
-        module = xp.get_array_module(determinant)
-        return module.stack(
-            [
-                module.stack(
-                    [determinant * inverse[0, 0], determinant * inverse[1, 0]],
-                    axis=0,
-                ),
-                module.stack(
-                    [determinant * inverse[0, 1], determinant * inverse[1, 1]],
-                    axis=0,
-                ),
-            ],
-            axis=0,
-        )
+        _, packed, shape = self._derived(logical)
+        return packed[7:11].reshape((2, 2) + shape)
 
     def apply_inverse_jacobian(
         self, positions: Any, vectors: Any, out: Any = None

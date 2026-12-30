@@ -261,14 +261,64 @@ def test_the_numpy_and_cpp_kernels_agree() -> None:
                 table.inverse_jacobian(tuple(points)),
                 table.apply_inverse_jacobian(points, vectors),
                 table.inverse(physical),
+                table.geometry(tuple(points)),
+                table.cofactor(tuple(points)),
             )
     expected = results["numpy"]
     for index, other in enumerate(results["cpp"]):
         if isinstance(other, tuple):
             for one, two in zip(other, expected[index], strict=True):
-                np.testing.assert_allclose(one, two, rtol=1e-11, atol=1e-11)
+                if isinstance(one, tuple):
+                    for single, double in zip(one, two, strict=True):
+                        np.testing.assert_allclose(
+                            single, double, rtol=1e-11, atol=1e-11
+                        )
+                else:
+                    np.testing.assert_allclose(one, two, rtol=1e-11, atol=1e-11)
         else:
             np.testing.assert_allclose(other, expected[index], rtol=1e-11, atol=1e-11)
+
+
+def test_the_geometry_matches_the_separate_derivatives() -> None:
+    """The one-pass geometry equals the separate derivatives, also in scalar form."""
+    table = TableMap(DShapedRing(), cells=(32, 64), lookup_size=32)
+    points = sample_points(table, 40)
+    determinant, metric, inverse, cofactor = table.geometry(tuple(points))
+    np.testing.assert_array_equal(determinant, table.det(tuple(points)))
+    np.testing.assert_array_equal(metric, table.metric(tuple(points)))
+    np.testing.assert_array_equal(inverse, table.inverse_metric(tuple(points)))
+    np.testing.assert_array_equal(cofactor, table.cofactor(tuple(points)))
+    jacobian = table.jacobian(tuple(points))
+    determinant = jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
+    np.testing.assert_allclose(determinant, table.det(tuple(points)), rtol=1e-11)
+    np.testing.assert_allclose(
+        np.swapaxes(cofactor, 0, 1) / determinant,
+        table.inverse_jacobian(tuple(points)),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+    # flags leave out what was not asked
+    only = table.geometry(tuple(points), metric=False, cofactor=False)
+    assert only[1] is None and only[3] is None
+    np.testing.assert_allclose(only[0], determinant, rtol=1e-14)
+    np.testing.assert_array_equal(only[2], table.inverse_metric(tuple(points)))
+    # scalar points keep the shape of the three matrices
+    scalar = table.geometry((0.5, 1.0))
+    assert scalar[0].shape == ()
+    assert scalar[1].shape == (2, 2)
+    assert scalar[2].shape == (2, 2)
+    assert scalar[3].shape == (2, 2)
+    # a map that does not override geometry uses the separate derivatives
+    analytic = AnnulusMap(2)
+    expected = (
+        analytic.det((0.5, 1.0)),
+        analytic.metric((0.5, 1.0)),
+        analytic.inverse_metric((0.5, 1.0)),
+        analytic.cofactor((0.5, 1.0)),
+    )
+    for found, wanted in zip(analytic.geometry((0.5, 1.0)), expected, strict=True):
+        np.testing.assert_allclose(found, wanted, rtol=1e-14)
+    assert analytic.geometry((0.5, 1.0), metric=False)[1] is None
 
 
 DEVICE_JOB = """
@@ -296,6 +346,9 @@ h_pull = table.apply_inverse_jacobian(q, v)
 h_back = np.stack(table.inverse(tuple(x_host)))
 h_det = table.det(tuple(q))
 h_metric = table.metric(tuple(q))
+h_inv_metric = table.inverse_metric(tuple(q))
+h_geometry = table.geometry(tuple(q))
+h_cofactor = table.cofactor(tuple(q))
 
 with (
     kernel_testing.fake_cupy_session(),
@@ -310,7 +363,21 @@ with (
     back = table.inverse(tuple(cx))
     det = table.det(tuple(cq))
     metric = table.metric(tuple(cq))
-    for value in (*x, jac, inv, pull, *back, det, metric):
+    inv_metric = table.inverse_metric(tuple(cq))
+    geometry = table.geometry(tuple(cq))
+    cofactor = table.cofactor(tuple(cq))
+    for value in (
+        *x,
+        jac,
+        inv,
+        pull,
+        *back,
+        det,
+        metric,
+        inv_metric,
+        *geometry,
+        cofactor,
+    ):
         assert xp.is_gpu(value), type(value)
     np.testing.assert_allclose(xp.to_numpy(np.stack(x)), x_host, rtol=0, atol=1e-12)
     np.testing.assert_allclose(xp.to_numpy(jac), h_jac, rtol=0, atol=1e-12)
@@ -319,6 +386,10 @@ with (
     np.testing.assert_allclose(xp.to_numpy(np.stack(back)), h_back, rtol=0, atol=1e-12)
     np.testing.assert_allclose(xp.to_numpy(det), h_det, rtol=0, atol=1e-12)
     np.testing.assert_allclose(xp.to_numpy(metric), h_metric, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(xp.to_numpy(inv_metric), h_inv_metric, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(xp.to_numpy(cofactor), h_cofactor, rtol=0, atol=1e-12)
+    for one, two in zip(geometry, h_geometry, strict=True):
+        np.testing.assert_allclose(xp.to_numpy(one), two, rtol=0, atol=1e-12)
 print("TABLE_DEVICE_OK")
 """
 
