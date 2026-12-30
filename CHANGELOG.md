@@ -7,6 +7,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The formulas of the built-in maps are compiled (the `map_points` kernel in C++, CUDA and NumPy), also below a
+  `Shaped` or `Torus` map: on 8 threads `physical` takes 3 to 6 ns per point, where the maps without a kernel took 25
+  to 130. They take CuPy arrays, which `SquareRingMap` did not. The kernel `map_table_correct` corrects the table's
+  inverse and checks its points for every map, one of your own too: on 8 threads the inverse of the built-in 2D maps
+  is 1.2 to 2.3 times faster.
 - `show()` on every coordinate map and on `AMRHierarchy` draws the domain, or the cells of all levels, in physical space:
   `TokamakMap(3).show()`, `mesh.show("phi")`. 3D domains are surfaces to rotate, a torus open for a quarter. plasma-plots
   draws them (the `plot` extra, now with plotly). The tutorial "Show a domain" has interactive figures of them.

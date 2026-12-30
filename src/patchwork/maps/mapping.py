@@ -26,6 +26,8 @@ import cunumpy as xp
 import numpy as np
 
 from patchwork.kernels.core_disc_map import kernel as _core_disc_map
+from patchwork.kernels.map_points import KINDS as _KINDS
+from patchwork.kernels.map_points import kernel as _map_points
 
 
 def _declared_bounds(mapping: Any, ndim: int) -> tuple[tuple[float, float], ...]:
@@ -319,6 +321,12 @@ class CoordinateMap:
     about where the time to build the table is won back; a class with its own
     ``inverse`` sets the number for it, or leaves it out if the inverse is a
     cheap formula.
+
+    The formulas of the built-in maps are compiled (`patchwork.kernels.map_points`), a
+    ``physical`` written in Python runs as it is. To compile one, add it to
+    ``patchwork/maps/formulas.hpp`` and to the NumPy version of that kernel, and return its
+    name and parameters from ``_formula``; ``physical`` is then
+    ``compiled_points(self._formula(), logical)``.
     """
 
     ndim: int
@@ -336,6 +344,10 @@ class CoordinateMap:
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The physical points of logical ones, one array per axis."""
         raise NotImplementedError
+
+    def _formula(self) -> tuple[str, Any] | None:
+        """The name and parameters of a compiled formula of ``physical``, if there is one."""
+        return None
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$DF$ at the logical points: ``(ndim, ndim) + shape``.
@@ -519,6 +531,44 @@ def _real(module: Any, values: Any) -> Any:
     if values.dtype.kind == "c":
         raise TypeError("the values must be real, got complex ones")
     return values.astype(float, copy=False)
+
+
+def _formula_of(mapping: CoordinateMap) -> tuple[str, Any] | None:
+    """The compiled formula of a map, None if it has none or a subclass wrote another ``physical``."""
+    for cls in type(mapping).__mro__:
+        if "_formula" in vars(cls):
+            return mapping._formula()
+        if "physical" in vars(cls):
+            return None
+    return None
+
+
+def formula_values(
+    formula: tuple[str, Any], points: Any, shape: tuple[float, ...] = ()
+) -> Any:
+    """The physical points ``(2, N)`` of logical ones, C-contiguous float64 arrays.
+
+    ``formula`` is the name and the parameters of one of `patchwork.kernels.map_points`,
+    ``shape`` the major and minor radius, elongation and triangularity of a `Shaped` map.
+    """
+    module = xp.get_array_module(points)
+    values = module.empty(points.shape, dtype=float)
+    if points.shape[1]:
+        name, own = formula
+        parameters = module.asarray(np.array([*(shape or (0.0,) * 4), *own], float))
+        _map_points(points, values, parameters, _KINDS.index(name), int(bool(shape)))
+    return values
+
+
+def compiled_points(
+    formula: tuple[str, Any], logical: tuple[Any, ...], shape: tuple[float, ...] = ()
+) -> tuple[Any, Any]:
+    """`formula_values` for arrays that broadcast, on the CPU or the GPU, one array per axis."""
+    module = xp.get_array_module(*logical)
+    first, second = module.broadcast_arrays(*(_real(module, v) for v in logical[:2]))
+    points = module.stack([first.ravel(), second.ravel()])
+    values = formula_values(formula, points, shape)
+    return values[0].reshape(first.shape)[()], values[1].reshape(first.shape)[()]
 
 
 class Extruded(CoordinateMap):
@@ -721,8 +771,12 @@ class Shaped(CoordinateMap):
 
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The shaped point $(R, Z)$."""
-        p, q = self.inner.physical(logical)
         a = self.minor_radius
+        formula = _formula_of(self.inner)
+        if formula is not None:
+            shape = (self.major_radius, a, self.elongation, self.triangularity)
+            return compiled_points(formula, logical, shape)
+        p, q = self.inner.physical(logical)
         return (
             self.major_radius + a * (p - self.triangularity * q * q),
             self.elongation * a * q,
@@ -788,10 +842,12 @@ class AnnulusMap(CoordinateMap):
         self.periodic = (False, True)
         self.kinks = ((), ())
 
+    def _formula(self) -> tuple[str, Any]:
+        return "annulus", ()
+
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         r"""The Cartesian point $(r\cos\theta, r\sin\theta)$."""
-        radius, angle = logical[0], logical[1]
-        return radius * np.cos(angle), radius * np.sin(angle)
+        return compiled_points(self._formula(), logical)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""The polar Jacobian: $\cos\theta, -r\sin\theta, \sin\theta, r\cos\theta$."""
@@ -871,13 +927,12 @@ class ColellaMap(CoordinateMap):
     def _bump(self, xi: Any, eta: Any) -> Any:
         return self.amplitude * np.sin(2.0 * np.pi * xi) * np.sin(2.0 * np.pi * eta)
 
+    def _formula(self) -> tuple[str, Any]:
+        return "colella", (self.amplitude, *self.lengths)
+
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The Colella point of the logical one."""
-        xi, eta = logical[0], logical[1]
-        bump = self._bump(xi, eta)
-        x = self.lengths[0] * (xi + bump)
-        y = self.lengths[1] * (eta + bump)
-        return x, y
+        return compiled_points(self._formula(), logical)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         """The Jacobian: the derivatives of the two coordinates along the logical axes."""
@@ -1082,10 +1137,12 @@ class CoreDiscMap(CoordinateMap):
             jacobian.reshape((2, 2) + shape),
         )
 
+    def _formula(self) -> tuple[str, Any]:
+        return "core_disc", (self.core, self.half_side, self.radius)
+
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The point of the disc."""
-        x, y, _ = self._in_plane(logical)
-        return x, y
+        return compiled_points(self._formula(), logical)
 
     def _off_corners(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The points, the ones in a corner of the square moved ``corner_margin`` inside.
@@ -1350,14 +1407,12 @@ class SquareRingMap(CoordinateMap):
             2.0 * (around - side) - 1.0,
         )
 
+    def _formula(self) -> tuple[str, Any]:
+        return "square_ring", (self.inner, self.radius, self.outer, *self.center)
+
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The blend of the circle and the square."""
-        side, weight, half, _, u = self._parts(logical)
-        arc = (1.0 - weight) * self.radius
-        x = arc * np.cos(np.pi / 4.0 * u) + weight * half
-        y = arc * np.sin(np.pi / 4.0 * u) + weight * half * u
-        x, y = self._turn(side, x, y)
-        return self.center[0] + x, self.center[1] + y
+        return compiled_points(self._formula(), logical)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         """Outwards from the circle to the square (or back), and along both."""

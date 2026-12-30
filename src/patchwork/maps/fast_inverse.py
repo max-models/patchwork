@@ -13,7 +13,13 @@ from typing import Any
 
 import numpy as np
 
-from patchwork.maps.mapping import CoordinateMap, _declared_kinks
+from patchwork.kernels.map_table_correct import kernel as _map_table_correct
+from patchwork.maps.mapping import (
+    CoordinateMap,
+    _declared_kinks,
+    _formula_of,
+    formula_values,
+)
 from patchwork.maps.table import TableMap
 
 #: The fewest cells of the table along each axis, and the most that kinks may ask for.
@@ -116,32 +122,45 @@ class FastInverse:
         self, table: TableMap, points: np.ndarray, faces: tuple[int, ...]
     ) -> tuple[np.ndarray, np.ndarray]:
         """The logical points ``(2, k)``, and which of them the map has to invert."""
-        logical, failed = table._invert(points)
-        again = (failed != 0) | ~np.isfinite(points).all(axis=0)
-        for values, (lower, upper) in zip(logical, self.bounds, strict=True):
-            values[again] = lower
-            np.clip(values, lower, upper, out=values)  # where the map is defined
-        with np.errstate(
-            divide="ignore", invalid="ignore"
-        ):  # DF may vanish at a corner
-            step = table.apply_inverse_jacobian(
-                logical, _stacked(self.mapping.physical, logical) - points
-            )
-        logical -= np.where(again, 0.0, step)
-        corner = np.full(points.shape[1], self.mapping.singular_corners)
-        for axis, (lower, upper) in enumerate(self.bounds):
-            place = (logical[axis] - lower) / (upper - lower)
-            again |= ~(np.abs(step[axis]) <= LARGEST_STEP * (upper - lower))
-            on_lattice = place * faces[axis]
-            again |= (
-                np.abs(on_lattice - np.rint(on_lattice)) <= FACE_MARGIN * faces[axis]
-            )
-            if not self.periodic[axis]:
-                again |= (place < 0.0) | (place > 1.0)
-            corner &= np.abs(place - 0.5) >= 0.5 - CORNER_MARGIN
-            for line in self.kinks[axis]:
-                again |= np.abs(logical[axis] - line) <= KINK_MARGIN * (upper - lower)
-        return logical, again | corner
+        logical, again = table._invert(points, into_box=True)
+        formula = _formula_of(self.mapping)
+        mapped = (
+            _stacked(self.mapping.physical, logical)
+            if formula is None
+            else formula_values(formula, logical)
+        )
+        (lower_x, upper_x), (lower_y, upper_y) = self.bounds
+        nx, ny, _, _, inverse_hx, inverse_hy, periodic_x, periodic_y = (
+            table._geometry_args()
+        )
+        _map_table_correct(
+            table._table,
+            points,
+            mapped,
+            logical,
+            again,
+            np.array([*self.kinks[0], *self.kinks[1], 0.0]),  # never empty
+            nx,
+            ny,
+            lower_x,
+            lower_y,
+            upper_x,
+            upper_y,
+            inverse_hx,
+            inverse_hy,
+            periodic_x,
+            periodic_y,
+            faces[0],
+            faces[1],
+            len(self.kinks[0]),
+            len(self.kinks[1]),
+            int(self.mapping.singular_corners),
+            LARGEST_STEP,
+            FACE_MARGIN,
+            KINK_MARGIN,
+            CORNER_MARGIN,
+        )
+        return logical, again != 0
 
     def _build(self) -> TableMap | None:
         """The table, or None if the map has no good one."""
@@ -186,7 +205,7 @@ class FastInverse:
                 self.table = self._build()
         if self.table is None:
             return self.mapping.inverse(physical)
-        points = np.stack([np.ravel(values) for values in physical]).astype(float)
+        points = np.stack([np.ravel(np.asarray(v, dtype=float)) for v in physical])
         logical = np.empty_like(points)
         again = np.empty(points.shape[1], dtype=bool)
         lattice = faces()
