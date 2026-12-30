@@ -222,20 +222,38 @@ jobs:
       - name: Run the fields and kernel tests under mpiexec -n ${{ matrix.ranks }}
         env:
           SELECT: ${{ needs.plan.outputs.level == 'full' && '--with-mpi' || '--only-mpi' }}
+          # two ranks are enough for the coverage
+          COVERAGE: ${{ needs.plan.outputs.level == 'full' && matrix.ranks == 2 }}
+          COVERAGE_FILE: ${{ github.workspace }}/coverage-data/.coverage
+          COVERAGE_CORE: sysmon
         run: |
-          mpiexec -n ${{ matrix.ranks }} --oversubscribe .venv/bin/python -m pytest -q \
+          run="python"
+          if [ "$COVERAGE" = true ]; then
+            run="python -m coverage run"
+            mkdir -p coverage-data
+          fi
+          mpiexec -n ${{ matrix.ranks }} --oversubscribe .venv/bin/$run -m pytest -q \
             -p no:cacheprovider "$SELECT" -o faulthandler_timeout=600 \
             src/patchwork/tests/fields src/patchwork/tests/kernels
+
+      - name: Keep the coverage of the ranks
+        if: needs.plan.outputs.level == 'full' && matrix.ranks == 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-mpi-${{ matrix.ranks }}
+          path: coverage-data
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 5
 
       - name: Run the MPI example
         run: mpiexec -n ${{ matrix.ranks }} --oversubscribe .venv/bin/python examples/mpi/deposit_on_ranks.py
 
-  # The serial tests on Python 3.12, and their coverage together with that of the ranks: at
-  # least the fail_under of pyproject.toml. Only in full runs.
-  coverage:
-    name: coverage of all jobs
-    needs: [plan, mpirun]
-    if: ${{ !cancelled() && needs.plan.outputs.level == 'full' }}
+  # The serial tests on Python 3.12, whose coverage is kept for the job below. Only in full runs.
+  coverage-serial:
+    name: pytest (3.12, coverage)
+    needs: plan
+    if: needs.plan.outputs.level == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -256,17 +274,50 @@ jobs:
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
           COVERAGE_CORE: sysmon
-        run: uv run pytest -n logical --durations=20 --cov --cov-fail-under=0 --cov-report=
+        run: |
+          uv run pytest -n logical --durations=20 --cov --cov-fail-under=0 --cov-report=
+          mkdir coverage-data
+          mv .coverage coverage-data/.coverage.serial
 
-      - name: Get the coverage of the ranks
+      - name: Keep the coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-serial
+          path: coverage-data
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 5
+
+  # The coverage of the serial tests and of the ranks together: at least the fail_under of
+  # pyproject.toml.
+  coverage:
+    name: coverage of all jobs
+    needs: [plan, coverage-serial, mpirun, mpi]
+    if: needs.plan.outputs.level == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install project
+        run: uv sync --extra test
+
+      - name: Get the coverage of the jobs
         uses: actions/download-artifact@v4
         with:
-          pattern: coverage-mpirun-*
+          pattern: coverage-*
           path: coverage-data
 
       - name: Combine and compare with the threshold
         run: |
-          uv run coverage combine --append coverage-data/*
+          uv run coverage combine coverage-data/*
           uv run coverage xml --fail-under=0
           uv run coverage report
 
@@ -304,7 +355,7 @@ jobs:
   # The one check that a PR into devel requires: it fails unless every job above passed.
   tests-ok:
     if: always()
-    needs: [plan, pytest, mpirun, mpi, coverage, no-direct-references]
+    needs: [plan, pytest, coverage-serial, mpirun, mpi, coverage, no-direct-references]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -316,7 +367,7 @@ jobs:
           MAY_SKIP: >-
             no-direct-references
             ${{ needs.plan.outputs.touched == 'false' && 'mpirun' || '' }}
-            ${{ needs.plan.outputs.level != 'full' && 'coverage' || '' }}
+            ${{ needs.plan.outputs.level != 'full' && 'coverage-serial coverage' || '' }}
             ${{ needs.plan.outputs.level == 'none' && 'pytest mpi' || '' }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
@@ -327,7 +378,7 @@ jobs:
   # An issue when the full tests of devel fail, closed when they pass again.
   report:
     if: always() && github.event_name != 'pull_request' && !contains(fromJSON('["light", "none"]'), needs.plan.outputs.level)
-    needs: [plan, pytest, mpirun, mpi, coverage, no-direct-references]
+    needs: [plan, pytest, coverage-serial, mpirun, mpi, coverage, no-direct-references]
     permissions:
       actions: read
       issues: write

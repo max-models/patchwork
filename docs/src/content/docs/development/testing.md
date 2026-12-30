@@ -31,8 +31,8 @@ same code roughly. A test on several numbers of ranks keeps one for the pull req
 tests run on all cores (pytest-xdist), so they must not depend on their order. To run all of them on a
 branch, start the `Test Pytest` workflow by hand on it.
 
-The full runs measure the coverage of the serial tests on Python 3.12 and of all ranks and fake-GPU processes
-that the tests start, together: the job `coverage of all jobs` fails below 95 % (`fail_under` in `pyproject.toml`). The
+The full runs measure the coverage of the serial tests on Python 3.12 of the tests under MPI on
+two ranks, and of all ranks and fake-GPU processes that the tests start, together: the job `coverage of all jobs` fails below 95 % (`fail_under` in `pyproject.toml`). The
 sources of Pyccel kernels that only run compiled are not counted. One job alone, or `make test`, stays below it and
 only reports its number.
 
