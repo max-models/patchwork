@@ -7,6 +7,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The `Torus` conversion is compiled in both directions (the `torus_points` kernel in C++, CUDA and NumPy), around any
+  map: on 8 threads `logical_points` on the 3D tokamak is 1.5 to 1.8 times faster. The inverse of `CoreDiscMap`, and
+  of the tokamak made of it, no longer runs all its Newton steps because of a point in the Cartesian core: a batch
+  with one took 18 ms, now 0.5 ms, with the same results.
 - The formulas of the built-in maps are compiled (the `map_points` kernel in C++, CUDA and NumPy), also below a
   `Shaped` or `Torus` map: on 8 threads `physical` takes 3 to 6 ns per point, where the maps without a kernel took 25
   to 130. They take CuPy arrays, which `SquareRingMap` did not. The kernel `map_table_correct` corrects the table's

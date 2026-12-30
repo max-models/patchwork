@@ -25,7 +25,8 @@ from patchwork import (
 )
 from patchwork.kernels.map_points import KINDS, kernel
 from patchwork.kernels.map_points.map_points_numpy import map_points
-from patchwork.maps.mapping import _formula_of, compiled_points
+from patchwork.kernels.torus_points import kernel as torus_kernel
+from patchwork.maps.mapping import _formula_of, _torus, compiled_points
 from patchwork.maps.polar_map import PolarDiscMap
 
 TURN = 2.0 * np.pi
@@ -270,6 +271,76 @@ def test_the_torus_and_the_splines_take_the_formula_inside() -> None:
     np.testing.assert_allclose(z, 1.4 * 0.8 * s * vs, rtol=1e-14)
 
 
+def torus_extremes() -> np.ndarray:
+    """Points ``(x, y, z)`` around the seam of the angle, on the axis and not finite."""
+    small = [0.0, -0.0, 1e-300, -1e-300, 1e-17, -1e-17, 1.0, -1.0, np.nan, np.inf]
+    x, y = (v.ravel() for v in np.meshgrid([2.0, -2.0, 0.0, 1e-17], small))
+    return np.stack([x, y, np.linspace(-1.0, 1.0, x.size)])
+
+
+@needs_compiler
+@pytest.mark.parametrize("to_plane", [0, 1])
+def test_every_version_of_the_torus_gives_the_same(to_plane) -> None:
+    rng = np.random.default_rng(4)
+    given = np.concatenate([rng.uniform(-4.0, 9.0, (3, 5000)), torus_extremes()], 1)
+    results = []
+    for version in ("numpy", "cpp"):
+        with xp.kernels.use_host_kernel_implementation(version):
+            results.append(np.empty_like(given))
+            torus_kernel(given, results[-1], to_plane)
+    results.append(np.empty_like(given))
+    kernel_testing.emulate_cuda_kernel(
+        torus_kernel.cuda_kernel,
+        given,
+        results[-1],
+        to_plane,
+        n_threads=given.shape[1],
+    )
+    for found in results[1:]:
+        np.testing.assert_allclose(found, results[0], rtol=1e-15, atol=4e-15)
+
+
+@pytest.mark.parametrize(
+    "version", ["numpy", pytest.param("cpp", marks=needs_compiler)]
+)
+def test_the_torus_conversion_is_its_formula(version) -> None:
+    radius, height = np.array([2.0, 3.0, 0.5]), np.array([-1.0, 0.0, 1.0])
+    phi = np.array([0.0, 2.5, 6.2])
+    with xp.kernels.use_host_kernel_implementation(version):
+        x, y, z = _torus((radius, height, phi), False)
+        back = _torus((x, y, z), True)
+        edge = _torus(tuple(torus_extremes()), True)[2]
+        alone = _torus((-2.0, 0.0, 1.0), True)
+        grid = _torus((np.ones((2, 1)), np.zeros(3), np.float32(0.5)), False)
+    np.testing.assert_allclose(x, radius * np.cos(phi), rtol=1e-15)
+    np.testing.assert_allclose(y, -radius * np.sin(phi), rtol=1e-15, atol=1e-15)
+    np.testing.assert_array_equal(z, height)
+    np.testing.assert_allclose(back, [radius, height, phi], rtol=1e-14, atol=1e-15)
+    edge = edge[np.isfinite(edge)]
+    assert ((edge >= 0.0) & (edge < TURN)).all() and not np.signbit(edge).any()
+    assert [np.shape(v) for v in alone] == [()] * 3
+    np.testing.assert_allclose(alone, (2.0, 1.0, np.pi))
+    assert [v.shape for v in grid] == [(2, 3)] * 3
+    with pytest.raises(TypeError, match="real"):
+        _torus((1.0j, 0.0, 0.0), True)
+
+
+def test_points_of_the_core_do_not_hold_up_the_inverse_of_the_disc(monkeypatch) -> None:
+    """Newton's method cannot reach them, and all other points waited for its last step."""
+    mapping, steps = CoreDiscMap(2), []
+    right = CoreDiscMap._right
+    monkeypatch.setattr(
+        CoreDiscMap,
+        "_right",
+        lambda self, u, v: (steps.append(1), right(self, u, v))[1],
+    )
+    # the core is within 1/3 and 2/3
+    logical = np.array([[0.4, 0.6, 0.5, 0.8, 0.12], [0.45, 0.62, 0.5, 0.55, 0.3]])
+    found = mapping.inverse(mapping.physical(tuple(logical)))
+    np.testing.assert_allclose(found, logical, atol=1e-13)
+    assert len(steps) < 90  # one round at most; it took four
+
+
 DEVICE_JOB = """
 import cunumpy as xp
 import numpy as np
@@ -291,6 +362,10 @@ with (
         assert all(xp.is_gpu(v) for v in found)
         for one, two in zip(found, mapping.physical(given), strict=True):
             np.testing.assert_allclose(xp.to_numpy(one), two, rtol=0, atol=1e-13)
+        if mapping.ndim == 3:
+            plane, angle = mapping._to_inner(found)
+            assert xp.is_gpu(angle[0])
+            np.testing.assert_allclose(xp.to_numpy(angle[0]), given[2], atol=1e-13)
 print("FORMULAS_DEVICE_OK")
 """
 

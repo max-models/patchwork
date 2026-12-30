@@ -128,6 +128,7 @@ exclude = [
   "src/patchwork/kernels/spline_map_eval/spline_map_eval_numpy.py",
   "src/patchwork/kernels/map_points/map_points_numpy.py",
   "src/patchwork/kernels/map_table_correct/map_table_correct_numpy.py",
+  "src/patchwork/kernels/torus_points/torus_points_numpy.py",
   "src/patchwork/kernels/map_table_eval/map_table_eval_numpy.py",
   "src/patchwork/kernels/map_table_geometry/map_table_geometry_numpy.py",
   "src/patchwork/kernels/map_table_inverse/map_table_inverse_numpy.py",
