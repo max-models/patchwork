@@ -26,6 +26,7 @@ from patchwork import (
     Neumann,
     NodalPoisson,
 )
+from patchwork.spaces.boundaries import faces_of
 from patchwork.spaces.mapped import (
     cell_volumes as mapped_cell_volumes,
 )
@@ -551,6 +552,115 @@ def test_a_non_orthogonal_cell_operator_takes_periodic_coarse_fine_faces() -> No
         volumes = solver.cells.volumes
         errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
     assert errors[0] / errors[1] > 3.0
+
+
+@pytest.mark.parametrize("name", ["colella", "core_disc", "tokamak"])
+def test_the_cell_operator_converges_at_second_order_on_3d_non_orthogonal_maps(
+    name: str,
+) -> None:
+    def exact(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return np.sin(0.2 * x + 0.15 * y + 0.4 * z)
+
+    k2 = 0.2**2 + 0.15**2 + 0.4**2
+
+    def source(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return (k2 + 1.0) * exact(x, y, z)
+
+    errors = []
+    for n in (6, 12):
+        mesh = AMRHierarchy((n, n, n), map=name)
+        faces = {
+            face: Dirichlet(exact)
+            for face, (axis, _) in faces_of(3).items()
+            if not mesh.periodic[axis]
+        }
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(
+            points[:, 0], points[:, 1], points[:, 2]
+        )
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.7
+
+
+def test_the_cell_operator_mixed_faces_on_a_3d_non_orthogonal_map_are_exact_for_linear_fields() -> (
+    None
+):
+    def exact(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return x + 2.0 * y + 3.0 * z
+
+    mesh = AMRHierarchy((8, 8, 8), map="colella")
+    faces = {
+        "x_lower": Dirichlet(exact),
+        "x_upper": Dirichlet(exact),
+        "y_lower": Neumann(-2.0),
+        "y_upper": Neumann(2.0),
+        "z_lower": Neumann(-3.0),
+        "z_upper": Neumann(3.0),
+    }
+    solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+    points = solver.cells.centers
+    difference = solver.solve(exact) - exact(points[:, 0], points[:, 1], points[:, 2])
+    assert np.max(np.abs(difference)) < 1.0e-10
+
+
+def test_a_3d_non_orthogonal_cell_operator_converges_on_coarse_fine_faces() -> None:
+    def exact(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return np.sin(0.2 * x + 0.15 * y + 0.4 * z)
+
+    k2 = 0.2**2 + 0.15**2 + 0.4**2
+
+    def source(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return (k2 + 1.0) * exact(x, y, z)
+
+    errors = []
+    for n in (8, 16):
+        mesh = AMRHierarchy((n, n, n), map="colella")
+        q = n // 2
+        mesh.add_patch(level=1, box=((q, 3 * q), (q, 3 * q), (q, 3 * q)))
+        faces = {face: Dirichlet(exact) for face in faces_of(3)}
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(
+            points[:, 0], points[:, 1], points[:, 2]
+        )
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.7
+
+
+def test_a_3d_non_orthogonal_cell_operator_takes_periodic_coarse_fine_faces() -> None:
+    def exact(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return np.sin(0.2 * x + 0.15 * y + 0.4 * z)
+
+    k2 = 0.2**2 + 0.15**2 + 0.4**2
+
+    def source(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return (k2 + 1.0) * exact(x, y, z)
+
+    errors = []
+    for n, box in (
+        (6, ((4, 8), (4, 8), (2, 6))),
+        (12, ((8, 16), (8, 16), (4, 20))),
+    ):
+        mesh = AMRHierarchy((n, n, n), map="tokamak")
+        mesh.add_patch(level=1, box=box)
+        faces = {
+            face: Dirichlet(exact)
+            for face, (axis, _) in faces_of(3).items()
+            if not mesh.periodic[axis]
+        }
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(
+            points[:, 0], points[:, 1], points[:, 2]
+        )
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.7
 
 
 def test_a_mapped_2d_curl_curl_uses_the_cell_areas() -> None:
