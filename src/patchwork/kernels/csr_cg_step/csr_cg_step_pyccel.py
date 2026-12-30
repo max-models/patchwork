@@ -1,4 +1,8 @@
-"""The signature of the ``csr_cg_step`` kernel, which has no Pyccel version."""
+"""The signature of the ``csr_cg_step`` kernel, which has no Pyccel version.
+
+The C++ and NumPy versions are in this folder; the CUDA version is a template over the
+indices' type and takes the vectors in double precision.
+"""
 
 from typing import TypeVar
 
@@ -18,4 +22,4 @@ def csr_cg_step(
     sums: "float[:]",
 ) -> None:
     """One step of conjugate gradients from the preconditioned residual ``z``."""
-    raise NotImplementedError("csr_cg_step has C++ and NumPy versions only")
+    raise NotImplementedError("csr_cg_step has C++, CUDA and NumPy versions only")

@@ -587,6 +587,68 @@ def test_mapped_cut_cells_measures_and_markers() -> None:
         assert np.all(faces["open_area"] <= faces["area"] + 1.0e-12)
 
 
+def test_mapped_body_uses_lipschitz_classification() -> None:
+    grid = (32, 64)
+    bounds = ((0.5, 1.0), (0.0, 2.0 * np.pi))
+
+    def measure(lipschitz: float | None):
+        evaluated = 0
+
+        def level(points: np.ndarray) -> np.ndarray:
+            nonlocal evaluated
+            evaluated += points.shape[1]
+            return np.hypot(points[0] - 0.75, points[1]) - 0.2
+
+        body = implicit_body(
+            level, (0.55, -0.2), (0.95, 0.2), ndim=2, lipschitz=lipschitz
+        )
+        mesh = AMRHierarchy(
+            base_shape=grid,
+            bounds=bounds,
+            periodic=(False, True),
+            map=AnnulusMap(2),
+        )
+        geometry = CutCellGeometry(mesh, body)
+        return geometry, evaluated
+
+    reference, points_reference = measure(None)
+    classified, points_classified = measure(1.0)
+    # The pulled-back Lipschitz bound classifies whole boxes from their
+    # centre values, cutting the level-set evaluations to under a third.
+    assert points_classified < 0.5 * points_reference
+    logical = classified._logical_body
+    assert logical.lipschitz is not None
+    rng = np.random.default_rng(4)
+    first = np.vstack((rng.uniform(0.55, 0.95, 64), rng.uniform(0.0, 2.0 * np.pi, 64)))
+    step = rng.normal(size=(2, 64)) * 0.01
+    slope = np.abs(logical.level_set(first + step) - logical.level_set(first))
+    distance = np.linalg.norm(step, axis=0)
+    assert np.all(slope <= logical.lipschitz * distance + 1.0e-12)
+    for name in (
+        "volume_fraction",
+        "body_fraction",
+        "centroids",
+        "normals",
+        "interface_area",
+        "interface_centroid",
+        "interface_vector",
+    ):
+        np.testing.assert_allclose(
+            getattr(classified, name), getattr(reference, name), atol=1.0e-12, rtol=0
+        )
+    for axis in range(2):
+        for left, right in (
+            (classified.faces(axis), reference.faces(axis)),
+            (classified.boundary(axis), reference.boundary(axis)),
+        ):
+            for key in left:
+                a, b = np.asarray(left[key]), np.asarray(right[key])
+                if a.dtype == bool:
+                    assert np.array_equal(a, b)
+                else:
+                    np.testing.assert_allclose(a, b, atol=1.0e-12, rtol=0)
+
+
 def test_measure_boxes_api_and_validation() -> None:
     body = from_simgeometry(Circle((0.5, 0.5), 0.3))
     fraction, centroid = measure_boxes(
