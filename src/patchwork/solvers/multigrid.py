@@ -27,6 +27,15 @@ the last one along each axis, with linear interpolation between them (the last
 interval of an odd axis spans one fine cell), as long as the base level has no
 refinement and no periodic axis.
 
+On a mapped hierarchy the Chebyshev smoother solves along the lattice lines of a
+level when one axis couples much more strongly than the others: the polar metric
+of an annulus makes the radial coupling an order of magnitude stronger than the
+angular one, which point Jacobi cannot smooth. The lines are the unknowns with the
+other lattice coordinates fixed, ordered along the strong axis; their tridiagonal
+blocks are solved directly by the smoother's preconditioner (host cycles; the
+device cycle keeps point Jacobi). Levels that are not strongly anisotropic, or
+have no lattice coordinates, keep point Jacobi.
+
 ``smoother="gauss-seidel"`` smooths by multicolour Gauss--Seidel: the unknowns
 of a level are split into colours that do not couple (parities of the lattice, red-black
 on a seven-point stencil, else independent sets of the operator's graph), swept in
@@ -115,8 +124,15 @@ ORPHAN_DIAGONAL = 1.0e-6
 #: Stop coarsening the base level once a level has at most this many unknowns.
 COARSEST_UNKNOWNS = 1000
 
-#: Power iterations for the largest eigenvalue of the Jacobi-preconditioned operator.
+#: Power iterations for the largest eigenvalue of the preconditioned operator.
 POWER_ITERATIONS = 20
+
+#: The ratio of the strongest lattice-axis coupling to the next one from which the
+#: Chebyshev smoother solves along lines instead of by point Jacobi.
+LINE_ANISOTROPY = 40.0
+
+#: The largest padding ratio of the line arrays; more ragged levels keep point smoothing.
+LINE_PADDING = 4.0
 
 #: Interpolation weights below this are round-off and dropped (`prolongation`).
 ROUND_OFF_WEIGHT = 1.0e-12
@@ -674,15 +690,13 @@ def _galerkin(
     return _regular_at(coarse, _orphans(interpolation)) if nodal else coarse
 
 
-def _largest_eigenvalue(
-    matrix: sparse.csr_matrix, inverse_diagonal: np.ndarray, seed: int
-) -> float:
-    """The largest eigenvalue of ``D^-1 A``, by `POWER_ITERATIONS` from a random vector."""
-    vector = np.random.default_rng(seed).standard_normal(inverse_diagonal.size)
+def _largest_eigenvalue(matrix: sparse.csr_matrix, apply: Any, seed: int) -> float:
+    """The largest eigenvalue of ``apply A``, by `POWER_ITERATIONS` from a random vector."""
+    vector = np.random.default_rng(seed).standard_normal(np.shape(matrix)[0])
     largest = 1.0
     for _ in range(POWER_ITERATIONS):
         vector /= np.linalg.norm(vector)
-        vector = inverse_diagonal * (matrix @ vector)
+        vector = apply(matrix @ vector)
         largest = float(np.linalg.norm(vector))
     return largest
 
@@ -692,12 +706,227 @@ def _interval(largest: float) -> tuple[float, float]:
     return 0.1 * largest, 1.1 * largest
 
 
+def _lattice_keys(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``coords`` shifted to zero and the strides that encode one lattice point in int64."""
+    low = coords.min(axis=0)
+    # two spare radix slots per axis: stepping one axis by one lands outside the
+    # existing points rather than wrapping into the next axis's digits
+    span = coords.max(axis=0) - low + 3
+    ndim = coords.shape[1]
+    strides = np.ones(ndim, dtype=np.int64)
+    total = 1
+    for axis in range(ndim - 1, -1, -1):
+        strides[axis] = total
+        total *= int(span[axis])
+        if total > (1 << 62):
+            total = -1
+            break
+    if total < 0:
+        raise OverflowError
+    return coords - low, strides
+
+
+def _line_axis(matrix: sparse.csr_matrix, coordinates: np.ndarray) -> int | None:
+    """The lattice axis whose nearest-neighbour coupling dominates, if strongly anisotropic.
+
+    ``coordinates`` are the integer lattice points of the operator's rows. A level is
+    anisotropic when the sum of the nearest-neighbour couplings along one axis is at
+    least `LINE_ANISOTROPY` times that along every other axis. ``None`` for isotropic
+    or unstructured levels.
+    """
+    coords = np.asarray(coordinates, dtype=np.int64)
+    size, ndim = coords.shape if coords.ndim == 2 else (0, 0)
+    if ndim < 2 or size != int(np.shape(matrix)[0]):
+        return None
+    low = coords.min(axis=0)
+    shifted = coords - low
+    span = coords.max(axis=0) - low + 1
+    volume = int(np.prod(span, dtype=np.int64))
+    strengths = []
+    if 0 < volume <= min(max(64 * size, 1 << 20), 4_000_000):
+        strides = np.ones(ndim, dtype=np.int64)
+        for axis in range(ndim - 2, -1, -1):
+            strides[axis] = strides[axis + 1] * span[axis + 1]
+        flat = shifted @ strides
+        lookup = np.full(volume, -1, dtype=np.int32)
+        lookup[flat] = np.arange(size, dtype=np.int32)
+        for axis in range(ndim):
+            within = shifted[:, axis] + 1 < span[axis]
+            rows = np.flatnonzero(within)
+            columns = lookup[flat[rows] + strides[axis]].astype(np.int64)
+            inside = columns >= 0
+            rows = rows[inside]
+            columns = columns[inside]
+            values = (
+                np.asarray(matrix[rows, columns]).ravel() if rows.size else np.zeros(0)
+            )
+            strengths.append(float(np.abs(values).sum()))
+    else:
+        try:
+            shifted, strides = _lattice_keys(coords)
+        except OverflowError:
+            return None
+        keys = shifted @ strides
+        order = np.argsort(keys, kind="stable")
+        sorted_keys = keys[order]
+        for axis in range(ndim):
+            neighbours = keys + strides[axis]
+            position = np.searchsorted(sorted_keys, neighbours)
+            within = position < size
+            rows = np.flatnonzero(within)
+            if rows.size:
+                inside = sorted_keys[position[within]] == neighbours[within]
+                rows = rows[inside]
+                columns = order[position[within][inside]]
+            else:
+                columns = np.zeros(0, dtype=np.int64)
+            values = (
+                np.asarray(matrix[rows, columns]).ravel() if rows.size else np.zeros(0)
+            )
+            strengths.append(float(np.abs(values).sum()))
+    strongest = int(np.argmax(strengths))
+    rest = strengths[:strongest] + strengths[strongest + 1 :]
+    other = max(rest)
+    if strengths[strongest] <= 0.0:
+        return None
+    if other > 0.0 and strengths[strongest] < LINE_ANISOTROPY * other:
+        return None
+    return strongest
+
+
+class _Lines:
+    """Direct tridiagonal solves along the lattice lines of one level.
+
+    Every line holds the unknowns with the same other lattice coordinates, ordered
+    along ``axis``. Their tridiagonal blocks are factored as one block-diagonal
+    sparse matrix, renumbered line by line.
+    """
+
+    def __init__(
+        self,
+        axis: int,
+        index: np.ndarray,
+        selection: np.ndarray,
+        block: sparse.csc_matrix,
+    ) -> None:
+        """Factor the block diagonal matrix of the lines."""
+        self.axis = axis
+        self.index = index
+        self.size = int(selection.size)
+        self.selection = selection
+        self.rows, self.length = index.shape
+        self._factor = sparse.linalg.splu(block)
+
+    @classmethod
+    def of(
+        cls, matrix: sparse.csr_matrix, coordinates: np.ndarray, axis: int
+    ) -> _Lines | None:
+        """The lines of ``matrix`` along ``axis``, or ``None`` if too ragged."""
+        coords = np.asarray(coordinates, dtype=np.int64)
+        size = int(np.shape(matrix)[0])
+        if coords.ndim != 2 or coords.shape[0] != size:
+            return None
+        try:
+            shifted, strides = _lattice_keys(coords)
+        except OverflowError:
+            return None
+        other = [a for a in range(coords.shape[1]) if a != axis]
+        line_key = shifted[:, other] @ strides[other]
+        along = shifted[:, axis]
+        order = np.lexsort((along, line_key))
+        line_sorted = line_key[order]
+        boundary = np.ones(size, dtype=bool)
+        if size > 1:
+            boundary[1:] = line_sorted[1:] != line_sorted[:-1]
+        starts = np.flatnonzero(boundary)
+        counts = np.diff(np.concatenate((starts, [size])))
+        rows = starts.size
+        length = int(counts.max()) if rows else 0
+        if rows == 0 or rows * length > LINE_PADDING * size:
+            return None
+        line_of = np.repeat(np.arange(rows), counts)
+        position = np.arange(size) - np.repeat(starts, counts)
+        index = np.full((rows, length), -1, dtype=np.int64)
+        index[line_of, position] = order
+        valid = index >= 0
+        selection = index[valid]
+        diagonal = matrix.diagonal()[selection]
+        if not np.all(np.isfinite(diagonal)) or np.any(diagonal <= 0.0):
+            return None
+        places = np.empty(size, dtype=np.int64)
+        places[selection] = np.arange(size)
+        left = index[:, :-1]
+        right = index[:, 1:]
+        together = (left >= 0) & (right >= 0)
+        row_parts = [np.arange(size)]
+        column_parts = [np.arange(size)]
+        value_parts = [diagonal]
+        if together.any():
+            rows_of = left[together]
+            columns_of = right[together]
+            row_parts.extend((places[rows_of], places[columns_of]))
+            column_parts.extend((places[columns_of], places[rows_of]))
+            value_parts.extend(
+                (
+                    np.asarray(matrix[rows_of, columns_of]).ravel(),
+                    np.asarray(matrix[columns_of, rows_of]).ravel(),
+                )
+            )
+        block = sparse.csc_matrix(
+            (
+                np.concatenate(value_parts),
+                (np.concatenate(row_parts), np.concatenate(column_parts)),
+            ),
+            shape=(size, size),
+        )
+        if not np.all(np.isfinite(block.data)):
+            return None
+        try:
+            return cls(axis, index, selection, block)
+        except RuntimeError:
+            return None
+
+    def apply(self, vector: np.ndarray) -> np.ndarray:
+        """``vector`` solved by the tridiagonal blocks of the lines."""
+        result = np.empty(self.size)
+        result[self.selection] = self._factor.solve(vector[self.selection])
+        return result
+
+
+def _chebyshev_smooth(
+    matrix: sparse.csr_matrix,
+    apply: Any,
+    lower: float,
+    upper: float,
+    steps: int,
+    x: np.ndarray,
+    b: np.ndarray,
+) -> np.ndarray:
+    """``steps`` Chebyshev iterations on ``A x = b`` from ``x`` with ``apply`` as M^-1."""
+    theta = 0.5 * (upper + lower)
+    delta = 0.5 * (upper - lower)
+    sigma = theta / delta
+    rho = 1.0 / sigma
+    residual = b - matrix @ x
+    step = apply(residual) / theta
+    for k in range(steps):
+        x = x + step
+        if k == steps - 1:
+            break
+        residual = residual - matrix @ step
+        rho_next = 1.0 / (2.0 * sigma - rho)
+        step = rho_next * rho * step + 2.0 * rho_next / delta * apply(residual)
+        rho = rho_next
+    return x
+
+
 class _Level:
     """One level of the V-cycle: its operator and its smoother.
 
-    Chebyshev iteration with Jacobi preconditioning (``estimate``: its interval from
-    the largest eigenvalue), else multicolour Gauss--Seidel over the rows ``groups``
-    of each colour (`_colour_groups`): forward through the colours, or backward.
+    Chebyshev iteration with Jacobi preconditioning (or a line preconditioner along
+    the strongly coupled lattice axis, `_Lines`), else multicolour Gauss--Seidel over
+    the rows ``groups`` of each colour (`_colour_groups`): forward through the
+    colours, or backward.
     """
 
     def __init__(
@@ -708,10 +937,11 @@ class _Level:
         estimate: bool = True,
         groups: list[np.ndarray] | None = None,
         bounds: tuple[float, float] | None = None,
+        coordinates: np.ndarray | None = None,
     ) -> None:
-        """Estimate the largest eigenvalue of the Jacobi-preconditioned operator.
+        """Estimate the largest eigenvalue of the preconditioned operator.
 
-        ``bounds`` gives the smoother's interval instead.
+        ``bounds`` gives the smoother's Jacobi interval instead.
         """
         self.matrix = matrix
         diagonal = matrix.diagonal()
@@ -719,14 +949,24 @@ class _Level:
         self.steps = int(steps)
         self.chebyshev = bool(estimate)
         self.groups = groups
+        self._lines: _Lines | None = None
         if not estimate:
             self.lower = self.upper = 0.0
         elif bounds is not None:
             self.lower, self.upper = bounds
         else:
             self.lower, self.upper = _interval(
-                _largest_eigenvalue(matrix, self.inverse_diagonal, seed)
+                _largest_eigenvalue(matrix, lambda v: self.inverse_diagonal * v, seed)
             )
+        if estimate and coordinates is not None:
+            axis = _line_axis(matrix, coordinates)
+            if axis is not None:
+                lines = _Lines.of(matrix, coordinates, axis)
+                if lines is not None:
+                    self._lines = lines
+                    self._line_lower, self._line_upper = _interval(
+                        _largest_eigenvalue(matrix, lines.apply, seed)
+                    )
 
     def smooth(self, x: np.ndarray, b: np.ndarray, forward: bool = True) -> np.ndarray:
         """``steps`` Chebyshev iterations (or Gauss--Seidel sweeps) on ``A x = b`` from ``x``."""
@@ -741,24 +981,25 @@ class _Level:
                         group
                     ]
             return x
-        theta = 0.5 * (self.upper + self.lower)
-        delta = 0.5 * (self.upper - self.lower)
-        sigma = theta / delta
-        rho = 1.0 / sigma
-        residual = b - self.matrix @ x
-        step = self.inverse_diagonal * residual / theta
-        for k in range(self.steps):
-            x = x + step
-            if k == self.steps - 1:
-                break
-            residual = residual - self.matrix @ step
-            rho_next = 1.0 / (2.0 * sigma - rho)
-            step = (
-                rho_next * rho * step
-                + 2.0 * rho_next / delta * self.inverse_diagonal * residual
+        if self._lines is not None:
+            return _chebyshev_smooth(
+                self.matrix,
+                self._lines.apply,
+                self._line_lower,
+                self._line_upper,
+                self.steps,
+                x,
+                b,
             )
-            rho = rho_next
-        return x
+        return _chebyshev_smooth(
+            self.matrix,
+            lambda v: self.inverse_diagonal * v,
+            self.lower,
+            self.upper,
+            self.steps,
+            x,
+            b,
+        )
 
 
 def _moved_bounds(
@@ -788,7 +1029,7 @@ def _moved_bounds(
     if (sums * inverse_diagonal).max() <= level.upper:
         return level.lower, level.upper  # Gershgorin: no eigenvalue of the block above
     block = block[:, chosen]
-    largest = _largest_eigenvalue(block, inverse_diagonal, seed)
+    largest = _largest_eigenvalue(block, lambda v: inverse_diagonal * v, seed)
     return _interval(max(largest, level.upper / 1.1))
 
 
@@ -1088,6 +1329,9 @@ class VCycle:
                 depth,
                 estimate=not gauss_seidel,
                 groups=self._groups[depth] if gauss_seidel else None,
+                coordinates=(
+                    self._coordinates[depth] if depth < len(self._coordinates) else None
+                ),
                 bounds=(
                     (previous_levels[depth].lower, previous_levels[depth].upper)
                     if intervals is None
@@ -1474,9 +1718,6 @@ class CompositeMultigrid(VCycle):
         self._system: LinearSystem | None = None
         fine = system.nodes
         fine_unknowns = np.asarray(system.unknowns)
-        # lattice coordinates of every level's unknowns, for the colours of the
-        # Gauss-Seidel smoother (none for Chebyshev)
-        colours = smoother == "gauss-seidel"
         self._coarsest_unknowns = int(coarsest_unknowns)
         #: The nodes and unknowns of the coarse spaces, the finest first: what a
         #: solver on a moved hierarchy takes over.
@@ -1489,12 +1730,15 @@ class CompositeMultigrid(VCycle):
             interpolations, changes, points = self._move_spaces(system, *_moved)
             more_coordinates = _moved[0]._lattice_coordinates
         self._lattice_coordinates = more_coordinates
-        coordinates = []
-        if colours:
+        # lattice coordinates of every level's unknowns, for the colours of
+        # Gauss-Seidel and the lines of the Chebyshev smoother on mapped levels
+        if smoother == "gauss-seidel" or fine.hierarchy.mapped:
             coordinates = [
                 np.asarray(nodes.lattice)[unknowns]
                 for nodes, unknowns in ((fine, fine_unknowns), *self._spaces)
             ] + more_coordinates
+        else:
+            coordinates = []
         super().__init__(
             interpolations,
             coordinates,
@@ -1858,6 +2102,10 @@ class MultigridBackend(Backend):
     with the smallest residual (`SolutionHistory`): fewer iterations for a source that
     changes smoothly in time, hardly any for the noise of particles. A solution then
     depends on the solves before it, within the tolerance; a new operator forgets them.
+
+    The Chebyshev smoother solves along the strongly coupled lattice lines on the
+    host when a level is strongly anisotropic, as the polar metric of the annulus
+    makes it (`_Lines`); elsewhere it is point Jacobi.
 
     ``matrix_free`` lets `NodalPoisson` solve the lumped scheme of a Cartesian hierarchy in 2D
     or 3D without a matrix (`patchwork.solvers.stencil_multigrid`), with the same discrete

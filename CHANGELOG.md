@@ -183,6 +183,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The Chebyshev smoother of the mapped nodal multigrid solves along the strongly coupled
+  lattice lines when one axis dominates: on the annulus the solve of 128 x 128 cells takes
+  12 instead of 52 iterations and 23.7 instead of 50.9 ms, on 64 x 64 cells 10 instead of
+  46 iterations and 5.4 instead of 11.2 ms, and on a refined 64 x 64 annulus 14 instead of
+  40 iterations and 10.7 instead of 16.7 ms (median of 5 alternating rounds, setup 47.4 to
+  61.9 ms at 128 x 128, no change on isotropic levels or the 3D and tokamak cases).
 - `interpolate` evaluates its Gauss points and the map's Jacobian in one call per axis
   instead of one Python call per point, and mapped faces take the cofactor column from the
   Jacobian rather than calling `cofactor()`, which formed it twice. On refined 3D meshes with
