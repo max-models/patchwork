@@ -14,7 +14,10 @@ with $\phi_h$ the interpolant of the mesh at the image. This is second-order acc
 the surface, and no factor exceeds two, however close the surface is to a node. The line from
 $g$ to a node outside would do for an isotropic operator, but its factor is unbounded where
 the surface comes close to that node, and with a strongly anisotropic coefficient a mirror
-that is not along the normal is unstable.
+that is not along the normal is unstable. A body with a prescribed normal derivative $d$
+gets a ghost from a local cubic fit to the exterior nodes around the surface point, with
+$\nabla\phi(\mathbf{s})\cdot\mathbf{n} = d$ fixed; the mirror formula with $d$ replaces it
+where the fit has too few exterior nodes.
 
 The matrix is not symmetric. With a strong anisotropy it alone is nearly singular for a few percent of
 the places of a surface (from a ratio of about $10^4$): its smallest singular value is there up to 80 times
@@ -47,6 +50,7 @@ $$
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -58,6 +62,7 @@ from scipy.spatial import KDTree
 
 from patchwork.spaces.boundaries import (
     EmbeddedDirichlet,
+    EmbeddedNeumann,
     _surface_crossing,
     _surface_normals,
 )
@@ -210,7 +215,10 @@ def _near_the_edge(nodes: Any, cells: np.ndarray) -> np.ndarray:
 
 
 def _crossing(
-    body: EmbeddedDirichlet, inside: Inside, start: np.ndarray, end: np.ndarray
+    body: EmbeddedDirichlet | EmbeddedNeumann,
+    inside: Inside,
+    start: np.ndarray,
+    end: np.ndarray,
 ) -> np.ndarray:
     """The fraction of each line from ``start`` outside to ``end`` inside at the surface."""
     if body.fraction is not None:
@@ -219,7 +227,7 @@ def _crossing(
 
 
 def _nearest(
-    body: EmbeddedDirichlet,
+    body: EmbeddedDirichlet | EmbeddedNeumann,
     inside: Inside,
     points: np.ndarray,
     surface: np.ndarray,
@@ -264,12 +272,195 @@ def _inverse(matrix: sparse.csc_matrix, block: int = 256) -> sparse.csr_matrix:
     return sparse.csr_matrix(sparse.hstack(columns))
 
 
+def _neumann_extension(
+    nodes: Any,
+    fit_mask: np.ndarray,
+    surface: np.ndarray,
+    normal: np.ndarray,
+    ghost_points: np.ndarray,
+) -> tuple[sparse.csr_matrix, np.ndarray, np.ndarray]:
+    """Ghost rows for Neumann bodies: a local cubic fit with the derivative fixed.
+
+    Rather than mirroring at a possibly tiny distance from the surface (where
+    any interpolation error is divided by that distance), fit a cubic
+    polynomial in the finest-lattice coordinates to the exterior nodes around
+    the surface point, constrained to have the prescribed normal derivative
+    there, and evaluate it at the ghost. Returns the node weights
+    ``(count, n)``, the derivative's weight ``(count,)`` and a mask of the
+    ghosts for which the fit was made.
+    """
+    ndim = nodes.ndim
+    count = surface.shape[1]
+    n = nodes.num_nodes
+    hierarchy = nodes.hierarchy
+    if any(axis is not None for axis in hierarchy.axis_nodes):
+        return (
+            sparse.csr_matrix((count, n)),
+            np.zeros(count),
+            np.zeros(count, dtype=bool),
+        )
+    ids = np.flatnonzero(fit_mask)
+    q_nodes = np.asarray(nodes.lattice, dtype=float)
+    spacing = np.asarray(hierarchy.spacing(hierarchy.max_level), dtype=float)
+    lower = np.asarray(hierarchy.lower_bound, dtype=float)
+    cells = np.asarray(nodes._cells, dtype=float)
+    periodic = np.asarray(nodes._periodic, dtype=bool)
+    higher = [
+        exponent
+        for exponent in itertools.product(range(4), repeat=ndim)
+        if sum(exponent) in (2, 3)
+    ]
+    terms = 1 + (ndim - 1) + len(higher)
+    if ids.size < terms or count == 0:
+        return (
+            sparse.csr_matrix((count, n)),
+            np.zeros(count),
+            np.zeros(count, dtype=bool),
+        )
+    logical_s = np.stack(
+        hierarchy.logical_points(tuple(surface[axis] for axis in range(ndim))),
+        axis=0,
+    )
+    q_s = (logical_s - lower[:, None]) / spacing[:, None]
+    logical_g = np.stack(
+        hierarchy.logical_points(tuple(ghost_points[axis] for axis in range(ndim))),
+        axis=0,
+    )
+    q_g = (logical_g - lower[:, None]) / spacing[:, None]
+    if hierarchy.mapped:
+        jacobian = np.asarray(
+            hierarchy.map.jacobian(tuple(logical_s[axis] for axis in range(ndim))),
+            dtype=float,
+        )
+        # (ndim, ndim, count): d physical / d logical
+        jacobian = jacobian.reshape(ndim, ndim, count) * spacing[None, :, None]
+    else:
+        jacobian = np.zeros((ndim, ndim, count))
+        jacobian[np.arange(ndim), np.arange(ndim), :] = spacing[:, None]
+    tree = KDTree(q_nodes[ids])
+    k_near = min(ids.size, max(2 * terms, terms + 4))
+    periodic_shifts: list[list[float]] = []
+    for axis in range(ndim):
+        if periodic[axis]:
+            period = float(cells[axis])
+            periodic_shifts.append([-period, 0.0, period])
+        else:
+            periodic_shifts.append([0.0])
+    rows: list[np.ndarray] = []
+    cols: list[np.ndarray] = []
+    vals: list[np.ndarray] = []
+    walls = np.zeros(count)
+    valid = np.zeros(count, dtype=bool)
+    for index in range(count):
+        base = q_s[:, index].copy()
+        for axis in range(ndim):
+            if periodic[axis]:
+                base[axis] %= float(cells[axis])
+        candidates: dict[int, float] = {}
+        for shift in itertools.product(*periodic_shifts):
+            query = base + np.asarray(shift, dtype=float)
+            distances, nearest = tree.query(query, k=k_near)
+            nearest = np.asarray(nearest, dtype=np.int64).reshape(-1)
+            distances = np.asarray(distances, dtype=float).reshape(-1)
+            for position, distance in zip(nearest, distances, strict=True):
+                node_id = int(ids[position])
+                if node_id not in candidates or distance < candidates[node_id]:
+                    candidates[node_id] = float(distance)
+        chosen = sorted(candidates, key=candidates.__getitem__)[:k_near]
+        close_ids = np.asarray(chosen, dtype=np.int64)
+        rel = q_nodes[close_ids] - q_s[:, index]
+        for axis in range(ndim):
+            if periodic[axis]:
+                period = cells[axis]
+                rel[:, axis] -= period * np.round(rel[:, axis] / period)
+        scale = float(np.median(np.linalg.norm(rel, axis=1)))
+        if not np.isfinite(scale) or scale <= 0.0:
+            continue
+        nvec = normal[:, index]
+        offset = q_g[:, index] - q_s[:, index]
+        for axis in range(ndim):
+            if periodic[axis]:
+                period = cells[axis]
+                offset[axis] -= period * np.round(offset[axis] / period)
+        try:
+            covector = np.linalg.solve(jacobian[:, :, index], nvec)
+        except np.linalg.LinAlgError:
+            continue
+        norm2 = float(covector @ covector)
+        if not np.isfinite(norm2) or norm2 <= 0.0:
+            continue
+        if ndim == 1:
+            tangents: list[np.ndarray] = []
+        elif ndim == 2:
+            tangent = np.array([-covector[1], covector[0]])
+            tangents = [tangent / np.linalg.norm(tangent)]
+        else:
+            axis = int(np.argmin(np.abs(covector)))
+            unit = np.zeros(ndim)
+            unit[axis] = 1.0
+            first = np.cross(covector, unit)
+            first /= np.linalg.norm(first)
+            second = np.cross(covector, first)
+            second /= np.linalg.norm(second)
+            tangents = [first, second]
+        columns = [np.ones(close_ids.size)]
+        for tangent in tangents:
+            columns.append((rel @ tangent) / scale)
+        for exponent in higher:
+            term = np.ones(close_ids.size)
+            for axis, power in enumerate(exponent):
+                if power:
+                    term = term * (rel[:, axis] / scale) ** power
+            columns.append(term)
+        matrix = np.column_stack(columns)
+        target = [1.0]
+        for tangent in tangents:
+            target.append(float(offset @ tangent) / scale)
+        for exponent in higher:
+            term = 1.0
+            for axis, power in enumerate(exponent):
+                if power:
+                    term *= (offset[axis] / scale) ** power
+            target.append(term)
+        try:
+            weight, *_ = np.linalg.lstsq(matrix.T, np.asarray(target), rcond=None)
+        except np.linalg.LinAlgError:
+            continue
+        if not np.all(np.isfinite(weight)) or np.abs(weight).max() > 1.0e4:
+            continue
+        walls[index] = (
+            float(offset @ covector) - float(weight @ (rel @ covector))
+        ) / norm2
+        rows.append(np.full(close_ids.size, index))
+        cols.append(close_ids)
+        vals.append(weight)
+        valid[index] = True
+    if vals:
+        weights = sparse.csr_matrix(
+            (
+                np.concatenate(vals),
+                (np.concatenate(rows), np.concatenate(cols)),
+            ),
+            shape=(count, n),
+        )
+    else:
+        weights = sparse.csr_matrix((count, n))
+    return weights, walls, valid
+
+
 def ghost_extension(
     nodes: Any,
     owner: np.ndarray,
-    bodies: Sequence[EmbeddedDirichlet],
+    bodies: Sequence[EmbeddedDirichlet | EmbeddedNeumann],
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix, CutEdges | None]:
     r"""The node values that the cells next to the bodies see, from those of the nodes outside.
+
+    A Dirichlet ghost is the mirror of its image at the body's potential,
+    $\phi_g = 2U - \phi_h(2s - x_g)$. A Neumann ghost is evaluated from a
+    local cubic fit to the exterior nodes with the prescribed normal derivative
+    $d$ fixed at the surface; without enough exterior nodes it falls back to the
+    mirror $\phi_g = \phi_h(2s - x_g) - 2\lvert s - x_g\rvert d$, which also
+    serves when no image exists.
 
     Parameters
     ----------
@@ -277,7 +468,7 @@ def ghost_extension(
         The nodes of the hierarchy, Cartesian or mapped.
     owner : numpy.ndarray
         The body that every node is inside of, -1 outside all.
-    bodies : sequence of EmbeddedDirichlet
+    bodies : sequence of EmbeddedDirichlet or EmbeddedNeumann
         The bodies.
 
     Returns:
@@ -328,7 +519,7 @@ def ghost_extension(
     # near the edge of the domain a body is asked about points moved into it: on a map
     # that costs an inversion, so only there
     into_domain, edge = _domain(nodes), _near_the_edge(nodes, everywhere)
-    asked: list[tuple[int, EmbeddedDirichlet, bool, Inside]] = []
+    asked: list[tuple[int, EmbeddedDirichlet | EmbeddedNeumann, bool, Inside]] = []
     for number, body in enumerate(bodies):
         asked.append((number, body, False, body.inside))
         asked.append((number, body, True, lambda x, b=body: b.inside(into_domain(x))))
@@ -353,6 +544,14 @@ def ghost_extension(
             surface[:, mine], normal[:, mine] = _nearest(
                 body, inside, end[:, mine], surface[:, mine], length[mine]
             )
+    for number, body in enumerate(bodies):
+        if isinstance(body, EmbeddedNeumann) and body.normal is not None:
+            mine = owner[ghosts] == number
+            if mine.any():
+                found = np.asarray(body.normal(surface[:, mine]), dtype=float)
+                found = found.reshape(surface.shape[0], -1)
+                found /= np.linalg.norm(found, axis=0)
+                normal[:, mine] = found
     normal = np.where(np.isfinite(normal).all(axis=0), normal, (start - end) / length)
     image = 2.0 * surface - end
     interpolant = sparse.csr_matrix(nodes.evaluation(image))
@@ -361,19 +560,61 @@ def ghost_extension(
         mine = mirrored & (edge[ghosts] == at_edge)
         if mine.any():
             mirrored[mine] = ~np.asarray(inside(image[:, mine]), dtype=bool)
+    neumann = np.array(
+        [isinstance(bodies[number], EmbeddedNeumann) for number in owner[ghosts]],
+        dtype=bool,
+    )
+    chosen = np.flatnonzero(neumann)
     fraction = np.maximum(fraction, 0.5)
     share = np.where(mirrored, 0.0, (1.0 - fraction) / fraction)
     count = np.arange(ghosts.size)
     size = (ghosts.size, n)
-    # ghosts = `of_nodes` (all values) + `of_walls` (potentials)
-    of_nodes = -(
-        sparse.diags(mirrored.astype(float)) @ interpolant
-        + sparse.csr_matrix((share, (count, out)), shape=size)
+    # ghosts = `of_nodes` (all values) + `of_walls` (potentials or derivatives)
+    sign = np.where(neumann, 1.0, -1.0)
+    fallback = np.where(neumann, np.where(mirrored, 0.0, 1.0), share)
+    of_nodes = sparse.diags(sign * mirrored.astype(float)) @ interpolant + (
+        sparse.csr_matrix((sign * fallback, (count, out)), shape=size)
+    )
+    distance = np.where(
+        mirrored,
+        np.linalg.norm(image - end, axis=0),
+        length,
+    )
+    wall_share = np.where(
+        neumann,
+        -distance,
+        np.where(mirrored, 2.0, 1.0 + share),
     )
     of_walls = sparse.csr_matrix(
-        (np.where(mirrored, 2.0, 1.0 + share), (count, owner[ghosts])),
+        (wall_share, (count, owner[ghosts])),
         shape=(ghosts.size, len(bodies)),
     )
+    if chosen.size:
+        weights, walls, valid = _neumann_extension(
+            nodes,
+            outside & ~hanging,
+            surface[:, chosen],
+            normal[:, chosen],
+            end[:, chosen],
+        )
+        place = sparse.csr_matrix(
+            (np.ones(chosen.size), (chosen, np.arange(chosen.size))),
+            shape=(ghosts.size, chosen.size),
+        )
+        valid_ghost = np.zeros(ghosts.size, dtype=bool)
+        valid_ghost[chosen[valid]] = True
+        keep_old = sparse.diags((~valid_ghost).astype(float))
+        of_nodes = sparse.csr_matrix(keep_old @ of_nodes + place @ weights)
+        wall_rows = chosen[valid]
+        wall_values = walls[valid]
+        wall_columns = owner[ghosts][wall_rows]
+        of_walls = sparse.csr_matrix(
+            keep_old @ of_walls
+            + sparse.csr_matrix(
+                (wall_values, (wall_rows, wall_columns)),
+                shape=of_walls.shape,
+            )
+        )
     # a node outside may hang from a ghost, an image lie next to one: those are solved
     # for together
     of_nodes = sparse.csr_matrix(of_nodes @ reduction)

@@ -14,6 +14,7 @@ import pytest
 
 from patchwork import (
     AMRHierarchy,
+    AnnulusMap,
     ColellaMap,
     CompositeNodes,
     Dirichlet,
@@ -517,17 +518,186 @@ def test_what_is_refused():
     body = Round().body
     with pytest.raises(ValueError, match="'lumped' or 'centered'"):
         NodalPoisson(mesh, mass="consistent", embedded=[body])
-    for options in ({"map": "tokamak"}, {}):
-        one = AMRHierarchy((12, 12), UNIT, **options)
-        mass = "lumped" if options else "centered"
-        with pytest.raises(NotImplementedError, match="EmbeddedNeumann"):
-            NodalPoisson(one, mass=mass, embedded=[EmbeddedNeumann(body.inside)])
-        solver = NodalPoisson(one, mass=mass)
-        with pytest.raises(NotImplementedError, match="EmbeddedNeumann"):
-            solver.set_conditions(embedded=[EmbeddedNeumann(body.inside)])
     solver = NodalPoisson(mesh, mass="consistent")
     with pytest.raises(ValueError, match="'lumped' or 'centered'"):
         solver.set_conditions(embedded=[body])
+
+
+def test_a_neumann_body_converges_with_the_centered_scheme():
+    """A circle with a prescribed normal derivative in a Cartesian box."""
+    radius = 0.37
+
+    def inside(points):
+        return np.sum(np.asarray(points) ** 2, axis=0) < radius**2
+
+    def exact(x, y):
+        return np.log(np.maximum(np.hypot(x, y), radius) / radius)
+
+    errors = []
+    for cells in (24, 48):
+        mesh = AMRHierarchy((cells, cells), bounds=((-1.0, 1.0),) * 2)
+        solver = NodalPoisson(
+            mesh,
+            faces={face: Dirichlet(exact) for face in SQUARE},
+            embedded=[EmbeddedNeumann(inside, 1.0 / radius)],
+            mass="centered",
+        )
+        potential = solver.solve(np.zeros(solver.nodes.num_nodes))
+        x, y = solver.nodes.coordinates.T
+        r = np.hypot(x, y)
+        sample = (r > radius + 4.0 / cells) & (r < 0.9)
+        errors.append(float(np.sqrt(np.mean((potential - exact(x, y))[sample] ** 2))))
+    assert errors[1] < errors[0] / 3.0
+
+
+@pytest.mark.parametrize("mass", ["lumped", "centered"])
+def test_a_neumann_body_converges_on_mapped_meshes(mass):
+    """A quadratic potential with a circle in a Colella square and an annulus."""
+    center, radius = (0.5, 0.5), 0.2
+
+    def inside(points):
+        return (points[0] - center[0]) ** 2 + (points[1] - center[1]) ** 2 < radius**2
+
+    def exact(x, y):
+        return (x - center[0]) ** 2 + (y - center[1]) ** 2
+
+    errors = []
+    for cells in (16, 32):
+        mesh = AMRHierarchy((cells, cells), UNIT, map=ColellaMap(2, amplitude=0.05))
+        solver = NodalPoisson(
+            mesh,
+            faces={face: Dirichlet(exact) for face in SQUARE},
+            embedded=[EmbeddedNeumann(inside, 2.0 * radius)],
+            mass=mass,
+        )
+        potential = solver.solve(np.full(solver.nodes.num_nodes, -4.0))
+        x, y = solver.nodes.coordinates.T
+        r = np.hypot(x - center[0], y - center[1])
+        errors.append(float(np.max(np.abs(potential - exact(x, y))[r >= radius])))
+    assert errors[1] < errors[0] / 3.0
+
+    center, radius = (0.75, 0.0), 0.15
+
+    def case(x, y):
+        return ((x - center[0]) ** 2 + y**2 - radius**2) / (2.0 * radius)
+
+    previous = None
+    for cells in (32, 64):
+        mesh = AMRHierarchy(
+            (cells, 2 * cells),
+            bounds=((0.5, 1.0), (0.0, 2.0 * np.pi)),
+            periodic=(False, True),
+            map=AnnulusMap(2),
+        )
+        body = EmbeddedNeumann(
+            lambda p: (p[0] - center[0]) ** 2 + p[1] ** 2 < radius**2, 1.0
+        )
+        solver = NodalPoisson(
+            mesh,
+            faces={"x_lower": Dirichlet(case), "x_upper": Dirichlet(case)},
+            embedded=[body],
+            mass=mass,
+        )
+        potential = solver.solve(np.full(solver.nodes.num_nodes, -2.0 / radius))
+        x, y = solver.nodes.coordinates.T
+        r = np.hypot(x - center[0], y)
+        error = float(np.max(np.abs(potential - case(x, y))[r >= radius]))
+        if previous is not None:
+            assert error < previous / 2.5
+        previous = error
+
+
+def test_neumann_bodies_on_refined_and_3d_centered_meshes():
+    """A patch whose edge crosses the surface, and a sphere in 3D."""
+    radius = 0.37
+
+    def inside(points):
+        return np.sum(np.asarray(points) ** 2, axis=0) < radius**2
+
+    def exact(x, y):
+        return ((x * x + y * y) - radius**2) / (2.0 * radius)
+
+    previous = None
+    for cells in (24, 48):
+        mesh = AMRHierarchy((cells, cells), bounds=((-1.0, 1.0),) * 2)
+        mesh.add_patch(level=1, box=((cells // 2, 3 * cells // 2),) * 2)
+        solver = NodalPoisson(
+            mesh,
+            faces={face: Dirichlet(exact) for face in SQUARE},
+            embedded=[EmbeddedNeumann(inside, 1.0)],
+            mass="centered",
+        )
+        potential = solver.solve(np.full(solver.nodes.num_nodes, -2.0 / radius))
+        x, y = solver.nodes.coordinates.T
+        error = float(
+            np.sqrt(np.mean((potential - exact(x, y))[x * x + y * y >= radius**2] ** 2))
+        )
+        if previous is not None:
+            assert error < previous / 3.0
+        previous = error
+
+    def sphere(*coordinates):
+        rho = np.sqrt(sum(value * value for value in coordinates))
+        return -(radius**2) / np.maximum(rho, radius)
+
+    previous = None
+    for cells in (12, 16):
+        mesh = AMRHierarchy((cells,) * 3, bounds=((-1.0, 1.0),) * 3)
+        faces = {
+            f"{axis}_{side}": Dirichlet(sphere)
+            for axis in "xyz"
+            for side in ("lower", "upper")
+        }
+        solver = NodalPoisson(
+            mesh,
+            faces=faces,
+            embedded=[EmbeddedNeumann(inside, 1.0)],
+            mass="centered",
+        )
+        potential = solver.solve(np.zeros(solver.nodes.num_nodes))
+        coordinates = solver.nodes.coordinates.T
+        rho = np.linalg.norm(coordinates, axis=0)
+        sample = (rho > 0.6) & (rho < 0.9)
+        error = float(np.sqrt(np.mean((potential - sphere(*coordinates))[sample] ** 2)))
+        if previous is not None:
+            assert error < previous / 2.0
+        previous = error
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_a_neumann_body_takes_new_derivatives_and_mixes(mapped):
+    """``set_conditions`` scales the derivative, and a Dirichlet body adds linearly."""
+    radius = 0.1
+
+    def first(points):
+        return (points[0] - 0.3) ** 2 + (points[1] - 0.5) ** 2 < radius**2
+
+    def second(points):
+        return (points[0] - 0.7) ** 2 + (points[1] - 0.5) ** 2 < radius**2
+
+    if mapped:
+        mesh = AMRHierarchy((24, 24), UNIT, map=ColellaMap(2, amplitude=0.05))
+    else:
+        mesh = AMRHierarchy((24, 24), bounds=((0.0, 1.0),) * 2)
+    solver = NodalPoisson(
+        mesh,
+        embedded=[
+            EmbeddedDirichlet(first, 1.0),
+            EmbeddedNeumann(second, 1.0),
+        ],
+        mass="centered",
+    )
+    zero = np.zeros(solver.nodes.num_nodes)
+    solver.set_conditions(body_values=[1.0, 0.0])
+    only_dirichlet = solver.solve(zero)
+    solver.set_conditions(body_values=[0.0, 1.0])
+    only_neumann = solver.solve(zero)
+    assert solver._embedded[1].gradient == 1.0
+    solver.set_conditions(body_values=[2.5, -3.7])
+    both = solver.solve(zero)
+    np.testing.assert_allclose(
+        both, 2.5 * only_dirichlet - 3.7 * only_neumann, atol=1.0e-10
+    )
 
 
 @pytest.mark.skipif(
