@@ -12,6 +12,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   make; it refused them. The tangential difference takes the finer or coarser cells across
   the strip there: exact for linear fields on affine maps, conservative and second order on
   Colella, core-disc, tokamak, Miller and square-ring maps, also extruded to 3D.
+- The compiled `dense_apply` kernel (C++, CUDA and NumPy, 32- or 64-bit floats) multiplies a
+  dense matrix and a vector. The assembled multigrid applies its dense coarsest inverse with it
+  on the GPU instead of with cuBLAS, so a whole V-cycle is one CUDA graph: a solve on an RTX PRO
+  4000 takes 5 to 14 % less time (256 x 256 cells: 2.26 to 2.00 ms).
 - The compiled `map_table_geometry` kernel (C++, CUDA and NumPy) evaluates the determinant,
   metric, inverse metric and cofactor of a `TableMap` in one pass over its polynomials:
   `TableMap.cofactor` is 2.2 times faster (120 to 54 ns per point of 100,000), `metric` 1.2
