@@ -1013,6 +1013,10 @@ def test_the_device_cycle_runs_as_captured_cuda_graphs() -> None:
             pytest.skip("no CUDA device")
     except cupy.cuda.runtime.CUDARuntimeError:
         pytest.skip("no CUDA device")
+    import cunumpy as xp
+
+    if not xp.is_gpu(xp.zeros(1)):  # graphs are captured on the CuPy backend only
+        pytest.skip("run with CUNUMPY_BACKEND=cupy")
 
     from patchwork import AMRHierarchy, NodalPoisson
     from patchwork.solvers import multigrid
