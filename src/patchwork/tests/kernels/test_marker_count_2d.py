@@ -92,7 +92,7 @@ def test_marker_counts_fall_back_to_histogramdd(monkeypatch) -> None:
     mine = slice(WORLD.Get_rank(), None, SIZE)
     fast = marker_counts(mesh, x[mine], y[mine], levels=2)
     monkeypatch.setattr(
-        regrid_module, "_count_markers_2d", lambda hierarchy, points, level: None
+        regrid_module, "_count_markers_uniform", lambda hierarchy, points, level: None
     )
     slow = marker_counts(mesh, x[mine], y[mine], levels=2)
     for level in fast:
