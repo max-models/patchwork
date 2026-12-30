@@ -366,6 +366,64 @@ def edge_lengths(
     return total
 
 
+def face_measures_at(
+    mapping: CoordinateMap,
+    axis: int,
+    position: tuple[Any, ...],
+    span: tuple[Any, ...],
+    order: int = 3,
+) -> np.ndarray:
+    r"""The physical areas of mapped faces normal to ``axis``, $\int |\mathrm{cof}_a|\, d\xi_\perp$.
+
+    ``position`` is the logical position of every face along each axis and
+    ``span`` the logical extents of its cell (zero along ``axis``), one array
+    per axis, broadcastable against each other. The cofactor column is taken
+    from a single Jacobian evaluation at all quadrature points of all faces.
+    """
+    ndim = mapping.ndim
+    position = tuple(np.asarray(value, dtype=float) for value in position)
+    span = tuple(np.asarray(value, dtype=float) for value in span)
+    if ndim == 1:
+        shape = np.broadcast_shapes(*(np.shape(value) for value in position))
+        return np.ones(shape)
+    others = [other for other in range(ndim) if other != axis]
+    shape = np.broadcast_shapes(
+        *(np.shape(value) for value in position),
+        *(np.shape(span[other]) for other in others),
+    )
+    xi, weights = quadrature(order)
+    grids = np.meshgrid(*([xi] * len(others)), indexing="ij")
+    weight_grids = np.meshgrid(*([weights] * len(others)), indexing="ij")
+    offsets = np.zeros((xi.size ** len(others), ndim))
+    weight = np.ones(offsets.shape[0])
+    for k, other in enumerate(others):
+        offsets[:, other] = grids[k].reshape(-1)
+        weight *= weight_grids[k].reshape(-1)
+    base = [np.broadcast_to(value, shape) for value in position]
+    extents = [np.broadcast_to(value, shape) for value in span]
+    logical = [
+        base[a][..., None]
+        + (extents[a][..., None] * offsets[None, :, a] if a != axis else 0.0)
+        for a in range(ndim)
+    ]
+    jacobian = mapping.jacobian(tuple(logical))
+    if ndim == 2:
+        b = others[0]
+        speed = np.sqrt(jacobian[0, b] ** 2 + jacobian[1, b] ** 2)
+    else:
+        b, c = others
+        cross = (
+            jacobian[1, b] * jacobian[2, c] - jacobian[2, b] * jacobian[1, c],
+            jacobian[2, b] * jacobian[0, c] - jacobian[0, b] * jacobian[2, c],
+            jacobian[0, b] * jacobian[1, c] - jacobian[1, b] * jacobian[0, c],
+        )
+        speed = np.sqrt(cross[0] ** 2 + cross[1] ** 2 + cross[2] ** 2)
+    logical_area = np.ones(shape)
+    for other in others:
+        logical_area = logical_area * extents[other]
+    return logical_area * np.sum(speed * weight, axis=-1)
+
+
 def face_areas(
     nodes: Any,
     lattice: np.ndarray,
@@ -378,8 +436,6 @@ def face_areas(
     ``lattice`` is the face's lower corner on the finest lattice, ``normal`` its
     axis and ``span`` the width of the cell it bounds there.
     """
-    from patchwork.maps.mapping import face_measures
-
     hierarchy = nodes.hierarchy
     mapping = hierarchy.map
     ndim = nodes.ndim
@@ -394,7 +450,7 @@ def face_areas(
             continue
         face_span = extent[mine].copy()
         face_span[:, axis] = 0.0
-        total[mine] = face_measures(
+        total[mine] = face_measures_at(
             mapping,
             axis,
             tuple(position[mine][:, a] for a in range(ndim)),
