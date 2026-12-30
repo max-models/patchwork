@@ -675,6 +675,9 @@ for backend in backends:
             # the coarsest level's inverse and the down/up graphs are on the device
             assert block.system._coarsest.on_device
             assert block.system._graph is not None
+            # and the CG step is captured as two graphs
+            assert block.system._cg is not None
+            assert {"down", "up"} <= set(block.system._cg)
             # and one built on the device a NumPy source
             assert np.allclose(block.solve(source), host, rtol=0, atol=1e-8 * abs(host).max())
             # only the source and the gathered coarsest level's vectors are copied
