@@ -128,6 +128,9 @@ COARSEST_UNKNOWNS = 1000
 #: Power iterations for the largest eigenvalue of the preconditioned operator.
 POWER_ITERATIONS = 20
 
+#: Power iterations for the line smoother's largest eigenvalue.
+LINE_POWER_ITERATIONS = 12
+
 #: The ratio of the strongest lattice-axis coupling to the next one from which the
 #: Chebyshev smoother solves along lines instead of by point Jacobi.
 LINE_ANISOTROPY = 40.0
@@ -337,6 +340,104 @@ def _logical_evaluation(nodes: CompositeNodes, points: np.ndarray) -> sparse.csr
     return matrix
 
 
+def _mapped_keys(lattice: np.ndarray, shape: np.ndarray) -> np.ndarray:
+    """One integer per lattice point of a mapped grid, ordered as the grid."""
+    keys = np.zeros(lattice.shape[0], dtype=np.int64)
+    for axis in range(lattice.shape[1]):
+        keys = keys * int(shape[axis]) + lattice[:, axis]
+    return keys
+
+
+def _mapped_prolongation(
+    coarse: CompositeNodes,
+    coarse_unknowns: np.ndarray,
+    fine: CompositeNodes,
+    fine_unknowns: np.ndarray,
+    filled: sparse.csr_matrix,
+) -> sparse.csr_matrix:
+    """`prolongation` on a mapped hierarchy: shared nodes keep their value.
+
+    A fine unknown at a coarse unknown is that coarse unknown alone; only the
+    other fine unknowns are evaluated at their logical positions. Falls back to
+    evaluating every fine unknown if the lattices are not nested on the same grid.
+    """
+    if 2 * coarse_unknowns.size < fine_unknowns.size:
+        logical = (
+            fine._origin[:, None]
+            + fine.lattice[fine_unknowns].T * fine._spacing[:, None]
+        )
+        return sparse.csr_matrix(_logical_evaluation(coarse, logical) @ filled)
+    steps = coarse._spacing / fine._spacing
+    whole = np.rint(steps)
+    scale = whole.astype(np.int64)
+    shape = np.asarray(fine._cells, dtype=np.int64) + 1
+    if not (
+        np.all(np.abs(steps - whole) < 1.0e-9)
+        and np.all(whole > 0.0)
+        and np.array_equal(np.asarray(coarse._cells) * scale, fine._cells)
+        and np.array_equal(coarse._origin, fine._origin)
+        and int(shape.prod(dtype=np.int64)) < (1 << 62)
+    ):
+        logical = (
+            fine._origin[:, None]
+            + fine.lattice[fine_unknowns].T * fine._spacing[:, None]
+        )
+        return sparse.csr_matrix(_logical_evaluation(coarse, logical) @ filled)
+    fine_keys = _mapped_keys(fine.lattice[fine_unknowns], shape)
+    coarse_keys = _mapped_keys(coarse.lattice[coarse_unknowns] * scale, shape)
+    ordered = bool(coarse_keys.size < 2 or (np.diff(coarse_keys) > 0).all())
+    if ordered:
+        columns = np.arange(coarse_unknowns.size)
+        sorted_keys = coarse_keys
+    else:
+        columns = np.argsort(coarse_keys)
+        sorted_keys = coarse_keys[columns]
+    position = np.searchsorted(sorted_keys, fine_keys)
+    within = position < sorted_keys.size
+    match = np.zeros(fine_keys.size, dtype=bool)
+    match[within] = sorted_keys[position[within]] == fine_keys[within]
+    matched_columns = columns[position[match]]
+    rows = [np.flatnonzero(match)]
+    indices = [matched_columns.astype(np.int64)]
+    data = [np.ones(int(match.sum()))]
+    unmatched = np.flatnonzero(~match)
+    if unmatched.size:
+        logical = (
+            fine._origin[:, None]
+            + fine.lattice[fine_unknowns[unmatched]].T * fine._spacing[:, None]
+        )
+        rest = sparse.csr_matrix(_logical_evaluation(coarse, logical) @ filled)
+        rest.sort_indices()
+        counts = np.diff(rest.indptr)
+        rows.append(np.repeat(unmatched, counts))
+        indices.append(rest.indices.astype(np.int64))
+        data.append(rest.data)
+    return sparse.csr_matrix(
+        (
+            np.concatenate(data),
+            (np.concatenate(rows), np.concatenate(indices)),
+        ),
+        shape=(fine_unknowns.size, coarse_unknowns.size),
+    )
+
+
+def _prolongation_with(
+    coarse: CompositeNodes,
+    coarse_unknowns: np.ndarray,
+    fine: CompositeNodes,
+    fine_unknowns: np.ndarray,
+    filled: sparse.csr_matrix | None,
+) -> sparse.csr_matrix:
+    """The prolongation matrix from the coarse function ``filled``."""
+    assert filled is not None
+    if fine.mapped and coarse.mapped and fine.hierarchy.map is coarse.hierarchy.map:
+        return _mapped_prolongation(
+            coarse, coarse_unknowns, fine, fine_unknowns, filled
+        )
+    points = fine.coordinates[fine_unknowns].T
+    return sparse.csr_matrix(coarse.evaluation(points) @ filled)
+
+
 def prolongation(
     coarse: CompositeNodes,
     coarse_unknowns: np.ndarray,
@@ -355,16 +456,7 @@ def prolongation(
     """
     if filled is None:
         filled = coarse.reduction[:, coarse_unknowns]
-    if fine.mapped and coarse.mapped and fine.hierarchy.map is coarse.hierarchy.map:
-        logical = (
-            fine._origin[:, None]
-            + fine.lattice[fine_unknowns].T * fine._spacing[:, None]
-        )
-        matrix = _logical_evaluation(coarse, logical) @ filled
-    else:
-        points = fine.coordinates[fine_unknowns].T
-        matrix = coarse.evaluation(points) @ filled
-    matrix = sparse.csr_matrix(matrix)
+    matrix = _prolongation_with(coarse, coarse_unknowns, fine, fine_unknowns, filled)
     # the round-off weights of a fine node on a coarse one would widen the stencils
     matrix.data[np.abs(matrix.data) < ROUND_OFF_WEIGHT] = 0.0
     matrix.eliminate_zeros()
@@ -691,11 +783,16 @@ def _galerkin(
     return _regular_at(coarse, _orphans(interpolation)) if nodal else coarse
 
 
-def _largest_eigenvalue(matrix: sparse.csr_matrix, apply: Any, seed: int) -> float:
-    """The largest eigenvalue of ``apply A``, by `POWER_ITERATIONS` from a random vector."""
+def _largest_eigenvalue(
+    matrix: sparse.csr_matrix,
+    apply: Any,
+    seed: int,
+    iterations: int = POWER_ITERATIONS,
+) -> float:
+    """The largest eigenvalue of ``apply A``, by ``iterations`` from a random vector."""
     vector = np.random.default_rng(seed).standard_normal(np.shape(matrix)[0])
     largest = 1.0
-    for _ in range(POWER_ITERATIONS):
+    for _ in range(iterations):
         vector /= np.linalg.norm(vector)
         vector = apply(matrix @ vector)
         largest = float(np.linalg.norm(vector))
@@ -956,7 +1053,9 @@ class _Level:
                 if lines is not None:
                     self._lines = lines
                     self._line_lower, self._line_upper = _interval(
-                        _largest_eigenvalue(matrix, lines.apply, seed)
+                        _largest_eigenvalue(
+                            matrix, lines.apply, seed, LINE_POWER_ITERATIONS
+                        )
                     )
         if estimate and bounds is None:
             if self._lines is None:
