@@ -3,10 +3,11 @@
 The operators, transfers and work vectors of every level are on the device, and the cycle is
 a fixed list of kernel launches, bound once: a smoothing step is one launch
 (``csr_chebyshev``), so are the residual, the restriction and the interpolation
-(``csr_combine``). The launches of the way down and of the way up are each one CUDA graph
-(``cunumpy.cuda.capture_graph``), replayed with one launch instead of one per kernel from
-Python. Between them the coarsest level is a product with its dense inverse; one too large
-for that is solved on the host, and only its vector is copied.
+(``csr_combine``). With a coarsest level small enough for its dense inverse, the product
+with it is one row-parallel launch (``dense_apply``) and the whole cycle is one CUDA graph
+(``cunumpy.cuda.capture_graph``). Else the launches of the way down and of the way up are
+each one CUDA graph, with the coarsest solve between them: a host solve, and only its
+vector copied.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import numpy as np
 
 from patchwork.kernels.csr_chebyshev import kernel as _chebyshev
 from patchwork.kernels.csr_combine import kernel as _combine
+from patchwork.kernels.dense_apply import BLOCK
+from patchwork.kernels.dense_apply import kernel as _dense
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -72,9 +75,8 @@ class DeviceCycle:
         return kernel.cuda_kernel.bind(*arguments, n_threads=int(arguments[-1].size))
 
     def _down_step(self) -> None:
-        """The way down on the vector in `_input`, into the coarsest right-hand side."""
+        """The way down on the finest right-hand side, into the coarsest one."""
         module = self._module
-        self._right_hand_sides[0][...] = self._input
         for (scaled, right_hand_side, (d, x)), launches in zip(
             self._scaled, self._down, strict=True
         ):
@@ -89,6 +91,12 @@ class DeviceCycle:
         for launch in self._up:
             launch.launch()
 
+    def _step(self) -> None:
+        """The whole cycle, with the dense inverse on the coarsest level."""
+        self._down_step()
+        self._coarsest_launch.launch()
+        self._up_step()
+
     def __init__(
         self,
         levels: Sequence[Any],
@@ -96,7 +104,11 @@ class DeviceCycle:
         coarsest: np.ndarray | Callable[[np.ndarray], np.ndarray],
     ) -> None:
         """Copy the operators and bind the launches."""
-        self._coarsest = coarsest if callable(coarsest) else xp.to_cupy(coarsest)
+        self._coarsest = (
+            coarsest
+            if callable(coarsest)
+            else xp.to_cupy(np.ascontiguousarray(coarsest, dtype=np.float64))
+        )
         module = xp.get_array_module(xp.to_cupy(np.zeros(1)))
         self._module = module
         size = int(np.shape(interpolations[-1])[1])
@@ -104,6 +116,7 @@ class DeviceCycle:
             module.empty(int(np.shape(level.matrix)[0])) for level in levels
         ]
         self._right_hand_sides.append(module.empty(size))
+        self._right_hand_sides[0].fill(0.0)  # read by the runs that build the graphs
         self._down: list[tuple[Any, ...]] = []
         up: list[list[Any]] = []
         below = coarse = module.empty(size)
@@ -149,12 +162,23 @@ class DeviceCycle:
             below = x
         self._up = [launch for launches in up for launch in launches]
         self._result = below
-        self._input = module.zeros_like(self._right_hand_sides[0])
-        # The launches of each way are a graph: one replay instead of a launch per kernel
-        # from Python. The coarsest level lies between them, as a cuBLAS product or a host
-        # solve, neither of which captures.
-        self._graph_down = xp.cuda.capture_graph(self._down_step)
-        self._graph_up = xp.cuda.capture_graph(self._up_step)
+        # One graph replay instead of a launch per kernel from Python. A host solve cannot
+        # be captured: it lies between a graph of the way down and one of the way up.
+        self._graph: Any = None
+        self._graph_down: Any = None
+        self._graph_up: Any = None
+        if callable(self._coarsest):
+            self._graph_down = xp.cuda.capture_graph(self._down_step)
+            self._graph_up = xp.cuda.capture_graph(self._up_step)
+        else:
+            dense: Any = _dense.cuda_kernel
+            self._coarsest_launch = dense.bind(
+                self._coarsest,
+                self._right_hand_sides[-1],
+                coarse,
+                n_threads=BLOCK * size,
+            )
+            self._graph = xp.cuda.capture_graph(self._step)
 
     def product(self, x: Any, out: Any) -> Any:
         """``out = A x`` with the finest operator."""
@@ -165,12 +189,12 @@ class DeviceCycle:
 
     def __call__(self, b: Any) -> Any:
         """The cycle applied to the device vector ``b``, a new vector."""
-        self._input[...] = b
-        self._graph_down.launch()
-        last = self._right_hand_sides[-1]
-        if callable(self._coarsest):
-            self._coarse[...] = xp.to_cupy(self._coarsest(xp.to_numpy(last)))
+        self._right_hand_sides[0][...] = b
+        if self._graph is not None:
+            self._graph.launch()
         else:
-            self._coarse[...] = self._coarsest @ last
-        self._graph_up.launch()
+            self._graph_down.launch()
+            last = xp.to_numpy(self._right_hand_sides[-1])
+            self._coarse[...] = xp.to_cupy(self._coarsest(last))
+            self._graph_up.launch()
         return self._result.copy()

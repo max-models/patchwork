@@ -221,6 +221,59 @@ PATCHWORK_TABLE_HD bool invert(
     return converged;
 }
 
+// Clips an inverted point to the box. One that failed or is not finite goes to the lower
+// corner and returns false.
+PATCHWORK_TABLE_HD bool into_box(
+    bool converged, double lower_x, double lower_y, double upper_x, double upper_y,
+    double* x, double* y) {
+    if (!converged || !finite(*x) || !finite(*y)) {
+        *x = lower_x;
+        *y = lower_y;
+        return false;
+    }
+    *x = *x < lower_x ? lower_x : *x > upper_x ? upper_x : *x;
+    *y = *y < lower_y ? lower_y : *y > upper_y ? upper_y : *y;
+    return true;
+}
+
+// What a point corrected by `correct` has to keep away from; the margins are in widths of the box.
+struct Checks {
+    double lower[2], upper[2], faces[2];
+    bool periodic[2];
+    const double* kinks[2];
+    long long num_kinks[2];
+    bool singular_corners;
+    double largest_step, face_margin, kink_margin, corner_margin;
+};
+
+// One Newton step at the logical `point`, whose exact image is off by the residual. Returns
+// false if the inverse of the map itself has to take the point.
+PATCHWORK_TABLE_HD bool correct(
+    const double* table, long long nx, long long ny, double inverse_hx, double inverse_hy,
+    const Checks& checks, double residual_x, double residual_y, double* point) {
+    long long cell_x, cell_y;
+    double s, t, jacobian[4], step[2];
+    cell_position<double>(point[0], checks.lower[0], inverse_hx, nx, checks.periodic[0], &cell_x, &s);
+    cell_position<double>(point[1], checks.lower[1], inverse_hy, ny, checks.periodic[1], &cell_y, &t);
+    eval_jacobian<double>(
+        table + 32 * (cell_x * ny + cell_y), s, t, inverse_hx, inverse_hy, jacobian);
+    pull<double>(jacobian, residual_x, residual_y, &step[0], &step[1]);
+    bool good = true, corner = checks.singular_corners;
+    for (int axis = 0; axis < 2; ++axis) {
+        point[axis] -= step[axis];
+        const double width = checks.upper[axis] - checks.lower[axis];
+        const double place = (point[axis] - checks.lower[axis]) / width;
+        const double on_lattice = place * checks.faces[axis];
+        good &= fabs(step[axis]) <= checks.largest_step * width;  // false for NaN
+        good &= !(fabs(on_lattice - rint(on_lattice)) <= checks.face_margin * checks.faces[axis]);
+        good &= checks.periodic[axis] || (place >= 0.0 && place <= 1.0);
+        for (long long line = 0; line < checks.num_kinks[axis]; ++line)
+            good &= !(fabs(point[axis] - checks.kinks[axis][line]) <= checks.kink_margin * width);
+        corner &= fabs(place - 0.5) >= 0.5 - checks.corner_margin;
+    }
+    return good && !corner;
+}
+
 }  // namespace patchwork_table
 
 #endif  // PATCHWORK_MAPS_TABLE_HPP

@@ -10,11 +10,15 @@ from __future__ import annotations
 
 from typing import Any
 
-import cunumpy as xp
 import numpy as np
 from methodcard import method
 
-from patchwork.maps.mapping import CoordinateMap, Torus, register_map
+from patchwork.maps.mapping import (
+    CoordinateMap,
+    Torus,
+    compiled_points,
+    register_map,
+)
 
 __all__ = ["MillerMap"]
 
@@ -111,15 +115,14 @@ class MillerMap(CoordinateMap):
         self.periodic = (False, True)
         self.kinks = ((), ())
 
+    def _formula(self) -> tuple[str, Any]:
+        return "miller", (
+            self.major_radius,
+            self.minor_radius,
+            self.elongation,
+            self.triangularity,
+        )
+
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         r"""The Miller point $(R, Z)$ of the logical $(r, \theta)$."""
-        module = xp.get_array_module(*logical)
-        radius, angle = module.broadcast_arrays(
-            *(module.asarray(value, dtype=float) for value in logical)
-        )
-        shifted = angle + self.triangularity * module.sin(angle)
-        height = self.elongation * self.minor_radius * radius * module.sin(angle)
-        return (
-            self.major_radius + self.minor_radius * radius * module.cos(shifted),
-            height,
-        )
+        return compiled_points(self._formula(), logical)

@@ -251,3 +251,67 @@ def test_empty_markers():
             args = _gather_args(case, points, degree)
             _kernel("gather", ndim)(*args)
             assert args[15].size == 0 and args[16][0] == 0
+
+
+def _refined_case(ndim: int, periodic: bool) -> dict:
+    """A gap and two patches: one with cells of two finest ones, one with finest cells."""
+    cells = np.array((32, 24, 16)[:ndim], dtype=np.int64)
+    first = np.zeros((2, ndim), dtype=np.int64)
+    first[1, 0] = 20
+    count = np.array([cells // 2 + 1, cells + 1])  # nodes
+    count[:, 0] = [9, 13]  # the gap is between the finest cells 16 and 20
+    strides = np.ones((2, ndim), dtype=np.int64)
+    for axis in range(ndim - 2, -1, -1):
+        strides[:, axis] = strides[:, axis + 1] * (count[:, axis + 1] + 2 * HALO)
+    sizes = np.prod(count + 2 * HALO, axis=1)
+    patch_map = np.full(tuple(cells), -1, dtype=np.int32)
+    patch_map[:16] = 0
+    patch_map[20:] = 1
+    return {
+        "ndim": ndim,
+        "cells": cells,
+        "periodic": np.array([periodic, False, False][:ndim], dtype=np.int64),
+        "origin": np.repeat([0.0, 1.0], ndim),
+        "spacing": np.concatenate([1.0 / cells, 1.0 * cells]),
+        "patch_map_flat": patch_map.reshape(-1),
+        "map_shift": 0,
+        "patch_strides": strides,
+        "patch_shift": np.array([1, 0], dtype=np.int32),
+        "patch_inv_span": np.array([0.5, 1.0]),
+        "patch_first": first,
+        "patch_count": count,
+        "block_base": np.array([0, sizes[0]]) + HALO * strides.sum(axis=1),
+        "field": np.random.default_rng(9).normal(size=int(sizes.sum())),
+    }
+
+
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("degree", [2, 3])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_versions_agree_with_threads_on_refined_patches(ndim, periodic, degree, dtype):
+    """Enough markers for threads, many where a stencil begins or stops to fold."""
+    case = _refined_case(ndim, periodic)
+    rng = np.random.default_rng(3)
+    size = 24000
+    points = rng.uniform(-0.05, 1.05, (ndim, size))
+    points[0, ::50] += 1.0  # a period off, or outside
+    # on the multiples of a quarter of a finest cell on some or all axes: the places
+    # where the first or last node of a stencil changes in both patches
+    quarters = rng.integers(0, 4 * case["cells"][:, None] + 1, (ndim, size))
+    on_quarters = rng.random((ndim, size)) < 0.5
+    points = np.where(on_quarters, quarters / (4.0 * case["cells"][:, None]), points)
+    points = np.ascontiguousarray(points, dtype=dtype)
+    values = np.asarray(rng.normal(size=size), dtype=dtype)
+    found = {}
+    for version in ("cpp", "numpy"):
+        scattered = _scatter_args(case, points, values, degree)
+        gathered = _gather_args(case, points, degree)
+        with xp.kernels.use_host_kernel_implementation(version):
+            assert _kernel("scatter", ndim).selected() == version
+            _kernel("scatter", ndim)(*scattered)
+            _kernel("gather", ndim)(*gathered)
+        found[version] = (scattered[15], gathered[15])
+    for compiled, reference in zip(found["cpp"], found["numpy"], strict=True):
+        scale = np.abs(reference).max()
+        np.testing.assert_allclose(compiled, reference, rtol=0.0, atol=1e-12 * scale)

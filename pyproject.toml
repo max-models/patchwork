@@ -46,8 +46,8 @@ mpi = [ "mpiarray[mpi]>=0.3.0", "mpi4py" ]
 amg = [ "pyamg" ]
 # NodalPoisson(backend="petsc"): the solve distributed by rows over the ranks
 petsc = [ "petsc4py" ]
-# Field.plot draws with plasma-plots
-plot = [ "matplotlib>=3.10", "plasma-plots>=0.2.5" ]
+# Field.plot and the show methods draw with plasma-plots, 3D domains with plotly
+plot = [ "matplotlib>=3.10", "plasma-plots[plotly]>=0.2.5" ]
 # the CUDA kernels of fields and markers on the GPU
 gpu = [ "cupy-cuda12x" ]
 # the Metal kernels on Apple-silicon Macs
@@ -126,6 +126,9 @@ exclude = [
   "src/patchwork/kernels/scatter_field_lines/scatter_field_lines_numpy.py",
   "src/patchwork/kernels/core_disc_map/core_disc_map_numpy.py",
   "src/patchwork/kernels/spline_map_eval/spline_map_eval_numpy.py",
+  "src/patchwork/kernels/map_points/map_points_numpy.py",
+  "src/patchwork/kernels/map_table_correct/map_table_correct_numpy.py",
+  "src/patchwork/kernels/torus_points/torus_points_numpy.py",
   "src/patchwork/kernels/map_table_eval/map_table_eval_numpy.py",
   "src/patchwork/kernels/map_table_geometry/map_table_geometry_numpy.py",
   "src/patchwork/kernels/map_table_inverse/map_table_inverse_numpy.py",

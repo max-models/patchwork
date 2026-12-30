@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -13,8 +13,6 @@ resolution-markers = [
     "python_full_version == '3.11.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version < '3.11'",
 ]
-
-[manifest]
 
 [[manifest.dependency-metadata]]
 name = "petsc"
@@ -3717,7 +3715,7 @@ dev = [
     { name = "methodcard", extra = ["symbolic"] },
     { name = "nbclient" },
     { name = "nbformat" },
-    { name = "plasma-plots", extra = ["web"] },
+    { name = "plasma-plots", extra = ["plotly", "web"] },
     { name = "pre-commit" },
     { name = "pyamg" },
     { name = "pyproject-fmt" },
@@ -3740,7 +3738,7 @@ docs = [
     { name = "matplotlib", version = "3.11.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "nbclient" },
     { name = "nbformat" },
-    { name = "plasma-plots", extra = ["web"] },
+    { name = "plasma-plots", extra = ["plotly", "web"] },
     { name = "scope-profiler", extra = ["pproc", "site"] },
     { name = "simgeometry" },
 ]
@@ -3765,7 +3763,7 @@ petsc = [
 plot = [
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "matplotlib", version = "3.11.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "plasma-plots" },
+    { name = "plasma-plots", extra = ["plotly"] },
 ]
 test = [
     { name = "h5py" },
@@ -3774,7 +3772,7 @@ test = [
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "matplotlib", version = "3.11.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "methodcard", extra = ["symbolic"] },
-    { name = "plasma-plots" },
+    { name = "plasma-plots", extra = ["plotly"] },
     { name = "pyamg" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -3809,7 +3807,7 @@ requires-dist = [
     { name = "patchwork-amr", extras = ["plot", "hdf5"], marker = "extra == 'docs'" },
     { name = "patchwork-amr", extras = ["test", "docs", "plot"], marker = "extra == 'dev'" },
     { name = "petsc4py", marker = "extra == 'petsc'" },
-    { name = "plasma-plots", marker = "extra == 'plot'", git = "https://github.com/max-models/plasma-plots?branch=devel" },
+    { name = "plasma-plots", extras = ["plotly"], marker = "extra == 'plot'", git = "https://github.com/max-models/plasma-plots?branch=devel" },
     { name = "plasma-plots", extras = ["web"], marker = "extra == 'docs'", git = "https://github.com/max-models/plasma-plots?branch=devel" },
     { name = "pre-commit", marker = "extra == 'dev'" },
     { name = "pyamg", marker = "extra == 'amg'" },
@@ -4019,7 +4017,7 @@ wheels = [
 [[package]]
 name = "plasma-plots"
 version = "0.4.1"
-source = { git = "https://github.com/max-models/plasma-plots?branch=devel#8d5994ca5025f4e13977bcc346496f9eea70f68d" }
+source = { git = "https://github.com/max-models/plasma-plots?branch=devel#df12e3df3241fd6d8349ed3ed211f83a57b47fb9" }
 dependencies = [
     { name = "ipywidgets" },
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -4033,6 +4031,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+plotly = [
+    { name = "kaleido" },
+    { name = "plotly" },
+]
 web = [
     { name = "maxplotlibx" },
     { name = "plotly" },

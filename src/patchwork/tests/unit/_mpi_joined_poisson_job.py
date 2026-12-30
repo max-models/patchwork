@@ -31,13 +31,29 @@ def potentials(comm):
     return [u[k] for u, k in zip(found, order, strict=True)], totals
 
 
+def cylindrical(comm):
+    """Two halves of a cylinder cut in z, the upper one finer."""
+    meshes = [
+        AMRHierarchy(shape, ((0.0, 1.0), z), geometry="cylindrical", comm=comm)
+        for shape, z in (((8, 4), (0.0, 0.5)), ((16, 8), (0.5, 1.0)))
+    ]
+    joins = [((0, "y_upper"), (1, "y_lower"))]
+    solver = JoinedPoisson(meshes, joins, mass="lumped")
+    sources = [np.cos(3.0 * b.nodes.coordinates.sum(axis=1)) for b in solver.blocks]
+    found = solver.solve(sources)
+    order = [np.lexsort(np.round(b.nodes.coordinates, 9).T) for b in solver.blocks]
+    totals = [*solver.flux(0, found, sources), solver.matrix.diagonal().sum()]
+    return [u[k] for u, k in zip(found, order, strict=True)], totals
+
+
 world = MPI.COMM_WORLD
 assert world.Get_size() > 1
-parallel, totals = potentials(world)
-# not ``None``, which is the world communicator again
-serial, expected = potentials(MPI.COMM_SELF)
-for a, b in zip(parallel, serial, strict=True):
-    np.testing.assert_allclose(a, b, atol=1.0e-13)
-np.testing.assert_allclose(totals, expected, rtol=1.0e-10)
+for case in (potentials, cylindrical):
+    parallel, totals = case(world)
+    # not ``None``, which is the world communicator again
+    serial, expected = case(MPI.COMM_SELF)
+    for a, b in zip(parallel, serial, strict=True):
+        np.testing.assert_allclose(a, b, atol=1.0e-13)
+    np.testing.assert_allclose(totals, expected, rtol=1.0e-10)
 if world.Get_rank() == 0:
     print("MPI_JOB_OK")

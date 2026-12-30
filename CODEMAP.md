@@ -42,6 +42,8 @@ src/patchwork/
                          kernels and a Newton inverse from a lookup grid
     fast_inverse.py      FastInverse: what a hierarchy inverts a map with, its table corrected by the map after table_after points
     table.hpp            the shared host/device table evaluation, DF^-1, geometry and Newton inverse header
+    formulas.hpp         the shared host/device formulas of the built-in 2D maps (F alone), of `kernels/map_points`
+    torus.hpp            the shared host/device torus conversion of `kernels/torus_points`
     core_disc.hpp        the shared host/device core-disc point and Jacobian header of `kernels/core_disc_map`
     spline.hpp           the shared host/device cubic tensor-product B-spline header of `kernels/spline_map_eval`
   time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated
@@ -152,6 +154,7 @@ Mesh (`src/patchwork/mesh/`):
   one rank adds in the flat field, the GPU with an `mpiarray.IndexPlan`.
 - `FluxRegister` (`mesh/reflux.py`): `update`, `reflux`, `reset`.
 - `graded_nodes` (`mesh/grading.py`), `plot_patches` (`mesh/plotting.py`).
+- `CoordinateMap.show`, `AMRHierarchy.show` (`_show.py`): the domain or the cells in physical space, drawn by plasma-plots.
 - `Line` (`mesh/line.py`): `graded_toward`, `from_tags`.
 - `EmbeddedBody`, `from_simgeometry`, `implicit_body`, `membership_body`, `embedded_body`,
   `measure_boxes` (`mesh/embedded.py`): embedded bodies (simgeometry shapes, signed level-set
@@ -243,7 +246,7 @@ Solvers (`src/patchwork/solvers/`):
   disconnected fluid pieces in a cell are refused.
 - `JoinedPoisson` (`solvers/joined_poisson.py`): one 2D problem on several hierarchies, each a `NodalPoisson`
   that only assembles; `joins` are pairs of `(block, face or faces)`; a sparse LU of the joint matrix; `solve`,
-  `set_coefficient`, `flux`.
+  `set_coefficient`, `flux`; all blocks Cartesian or mapped, or all cylindrical `(r, z)`.
 - `FluxSurfacePoisson` (`solvers/flux_surface_poisson.py`; `saturation` takes the Padé polarization, `averaged=False` leaves the average out): `-div(eps grad phi) + kappa (phi - <phi>) = rho` on one level whose
   second axis runs along the flux surfaces (the gyrokinetic field equation of a plane); a `NodalPoisson` with the averages
   as extra unknowns of its LU; `toroidal` rings; `solve(source | charge=)`, `surface_average`, `response`.

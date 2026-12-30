@@ -7,6 +7,25 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The `Torus` conversion is compiled in both directions (the `torus_points` kernel in C++, CUDA and NumPy), around any
+  map: on 8 threads `logical_points` on the 3D tokamak is 1.5 to 1.8 times faster. The inverse of `CoreDiscMap`, and
+  of the tokamak made of it, no longer runs all its Newton steps because of a point in the Cartesian core: a batch
+  with one took 18 ms, now 0.5 ms, with the same results.
+- The formulas of the built-in maps are compiled (the `map_points` kernel in C++, CUDA and NumPy), also below a
+  `Shaped` or `Torus` map: on 8 threads `physical` takes 3 to 6 ns per point, where the maps without a kernel took 25
+  to 130. They take CuPy arrays, which `SquareRingMap` did not. The kernel `map_table_correct` corrects the table's
+  inverse and checks its points for every map, one of your own too: on 8 threads the inverse of the built-in 2D maps
+  is 1.2 to 2.3 times faster.
+- `show()` on every coordinate map and on `AMRHierarchy` draws the domain, or the cells of all levels, in physical space:
+  `TokamakMap(3).show()`, `mesh.show("phi")`. 3D domains are surfaces to rotate, a torus open for a quarter. plasma-plots
+  draws them (the `plot` extra, now with plotly). The tutorial "Show a domain" has interactive figures of them.
+- `JoinedPoisson` on cylindrical `(r, z)` hierarchies, cut in the radius or along the axis, also with one
+  side of the join finer: second order in a manufactured solve with a varying coefficient, and the potential of one
+  hierarchy with the same cells to round-off. A body may cross a join; give both sides the same nodes there.
+- The compiled `dense_apply` kernel (C++, CUDA and NumPy, 32- or 64-bit floats) multiplies a
+  dense matrix and a vector. The assembled multigrid applies its dense coarsest inverse with it
+  on the GPU instead of with cuBLAS, so a whole V-cycle is one CUDA graph: a solve on an RTX PRO
+  4000 takes 5 to 14 % less time (256 x 256 cells: 2.26 to 2.00 ms).
 - The compiled `map_table_geometry` kernel (C++, CUDA and NumPy) evaluates the determinant,
   metric, inverse metric and cofactor of a `TableMap` in one pass over its polynomials:
   `TableMap.cofactor` is 2.2 times faster (120 to 54 ns per point of 100,000), `metric` 1.2
@@ -17,6 +36,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   joining the unknowns they interpolate from. `surface_lattice` gives the finest-lattice
   coordinate of each surface; `saturation` still takes one level. The refined manufactured
   torus converges at second order, also with ratio `(3, 2)`.
+- `CellOperator` on non-orthogonal maps takes hierarchies where a patch leaves a coarse strip
+  one cell wide at a wall, at a corner or beside another patch, as adaptive regrids often
+  make; it refused them. The tangential difference takes the finer or coarser cells across
+  the strip there: exact for linear fields on affine maps, conservative and second order on
+  Colella, core-disc, tokamak, Miller and square-ring maps, also extruded to 3D.
 - `CutCellGeometry` on mapped hierarchies: body fractions, face apertures, centroids,
   interface measures and marker membership are integrated in the map's logical coordinates
   weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella
@@ -209,7 +233,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   250 x 32 cells, 0.20 to 0.07 ms on 32^3, the same on large grids. With two or three axes between
   walls and more than 2^18 points in the extension the transforms still go one axis after the other.
 - `NodalPoisson.solve_plain_into` takes CuPy arrays, for the FFT on a uniform grid.
-
+- `to_xarray` always has the positions of the nodes (`x_node`, ...; on a mapped hierarchy `xi_node`, ... too), also
+  without a nodal field, so a mesh with only cell-centred fields can be written for ParaView with
+  `plasma_data.write_vtk` without gaps between its patches.
+- The quadratic and cubic spline deposit and gather on patches add and read each row of nodes
+  with vector instructions unless it is folded at the patch's edge. For 200,000 markers in 3D
+  `interpolate` takes 12 to 19 % less time, `deposit` 19 to 24 % (cubic) or 5 % (quadratic) less.
 - `measure_boxes` keeps boxes without interior breakpoints whole instead of sorting and
   forming an interval product for every box. Mapped cut-cell geometry setup falls from 121 to
   57 ms on the 32 x 64 annulus (2.1 times) and from 78.5 to 46.4 ms on 32 x 32 Colella (1.7
