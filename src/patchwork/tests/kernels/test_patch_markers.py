@@ -2,7 +2,8 @@
 
 `push_on_patches` is a fused kernel as another package would write it: gather, move, deposit.
 It is compared with `AMRHierarchy.interpolate` and `deposit`, and with patchwork's NumPy
-kernels on patches with a gap and with cells of another rank.
+kernels on patches with a gap and with cells of another rank. A mesh is on this rank alone,
+also under ``mpiexec``: the markers of a test are anywhere on it.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from cunumpy import kernel_testing
+from maybempi import MPI
 
 from patchwork import AMRHierarchy
 from patchwork.tests.kernels.push_on_patches import kernel
@@ -28,6 +30,7 @@ def _mesh(ndim: int, periodic: bool) -> AMRHierarchy:
         base_shape=base,
         bounds=((-0.5, 1.5), (1.0, 2.0), (0.25, 1.0))[:ndim],
         periodic=(periodic,) + (False,) * (ndim - 1),
+        comm=MPI.COMM_SELF,
     )
     mesh.add_patch(level=1, box=tuple((n // 2, 3 * n // 2) for n in base))
     mesh.add_patch(level=2, box=tuple((3 * n // 2, 5 * n // 2) for n in base))
@@ -135,7 +138,7 @@ def test_a_marker_on_the_wall_of_a_gap_is_in_the_cell_across(ndim, version):
     rest = ((0, 8),) * (ndim - 2)
     boxes = [((0, 4), (0, 8), *rest), ((4, 8), (0, 4), *rest)]
     boxes = [((0, 4),)] if ndim == 1 else boxes
-    mesh = AMRHierarchy(base_shape=(8,) * ndim, base_boxes=boxes)
+    mesh = AMRHierarchy(base_shape=(8,) * ndim, base_boxes=boxes, comm=MPI.COMM_SELF)
     mesh.allocate_field("phi", centering="node", halo=1)
     field = mesh.storage("phi").data
     # not exchanged: the copies of a node differ, so the values show which patch was read

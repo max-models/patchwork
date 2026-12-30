@@ -107,6 +107,7 @@ from patchwork.solvers.backends import (
 )
 from patchwork.solvers.cell_fast import (
     ROUNDING,
+    CompiledCellCycle,
     CompiledCellSolver,
     NotConvergedError,
     ZeroDiagonalError,
@@ -122,6 +123,7 @@ from patchwork.solvers.multigrid import (
     _moved_bounds,
     _moved_galerkin,
     _num_threads,
+    _usable,
     coarser_hierarchies,
     without_finest,
 )
@@ -742,6 +744,21 @@ class CellMultigrid:
         ]
         self.vcycle.take_levels(operators, intervals)
 
+    def _build_compiled_cycle(self) -> None:
+        """Keep the compiled Chebyshev cycle when its conditions hold."""
+        self._compiled_cycle = None
+        cycle = self.vcycle
+        if (
+            cycle.smoother != "chebyshev"
+            or cycle.num_levels < 2
+            or cycle.singular
+            or np.shape(cycle._coarsest_operator)[0] > DENSE_COARSEST
+        ):
+            return
+        if any(getattr(level, "_lines", None) is not None for level in cycle.levels):
+            return
+        self._compiled_cycle = CompiledCellCycle(cycle)
+
     def __init__(
         self,
         system: CellSystem,
@@ -811,6 +828,14 @@ class CellMultigrid:
             self.vcycle.take_levels([self.matrix])
         else:
             self._take_moved(_moved[0], changes, points)
+        self._compiled_cycle: CompiledCellCycle | None = None
+        self._build_compiled_cycle()
+
+    def _cycle(self, vector: np.ndarray) -> np.ndarray:
+        """One V-cycle from zero, compiled when available."""
+        if self._compiled_cycle is not None:
+            return self._compiled_cycle.cycle(vector)
+        return self.vcycle.cycle(vector)
 
     def update(self, system: CellSystem) -> None:
         """Take a new operator on the same unknowns, keeping the multigrid spaces.
@@ -826,6 +851,7 @@ class CellMultigrid:
         self.matrix = sparse.csr_matrix(system.matrix, dtype=float)
         self.vcycle.matrix = self.matrix  # pyright: ignore[reportAttributeAccessIssue]
         self.vcycle.take_levels([self.matrix])
+        self._build_compiled_cycle()
         self._deep = None
         self.updates += 1
 
@@ -912,6 +938,48 @@ class CellMultigrid:
                     f"{self.max_iterations} iterations "
                     f"(relative residual {self.last_residual:.2e})"
                 )
+        if not xp.is_gpu(b) and self._compiled_cycle is not None:
+            from patchwork.kernels.csr_cg_step import kernel  # noqa: PLC0415
+
+            threads = _usable(self.vcycle.num_threads)
+            matrix = self.matrix
+            x = np.zeros_like(b)
+            residual = np.array(b)
+            direction = np.zeros_like(b)
+            image = np.zeros_like(b)
+            sums = np.zeros(3)
+            for iteration in range(1, self.max_iterations + 1):
+                z = self._compiled_cycle.cycle(residual)
+                kernel(
+                    matrix.indptr,
+                    matrix.indices,
+                    matrix.data,
+                    threads,
+                    np.ascontiguousarray(z),
+                    direction,
+                    image,
+                    x,
+                    residual,
+                    sums,
+                )
+                curvature = float(sums[1])
+                if not np.isfinite(curvature) or curvature <= 0.0:
+                    raise NotConvergedError(
+                        "the multigrid-preconditioned CG solve broke down "
+                        f"(curvature {curvature!r}, relative residual "
+                        f"{self.last_residual:.2e})"
+                    )
+                relative = float(np.sqrt(sums[2])) / norm
+                self.residuals.append(relative)
+                self.iterations = iteration
+                self.last_residual = relative
+                if relative <= self.rtol:
+                    return x
+            raise NotConvergedError(
+                "the multigrid solve did not converge in "
+                f"{self.max_iterations} iterations "
+                f"(relative residual {self.last_residual:.2e})"
+            )
         x = module.zeros_like(b)
         residual = b.copy()
         z = cycle.cycle(residual)
@@ -973,7 +1041,7 @@ class CellMultigrid:
             self.residuals.append(self.last_residual)
 
         def product(vector: np.ndarray) -> np.ndarray:
-            return self.vcycle.cycle(vector)
+            return self._cycle(vector)
 
         preconditioned = sparse.linalg.LinearOperator(
             self.matrix.shape,

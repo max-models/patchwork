@@ -26,7 +26,9 @@ CUDA sources include patchwork's headers relative to the source root:
 The ``scatter_patches_1d/2d/3d`` kernels are the linear deposit into the flat node arrays
 of a set of patches at once, described by a finest-lattice patch map and per-patch block
 metadata (C++, Pyccel, NumPy and CUDA; no Metal version yet). ``gather_patches_1d/2d/3d``
-are their transpose: the linear gather from the same flat arrays at the markers.
+are their transpose: the linear gather from the same flat arrays at the markers. Their
+``*_patches_spline_*`` counterparts (host C++ and NumPy) deposit and gather the same arrays
+with B-spline degrees 2 and 3, folding the stencil at the block edges.
 
 The kernels are the linear (``*_linear_*``), quadratic (``*_quadratic_*``) and spline
 (``*_spline_*``: B-splines of degree 0 to 3, chosen by their last argument ``degree``;

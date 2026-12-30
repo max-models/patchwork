@@ -26,6 +26,7 @@ from patchwork import (
     Neumann,
     NodalPoisson,
 )
+from patchwork.solvers.cell_operator import CellMultigridBackend
 from patchwork.spaces.boundaries import faces_of
 from patchwork.spaces.mapped import (
     cell_volumes as mapped_cell_volumes,
@@ -826,6 +827,48 @@ def test_a_mapped_cell_operator_multigrid_matches_the_lu_in_3d(name: str) -> Non
     assert float(np.abs(found - direct).max()) < 1.0e-7 * scale
 
 
+@pytest.mark.parametrize("steps", [1, 2])
+def test_a_mapped_cell_multigrid_runs_the_compiled_cycle(steps: int) -> None:
+    """The compiled Chebyshev cycle matches the host cycle and scales coefficients."""
+    mesh = AMRHierarchy((12, 12, 12), map="colella")
+    faces = {face: Dirichlet(0.0) for face in faces_of(3)}
+    backend = CellMultigridBackend(rtol=1.0e-10, smoothing_steps=steps)
+    solver = CellOperator(mesh, reaction=1.0, faces=faces, backend=backend)
+    compiled = solver.solver._compiled_cycle
+    assert compiled is not None
+    vector = np.random.default_rng(4).normal(size=solver.solver.matrix.shape[0])
+    host = solver.solver.vcycle.cycle(vector)
+    np.testing.assert_allclose(
+        compiled.cycle(vector),
+        host,
+        rtol=1.0e-12,
+        atol=1.0e-12 * float(np.abs(host).max()),
+    )
+    source = lambda x, y, z: 1.0 + x + 0.5 * y  # noqa: E731
+    found = solver.solve(source)
+    direct = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu").solve(source)
+    scale = max(float(np.abs(direct).max()), 1.0)
+    assert float(np.abs(found - direct).max()) < 1.0e-7 * scale
+
+
+def test_a_mapped_cell_multigrid_rebuilds_the_compiled_cycle() -> None:
+    """Updating the operator rebuilds the compiled cycle with its new matrices."""
+    mesh = AMRHierarchy((12, 12, 12), map="colella")
+    faces = {face: Dirichlet(0.0) for face in faces_of(3)}
+    solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="multigrid")
+    source = lambda x, y, z: 1.0 + x + 0.5 * y  # noqa: E731
+    solver.solve(source)
+    before = solver.solver._compiled_cycle
+    assert before is not None
+    solver.set_reaction(2.0)
+    assert solver.solver._compiled_cycle is not None
+    assert solver.solver._compiled_cycle is not before
+    found = solver.solve(source)
+    direct = CellOperator(mesh, reaction=2.0, faces=faces, backend="lu").solve(source)
+    scale = max(float(np.abs(direct).max()), 1.0)
+    assert float(np.abs(found - direct).max()) < 1.0e-7 * scale
+
+
 def test_a_mapped_cell_multigrid_smooths_anisotropic_levels_along_lattice_lines() -> (
     None
 ):
@@ -940,7 +983,7 @@ def test_the_cell_operator_mixed_faces_on_a_3d_non_orthogonal_map_are_exact_for_
     def exact(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
         return x + 2.0 * y + 3.0 * z
 
-    mesh = AMRHierarchy((8, 8, 8), map="colella")
+    mesh = AMRHierarchy((12, 12, 12), map="colella")
     faces = {
         "x_lower": Dirichlet(exact),
         "x_upper": Dirichlet(exact),

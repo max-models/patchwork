@@ -492,25 +492,51 @@ def function_tags(
     return tags
 
 
-def _count_markers_2d(
+def _count_markers_uniform(
     hierarchy: AMRHierarchy, points: np.ndarray, level: int
 ) -> np.ndarray | None:
-    """The compiled ``marker_count_2d`` histogram of the points, or None to fall back."""
-    if hierarchy.ndim != 2 or hierarchy.graded or hierarchy.mapped:
+    """The fast histogram of the points in a uniform hierarchy, or None to fall back.
+
+    In 2D and 3D this is the compiled ``marker_count_2d`` / ``marker_count_3d``
+    kernel; in 1D it is ``np.bincount``. Graded and mapped hierarchies, where a
+    cell has neither one width nor the same width on every level, return None
+    for ``np.histogramdd``.
+    """
+    ndim = hierarchy.ndim
+    if ndim not in (1, 2, 3) or hierarchy.graded or hierarchy.mapped:
         return None
-    nx, ny = (int(n) for n in hierarchy.level_shape(level))
-    dx, dy = (float(s) for s in hierarchy.spacing(level))
-    x0, y0 = (float(bounds[0]) for bounds in hierarchy.bounds)
-    x1, y1 = x0 + nx * dx, y0 + ny * dy
-    flat = np.zeros(nx * ny, dtype=np.float64)
+    shape = tuple(int(n) for n in hierarchy.level_shape(level))
+    spacing = tuple(float(s) for s in hierarchy.spacing(level))
+    lower = tuple(float(bounds[0]) for bounds in hierarchy.bounds)
+    upper = tuple(lo + n * dx for lo, n, dx in zip(lower, shape, spacing, strict=True))
+    if ndim == 1:
+        (nx,) = shape
+        (dx,) = spacing
+        (x0,) = lower
+        (x1,) = upper
+        flat = np.zeros(nx, dtype=np.float64)
+        if points.shape[1]:
+            x = points[0]
+            inside = (x >= x0) & (x <= x1)
+            if inside.any():
+                ix = np.floor((x[inside] - x0) / dx).astype(np.int64)
+                np.clip(ix, 0, nx - 1, out=ix)
+                flat[:] = np.bincount(ix, minlength=nx)
+        return flat
+    flat = np.zeros(int(np.prod(shape)), dtype=np.float64)
     if points.shape[1]:
         try:
-            from patchwork.kernels.marker_count_2d import kernel as marker_count_2d
-
-            marker_count_2d(points[0], points[1], x0, x1, y0, y1, dx, dy, nx, ny, flat)
+            if ndim == 2:
+                from patchwork.kernels.marker_count_2d import kernel
+            else:
+                from patchwork.kernels.marker_count_3d import kernel
+            bounds = tuple(
+                v for lo, hi in zip(lower, upper, strict=True) for v in (lo, hi)
+            )
+            kernel(*points, *bounds, *spacing, *shape, flat)
         except Exception:  # noqa: BLE001 -- no compiler: use the general histogram
             return None
-    return flat.reshape(nx, ny)
+    return flat.reshape(shape)
 
 
 def marker_counts(
@@ -543,7 +569,7 @@ def marker_counts(
         return counts
     # one histogram on the finest level; a coarser cell is the sum of its fine cells
     top = levels - 1
-    mine = _count_markers_2d(hierarchy, points, top)
+    mine = _count_markers_uniform(hierarchy, points, top)
     if mine is None:
         edges = [hierarchy.node_positions(top, axis) for axis in range(points.shape[0])]
         found, _ = np.histogramdd(points.T, bins=edges)
@@ -552,14 +578,20 @@ def marker_counts(
     hierarchy.comm.Allreduce(mine, everyone, op=MPI.SUM)
     for level in range(top, -1, -1):
         if level < top:
-            ratio = hierarchy.level_ratio(level + 1)
-            blocks = [
-                part
-                for n, r in zip(everyone.shape, ratio, strict=True)
-                for part in (n // r, r)
-            ]
-            axes = tuple(range(1, 2 * everyone.ndim, 2))
-            everyone = everyone.reshape(blocks).sum(axis=axes)
+            ratio = tuple(int(r) for r in hierarchy.level_ratio(level + 1))
+            # sum the blocks of a coarser cell: a strided slice per offset is
+            # much faster than a multi-axis reshape reduction in NumPy
+            offsets = list(np.ndindex(ratio))
+            first = tuple(
+                slice(k, None, r) for k, r in zip(offsets[0], ratio, strict=True)
+            )
+            coarser = everyone[first].copy()
+            for offset in offsets[1:]:
+                pieces = tuple(
+                    slice(k, None, r) for k, r in zip(offset, ratio, strict=True)
+                )
+                coarser += everyone[pieces]
+            everyone = coarser
         counts[level] = np.where(_domain_cells(hierarchy, level), everyone, 0.0)
     return dict(sorted(counts.items()))
 

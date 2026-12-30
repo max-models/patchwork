@@ -4360,6 +4360,90 @@ class AMRHierarchy:
         self._marker_cache[key] = result
         return (*result, flat)
 
+    def _spline_tables(self, name: FieldLike) -> tuple | None:
+        """The host tables of the fused spline deposit and gather of field ``name``.
+
+        Extends `_deposit_tables` with the per-patch blocks of `_patch_block` for degrees
+        2 and 3: the flat index of each block's first node, the block's first node in the
+        level's node indices and its number of nodes per axis (``patch_first`` and
+        ``patch_count``, both ``(local patches, ndim)``). None when `_deposit_tables`
+        does not apply. Cached until a patch is added.
+        """
+        tables = self._deposit_tables(name)
+        if tables is None:
+            return None
+        (
+            origin,
+            spacing,
+            cells,
+            periodic,
+            block_shift,
+            patch_map,
+            _,
+            patch_strides,
+            patch_shift,
+            patch_inv_span,
+            flat,
+        ) = tables
+        key = self._marker_key("spline", name)
+        extra = self._marker_cache.get(key)
+        if extra is None:
+            ndim = self.ndim
+            local = [
+                (number, patch)
+                for number, patch in enumerate(self.patches)
+                if patch.is_local
+            ]
+            block_base = np.zeros(len(local), dtype=np.int64)
+            patch_first = np.zeros((len(local), ndim), dtype=np.int64)
+            patch_count = np.zeros((len(local), ndim), dtype=np.int64)
+            for lid, (number, patch) in enumerate(local):
+                array = self._array(patch, name)
+                layout = array.layout
+                shape = layout.storage_shape
+                strides = np.array(
+                    [int(np.prod(shape[axis + 1 :])) for axis in range(ndim)],
+                    dtype=np.int64,
+                )
+                stored = np.array(
+                    [
+                        layout.index_bounds[axis][0] - layout.halo[axis]
+                        for axis in range(ndim)
+                    ],
+                    dtype=np.int64,
+                )
+                lower = np.maximum(0, -stored)
+                upper = np.minimum(
+                    np.asarray(shape[:ndim], dtype=np.int64),
+                    np.asarray(patch.node_shape, dtype=np.int64) - stored,
+                )
+                first = np.asarray([lo for lo, _ in patch.box], dtype=np.int64) + (
+                    stored + lower
+                )
+                block_base[lid] = int(flat.offsets[number]) + int(
+                    (lower * strides).sum()
+                )
+                patch_first[lid] = first
+                patch_count[lid] = upper - lower
+            extra = (block_base, patch_first, patch_count)
+            self._marker_cache[key] = extra
+        block_base, patch_first, patch_count = extra
+        return (
+            origin,
+            spacing,
+            cells,
+            periodic,
+            block_shift,
+            patch_map,
+            block_base,
+            patch_strides,
+            patch_shift,
+            patch_inv_span,
+            patch_first,
+            patch_count,
+            flat,
+        )
+
     def _marker_pass(self, name: FieldLike, arrays: Sequence[Any]) -> tuple | None:
         """The tables of `_deposit_tables` on the side, host or device, of the markers.
 
@@ -4774,6 +4858,79 @@ class AMRHierarchy:
                         "(see owner and migrate)"
                     )
                 return
+        if (
+            times is None
+            and _built_in(shape)
+            and shape.degree in (2, 3)
+            and np.dtype(spec["dtype"]) == np.dtype(float)
+            and not any(xp.is_gpu(values) for values in (*flat, charge))
+        ):
+            tables = self._spline_tables(name)
+            if tables is not None and not xp.is_gpu(tables[-1].data):
+                from patchwork.kernels.scatter_patches_spline_1d import (
+                    kernel as scatter_patches_spline_1d,
+                )
+                from patchwork.kernels.scatter_patches_spline_2d import (
+                    kernel as scatter_patches_spline_2d,
+                )
+                from patchwork.kernels.scatter_patches_spline_3d import (
+                    kernel as scatter_patches_spline_3d,
+                )
+
+                (
+                    origin,
+                    spacing,
+                    cells,
+                    periodic,
+                    block_shift,
+                    patch_map,
+                    block_base,
+                    patch_strides,
+                    patch_shift,
+                    patch_inv_span,
+                    patch_first,
+                    patch_count,
+                    flat_data,
+                ) = tables
+                scatter_patches_spline = (
+                    scatter_patches_spline_1d,
+                    scatter_patches_spline_2d,
+                    scatter_patches_spline_3d,
+                )[self.ndim - 1]
+                if reset:
+                    flat_data.data[...] = 0.0
+                status = module.zeros(1, dtype=np.int64)
+                if size:
+                    if (self.graded or self.mapped) and not logical:
+                        points = self._point_matrix(self.logical_points(tuple(flat)))
+                    else:
+                        points = self._point_matrix(flat)
+                    values = module.ascontiguousarray(charge)
+                    scatter_patches_spline(
+                        points,
+                        values,
+                        origin,
+                        spacing,
+                        cells,
+                        periodic,
+                        block_shift,
+                        patch_map,
+                        block_base,
+                        patch_strides,
+                        patch_shift,
+                        patch_inv_span,
+                        patch_first,
+                        patch_count,
+                        shape.degree,
+                        flat_data.data,
+                        status,
+                    )
+                if self._misplaced(status):
+                    raise ValueError(
+                        "markers must be on the rank that owns them "
+                        "(see owner and migrate)"
+                    )
+                return
         found, cell, wrapped = self._cells(flat, logical)
         if self.comm.Get_size() > 1:
             wrong = (found >= 0) & (
@@ -4881,8 +5038,9 @@ class AMRHierarchy:
         deposited at once into a buffer of the blocks: the cloud-in-cell weights
         by one ``scatter_patches_*`` compiled call of patchwork (no Python loop
         over the patches or markers; the exact charge is kept), degrees 2 and 3
-        in one compiled call (``scatter_blocks``, with patchwork's
-        ``spline_cell``); another shape runs its own kernels patch by patch. The
+        in one compiled call (``scatter_patches_spline_*`` on the host and
+        ``scatter_blocks`` on the device, with patchwork's ``spline_cell``);
+        another shape runs its own kernels patch by patch. The
         values are charges, not a density. The markers must be on the ranks that
         `owner` gives (use `migrate`), so that the corners fall in
         the block or its halo, and the field needs a halo of at least one node.
@@ -5021,6 +5179,78 @@ class AMRHierarchy:
                         "(see owner and migrate)"
                     )
                 return values.reshape(shape)
+        if (
+            times is None
+            and _built_in(weights)
+            and weights.degree in (2, 3)
+            and np.dtype(self._spec(name)["dtype"]) == np.dtype(float)
+            and not any(xp.is_gpu(values) for values in flat)
+        ):
+            tables = self._spline_tables(name)
+            if tables is not None and not xp.is_gpu(tables[-1].data):
+                from patchwork.kernels.gather_patches_spline_1d import (
+                    kernel as gather_patches_spline_1d,
+                )
+                from patchwork.kernels.gather_patches_spline_2d import (
+                    kernel as gather_patches_spline_2d,
+                )
+                from patchwork.kernels.gather_patches_spline_3d import (
+                    kernel as gather_patches_spline_3d,
+                )
+
+                (
+                    origin,
+                    spacing,
+                    cells,
+                    periodic,
+                    block_shift,
+                    patch_map,
+                    block_base,
+                    patch_strides,
+                    patch_shift,
+                    patch_inv_span,
+                    patch_first,
+                    patch_count,
+                    flat_data,
+                ) = tables
+                gather_patches_spline = (
+                    gather_patches_spline_1d,
+                    gather_patches_spline_2d,
+                    gather_patches_spline_3d,
+                )[self.ndim - 1]
+                size = flat[0].size
+                values = module.empty(size)
+                status = module.zeros(1, dtype=np.int64)
+                if size:
+                    if (self.graded or self.mapped) and not logical:
+                        points = self._point_matrix(self.logical_points(tuple(flat)))
+                    else:
+                        points = self._point_matrix(flat)
+                    gather_patches_spline(
+                        points,
+                        origin,
+                        spacing,
+                        cells,
+                        periodic,
+                        block_shift,
+                        patch_map,
+                        block_base,
+                        patch_strides,
+                        patch_shift,
+                        patch_inv_span,
+                        patch_first,
+                        patch_count,
+                        weights.degree,
+                        flat_data.data,
+                        values,
+                        status,
+                    )
+                if self._misplaced(status):
+                    raise ValueError(
+                        "markers must be on the rank that owns them "
+                        "(see owner and migrate)"
+                    )
+                return values.reshape(shape)
         found, cell, wrapped = self._cells(flat, logical)
         if self.comm.Get_size() > 1:
             wrong = (found >= 0) & (
@@ -5101,10 +5331,11 @@ class AMRHierarchy:
         linear or bilinear weights of `deposit`, of which this is the transpose:
         for a field computed patch by patch, such as an electric field that jumps at a
         coarse-fine edge, every marker sees the field of its own patch. With
-        patchwork's linear degree and a float64 field the markers of all patches are
-        gathered at once by one compiled call of the ``gather_patches_*`` kernels
-        (a finest-lattice patch map and the blocks' flat node arrays), with no
-        Python loop over the patches or markers. The markers
+        patchwork's built-in splines and a float64 field the markers of all patches
+        are gathered at once by one compiled call of the ``gather_patches_*``
+        (degree 1) or ``gather_patches_spline_*`` (degrees 2 and 3 on the host)
+        kernels (a finest-lattice patch map and the blocks' flat node arrays), with
+        no Python loop over the patches or markers. The markers
         must be on the ranks that `owner` gives (use `migrate`) and the
         halos filled (`exchange_halos`), since a cell's upper corners may be in
         the halo. A marker outside the domain gets zero. Returns an array of the shape
