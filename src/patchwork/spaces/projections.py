@@ -37,6 +37,7 @@ import scipy.sparse as sparse
 import scipy.sparse.linalg
 from methodcard import method
 
+from patchwork.kernels.jacobian_solve import kernel as _jacobian_solve_kernel
 from patchwork.spaces.cells import CompositeCells
 from patchwork.spaces.edges import CompositeEdges
 from patchwork.spaces.faces import CompositeFaces
@@ -150,50 +151,17 @@ def _jacobian_solve(
 ) -> np.ndarray:
     """The logical vector ``DF^{-1} f`` of a physical field at every point.
 
-    ``jacobian`` is ``(d, d, ...)``, ``determinant`` ``(...)`` and
-    ``components`` ``(d, ...)``; the result has the shape of ``components``.
-    The inverse is applied directly, without forming it.
+    ``jacobian`` is ``(d, d, m, q)``, ``determinant`` ``(m, q)`` and
+    ``components`` ``(d, m, q)``; the result has the shape of ``components``.
+    The inverse is applied directly, without forming it, by the compiled kernel
+    (NumPy where there is no compiler).
     """
-    ndim = jacobian.shape[0]
-    if ndim == 1:
-        return components / determinant[None]
-    if ndim == 2:
-        a, b = jacobian[0, 0], jacobian[0, 1]
-        c, d = jacobian[1, 0], jacobian[1, 1]
-        first, second = components
-        return np.stack(
-            (
-                (d * first - b * second) / determinant,
-                (a * second - c * first) / determinant,
-            )
-        )
-    a, b, c = jacobian[0, 0], jacobian[0, 1], jacobian[0, 2]
-    d, e, f = jacobian[1, 0], jacobian[1, 1], jacobian[1, 2]
-    g, h, i = jacobian[2, 0], jacobian[2, 1], jacobian[2, 2]
-    first, second, third = components
-    inverse_det = 1.0 / determinant
-    return np.stack(
-        (
-            (
-                (e * i - f * h) * first
-                + (c * h - b * i) * second
-                + (b * f - c * e) * third
-            )
-            * inverse_det,
-            (
-                (f * g - d * i) * first
-                + (a * i - c * g) * second
-                + (c * d - a * f) * third
-            )
-            * inverse_det,
-            (
-                (d * h - e * g) * first
-                + (b * g - a * h) * second
-                + (a * e - b * d) * third
-            )
-            * inverse_det,
-        )
-    )
+    jacobian = np.ascontiguousarray(jacobian, dtype=float)
+    determinant = np.ascontiguousarray(determinant, dtype=float)
+    given = np.ascontiguousarray(components, dtype=float)
+    result = np.empty_like(given)
+    _jacobian_solve_kernel(jacobian, determinant, given, result)
+    return result
 
 
 def _cofactor_column(jacobian: np.ndarray, normal: int) -> np.ndarray:
@@ -596,21 +564,44 @@ def _solve_mass(system: sparse.csc_matrix, load: np.ndarray) -> np.ndarray:
     size = int(np.shape(system)[0])
     if not size:
         return np.zeros(0)
+    right_hand_side = np.asarray(load)
     diagonal = system.diagonal()
     if not (np.isfinite(diagonal).all() and (diagonal > 0.0).all()):
-        return np.atleast_1d(scipy.sparse.linalg.spsolve(system, load))
-    inverse = sparse.diags(1.0 / diagonal, format="csc")
-    solution, info = scipy.sparse.linalg.cg(
-        system,
-        load,
-        rtol=1.0e-15,
-        atol=0.0,
-        maxiter=max(100, min(5000, size)),
-        M=inverse,
+        return np.atleast_1d(scipy.sparse.linalg.spsolve(system, right_hand_side))
+    norm = float(np.sqrt(np.vdot(right_hand_side, right_hand_side).real))
+    if norm == 0.0:
+        return np.zeros_like(right_hand_side, dtype=np.result_type(system, load))
+    inverse = 1.0 / diagonal
+    solution = np.zeros_like(
+        right_hand_side, dtype=np.result_type(system, right_hand_side)
     )
-    if info != 0 or not np.isfinite(solution).all():
-        return np.atleast_1d(scipy.sparse.linalg.spsolve(system, load))
-    return np.asarray(solution)
+    residual = right_hand_side.astype(solution.dtype, copy=True)
+    preconditioned = residual * inverse
+    direction = preconditioned.copy()
+    scalar = np.vdot(residual, preconditioned)
+    target = 1.0e-15 * norm
+    maxiter = max(100, min(5000, size))
+    converged = False
+    for _ in range(maxiter):
+        image = system @ direction
+        curvature = np.vdot(direction, image)
+        if not np.isfinite(curvature) or curvature <= 0.0:
+            break
+        step = scalar / curvature
+        solution += step * direction
+        residual -= step * image
+        if np.sqrt(np.vdot(residual, residual).real) <= target:
+            converged = True
+            break
+        preconditioned = residual * inverse
+        updated = np.vdot(residual, preconditioned)
+        if scalar == 0.0 or not np.isfinite(updated):
+            break
+        direction = preconditioned + (updated / scalar) * direction
+        scalar = updated
+    if not converged or not np.isfinite(solution).all():
+        return np.atleast_1d(scipy.sparse.linalg.spsolve(system, right_hand_side))
+    return solution
 
 
 @method(

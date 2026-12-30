@@ -86,6 +86,32 @@ def _metric_inverse(metric: np.ndarray) -> np.ndarray:
     return inverse
 
 
+def _metric_of(jacobian: np.ndarray) -> np.ndarray:
+    """The metric ``DF^T DF`` of a Jacobian ``(d, d, ...)``, elementwise by dimension."""
+    ndim = jacobian.shape[0]
+    metric = np.empty_like(jacobian)
+    if ndim == 1:
+        metric[0, 0] = jacobian[0, 0] ** 2
+        return metric
+    if ndim == 2:
+        j00, j01 = jacobian[0, 0], jacobian[0, 1]
+        j10, j11 = jacobian[1, 0], jacobian[1, 1]
+        metric[0, 0] = j00 * j00 + j10 * j10
+        metric[0, 1] = metric[1, 0] = j00 * j01 + j10 * j11
+        metric[1, 1] = j01 * j01 + j11 * j11
+        return metric
+    j00, j01, j02 = jacobian[0, 0], jacobian[0, 1], jacobian[0, 2]
+    j10, j11, j12 = jacobian[1, 0], jacobian[1, 1], jacobian[1, 2]
+    j20, j21, j22 = jacobian[2, 0], jacobian[2, 1], jacobian[2, 2]
+    metric[0, 0] = j00 * j00 + j10 * j10 + j20 * j20
+    metric[0, 1] = metric[1, 0] = j00 * j01 + j10 * j11 + j20 * j21
+    metric[0, 2] = metric[2, 0] = j00 * j02 + j10 * j12 + j20 * j22
+    metric[1, 1] = j01 * j01 + j11 * j11 + j21 * j21
+    metric[1, 2] = metric[2, 1] = j01 * j02 + j11 * j12 + j21 * j22
+    metric[2, 2] = j02 * j02 + j12 * j12 + j22 * j22
+    return metric
+
+
 def _at(
     mapping: CoordinateMap,
     lower: np.ndarray,
@@ -110,6 +136,7 @@ def _at(
     logical = lower[:, None, :] + span[:, None, :] * points[None, :, :]
     flat = logical.reshape(-1, ndim)
     coordinates = tuple(flat[:, axis] for axis in range(ndim))
+    cell = np.prod(span, axis=1)
     metric_values = None
     inverse_values = None
     if (metric or inverse) and type(mapping).geometry is not CoordinateMap.geometry:
@@ -127,6 +154,22 @@ def _at(
         if inverse:
             assert inverse_data is not None
             inverse_values = inverse_data.reshape(ndim, ndim, count, -1)
+    elif (
+        (metric or inverse)
+        and type(mapping).metric is CoordinateMap.metric
+        and (
+            not inverse or type(mapping).inverse_metric is CoordinateMap.inverse_metric
+        )
+    ):
+        # one Jacobian gives the metric, without the generic matrix product
+        determinant = mapping.det(coordinates).reshape(count, points.shape[0])
+        jacobian = np.asarray(mapping.jacobian(coordinates), dtype=float).reshape(
+            ndim, ndim, count, -1
+        )
+        full_metric = _metric_of(jacobian)
+        if inverse:
+            inverse_values = _metric_inverse(full_metric)
+        metric_values = full_metric if metric else None
     else:
         determinant = mapping.det(coordinates).reshape(count, points.shape[0])
         if inverse and type(mapping).inverse_metric is not CoordinateMap.inverse_metric:
@@ -144,7 +187,6 @@ def _at(
                 inverse_values = _metric_inverse(metric_values)
             if not metric:
                 metric_values = None
-    cell = np.prod(span, axis=1)
     measure = determinant * cell[:, None]
     return measure, metric_values, inverse_values, determinant
 
@@ -191,10 +233,9 @@ def node_mass_blocks(
     points, weights = _rule(lower.shape[1], lumped, order)
     measure, _, _, _ = _at(mapping, lower, span, points)
     basis = _basis(lower.shape[1], points)
-    blocks = np.einsum(
-        "mq,qi,qj->mij", measure, basis * weights[:, None], basis, optimize=True
-    )
-    return blocks
+    products = (basis[:, :, None] * basis[:, None, :]).reshape(points.shape[0], -1)
+    contracted = (measure * weights[None, :]) @ products
+    return contracted.reshape(lower.shape[0], basis.shape[1], basis.shape[1])
 
 
 def edge_mass_blocks(
@@ -217,24 +258,23 @@ def edge_mass_blocks(
     per_axis = 2 ** (ndim - 1)
     blocks = np.zeros((lower.shape[0], ndim * per_axis, ndim * per_axis))
     basis = [_edge_basis(ndim, axis, points) for axis in range(ndim)]
+    count, q = measure.shape
+    products = [
+        [
+            (basis[a][:, :, None] * basis[b][:, None, :]).reshape(q, -1)
+            for b in range(ndim)
+        ]
+        for a in range(ndim)
+    ]
+    weighted = measure * weights[None, :]
+    inverse_span = 1.0 / span
     for a in range(ndim):
         for b in range(ndim):
-            weight = (
-                measure
-                * inverse[a, b]
-                * weights[None, :]
-                / (span[:, a, None] * span[:, b, None])
-            )
-            block = np.einsum(
-                "mq,qi,qj->mij",
-                weight,
-                basis[a],
-                basis[b],
-                optimize=True,
-            )
+            factor = inverse_span[:, a] * inverse_span[:, b]
+            weight = weighted * inverse[a, b] * factor[:, None]
             blocks[
                 :, a * per_axis : (a + 1) * per_axis, b * per_axis : (b + 1) * per_axis
-            ] = block
+            ] = (weight @ products[a][b]).reshape(count, per_axis, per_axis)
     return blocks
 
 

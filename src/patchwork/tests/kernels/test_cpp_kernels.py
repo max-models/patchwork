@@ -507,6 +507,32 @@ def test_cg_dot_and_direction(rows, values, threads):
         np.testing.assert_array_equal(found, 2.0 * z.astype(float))
 
 
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("shape", [(0, 3), (1, 1), (4, 5)])
+def test_jacobian_solve(ndim, shape):
+    """The logical covector of a vector field at every point, well-conditioned."""
+    rng = np.random.default_rng(18)
+    jacobian = rng.normal(size=(ndim, ndim, *shape))
+    for axis in range(ndim):
+        jacobian[axis, axis] += 3.0 * ndim
+    if ndim == 1:
+        determinant = jacobian[0, 0]
+    elif ndim == 2:
+        determinant = jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
+    else:
+        a, b, c = jacobian[0]
+        d, e, f = jacobian[1]
+        g, h, i = jacobian[2]
+        determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    components = rng.normal(size=(ndim, *shape))
+    args = [jacobian, determinant, components, np.empty_like(components)]
+    _compare("jacobian_solve", args, 1e-12)
+    found = _run("jacobian_solve", "cpp", args)[-1]
+    product = np.einsum("ij...,j...->i...", jacobian, found)
+    scale = max(1.0, float(np.abs(components).max(initial=0.0)))
+    np.testing.assert_allclose(product, components, rtol=0, atol=1e-12 * scale)
+
+
 def test_csr_cg_step_breaks_down_to_nan():
     """A direction of zero gives NaN sums in both versions, as the caller expects."""
     matrix = sparse.eye(4, format="csr")
