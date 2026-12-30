@@ -254,6 +254,61 @@ def test_the_map_its_derivative_and_its_inverse(name, degree) -> None:
     assert abs(axis[0][0]) < 1e-15 and np.isfinite(axis[1][0])
 
 
+POLAR_CUPY = """
+import numpy as np
+import cunumpy as xp
+from cunumpy import kernel_testing
+from patchwork import Extruded, PolarSplineMap, PolarSplines, Torus
+
+shape = {
+    "minor_radius": 0.7,
+    "elongation": 1.4,
+    "triangularity": 0.3,
+    "major_radius": 3.0,
+}
+for ndim, toroidal in ((2, False), (3, False), (3, True)):
+    splines = PolarSplines((4, 8, 4)[:ndim], 3, toroidal=toroidal, **shape)
+    if ndim == 2:
+        assert type(splines.map) is PolarSplineMap
+    elif toroidal:
+        assert isinstance(splines.map, Torus)
+        assert type(splines.map.inner) is PolarSplineMap
+    else:
+        assert isinstance(splines.map, Extruded)
+        assert type(splines.map.inner) is PolarSplineMap
+    rng = np.random.default_rng(2)
+    logical = [rng.uniform(0.05, 0.95, 30), rng.uniform(-3.0, 9.0, 30)]
+    if ndim == 3:
+        logical.append(rng.uniform(0.0, 2.0, 30))
+    physical = splines.physical_points(*logical)
+    found = splines.logical_points(*physical)
+    with kernel_testing.fake_cupy_session():
+        import cupy as cp
+        cl = tuple(cp.asarray(v) for v in logical)
+        cp_physical = splines.physical_points(*cl)
+        assert all(xp.is_gpu(v) for v in cp_physical)
+        for got, want in zip(cp_physical, physical, strict=True):
+            np.testing.assert_allclose(xp.to_numpy(got), want, rtol=0, atol=1e-12)
+        cp_found = splines.logical_points(*(cp.asarray(v) for v in physical))
+        assert all(xp.is_gpu(v) for v in cp_found)
+        for got, want in zip(cp_found, found, strict=True):
+            np.testing.assert_allclose(xp.to_numpy(got), want, rtol=0, atol=1e-11)
+        cp_map = splines.map.physical(tuple(cp.asarray(v) for v in logical))
+        assert all(xp.is_gpu(v) for v in cp_map)
+        cp_back = splines.map.inverse(tuple(cp.asarray(v) for v in physical))
+        assert all(xp.is_gpu(v) for v in cp_back)
+print("POLAR_CUPY_OK")
+"""
+
+
+def test_the_map_and_spaces_are_cupy_aware() -> None:
+    """The composed map and the spaces take CuPy arrays; the results are the host's."""
+    from cunumpy import kernel_testing
+
+    done = kernel_testing.run_in_fake_cupy_subprocess(POLAR_CUPY, timeout=300)
+    assert "POLAR_CUPY_OK" in done.stdout, done.stderr[-3000:]
+
+
 @pytest.mark.parametrize("degree", [2, 3])
 def test_the_circle_is_a_curve_of_the_splines(degree) -> None:
     """x and y are in the space, exactly, and the wall nears the circle at order p + 1."""
@@ -267,10 +322,10 @@ def test_the_circle_is_a_curve_of_the_splines(degree) -> None:
     errors = []
     angles = np.linspace(0.0, TURN, 1001)
     for num in (8, 16):
-        x, y = PolarSplineMap(2, num, degree).physical((np.ones(1001), angles))
+        x, y = PolarSplineMap(num, degree).physical((np.ones(1001), angles))
         errors.append(np.abs(np.hypot(x, y) - 1.0).max())
     assert np.log2(errors[0] / errors[1]) > degree + 0.8
-    nodes = PolarSplineMap(2, 7, degree).physical((1.0, TURN * np.arange(7) / 7))
+    nodes = PolarSplineMap(7, degree).physical((1.0, TURN * np.arange(7) / 7))
     np.testing.assert_allclose(nodes[0], np.cos(TURN * np.arange(7) / 7), atol=1e-14)
 
 

@@ -17,6 +17,7 @@ from patchwork import (
     CoreDiscMap,
     Extruded,
     FluxSurfaceMap,
+    FluxSurfaceTorus,
     IdentityMap,
     MillerMap,
     PolarSplineMap,
@@ -58,13 +59,14 @@ class Kinked(CoordinateMap):
         return x + 0.2 * y, np.where(y <= 0.5, y, 0.5 + 2.0 * (y - 0.5))
 
 
-def flux_map(ndim: int = 2) -> FluxSurfaceMap:
+def flux_map(ndim: int = 2) -> CoordinateMap:
     """Circular flux surfaces around R = 3 with a small hole at s = 0.2."""
     labels = np.linspace(0.2, 1.0, 8)
     angles = TURN * np.arange(16) / 16
     radius = 3.0 + labels[:, None] * np.cos(angles)
     height = 0.8 * labels[:, None] * np.sin(angles)
-    return FluxSurfaceMap(labels, radius, height, ndim=ndim)
+    plane = FluxSurfaceMap(labels, radius, height)
+    return plane if ndim == 2 else FluxSurfaceTorus(plane)
 
 
 def every_map():
@@ -105,13 +107,13 @@ def every_map():
         ),
         pytest.param(Torus(ColellaMap(2)), id="torus-colella"),
         pytest.param(SquareRingMap(), id="square-ring"),
-        pytest.param(PolarSplineMap(2, 8), id="polar-spline-2d"),
+        pytest.param(PolarSplineMap(8), id="polar-spline-2d"),
         pytest.param(
-            PolarSplineMap(3, 8, major_radius=3.0, toroidal=True),
+            Torus(PolarSplineMap(8, major_radius=3.0)),
             id="polar-spline-torus",
         ),
         pytest.param(
-            PolarSplineMap(3, 8, minor_radius=0.7, major_radius=3.0),
+            Extruded(PolarSplineMap(8, minor_radius=0.7, major_radius=3.0)),
             id="polar-spline-column",
         ),
         pytest.param(flux_map(2), id="flux-surface-2d"),

@@ -12,11 +12,13 @@ from patchwork import (
     CoreDiscMap,
     Extruded,
     FluxSurfaceMap,
+    FluxSurfaceTorus,
     PolarSplineMap,
     Shaped,
     TokamakMap,
     Torus,
 )
+from patchwork.maps.polar_map import PolarDiscMap
 
 
 def test_extruded_matches_the_2d_map_and_leaves_the_third_axis() -> None:
@@ -161,7 +163,7 @@ def test_flux_surfaces_and_polar_splines_are_compositions() -> None:
     radius = 3.0 + labels[:, None] * np.cos(angles)
     height = 0.8 * labels[:, None] * np.sin(angles)
     flat = FluxSurfaceMap(labels, radius, height)
-    torus = FluxSurfaceMap(labels, radius, height, ndim=3)
+    torus = FluxSurfaceTorus(flat)
     assert isinstance(torus, Torus)
     assert type(torus.inner) is FluxSurfaceMap
     reference = Torus(flat)
@@ -182,34 +184,34 @@ def test_flux_surfaces_and_polar_splines_are_compositions() -> None:
     ):
         np.testing.assert_allclose(got, want, rtol=0.0, atol=1e-15)
 
-    disc = PolarSplineMap(
-        2,
-        8,
-        minor_radius=0.7,
-        elongation=1.4,
-        triangularity=0.3,
-        major_radius=2.0,
+    shape = {
+        "minor_radius": 0.7,
+        "elongation": 1.4,
+        "triangularity": 0.3,
+        "major_radius": 2.0,
+    }
+    disc = PolarSplineMap(8, **shape)
+    assert isinstance(disc, Shaped) and type(disc.inner) is PolarDiscMap
+    # the shaping is that of a Shaped map of the disc, not written twice
+    shaped = Shaped(PolarDiscMap(8), **shape)
+    plane = (
+        rng.uniform(0.05, 1.0, 50),
+        rng.uniform(0.0, 2.0 * np.pi, 50),
     )
-    assert isinstance(disc, Shaped) and type(disc.inner).__name__ == "PolarDiscMap"
-    column = PolarSplineMap(
-        3,
-        8,
-        minor_radius=0.7,
-        elongation=1.4,
-        triangularity=0.3,
-        major_radius=2.0,
-    )
-    bent = PolarSplineMap(
-        3,
-        8,
-        minor_radius=0.7,
-        elongation=1.4,
-        triangularity=0.3,
-        major_radius=2.0,
-        toroidal=True,
-    )
-    assert isinstance(column, Extruded) and isinstance(column.inner, PolarSplineMap)
-    assert isinstance(bent, Torus) and isinstance(bent.inner, PolarSplineMap)
+    for got, want in zip(disc.physical(plane), shaped.physical(plane), strict=True):
+        np.testing.assert_array_equal(got, want)
+    np.testing.assert_array_equal(disc.jacobian(plane), shaped.jacobian(plane))
+    np.testing.assert_array_equal(disc.det(plane), shaped.det(plane))
+    for got, want in zip(
+        disc.inverse(disc.physical(plane)),
+        shaped.inverse(disc.physical(plane)),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(got, want)
+    column = Extruded(disc)
+    bent = Torus(disc)
+    assert isinstance(column, Extruded) and column.inner is disc
+    assert isinstance(bent, Torus) and bent.inner is disc
     bent_logical = (
         rng.uniform(0.05, 1.0, 50),
         rng.uniform(0.0, 2.0 * np.pi, 50),

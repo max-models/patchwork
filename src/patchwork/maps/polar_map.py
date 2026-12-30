@@ -1,9 +1,10 @@
 r"""The map of the polar splines: a disc-like cross-section with an axis, straight or a torus.
 
-`PolarSplineMap` takes $(s, \theta[, z])$ to physical space. Its circle is a spline curve of
-the space it is used with, so that the coordinates of the disc are functions of that space
-and "smooth at the axis" holds exactly (`patchwork.spaces.polar`). Unlike the maps of
-`patchwork.maps.mapping` it is singular, at $s = 0$, so a hierarchy does not take it.
+`PolarSplineMap` takes $(s, \theta)$ to physical space. Its circle is a spline curve of the
+space it is used with, so that the coordinates of the disc are functions of that space and
+"smooth at the axis" holds exactly (`patchwork.spaces.polar`). Unlike the maps of
+`patchwork.maps.mapping` it is singular, at $s = 0$, so a hierarchy does not take it. It is
+a `Shaped` `PolarDiscMap`; `Extruded` or `Torus` of it gives a straight column or a torus.
 """
 
 from __future__ import annotations
@@ -14,12 +15,7 @@ import cunumpy as xp
 import numpy as np
 from methodcard import method
 
-from patchwork.maps.mapping import (
-    CoordinateMap,
-    Extruded,
-    Shaped,
-    Torus,
-)
+from patchwork.maps.mapping import CoordinateMap, Shaped
 
 __all__ = ["PolarDiscMap", "PolarSplineMap", "polar_disc"]
 
@@ -192,66 +188,27 @@ def polar_disc(mapping: Any) -> PolarDiscMap:
     ),
 )
 class PolarSplineMap(Shaped):
-    r"""The disc of the splines, shaped to a D, and extruded or bent to a torus in 3D.
+    r"""The disc of the splines, shaped to a D.
 
-    The logical axes are $s \in [0, 1]$ from the axis to the wall, the angle
-    $\theta \in [0, 2\pi)$ and in 3D a periodic third one: a length $z$, or the toroidal
-    angle $\varphi$. The physical axes are $(R, Z)$ in 2D, $(R, Z, z)$ for the straight
-    column and Cartesian $(x, y, z) = (R\cos\varphi, -R\sin\varphi, Z)$ for the torus, all
-    right-handed. The methods take NumPy or CuPy arrays, `jacobian` NumPy ones.
+    The logical axes are $s \in [0, 1]$ from the axis to the wall and the angle
+    $\theta \in [0, 2\pi)$. The physical axes are $(R, Z)$, right-handed. The methods take
+    NumPy or CuPy arrays, `jacobian` NumPy ones.
 
-    In 2D the map is a `Shaped` `PolarDiscMap`; in 3D it is the `Extruded` or `Torus` of
-    that map, so the shaping is written once and the third axis is a composition.
+    The map is a `Shaped` `PolarDiscMap`; wrapping it in `Extruded` or `Torus` gives the
+    straight column or the torus on three axes, with the periodic third axis a length $z$
+    or the toroidal angle $\varphi$.
     """
-
-    def __new__(
-        cls,
-        ndim: int,
-        num_angle: int,
-        degree: int = 3,
-        minor_radius: float = 1.0,
-        elongation: float = 1.0,
-        triangularity: float = 0.0,
-        major_radius: float = 0.0,
-        toroidal: bool = False,
-    ) -> Any:
-        """The 2D shaped disc, or its extrusion or torus on three axes."""
-        if ndim not in (2, 3):
-            raise ValueError("a polar spline map has 2 or 3 axes")
-        if toroidal and ndim == 2:
-            raise ValueError("a torus has 3 axes")
-        if ndim == 3:
-            inner = cls(
-                2,
-                num_angle,
-                degree,
-                minor_radius=minor_radius,
-                elongation=elongation,
-                triangularity=triangularity,
-                major_radius=major_radius,
-                toroidal=False,
-            )
-            if not toroidal:
-                return Extruded(inner)
-            wall = np.linspace(0.0, TURN, 64 * inner.num_angle, endpoint=False)
-            radius = inner.physical((np.ones_like(wall), wall))[0]
-            if not float(np.min(radius)) > 0.0:
-                raise ValueError("the cross-section must not reach the axis R = 0")
-            return Torus(inner)
-        return super().__new__(cls)
 
     def __init__(
         self,
-        ndim: int,
         num_angle: int,
         degree: int = 3,
         minor_radius: float = 1.0,
         elongation: float = 1.0,
         triangularity: float = 0.0,
         major_radius: float = 0.0,
-        toroidal: bool = False,
     ) -> None:
-        """The 2D shaped disc of ``num_angle`` splines of ``degree`` around the axis."""
+        """The shaped disc of ``num_angle`` splines of ``degree`` around the axis."""
         disc = PolarDiscMap(num_angle, degree)
         super().__init__(
             disc,
@@ -260,20 +217,7 @@ class PolarSplineMap(Shaped):
             elongation=elongation,
             triangularity=triangularity,
         )
-        self.toroidal = bool(toroidal)
         self.num_angle = disc.num_angle
         self.degree = disc.degree
         self.cell_size = disc.cell_size
         self.circle = disc.circle
-
-    @property
-    def axisymmetric(self) -> bool:
-        """Whether the metric does not depend on the third axis: true for every such map."""
-        return True
-
-    def _circle(self, angle: Any) -> tuple[Any, Any, Any, Any]:
-        """$v_c$, $v_s$ and their derivatives of the disc circle."""
-        disc = self.inner
-        if not isinstance(disc, PolarDiscMap):
-            raise TypeError("a polar spline map is shaped from a PolarDiscMap")
-        return disc._circle(angle)

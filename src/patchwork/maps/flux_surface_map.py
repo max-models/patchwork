@@ -1,9 +1,10 @@
 r"""The map of the flux surfaces of an axisymmetric equilibrium, without the magnetic axis.
 
-`FluxSurfaceMap` takes $(s, \theta)$ to $(R, Z)$, or with the toroidal angle to a torus. It
-needs only the table of points $R(s_i, \theta_j)$, $Z(s_i, \theta_j)$ on the surfaces, from
-any source; `FluxSurfaceMap.from_polarfeec` takes them from a `polarfeec` equilibrium (GVEC,
-DESC, G-EQDSK or IMAS), the only place that knows that package.
+`FluxSurfaceMap` takes $(s, \theta)$ to $(R, Z)$; `FluxSurfaceTorus` bends it into a torus
+with the toroidal angle. It needs only the table of points $R(s_i, \theta_j)$,
+$Z(s_i, \theta_j)$ on the surfaces, from any source; `FluxSurfaceMap.from_polarfeec` takes
+them from a `polarfeec` equilibrium (GVEC, DESC, G-EQDSK or IMAS), the only place that
+knows that package.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from methodcard import method
 from patchwork.maps.mapping import CoordinateMap, Torus, register_map
 from patchwork.maps.polar_map import TURN, _in_turn, real_values
 
-__all__ = ["FluxSurfaceMap"]
+__all__ = ["FluxSurfaceMap", "FluxSurfaceTorus"]
 
 
 def _cross(first: np.ndarray, second: np.ndarray) -> np.ndarray:
@@ -71,9 +72,10 @@ class FluxSurfaceMap(CoordinateMap):
         mapping = FluxSurfaceMap(s, radius, height)
         mesh = AMRHierarchy((32, 64), mapping.bounds, periodic=mapping.periodic, map=mapping)
 
-    In 2D the physical axes are $(R, Z)$ and the measure is $dR\,dZ$: the weight $R$ of the
-    torus is the caller's, as for the `TokamakMap`. In 3D the third logical axis is the
-    toroidal angle $\varphi \in [0, 2\pi)$, clockwise seen from above.
+    The physical axes are $(R, Z)$ and the measure is $dR\,dZ$: the weight $R$ of the
+    torus is the caller's, as for the `TokamakMap`. For the full torus, wrap the map in
+    `FluxSurfaceTorus` (`Torus` with the field-line methods below); its third logical axis
+    is the toroidal angle $\varphi \in [0, 2\pi)$, clockwise seen from above.
 
     Only $[s_0, s_1]$ is the domain, and `jacobian` refuses other labels. `physical` and
     `inverse` go on beyond it by scaling the nearest end surface about the centre of the
@@ -87,20 +89,12 @@ class FluxSurfaceMap(CoordinateMap):
     #: Newton steps after which `inverse` gives up on a point.
     max_newton_steps = 50
 
-    def __new__(cls, labels: Any, radius: Any, height: Any, ndim: int = 2) -> Any:
-        """The 2D map of the surfaces, or its torus on three axes."""
-        if ndim not in (2, 3):
-            raise ValueError("the flux-surface map is the 2D or the 3D one")
-        if ndim == 3:
-            return FluxSurfaceTorus(cls(labels, radius, height, 2))
-        return super().__new__(cls)
-
     def _at(self, s: Any, angle: Any, order: tuple[int, int] = (0, 0)) -> np.ndarray:
         """The point $(R, Z)$ on the last axis, or its derivative of ``order``."""
         s, angle = np.broadcast_arrays(s, np.mod(angle, TURN))
         return self._spline(np.stack([s, angle], axis=-1), nu=order)
 
-    def __init__(self, labels: Any, radius: Any, height: Any, ndim: int = 2) -> None:
+    def __init__(self, labels: Any, radius: Any, height: Any) -> None:
         r"""The map through the points $(R, Z)$ of the surfaces.
 
         Args:
@@ -108,7 +102,6 @@ class FluxSurfaceMap(CoordinateMap):
             radius: $R(s_i, \theta_j)$, shape ``(len(labels), num_angle)``, on the angles
                 $\theta_j = 2\pi j / n$, $j = 0, \dots, n - 1$ (without the end point).
             height: $Z(s_i, \theta_j)$, the same shape.
-            ndim: 2 for the poloidal plane, 3 for the full torus.
         """
         labels = real_values(np, labels)
         points = np.stack([real_values(np, radius), real_values(np, height)], axis=-1)
@@ -194,7 +187,6 @@ class FluxSurfaceMap(CoordinateMap):
     def from_polarfeec(
         cls,
         equilibrium: Any,
-        ndim: int = 2,
         labels: Any = None,
         num_angle: int = 256,
     ) -> FluxSurfaceMap:
@@ -216,7 +208,6 @@ class FluxSurfaceMap(CoordinateMap):
             equilibrium: A ``polarfeec.Equilibrium``, or the path of a file or folder that
                 ``polarfeec.load_equilibrium`` reads (this needs polarfeec). It must be
                 axisymmetric.
-            ndim: 2 for the poloidal plane, 3 for the full torus.
             labels: The $\rho$ of the surfaces of the table, in $(0, 1]$; by default 65
                 equidistant ones from 0.1, the edge of the hole, to 1.
             num_angle: The number of angles of the table.
@@ -272,7 +263,7 @@ class FluxSurfaceMap(CoordinateMap):
             radius, height = (
                 np.roll(values[:, ::-1], 1, axis=1) for values in (radius, height)
             )
-        return cls(rho, radius, height, ndim)
+        return cls(rho, radius, height)
 
     def _inside(self, s: Any) -> np.ndarray:
         """The labels, those within round-off of an end moved onto it; others are refused."""

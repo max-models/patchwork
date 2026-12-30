@@ -6,7 +6,7 @@ A map carries its logical box (`bounds`), periodic axes (`periodic`), kink lines
 form. The maps here import nothing from the mesh or the solvers.
 """
 
-from patchwork.maps.flux_surface_map import FluxSurfaceMap
+from patchwork.maps.flux_surface_map import FluxSurfaceMap, FluxSurfaceTorus
 from patchwork.maps.mapping import (
     MAPS,
     AnnulusMap,
@@ -37,6 +37,7 @@ __all__ = [
     "CoreDiscMap",
     "Extruded",
     "FluxSurfaceMap",
+    "FluxSurfaceTorus",
     "IdentityMap",
     "MAPS",
     "MillerMap",
