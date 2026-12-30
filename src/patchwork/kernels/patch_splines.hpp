@@ -56,6 +56,68 @@ inline void spline_stencil(const MeshView<NDIM>& mesh, i64 patch, const double (
     }
 }
 
+// Whether the nodes of the last axis, which are next to each other in the storage, are not
+// folded: a fold repeats the edge node. A loop over them becomes vector instructions.
+template <int NDIM, int DEGREE>
+inline bool whole_row(const i64 (&node)[NDIM][DEGREE + 1]) {
+    return node[NDIM - 1][DEGREE] - node[NDIM - 1][0] == DEGREE;
+}
+
+// Adds `value` times the weights to the nodes of a stencil with a whole row.
+template <int NDIM, int DEGREE>
+inline void add_whole_rows(double* __restrict__ f, const i64 (&node)[NDIM][DEGREE + 1],
+                           const double (&weight)[NDIM][DEGREE + 1],
+                           const i64 (&strides)[NDIM], double value) {
+    const auto add_row = [&](double* row, double scale) {
+        for (int e = 0; e <= DEGREE; ++e) row[e] += scale * weight[NDIM - 1][e];
+    };
+    f += node[NDIM - 1][0];
+    if constexpr (NDIM == 1) {
+        add_row(f, value);
+    } else {
+        for (int a = 0; a <= DEGREE; ++a) {
+            double* plane = f + node[0][a] * strides[0];
+            const double w = value * weight[0][a];
+            if constexpr (NDIM == 2) {
+                add_row(plane, w);
+            } else {
+                for (int b = 0; b <= DEGREE; ++b)
+                    add_row(plane + node[1][b] * strides[1], w * weight[1][b]);
+            }
+        }
+    }
+}
+
+// The weighted sum of the nodes of the stencil. In 2D and 3D the rows along the last axis are
+// added up first, and the weights of that axis multiply the sums once.
+template <int NDIM, int DEGREE, bool WHOLE_ROW>
+inline double sum_stencil(const double* __restrict__ f, const i64 (&node)[NDIM][DEGREE + 1],
+                          const double (&weight)[NDIM][DEGREE + 1],
+                          const i64 (&strides)[NDIM]) {
+    const i64* last = node[NDIM - 1];
+    double total = 0.0;
+    if constexpr (NDIM == 1) {
+        for (int e = 0; e <= DEGREE; ++e) total += weight[0][e] * f[last[e]];
+    } else {
+        double sums[DEGREE + 1] = {};
+        const auto sum_row = [&](const double* row, double scale) {
+            for (int e = 0; e <= DEGREE; ++e)
+                sums[e] += scale * row[WHOLE_ROW ? last[0] + e : last[e]];
+        };
+        for (int a = 0; a <= DEGREE; ++a) {
+            const double* plane = f + node[0][a] * strides[0];
+            if constexpr (NDIM == 2) {
+                sum_row(plane, weight[0][a]);
+            } else {
+                for (int b = 0; b <= DEGREE; ++b)
+                    sum_row(plane + node[1][b] * strides[1], weight[0][a] * weight[1][b]);
+            }
+        }
+        for (int e = 0; e <= DEGREE; ++e) total += weight[NDIM - 1][e] * sums[e];
+    }
+    return total;
+}
+
 template <typename Real, int NDIM, int DEGREE, bool BOUNDED>
 void scatter_spline_cells(i64 first, i64 last, const Real* __restrict__ positions, i64 stride,
                           const Real* __restrict__ values, const MeshView<NDIM>& mesh,
@@ -79,6 +141,10 @@ void scatter_spline_cells(i64 first, i64 last, const Real* __restrict__ position
         spline_stencil<NDIM, DEGREE>(mesh, patch, local, patch_first, patch_count, node,
                                      weight, strides);
         const i64 base = patch_base[patch];
+        if (whole_row<NDIM, DEGREE>(node)) {
+            add_whole_rows<NDIM, DEGREE>(field + base, node, weight, strides, value);
+            continue;
+        }
         if constexpr (NDIM == 1) {
             for (int a = 0; a <= DEGREE; ++a)
                 field[base + node[0][a] * strides[0]] += value * weight[0][a];
@@ -126,30 +192,9 @@ void gather_spline_cells(i64 first, i64 last, const Real* __restrict__ positions
         spline_stencil<NDIM, DEGREE>(mesh, patch, local, patch_first, patch_count, node,
                                      weight, strides);
         const double* f = field + patch_base[patch];
-        double total = 0.0;
-        if constexpr (NDIM == 1) {
-            for (int a = 0; a <= DEGREE; ++a)
-                total += weight[0][a] * f[node[0][a] * strides[0]];
-        } else if constexpr (NDIM == 2) {
-            for (int a = 0; a <= DEGREE; ++a) {
-                const i64 row = node[0][a] * strides[0];
-                const double w = weight[0][a];
-                for (int b = 0; b <= DEGREE; ++b)
-                    total += w * weight[1][b] * f[row + node[1][b] * strides[1]];
-            }
-        } else {
-            for (int a = 0; a <= DEGREE; ++a) {
-                const i64 plane = node[0][a] * strides[0];
-                const double w = weight[0][a];
-                for (int b = 0; b <= DEGREE; ++b) {
-                    const i64 row = plane + node[1][b] * strides[1];
-                    const double wb = w * weight[1][b];
-                    for (int e = 0; e <= DEGREE; ++e)
-                        total += wb * weight[2][e] * f[row + node[2][e] * strides[2]];
-                }
-            }
-        }
-        result[p] = total;
+        result[p] = whole_row<NDIM, DEGREE>(node)
+                        ? sum_stencil<NDIM, DEGREE, true>(f, node, weight, strides)
+                        : sum_stencil<NDIM, DEGREE, false>(f, node, weight, strides);
     }
 }
 
