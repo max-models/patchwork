@@ -35,7 +35,8 @@ Without subcycling, one step of all levels::
     register.reflux("n")  # the coarse cells next to finer patches; restrict
 
 With subcycling, a level takes its step, then the finer one takes ``ratio``
-steps (recursively), and the level is refluxed once they are in step again::
+steps (recursively, the largest refinement ratio of the finer level's axes), and
+the level is refluxed once they are in step again::
 
     def advance(level, dt):
         mesh.exchange_halos("n", level=level, below=...)  # in time, see below
@@ -84,7 +85,7 @@ Fluxes = Callable[["Patch"], tuple[Any, ...]]
         "the fluxes are the caller's: flux densities along the axis, per block, from its own cells and halo",
         "coarse-fine faces are those between leaf cells of different levels: proper nesting is not needed",
         r"the integral then changes only through the domain's faces, to round-off, in the plane and in $(r, z)$",
-        r"subcycling: a finer level takes $r$ steps of $\Delta t / r$, then `reflux(level=)`; `scale` $= \Delta t / 2$ per stage of Heun",
+        r"subcycling: a finer level takes $r$ steps of $\Delta t / r$, the largest ratio of its axes, then `reflux(level=)`; `scale` $= \Delta t / 2$ per stage of Heun",
     ),
     references=(
         "[Berger and Colella, J. Comput. Phys. 82, 64 (1989)](https://doi.org/10.1016/0021-9991(89)90035-1)",
