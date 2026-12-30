@@ -17,6 +17,7 @@ from simgeometry import (
     Line as Segment1D,
 )
 
+import patchwork.mesh.embedded as embedded
 from patchwork.maps import AnnulusMap, ColellaMap
 from patchwork.mesh.embedded import (
     EmbeddedBody,
@@ -624,6 +625,36 @@ def test_measure_boxes_api_and_validation() -> None:
             np.array([[1.0, 0.0]]),
             np.array([[0.0, 1.0]]),
         )
+
+
+def test_measure_boxes_line_faces_avoid_per_box_unique(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = from_simgeometry(Circle((0.5, 0.5), 0.3))
+    n = 16
+    edges = np.linspace(0.0, 1.0, n + 1)
+    lower = edges[:-1, None]
+    upper = edges[1:, None]
+    original = embedded.np.unique
+    calls = 0
+
+    def counting(values, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(values, *args, **kwargs)
+
+    monkeypatch.setattr(embedded.np, "unique", counting)
+    fraction, centroid = measure_boxes(
+        body, lower, upper, axes=(0,), fixed={1: np.full(n, 0.5)}
+    )
+    # Only the grouping of exact-line orientations sorts choices; whole boxes
+    # need no per-box sorting.
+    assert calls == 1
+    expected = np.clip(
+        np.minimum(upper[:, 0], 0.8) - np.maximum(lower[:, 0], 0.2), 0.0, None
+    ) / (upper[:, 0] - lower[:, 0])
+    np.testing.assert_allclose(fraction, expected, atol=1e-12)
+    np.testing.assert_allclose(centroid[:, 1], 0.5)
 
 
 def test_box_surface_skips_boxes_off_the_interface() -> None:

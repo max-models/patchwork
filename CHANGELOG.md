@@ -189,6 +189,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `measure_boxes` keeps boxes without interior breakpoints whole instead of sorting and
+  forming an interval product for every box. Mapped cut-cell geometry setup falls from 121 to
+  57 ms on the 32 x 64 annulus (2.1 times) and from 78.5 to 46.4 ms on 32 x 32 Colella (1.7
+  times), with unchanged Cartesian timing and identical measures, centroids and operators.
 - The Chebyshev smoother of the mapped nodal multigrid solves along the strongly coupled
   lattice lines when one axis dominates: on the annulus the solve of 128 x 128 cells takes
   12 instead of 52 iterations and 23.7 instead of 50.9 ms, on 64 x 64 cells 10 instead of
