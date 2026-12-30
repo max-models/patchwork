@@ -84,23 +84,46 @@ struct Layout {
     i64 size() const { return extent[0] * stride[0]; }
 };
 
+// The calling thread's scratch for the threads' private copies, so repeated calls do not
+// fault in fresh pages; grows to the largest call and is at most MAX_BUFFER_VALUES doubles.
+inline double* scatter_buffer(i64 values) {
+    static thread_local std::vector<double> buffer;
+    if ((i64)buffer.size() < values) buffer.resize(values);
+    return buffer.data();
+}
+
 // Runs scatter(first, last, buffer) over [0, count) on the threads, each into its own
 // zeroed copy of `field`, and adds the copies; on one thread straight into `field`.
+// `work` estimates the serial marker work in node updates (a buffer update costs 1, the
+// stencil of a marker about 32 per component); the private copies pay for their fill and
+// addition when it clearly exceeds them. Without an estimate, `min_count` gates the
+// threads as before.
 template <typename Scatter>
-void scatter_private(i64 count, i64 min_count, double* field, i64 size, Scatter&& scatter) {
+void scatter_private(i64 count, i64 min_count, double* field, i64 size, Scatter&& scatter,
+                     double work = 0.0) {
     const int threads = max_threads();
-    if (threads == 1 || count < MIN_PARALLEL_SCATTER || count < min_count) {
+    if (threads == 1 || count < MIN_PARALLEL_SCATTER) {
         scatter((i64)0, count, field);
         return;
     }
-    std::unique_ptr<double[]> buffer(new double[threads * size]);
+    const i64 copies = threads * size;
+    const bool fits = copies <= MAX_BUFFER_VALUES;
+    // The copies pay off at about 0.35 of their values when they fit the shared cache and
+    // 0.8 beyond it, where they spill to memory; the old gate remains without an estimate.
+    const double cost = copies * (copies <= (i64)3 * 1024 * 1024 ? 0.35 : 0.8);
+    const bool parallel = fits && (work > 0.0 ? work > cost : count >= min_count);
+    if (!parallel) {
+        scatter((i64)0, count, field);
+        return;
+    }
+    double* buffer = scatter_buffer(copies);
     const i64 chunk = (count + threads - 1) / threads;
 #pragma omp parallel num_threads(threads)
     {
         // every copy is zeroed by the loop, also when the team is smaller than asked for
 #pragma omp for schedule(static)
         for (int part = 0; part < threads; ++part) {
-            double* own = buffer.get() + part * size;
+            double* own = buffer + part * size;
             std::fill(own, own + size, 0.0);
             const i64 first = std::min(part * chunk, count);
             scatter(first, std::min(first + chunk, count), own);
@@ -408,8 +431,17 @@ void scatter_forms(const Grid<NDIM>& grid, const Layout<NDIM>& layout, i64 degre
             }
         });
     };
+    // The stencil's buffer updates plus the setup per component of a marker.
+    i64 updates = 0;
+    for (i64 c = 0; c < layout.components; ++c) {
+        i64 nodes = 1;
+        for (int d = 0; d < NDIM; ++d)
+            nodes *= is_staggered<NDIM>(form, c, d) ? degree : degree + 1;
+        updates += nodes;
+    }
+    const double work = (double)markers * (double)(updates + 32 * layout.components);
     if (max_threads() * layout.size() > MAX_BUFFER_VALUES) chunk(0, markers, field);
-    else scatter_private(markers, layout.size(), field, layout.size(), chunk);
+    else scatter_private(markers, layout.size(), field, layout.size(), chunk, work);
 }
 
 // Writes the field of the lowest-order (Whitney) edges at the markers to `result`:
