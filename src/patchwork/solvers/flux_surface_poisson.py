@@ -181,7 +181,9 @@ class _CoupledLU:
     of the reaction weights, one column per surface with a non-zero weight. The average
     unknowns of the joint system are eliminated by the LU. On the device
     `FluxSurfacePoisson` copies the right-hand side to the host and back, as the
-    factorization is a host sparse LU.
+    factorization is a host sparse LU. With ``saturation`` the first block is already
+    the spread operator's product and the right-hand side is multiplied by ``spread``
+    before the solve, as `_SaturatedLU` does on one level.
     """
 
     device = False
@@ -192,6 +194,9 @@ class _CoupledLU:
         coupling: sparse.csr_matrix,
         total: np.ndarray,
         average_rhs: np.ndarray,
+        *,
+        spread: sparse.csr_matrix | None = None,
+        rows_coupling: sparse.csr_matrix | None = None,
     ) -> None:
         """Factorize the joint matrix of ``matrix``, its coupling to the averages and ``total``.
 
@@ -201,11 +206,13 @@ class _CoupledLU:
         self._size = int(np.shape(matrix)[0])
         self._surfaces = int(total.size)
         self._average_rhs = np.asarray(average_rhs, dtype=float)
+        self._spread = spread
+        rows = coupling.T.tocsr() if rows_coupling is None else rows_coupling
         if self._surfaces:
             joint = sparse.bmat(
                 [
                     [matrix, -coupling],
-                    [-coupling.T.tocsr(), sparse.diags(total)],
+                    [-rows, sparse.diags(total)],
                 ]
             )
         else:
@@ -214,6 +221,8 @@ class _CoupledLU:
 
     def _solve_host(self, right_hand_side: np.ndarray) -> np.ndarray:
         """Solve on the host, with the averages' right-hand sides."""
+        if self._spread is not None:
+            right_hand_side = self._spread @ right_hand_side
         if self._surfaces:
             trailing = right_hand_side.shape[1:]
             rest = np.broadcast_to(
@@ -384,11 +393,56 @@ class _AveragedBackend(Backend):
         )[active]
         return coupling, total, average_rhs
 
+    def _folded_limit(self, nodes: Any, free: np.ndarray) -> np.ndarray:
+        """The integrated saturation of the free unknowns, with hanging panels folded in.
+
+        A hanging node's limit joins the unknowns its interpolation reads, as its reaction
+        weight joins them in the average, and is lumped onto the free unknowns.
+        """
+        assert self._limit is not None
+        place = np.full(int(nodes.num_nodes), -1, dtype=np.int64)
+        place[free] = np.arange(free.size, dtype=np.int64)
+        folded = np.zeros(free.size)
+        folded[place[free]] = self._limit[free]
+        hanging = np.flatnonzero(nodes.hanging)
+        if hanging.size:
+            chosen = nodes.reduction.tocsr()[hanging]
+            lengths = np.diff(chosen.indptr)
+            which = np.repeat(np.arange(hanging.size), lengths)
+            target = place[chosen.indices]
+            keep = target >= 0
+            np.add.at(
+                folded,
+                target[keep],
+                chosen.data[keep] * self._limit[hanging[which[keep]]],
+            )
+        return folded
+
     def setup(self, system: LinearSystem) -> _AveragedLU | _SaturatedLU | _CoupledLU:
         """Factorize the operator of ``system`` with the averages."""
         if self._refined:
             coupling, total, average_rhs = self._coupling(system)
-            return _CoupledLU(system.matrix, coupling, total, average_rhs)
+            if self._limit is None:
+                return _CoupledLU(system.matrix, coupling, total, average_rhs)
+            nodes, free = system.nodes, system.unknowns
+            reduction = nodes.reduction.tocsr()
+            interpolation = reduction[:, free].tocsr()
+            reaction = sparse.csr_matrix(
+                interpolation.T @ sparse.diags(self._weight) @ interpolation
+            )
+            stiffness = sparse.csr_matrix(system.matrix - reaction)
+            folded = self._folded_limit(nodes, free)
+            spread = sparse.csr_matrix(
+                sparse.identity(free.size) + stiffness @ sparse.diags(1.0 / folded)
+            )
+            return _CoupledLU(
+                sparse.csr_matrix(stiffness + spread @ reaction),
+                sparse.csr_matrix(spread @ coupling),
+                total,
+                average_rhs,
+                spread=spread,
+                rows_coupling=coupling.T.tocsr(),
+            )
         rows = system.unknowns
         given = system.matrix, self._surface[rows], self._weight[rows], self._averaged
         if self._limit is None:
@@ -411,7 +465,7 @@ class _AveragedBackend(Backend):
         r"where $\kappa$ is constant on a surface, as $n_0$ and $T_e$ are, $\langle\phi\rangle$ is the usual average over the volume between two surfaces; else $\kappa$ weights it, so that the reaction has no net charge on any surface and the operator stays symmetric",
         r"$K$ is the stiffness of the bilinear elements with $2\pi R\,\varepsilon$ at the cell centres, the other terms are lumped on the nodes",
         r"with `saturation` the matrix is multiplied by $1 + K\Lambda^{-1}$, which keeps its stencil but not its symmetry, and the end surfaces are grounded or without flux; the Padé form is within 7 % of $1 - \Gamma_0$ at any wavelength",
-        "refined patches use the average of the conforming field: the weights of hanging nodes join the nodes they interpolate from; a surface that exists only in a part of the domain is averaged there",
+        "refined patches use the average of the conforming field: the weights and limits of hanging nodes join the nodes they interpolate from; a surface that exists only in a part of the domain is averaged there",
         "at least one of the two end surfaces has a prescribed potential",
         "every rank solves the whole plane, on the host by a sparse LU; on a device by a block LU over the surfaces, which needs one level (a refined mesh factorizes on the host)",
     ),
@@ -448,11 +502,12 @@ class FluxSurfacePoisson:
     mean over the planes with the average, and what every plane differs from it without. A
     plane solved by itself with the average takes a wave $m = 0, n \neq 0$ for a zonal flow.
 
-    Refined hierarchies are supported, with any refinement ratio; ``saturation`` takes
-    one level for now. The average is taken over the conforming field: a hanging node's
-    weight joins the nodes it interpolates from. On a refined mesh ``surface`` numbers
-    the surfaces that have nodes, from the inside; a patch that does not cover the whole
-    periodic axis leaves surfaces that exist only over its part of it, averaged there.
+    Refined hierarchies are supported, with any refinement ratio and with or without a
+    saturation. The average is taken over the conforming field: a hanging node's weight
+    joins the nodes it interpolates from, as does its saturation. On a refined mesh
+    ``surface`` numbers the surfaces that have nodes, from the inside; a patch that does
+    not cover the whole periodic axis leaves surfaces that exist only over its part of it,
+    averaged there.
 
     The first `solve` factorizes the operator, every other one costs two triangular solves. CuPy
     charges have factors of their own on the device, with a dense block per surface
@@ -510,8 +565,6 @@ class FluxSurfacePoisson:
                 f"second, periodic axis; got {hierarchy.ndim} axes, periodic "
                 f"{tuple(hierarchy.periodic)}"
             )
-        if hierarchy.max_level > 0 and saturation is not None:
-            raise NotImplementedError("saturation takes one level, not a refined mesh")
         conditions = {
             face: (faces or {}).get(face, Dirichlet(0.0))
             for face in ("x_lower", "x_upper")
