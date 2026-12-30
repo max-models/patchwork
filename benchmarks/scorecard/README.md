@@ -45,5 +45,6 @@ on the same operator. Timings are for a single rank and one thread.
 | `cell-box-3d-large` | cell | 28^3 box, above the 3D auto LU limit |
 | `cell-annulus-2d-uniform` | cell | 24 x 48 polar annulus, analytic map |
 | `cell-annulus-2d-refined` | cell | 16 x 32 polar annulus with one patch |
+| `cell-colella-2d-refined` | cell | 24 x 24 Colella map with one patch |
 
 [`RESULTS.md`](RESULTS.md) has one run on `devel` and its worst cases.

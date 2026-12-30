@@ -153,6 +153,13 @@ def _cell_annulus_2d_refined() -> AMRHierarchy:
     return _annulus((16, 32), ((1, ((8, 24), (16, 48))),))
 
 
+def _cell_colella_2d_refined() -> AMRHierarchy:
+    mapping = ColellaMap(2)
+    mesh = AMRHierarchy((24, 24), mapping.bounds, map=mapping)
+    mesh.add_patch(1, ((12, 36), (12, 36)))
+    return mesh
+
+
 NODAL_BACKENDS = ("auto", "lu", "multigrid", "amg")
 CELL_BACKENDS = ("auto", "lu", "multigrid", "amg")
 
@@ -309,6 +316,15 @@ CASES: tuple[Case, ...] = (
         0.02,
         CELL_BACKENDS,
         "16 x 32 polar annulus with one patch",
+    ),
+    Case(
+        "cell-colella-2d-refined",
+        "cell",
+        _cell_colella_2d_refined,
+        (0.5, 0.5),
+        0.02,
+        CELL_BACKENDS,
+        "24 x 24 Colella map with one patch",
     ),
 )
 
