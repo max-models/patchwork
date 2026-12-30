@@ -1050,6 +1050,25 @@ def test_datasets_of_other_geometries() -> None:
     np.testing.assert_allclose(radius[:, 0], data["xi"])
 
 
+@pytest.mark.parametrize("geometry", ["rz", "annulus"])
+@pytest.mark.parametrize("composite", [False, True])
+def test_the_nodes_are_there_without_a_nodal_field(
+    geometry: str, composite: bool
+) -> None:
+    """The corners of the cells, the same as with a nodal field, on the root only."""
+    mesh = AMRHierarchy(**GEOMETRIES[geometry], comm=COMM)
+    mesh.allocate_field("n")
+    mesh.allocate_field("phi", centering="node")
+    data = mesh.to_xarray(level=0, fields="n", length_units="m", composite=composite)
+    both = mesh.to_xarray(level=0, length_units="m")
+    assert list(data.data_vars) == ["n"]
+    assert set(data.coords) == set(both.coords)
+    for name in both.coords:
+        assert data[name].identical(both[name])
+    only = mesh.to_xarray(level=0, fields="n", root=0)
+    assert (only is None) == (RANK != 0)
+
+
 def test_every_centering_on_a_mapped_hierarchy() -> None:
     """The physical position of every point, under a name of its own per centering."""
     mesh = AMRHierarchy(**GEOMETRIES["annulus"], comm=COMM)

@@ -216,6 +216,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `to_xarray` always has the positions of the nodes (`x_node`, ...; on a mapped hierarchy `xi_node`, ... too), also
+  without a nodal field, so a mesh with only cell-centred fields can be written for ParaView with
+  `plasma_data.write_vtk` without gaps between its patches.
 - The quadratic and cubic spline deposit and gather on patches add and read each row of nodes
   with vector instructions unless it is folded at the patch's edge. For 200,000 markers in 3D
   `interpolate` takes 12 to 19 % less time, `deposit` 19 to 24 % (cubic) or 5 % (quadratic) less.
