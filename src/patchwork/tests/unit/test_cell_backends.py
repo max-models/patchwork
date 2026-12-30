@@ -479,7 +479,9 @@ def test_1d_and_cylindrical_cell_operators_take_the_multigrid() -> None:
     _close(found, direct)
 
 
-def test_a_mapped_hierarchy_takes_the_lu_and_refuses_the_iterative() -> None:
+def test_a_mapped_hierarchy_takes_the_lu_below_the_limit_and_multigrid_above(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     mesh = AMRHierarchy(
         (4, 8),
         ((1.0, 2.0), (0.0, 2.0 * np.pi)),
@@ -493,11 +495,18 @@ def test_a_mapped_hierarchy_takes_the_lu_and_refuses_the_iterative() -> None:
     automatic = CellOperator(mesh, **options)
     assert automatic._chosen_backend.name == "lu"
     assert automatic._factorization is not None
-    automatic.solve(_source)
-    with pytest.raises(ValueError, match="mapped"):
-        CellOperator(mesh, backend="multigrid", **options)
+    expected = automatic.solve(_source)
+    iterative = CellOperator(mesh, backend="multigrid", **options)
+    assert iterative._chosen_backend.name == "multigrid"
+    assert isinstance(iterative.solver, CellMultigrid)
+    _close(iterative.solve(_source), expected)
     with pytest.raises(ValueError, match="mapped"):
         CellOperator(mesh, backend="amg", **options)
+    monkeypatch.setattr(cell_operator, "AUTO_LU_UNKNOWNS", 0)
+    chosen = CellOperator(mesh, **options)
+    assert chosen._chosen_backend.name == "multigrid"
+    assert isinstance(chosen.solver, CellMultigrid)
+    _close(chosen.solve(_source), expected)
 
 
 def test_no_convergence_raises_instead_of_falling_back() -> None:

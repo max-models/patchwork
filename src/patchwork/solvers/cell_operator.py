@@ -448,30 +448,51 @@ def _cell_prolongation(
     interpolates linearly between the centre of ``c`` and that of the coarse
     neighbour beyond the face on the side of the fine centre (a tensor
     product); at a wall, a body or a missing neighbour the weight stays on
-    ``c``. ``coarse_lookup`` maps a coarse leaf-cell number to its unknown
-    column, or -1 where the coarse cell is solid/not an unknown.
+    ``c``. On a mapped hierarchy with the same map at both levels the
+    interpolation is in logical coordinates, where the cells are boxes.
+    ``coarse_lookup`` maps a coarse leaf-cell number to its unknown column, or
+    -1 where the coarse cell is solid/not an unknown.
     """
     ndim = fine.hierarchy.ndim
-    points = fine.centers[fine_free]
+    mapped = (
+        fine.mapped and coarse.mapped and fine.hierarchy.map is coarse.hierarchy.map
+    )
+    if mapped:
+        # interpolate in logical coordinates, where the map's cells are boxes
+        points = fine.logical_lower[fine_free] + 0.5 * fine.logical_span[fine_free]
+        centre_all = coarse.logical_lower + 0.5 * coarse.logical_span
+        size_all = coarse.logical_span
+
+        def locate(values: np.ndarray) -> np.ndarray:
+            return coarse.locate_logical(values.T)
+
+    else:
+        points = fine.centers[fine_free]
+        centre_all = coarse.centers
+        size_all = coarse.sizes
+
+        def locate(values: np.ndarray) -> np.ndarray:
+            return coarse.locate(values.T)
+
     count = points.shape[0]
     columns = int(np.count_nonzero(coarse_lookup >= 0))
     if count == 0:
         return sparse.csr_matrix((0, columns))
-    containing = coarse.locate(points.T)
+    containing = locate(points)
     valid = containing >= 0
     containing = np.where(valid, containing, 0)
     neighbours: list[np.ndarray] = []
     weights: list[np.ndarray] = []
     for axis in range(ndim):
-        centre = coarse.centers[containing, axis]
+        centre = centre_all[containing, axis]
         sign = np.where(points[:, axis] >= centre, 1.0, -1.0)
-        size = coarse.sizes[containing, axis]
-        probe = coarse.centers[containing].copy()
+        size = size_all[containing, axis]
+        probe = centre_all[containing].copy()
         probe[:, axis] += sign * (0.5 * size + 1.0e-9 * size)
-        neighbour = coarse.locate(probe.T)
+        neighbour = locate(probe)
         available = (neighbour >= 0) & (neighbour != containing)
         neighbour = np.where(available, neighbour, containing)
-        far = coarse.centers[neighbour, axis]
+        far = centre_all[neighbour, axis]
         difference = far - centre
         with np.errstate(divide="ignore", invalid="ignore"):
             weight = np.where(
@@ -490,16 +511,16 @@ def _cell_prolongation(
         for axis, bit in enumerate(bits):
             weight *= weights[axis] if bit else (1.0 - weights[axis])
         if sum(bits) > 1:
-            probe = coarse.centers[containing].copy()
+            probe = centre_all[containing].copy()
             for axis, bit in enumerate(bits):
                 if bit:
                     direction = np.sign(
-                        coarse.centers[neighbours[axis], axis]
-                        - coarse.centers[containing, axis]
+                        centre_all[neighbours[axis], axis]
+                        - centre_all[containing, axis]
                     )
-                    size = coarse.sizes[containing, axis]
+                    size = size_all[containing, axis]
                     probe[:, axis] += direction * (0.5 * size + 1.0e-9 * size)
-            cells = coarse.locate(probe.T)
+            cells = locate(probe)
             cells = np.where(cells >= 0, cells, containing)
         else:
             cells = containing.copy()
@@ -543,8 +564,8 @@ class CellMultigrid:
 
     The coarse spaces are the `CompositeCells` of the coarser hierarchies
     (`coarser_hierarchies`), with bilinear prolongation from their cell centres
-    to the fine ones; floating bodies keep one unknown at every level, mapped by
-    the identity. The coarse operators are the Galerkin products $P^\top A P$
+    to the fine ones (in logical coordinates on a mapped hierarchy); floating
+    bodies keep one unknown at every level, mapped by the identity. The coarse operators are the Galerkin products $P^\top A P$
     via `patchwork.solvers.multigrid.VCycle`, smoothed by Chebyshev—Jacobi
     (the default, fast in NumPy) or multicolour Gauss--Seidel. Symmetric
     operators use CG, unsymmetric ones GMRES, both from zero to ``rtol``.
@@ -1028,11 +1049,11 @@ class CellMultigridBackend:
     """Cell-centred geometric multigrid (`CellMultigrid`).
 
     For `CellOperator`; the coarse spaces are the cell hierarchies of
-    `coarser_hierarchies`, interpolated bilinearly and smoothed by Chebyshev
-    (``smoother="chebyshev"``, the default) or multicolour Gauss--Seidel.
-    Refuses mapped hierarchies, and more than one rank unless `CellOperator` can take
-    its compiled solver, which then runs on rank 0; the complex operators
-    fall back to the LU in `CellOperator`.
+    `coarser_hierarchies`, interpolated bilinearly (in logical coordinates on a
+    mapped hierarchy) and smoothed by Chebyshev (``smoother="chebyshev"``, the
+    default) or multicolour Gauss--Seidel. Refuses complex systems, and more than
+    one rank unless `CellOperator` can take its compiled solver, which then runs
+    on rank 0; the complex operators fall back to the LU in `CellOperator`.
 
     ``warm_start=k`` starts each solve from the combination of the last ``k`` solutions
     with the smallest residual (`SolutionHistory`): fewer iterations for a source that
@@ -1062,13 +1083,7 @@ class CellMultigridBackend:
         self.warm_start = warm_start
 
     def unsupported(self, system: CellSystem) -> str | None:
-        """Mapped hierarchies, complex systems, several ranks and a cancelled diagonal."""
-        hierarchy = system.cells.hierarchy
-        if getattr(hierarchy, "mapped", False):
-            return (
-                "geometric multigrid on a mapped hierarchy is not built yet: "
-                "use backend='lu'"
-            )
+        """Complex systems, several ranks and a cancelled diagonal."""
         if system.complex:
             return "geometric multigrid solves real operators only"
         if _ranks(system.comm) > 1:
@@ -1119,10 +1134,10 @@ class CellAutoBackend:
     through here: where it fits, it is taken above `FAST_MULTIGRID_MIN_CELLS` cells, and
     left for the LU once many slow solves with one coefficient would have paid for it.
 
-    On a mapped hierarchy or a complex operator it takes the LU. On several ranks too,
-    unless `CellOperator` can take its compiled multigrid, which it does above
-    `AUTO_LU_UNKNOWNS_ON_RANKS`. Where the multigrid does not converge, `CellOperator`
-    goes on with the LU.
+    On a complex operator it takes the LU. On several ranks too, unless `CellOperator`
+    can take its compiled multigrid, which it does above `AUTO_LU_UNKNOWNS_ON_RANKS`.
+    Mapped hierarchies take the same geometric multigrid above the same limit. Where
+    the multigrid does not converge, `CellOperator` goes on with the LU.
     """
 
     name = "auto"
@@ -1143,7 +1158,6 @@ class CellAutoBackend:
             limit = min(limit, AUTO_LU_UNKNOWNS_ON_DEVICE)
         if (
             system.complex
-            or getattr(hierarchy, "mapped", False)
             or _ranks(system.comm) > 1
             or system.num_unknowns <= limit
             or self.multigrid.unsupported(system) is not None
@@ -1370,9 +1384,9 @@ class CellOperator:
     GMRES for conservative coarse–fine faces); ``"amg"`` is
     `patchwork.solvers.backends.AMGBackend` (pyamg); ``"petsc"`` is
     `PetscBackend` (petsc4py). A complex reaction ``c`` falls back to the LU
-    for every iterative backend (documented rule); mapped hierarchies
-    refuse the iterative backends with a clear error and
-    ``"auto"`` takes the LU there, as on small meshes.
+    for every iterative backend (documented rule). Mapped hierarchies take the
+    geometric multigrid (interpolation in logical coordinates) above the same
+    limits and refuse the other iterative backends with a clear error.
     Where the compiled multigrid takes many iterations (16 to 34 with a jump of 100 in the
     coefficient), ``"auto"`` counts them and goes on with the LU once the solves with one
     coefficient have cost as much more than the LU's as its setup takes (`AUTO_LU_SETUP`),
@@ -3926,10 +3940,12 @@ class CellOperator:
             # backends are real
             return LUBackend()
         hierarchy = system.cells.hierarchy
-        if getattr(hierarchy, "mapped", False):
+        if getattr(hierarchy, "mapped", False) and not isinstance(
+            backend, CellMultigridBackend
+        ):
             raise ValueError(
-                "CellOperator on a mapped hierarchy takes backend='lu' only "
-                f"({backend.name!r} is iterative and not built for maps)"
+                "CellOperator on a mapped hierarchy takes backend='lu' or "
+                f"'multigrid' only ({backend.name!r} is not built for maps)"
             )
         ranks = _ranks(system.comm)
         if ranks > 1:

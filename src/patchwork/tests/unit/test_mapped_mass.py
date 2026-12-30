@@ -703,6 +703,114 @@ def test_the_cell_operator_converges_at_second_order_on_3d_non_orthogonal_maps(
     assert errors[0] / errors[1] > 3.7
 
 
+@pytest.mark.parametrize("name", ["colella", "core_disc", "tokamak"])
+def test_a_mapped_cell_operator_multigrid_matches_the_lu_in_3d(name: str) -> None:
+    """The logical-coordinate prolongation converges to the same 3-D solution."""
+
+    def exact(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return np.sin(0.2 * x + 0.15 * y + 0.4 * z)
+
+    k2 = 0.2**2 + 0.15**2 + 0.4**2
+
+    def source(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return (k2 + 1.0) * exact(x, y, z)
+
+    mesh = AMRHierarchy((12, 12, 12), map=name)
+    faces = {
+        face: Dirichlet(exact)
+        for face, (axis, _) in faces_of(3).items()
+        if not mesh.periodic[axis]
+    }
+    direct = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu").solve(source)
+    solver = CellOperator(
+        mesh, reaction=1.0, faces=faces, backend="multigrid", rtol=1.0e-10
+    )
+    found = solver.solve(source)
+    assert solver.iterations > 0
+    scale = max(float(np.abs(direct).max()), 1.0)
+    assert float(np.abs(found - direct).max()) < 1.0e-7 * scale
+
+
+def test_a_mapped_cell_operator_multigrid_handles_coarse_fine_faces_and_periodicity() -> (
+    None
+):
+    """Refined and periodic mapped hierarchies keep the logical prolongation."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.cos(np.hypot(x, y)) + 0.2 * x
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return 3.0 * exact(x, y)
+
+    mesh = AMRHierarchy(
+        (16, 32),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    mesh.add_patch(level=1, box=((8, 24), (8, 32)))
+    faces = {"x_lower": Dirichlet(exact), "x_upper": Dirichlet(exact)}
+    direct = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu").solve(source)
+    solver = CellOperator(
+        mesh, reaction=1.0, faces=faces, backend="multigrid", rtol=1.0e-10
+    )
+    found = solver.solve(source)
+    assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+    assert solver.iterations > 0
+    scale = max(float(np.abs(direct).max()), 1.0)
+    assert float(np.abs(found - direct).max()) < 1.0e-8 * scale
+
+
+def test_a_mapped_cell_operator_multigrid_handles_a_refined_3d_map() -> None:
+    """Bilinear prolongation in logical coordinates on a 3-D coarse-fine map."""
+
+    def exact(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return np.sin(0.2 * x + 0.15 * y + 0.4 * z)
+
+    k2 = 0.2**2 + 0.15**2 + 0.4**2
+
+    def source(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        return (k2 + 1.0) * exact(x, y, z)
+
+    mesh = AMRHierarchy((12, 12, 12), map="colella")
+    mesh.add_patch(level=1, box=((4, 12), (4, 12), (4, 12)))
+    faces = {face: Dirichlet(exact) for face in faces_of(3)}
+    direct = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu").solve(source)
+    solver = CellOperator(
+        mesh, reaction=1.0, faces=faces, backend="multigrid", rtol=1.0e-10
+    )
+    found = solver.solve(source)
+    assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+    assert solver.iterations > 0
+    scale = max(float(np.abs(direct).max()), 1.0)
+    assert float(np.abs(found - direct).max()) < 1.0e-8 * scale
+
+
+def test_locate_logical_matches_locate_on_a_mapped_hierarchy() -> None:
+    """Logical points avoid inverting the map; non-finite and outside give -1."""
+    mesh = AMRHierarchy(
+        (6, 12),
+        ((1.0, 2.0), (0.0, 2.0 * np.pi)),
+        periodic=(False, True),
+        map="annulus",
+    )
+    cells = CompositeCells(mesh)
+    points = cells.centers
+    logical = mesh.logical_points((points[:, 0], points[:, 1]))
+    logical_points = np.vstack((np.asarray(logical[0]), np.asarray(logical[1])))
+    np.testing.assert_array_equal(
+        cells.locate_logical(logical_points), cells.locate(points.T)
+    )
+    outside = logical_points.copy()
+    outside[0, 0] = mesh.bounds[0][0] - 1.0
+    assert cells.locate_logical(outside)[0] == -1
+    non_finite = logical_points.copy()
+    non_finite[1, 1] = np.nan
+    assert cells.locate_logical(non_finite)[1] == -1
+    with pytest.raises(ValueError, match="points must be"):
+        cells.locate_logical(logical_points[0])
+
+
 def test_the_cell_operator_mixed_faces_on_a_3d_non_orthogonal_map_are_exact_for_linear_fields() -> (
     None
 ):
