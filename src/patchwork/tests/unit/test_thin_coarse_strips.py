@@ -20,9 +20,12 @@ from patchwork import (
     Neumann,
 )
 from patchwork.maps.mapping import CoordinateMap, Extruded
+from patchwork.solvers.cell_operator import CellMultigridBackend
 
 SHEAR = np.array([[1.0, 0.4], [0.2, 1.0]])
 CASES = ("x strip", "y strip", "frame", "ring", "gap")
+#: In 3D also a patch one cell away from all six walls.
+CASES_2D_3D = [(2, case) for case in CASES] + [(3, case) for case in (*CASES, "box")]
 
 
 class Sheared(CoordinateMap):
@@ -55,6 +58,9 @@ def refine(mesh: AMRHierarchy, case: str) -> AMRHierarchy:
         mesh.add_patch(1, ((0, 2 * n), (2, 2 * m - 2), *rest))
     elif case == "frame":
         mesh.add_patch(1, ((2, 2 * n - 2), (2, 2 * m - 2), *rest))
+    elif case == "box":
+        shape = mesh.level_shape(0)
+        mesh.add_patch(1, tuple((2, 2 * k - 2) for k in shape))
     elif case == "ring":
         # level 1 is a ring one cell wide around level 2
         box = ((2 * (n // 4), 2 * (3 * n // 4)), middle)
@@ -94,13 +100,12 @@ def orders(error: Callable[[int], float], sizes: tuple[int, ...]) -> np.ndarray:
 
 
 @pytest.mark.parametrize("wall", ["value", "gradient"])
-@pytest.mark.parametrize("case", CASES)
-@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize(("ndim", "case"), CASES_2D_3D)
 def test_a_linear_field_is_exact_beside_a_thin_strip(ndim, case, wall) -> None:
     """On oblique affine axes the reconstructed gradient has no error at all."""
     mapping = Sheared() if ndim == 2 else Extruded(Sheared())
     mesh = refine(
-        AMRHierarchy((8, 8, 2)[:ndim], ((0.0, 1.0),) * ndim, map=mapping), case
+        AMRHierarchy((8, 8, 4)[:ndim], ((0.0, 1.0),) * ndim, map=mapping), case
     )
     gradient = np.array([1.0, 2.0, -0.7])[:ndim]
 
@@ -187,11 +192,10 @@ def test_thin_strips_keep_second_order_on_an_extruded_map(case) -> None:
     assert orders(error, (4, 8)).min() > 1.8
 
 
-@pytest.mark.parametrize("case", CASES)
-@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize(("ndim", "case"), CASES_2D_3D)
 def test_the_fluxes_beside_a_thin_strip_are_conservative(ndim, case) -> None:
     """What leaves a cell enters another, and a constant field has no flux."""
-    mesh = refine(AMRHierarchy((8, 8, 2)[:ndim], map="colella"), case)
+    mesh = refine(AMRHierarchy((8, 8, 4)[:ndim], map="colella"), case)
     solver = CellOperator(
         mesh,
         diffusion=lambda x, y, *_: 1.0 + 0.5 * x + 0.3 * y,
@@ -227,17 +231,20 @@ def test_a_regrid_to_a_thin_strip_is_solved(name) -> None:
     assert np.log2(errors[0] / errors[1]) > 1.8
 
 
-def test_multigrid_solves_beside_thin_strips() -> None:
-    mesh = refine(AMRHierarchy((24, 24), map="colella"), "ring")
+@pytest.mark.parametrize("case", ["frame", "ring"])
+@pytest.mark.parametrize("name", ["colella", "tokamak"])
+def test_multigrid_cycles_solve_beside_thin_strips(name, case) -> None:
+    mesh = refine(AMRHierarchy((24, 24), map=name), case)
     faces = {face: Dirichlet(wave) for face in walls(2)}
     source = 5.0 * wave(*CompositeCells(mesh).centers.T)
     direct = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
-    iterative = CellOperator(
-        mesh, reaction=1.0, faces=faces, backend="multigrid", rtol=1.0e-10
-    )
-    np.testing.assert_allclose(
-        iterative.solve(source), direct.solve(source), rtol=0.0, atol=1.0e-8
-    )
+    # a small coarsest level: the default would factorize this mesh directly
+    backend = CellMultigridBackend(rtol=1.0e-10, coarsest_unknowns=100)
+    iterative = CellOperator(mesh, reaction=1.0, faces=faces, backend=backend)
+    found = iterative.solve(source)
+    assert iterative.solver.vcycle.num_levels > 2
+    assert 1 < iterative.iterations < 25
+    np.testing.assert_allclose(found, direct.solve(source), rtol=0.0, atol=1.0e-8)
 
 
 def test_a_base_of_one_cell_is_still_refused() -> None:
