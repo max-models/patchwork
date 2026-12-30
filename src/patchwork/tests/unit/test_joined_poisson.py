@@ -711,6 +711,28 @@ def test_four_cylindrical_blocks_meet_at_a_node():
         np.testing.assert_allclose(u, there, atol=1.0e-13)
 
 
+def test_a_cylindrical_block_fills_a_hole():
+    """A block in a rectangular hole of another one gives the uncut mesh."""
+    n = 16
+    walls = [
+        ((0, n), (0, 4)),
+        ((0, n), (12, n)),
+        ((0, 4), (4, 12)),
+        ((12, n), (4, 12)),
+    ]
+    square = ((0.0, 1.0),) * 2
+    outer = AMRHierarchy((n, n), square, base_boxes=walls, geometry="cylindrical")
+    inner = AMRHierarchy((8, 8), ((0.25, 0.75),) * 2, geometry="cylindrical")
+    solver = JoinedPoisson([outer, inner], [((0, "inner"), (1, SQUARE))], mass="lumped")
+    whole = AMRHierarchy((n, n), square, geometry="cylindrical")
+    single = NodalPoisson(whole, metric="cylindrical", mass="lumped")
+    table = values_at(single.nodes, single.solve(np.ones(single.nodes.num_nodes)))
+    ones = [np.ones(block.nodes.num_nodes) for block in solver.blocks]
+    for block, u in zip(solver.blocks, solver.solve(ones), strict=True):
+        there = [table[tuple(np.round(point, 9))] for point in block.nodes.coordinates]
+        np.testing.assert_allclose(u, there, atol=1.0e-13)
+
+
 def test_cylindrical_joins_are_checked():
     """Cylindrical blocks are not mixed; the axis is no join; the mass is lumped."""
     meshes = rz_halves("r", 8)

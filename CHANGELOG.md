@@ -7,9 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `JoinedPoisson` on cylindrical `(r, z)` hierarchies, cut in the radius or along the axis, with one side of the
-  join finer and with bodies across it: second order in a manufactured solve with a varying coefficient, and the
-  potential of one hierarchy with the same cells to round-off.
+- `JoinedPoisson` on cylindrical `(r, z)` hierarchies, cut in the radius or along the axis, also with one
+  side of the join finer: second order in a manufactured solve with a varying coefficient, and the potential of one
+  hierarchy with the same cells to round-off. A body may cross a join; give both sides the same nodes there.
 - The compiled `map_table_geometry` kernel (C++, CUDA and NumPy) evaluates the determinant,
   metric, inverse metric and cofactor of a `TableMap` in one pass over its polynomials:
   `TableMap.cofactor` is 2.2 times faster (120 to 54 ns per point of 100,000), `metric` 1.2
