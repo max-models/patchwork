@@ -243,7 +243,7 @@ Solvers (`src/patchwork/solvers/`):
   disconnected fluid pieces in a cell are refused.
 - `JoinedPoisson` (`solvers/joined_poisson.py`): one 2D problem on several hierarchies, each a `NodalPoisson`
   that only assembles; `joins` are pairs of `(block, face or faces)`; a sparse LU of the joint matrix; `solve`,
-  `set_coefficient`, `flux`.
+  `set_coefficient`, `flux`; all blocks Cartesian or mapped, or all cylindrical `(r, z)`.
 - `FluxSurfacePoisson` (`solvers/flux_surface_poisson.py`; `saturation` takes the Padé polarization, `averaged=False` leaves the average out): `-div(eps grad phi) + kappa (phi - <phi>) = rho` on one level whose
   second axis runs along the flux surfaces (the gyrokinetic field equation of a plane); a `NodalPoisson` with the averages
   as extra unknowns of its LU; `toroidal` rings; `solve(source | charge=)`, `surface_average`, `response`.
