@@ -10,8 +10,9 @@ a non-orthogonal map (Colella, core-disc, tokamak) the face flux is the physical
 normal area vector dotted with a physical gradient reconstructed from the two
 cells across the face and the tangential differences of their neighbours, second
 order on smooth fields including at the kinks of the core-disc and tokamak maps;
-that path is 2D, on uniform or symmetric coarse–fine hierarchies, with periodic
-and Dirichlet or Neumann sides. In r–z it also takes the curl-curl of an azimuthal vector component,
+that path is 2D or 3D, on uniform or symmetric coarse–fine hierarchies (also where
+a patch leaves a coarse strip one cell wide), with periodic and Dirichlet or Neumann
+sides. In r–z it also takes the curl-curl of an azimuthal vector component,
 $\nabla\times(a\nabla\times A_\phi\hat\phi) = -a(\nabla^2 - 1/r^2)A_\phi$ for
 constant ``a``, the operator of a magnetoquasistatic field driven by azimuthal
 currents (``component="azimuthal"``).
@@ -2398,7 +2399,12 @@ class CellOperator:
         the fine face midpoint (the symmetric coarse-fine treatment), so its
         normal equation is the difference of the fine cell and that interpolated
         coarse value over the vector from the interpolated coarse centre to the
-        fine centre. Periodic axes wrap both the face and the tangential stencil.
+        fine centre. Where neither cell of a face has a neighbour of its own size
+        along a tangential axis (a coarse strip one cell wide between a patch and
+        a wall or another patch), the tangential difference takes the leaf cells
+        across those sides whatever their size, averaged over the side, and their
+        averaged centres (`across_levels`): still exact for a linear field.
+        Periodic axes wrap both the face and the tangential stencil.
         """
         cells = self.cells
         hierarchy = cells.hierarchy
@@ -2527,19 +2533,93 @@ class CellOperator:
                 tang_weights[minus_only, 1] = -1.0
             return difference, tang_cells, tang_weights, missing
 
-        def tangential_face(
-            low: np.ndarray, high: np.ndarray, other: int
+        def leaves_across(
+            cell: np.ndarray, other: int, sign: int
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            """The averaged tangential equation of a face from its two cells."""
-            low_vec, low_cells, low_weights, low_missing = tangential_side(low, other)
-            high_vec, high_cells, high_weights, high_missing = tangential_side(
-                high, other
-            )
-            if np.any(low_missing & high_missing):
-                raise NotImplementedError(
-                    "a non-orthogonal mapped CellOperator needs at least two cells "
-                    "along every axis at each face"
+            """The leaf cells across one side of each cell, whatever their size.
+
+            Returns their numbers and their shares of the side, padded with zeros
+            to the same width, and which cells have the domain across that side.
+            """
+            lattice = cells.lattice[cell]
+            columns = np.zeros((cell.size, 1), dtype=np.int64)
+            shares = np.zeros((cell.size, 1))
+            found = np.zeros(cell.size, dtype=bool)
+            for level in np.unique(cells.level[cell]):
+                mine = np.flatnonzero(cells.level[cell] == level)
+                extent = [
+                    int(span_along(cells.span, axis)[cell[mine[0]]])
+                    for axis in range(ndim)
+                ]
+                step = extent[other] if sign > 0 else -1
+                extent[other] = 1
+                offsets = np.stack(
+                    [axis.reshape(-1) for axis in np.indices(extent)], axis=1
                 )
+                offsets[:, other] = step
+                spots = lattice[mine, None, :].astype(np.int64) + offsets
+                if hierarchy.periodic[other]:
+                    spots[..., other] %= owner.shape[other]
+                    inside = np.ones(mine.size, dtype=bool)
+                else:
+                    place = spots[:, 0, other]
+                    inside = (place >= 0) & (place < owner.shape[other])
+                mine, spots = mine[inside], spots[inside]
+                across = np.sort(owner[tuple(np.moveaxis(spots, -1, 0))], axis=1)
+                if not across.size:
+                    continue
+                inside = across[:, 0] >= 0
+                mine, across = mine[inside], across[inside]
+                found[mine] = True
+                # each leaf cell once, with its number of lattice faces
+                first = np.ones(across.shape, dtype=bool)
+                first[:, 1:] = across[:, 1:] != across[:, :-1]
+                place = np.cumsum(first, axis=1) - 1
+                more = int(place.max(initial=0)) + 1 - columns.shape[1]
+                if more > 0:
+                    columns = np.pad(columns, ((0, 0), (0, more)))
+                    shares = np.pad(shares, ((0, 0), (0, more)))
+                rows = np.broadcast_to(mine[:, None], across.shape)
+                columns[rows, place] = across
+                np.add.at(shares, (rows, place), 1.0 / across.shape[1])
+            return columns, shares, found
+
+        def across_levels(
+            cell: np.ndarray, other: int
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            """`tangential_side` between the leaf cells across the two sides.
+
+            The cell itself stands in for a side with no domain across it.
+            """
+            columns, weights, sides = [], [], []
+            difference = np.zeros((cell.size, ndim))
+            for sign in (1, -1):
+                across, shares, found = leaves_across(cell, other, sign)
+                across[~found, 0] = cell[~found]
+                shares[~found, 0] = 1.0
+                columns.append(across)
+                weights.append(sign * shares)
+                sides.append(found)
+                difference += sign * np.einsum(
+                    "fk,fkc->fc", shares, cells.centers[across]
+                )
+            return (
+                difference,
+                np.concatenate(columns, axis=1),
+                np.concatenate(weights, axis=1),
+                ~(sides[0] | sides[1]),
+            )
+
+        def tangential_face(
+            low: np.ndarray, high: np.ndarray, other: int, side: Callable[..., tuple]
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            """The averaged tangential equation of a face from its two cells.
+
+            ``side`` gives the difference at a cell. The last array returned tells
+            the faces where neither cell has one.
+            """
+            low_vec, low_cells, low_weights, low_missing = side(low, other)
+            high_vec, high_cells, high_weights, high_missing = side(high, other)
             both = ~low_missing & ~high_missing
             share_low = np.where(both, 0.5, 1.0) * ~low_missing
             share_high = np.where(both, 0.5, 1.0) * ~high_missing
@@ -2552,25 +2632,66 @@ class CellOperator:
                 ),
                 axis=1,
             )
-            return vector, face_cells, face_weights
+            return vector, face_cells, face_weights, low_missing & high_missing
 
-        def flux_geometry(
+        def add_interior(
             normal: np.ndarray,
             low: np.ndarray,
             high: np.ndarray,
             others: list[int],
             normal_vector: np.ndarray,
-        ) -> tuple[np.ndarray, list[tuple[np.ndarray, np.ndarray]]]:
-            """The geometric coefficients of the normal and tangential terms."""
-            rows = [normal_vector]
-            tangents: list[tuple[np.ndarray, np.ndarray]] = []
-            for other in others:
-                tangent_vector, tangent_cells, tangent_weights = tangential_face(
-                    low, high, other
+            normal_cells: np.ndarray,
+            normal_weights: np.ndarray,
+        ) -> None:
+            """Add faces between two cells: their normal and tangential terms."""
+            tangents = [
+                tangential_face(low, high, other, tangential_side) for other in others
+            ]
+            thin = np.logical_or.reduce([missing for *_, missing in tangents])
+            # the thin faces apart: their wider stencils would pad all the others
+            for group in (np.flatnonzero(~thin), np.flatnonzero(thin)):
+                if not group.size:
+                    continue
+                rows = [normal_vector[group]]
+                columns = [normal_cells[group]]
+                differences = [normal_weights[group]]
+                for other, (*tangent, missing) in zip(others, tangents, strict=True):
+                    vector, tang_cells, tang_weights = (part[group] for part in tangent)
+                    wide = np.flatnonzero(missing[group])
+                    if wide.size:
+                        faces = group[wide]
+                        wide_vector, wide_cells, wide_weights, nothing = (
+                            tangential_face(
+                                low[faces], high[faces], other, across_levels
+                            )
+                        )
+                        if nothing.any():
+                            raise NotImplementedError(
+                                "a non-orthogonal mapped CellOperator needs at least "
+                                "two cells along every axis at each face"
+                            )
+                        vector[wide] = wide_vector
+                        more = max(0, wide_cells.shape[1] - tang_cells.shape[1])
+                        tang_cells = np.pad(tang_cells, ((0, 0), (0, more)))
+                        tang_weights = np.pad(tang_weights, ((0, 0), (0, more)))
+                        tang_cells[wide, : wide_cells.shape[1]] = wide_cells
+                        tang_weights[wide, : wide_cells.shape[1]] = wide_weights
+                    rows.append(vector)
+                    columns.append(tang_cells)
+                    differences.append(tang_weights)
+                coefficients = _adjoint_solve(rows, normal[group])
+                add_group(
+                    low[group],
+                    high[group],
+                    np.concatenate(columns, axis=1),
+                    np.concatenate(
+                        [
+                            coefficients[:, row : row + 1] * difference
+                            for row, difference in enumerate(differences)
+                        ],
+                        axis=1,
+                    ),
                 )
-                rows.append(tangent_vector)
-                tangents.append((tangent_cells, tangent_weights))
-            return _adjoint_solve(rows, normal), tangents
 
         for axis in range(ndim):
             others = [other for other in range(ndim) if other != axis]
@@ -2606,24 +2727,15 @@ class CellOperator:
                 normal_vector = cells.centers[high] - cells.centers[low]
                 normal_cells = np.stack((low, high), axis=1)
                 normal_weights = np.tile(np.array([-1.0, 1.0]), (low.size, 1))
-                coefficients, tangents = flux_geometry(
-                    normal[same], low, high, others, normal_vector
+                add_interior(
+                    normal[same],
+                    low,
+                    high,
+                    others,
+                    normal_vector,
+                    normal_cells,
+                    normal_weights,
                 )
-                columns = np.concatenate(
-                    [normal_cells, *[tang_cells for tang_cells, _ in tangents]],
-                    axis=1,
-                )
-                weights = np.concatenate(
-                    [
-                        coefficients[:, :1] * normal_weights,
-                        *[
-                            coefficients[:, row : row + 1] * tang_weights
-                            for row, (_, tang_weights) in enumerate(tangents, start=1)
-                        ],
-                    ],
-                    axis=1,
-                )
-                add_group(low, high, columns, weights)
 
             mixed = ~same
             if mixed.any():
@@ -2656,24 +2768,15 @@ class CellOperator:
                     normal_vector += (
                         normal_weights[:, k, None] * cells.centers[normal_cells[:, k]]
                     )
-                coefficients, tangents = flux_geometry(
-                    normal[mixed], low, high, others, normal_vector
+                add_interior(
+                    normal[mixed],
+                    low,
+                    high,
+                    others,
+                    normal_vector,
+                    normal_cells,
+                    normal_weights,
                 )
-                columns = np.concatenate(
-                    [normal_cells, *[tang_cells for tang_cells, _ in tangents]],
-                    axis=1,
-                )
-                weights = np.concatenate(
-                    [
-                        coefficients[:, :1] * normal_weights,
-                        *[
-                            coefficients[:, row : row + 1] * tang_weights
-                            for row, (_, tang_weights) in enumerate(tangents, start=1)
-                        ],
-                    ],
-                    axis=1,
-                )
-                add_group(low, high, columns, weights)
 
             boundary = cells.boundary(axis)
             if not boundary["cell"].size:

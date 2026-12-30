@@ -24,6 +24,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   joining the unknowns they interpolate from. `surface_lattice` gives the finest-lattice
   coordinate of each surface; `saturation` still takes one level. The refined manufactured
   torus converges at second order, also with ratio `(3, 2)`.
+- `CellOperator` on non-orthogonal maps takes hierarchies where a patch leaves a coarse strip
+  one cell wide at a wall, at a corner or beside another patch, as adaptive regrids often
+  make; it refused them. The tangential difference takes the finer or coarser cells across
+  the strip there: exact for linear fields on affine maps, conservative and second order on
+  Colella, core-disc, tokamak, Miller and square-ring maps, also extruded to 3D.
 - `CutCellGeometry` on mapped hierarchies: body fractions, face apertures, centroids,
   interface measures and marker membership are integrated in the map's logical coordinates
   weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella
