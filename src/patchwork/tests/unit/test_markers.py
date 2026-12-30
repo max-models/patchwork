@@ -264,6 +264,48 @@ def test_markers_outside_the_domain_deposit_nothing() -> None:
     assert np.abs(nodes.from_patches("q") - expected).max() < 1e-12
 
 
+@pytest.mark.parametrize("degree", [2, 3])
+def test_spline_markers_outside_the_domain_deposit_nothing_and_gather_zero(
+    degree,
+) -> None:
+    mesh = hierarchy(halo=2)
+    x, y, q, _ = markers(80)
+    nx, ny, nq = mesh.migrate(*share(x, y, q), name="q")
+    nodes = CompositeNodes(mesh)
+    mesh.deposit(nx, ny, nq, "q", splines=degree)
+    mesh.accumulate_halos("q")
+    inside = nodes.from_patches("q").copy()
+
+    outside_x = np.concatenate([nx, [-0.3, 1.4]])
+    outside_y = np.concatenate([ny, [0.5, 0.5]])
+    outside_q = np.concatenate([nq, [100.0, -100.0]])
+    mesh.deposit(outside_x, outside_y, outside_q, "q", splines=degree)
+    mesh.accumulate_halos("q")
+    assert np.array_equal(nodes.from_patches("q"), inside)
+
+    for patch in mesh.local_patches:
+        patch.field("q").local_with_halos[...] = 1.0
+    found = mesh.interpolate(outside_x, outside_y, "q", splines=degree)
+    assert np.allclose(found[:-2], 1.0)
+    assert np.array_equal(found[-2:], [0.0, 0.0])
+
+
+def test_spline_deposit_and_gather_do_not_ask_owners_on_one_rank(monkeypatch) -> None:
+    if SIZE != 1:
+        pytest.skip("another rank owns some markers")
+    mesh = hierarchy(halo=2)
+    x, y, q, _ = markers(80)
+    nx, ny, nq = mesh.migrate(*share(x, y, q), name="q")
+
+    def fail(*args, **kwargs):
+        raise AssertionError("a single rank has only its own owners")
+
+    monkeypatch.setattr(mesh, "_owners", fail)
+    for degree in (2, 3):
+        mesh.deposit(nx, ny, nq, "q", splines=degree)
+        mesh.interpolate(nx, ny, "q", splines=degree)
+
+
 def test_a_marker_on_the_wrong_rank_is_refused() -> None:
     if SIZE == 1:
         pytest.skip("on one rank every marker is on its owner")
