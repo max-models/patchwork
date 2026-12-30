@@ -1786,7 +1786,7 @@ class CompositeMultigrid(VCycle):
     def _take(self, operator: sparse.csr_matrix, change: np.ndarray | None) -> None:
         """The levels of ``operator``: the reference's plus a diagonal ``change``, or new."""
         self.matrix = operator
-        self.history.clear()
+        self.history.retarget(operator.__matmul__)
         self._system = None
         if change is None:
             self._reference = operator
@@ -1857,6 +1857,7 @@ class CompositeMultigrid(VCycle):
         self.matrix = operators[0]
         self._system = None
         self.take_levels(operators)
+        self.history.retarget(operators[0].__matmul__)
 
     def _find_diagonal_positions(self) -> None:
         """Find the diagonal entries of `_reference` and the off-diagonal mask, once."""
@@ -2101,7 +2102,8 @@ class MultigridBackend(Backend):
     ``warm_start=k`` starts each solve from the combination of the last ``k`` solutions
     with the smallest residual (`SolutionHistory`): fewer iterations for a source that
     changes smoothly in time, hardly any for the noise of particles. A solution then
-    depends on the solves before it, within the tolerance; a new operator forgets them.
+    depends on the solves before it, within the tolerance; a new operator on the same
+    unknowns keeps them with their images recomputed for it (`SolutionHistory.retarget`).
 
     The Chebyshev smoother solves along the strongly coupled lattice lines on the
     host when a level is strongly anisotropic, as the polar metric of the annulus

@@ -524,7 +524,6 @@ class StencilMultigrid:
         self._problem.solver = self._problem._moved = None
         self._composite: multigrid.CompositeMultigrid | None = None
         self._replaced = False
-        self.history.clear()
         self.unknowns = solver.free
         self.singular = not solver._anchored and weights is None
         volumes = nodes.volumes
@@ -538,6 +537,7 @@ class StencilMultigrid:
         self.levels_of_nodes = levels
         self._set_coarsest(solver, coefficient, weights is not None)
         self.vector_type = self._vector_type()
+        self.history.retarget(self.product)
 
     # What needs a matrix -----------------------------------------------------------#
     @property
@@ -557,8 +557,8 @@ class StencilMultigrid:
     def _replace(self) -> multigrid.CompositeMultigrid:
         """The assembled solver, which solves from now on: its operator is no longer this one's."""
         solver = self.assembled
+        solver.history = self.history
         self._replaced = True
-        self.history.clear()
         return solver
 
     def update(self, system: LinearSystem) -> None:

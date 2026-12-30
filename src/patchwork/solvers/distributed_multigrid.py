@@ -1436,9 +1436,19 @@ class DistributedMultigrid:
         nearly = not self.singular and not abs(total) >= SINGLE_SUM * trace
         return np.float64 if outside or nearly else np.float32
 
+    def _product(self, x: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
+        """The operator's own rows times ``x`` (its own values), in ``out`` if given."""
+        level = self.levels[0]
+        own = level.vector[: level.size]
+        if x is not self._direction:  # which is the part of the vector itself
+            own[:] = x
+        level.fill_vector()
+        out = np.empty(level.size) if out is None else out
+        level.matrix.apply(level.vector, out, 0.0, 1.0, self.num_threads)
+        return out
+
     def _take(self, operators: list[sparse.csr_matrix]) -> None:
         """Take the own rows of the finest levels' operators, and build the levels below."""
-        self.history.clear()
         gathered = self.num_distributed
         operators = operators[: gathered + 1]
         for k in range(len(operators) - 1, gathered):
@@ -1460,6 +1470,7 @@ class DistributedMultigrid:
             self._split(operators)
         self._gathered.singular = self.singular
         self._gathered.take_levels([self._gather(operators[gathered], same)])
+        self.history.retarget(self._product)
 
     @sp.profile("patchwork.distributed_multigrid_update", tags=PROFILE_TAGS)
     def update(self, system: LinearSystem) -> None:
@@ -1663,17 +1674,6 @@ class DistributedMultigrid:
                 level.fill_x()
             correction = level.x
         return finest.x[: finest.size]
-
-    def _product(self, x: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
-        """The operator's own rows times ``x`` (its own values), in ``out`` if given."""
-        level = self.levels[0]
-        own = level.vector[: level.size]
-        if x is not self._direction:  # which is the part of the vector itself
-            own[:] = x
-        level.fill_vector()
-        out = np.empty(level.size) if out is None else out
-        level.matrix.apply(level.vector, out, 0.0, 1.0, self.num_threads)
-        return out
 
     def _converged(self, norm: float, reference: float, rtol: float) -> bool:
         self.residuals.append(norm / reference)
@@ -1897,7 +1897,8 @@ class DistributedMultigridBackend(Backend):
     ``warm_start=k`` starts each solve from the combination of the last ``k`` solutions
     with the smallest residual (`SolutionHistory`): fewer iterations for a source that
     changes smoothly in time, hardly any for the noise of particles. A solution then
-    depends on the solves before it, within the tolerance; a new operator forgets them.
+    depends on the solves before it, within the tolerance; a new operator on the same
+    unknowns keeps them with their images recomputed for it (`SolutionHistory.retarget`).
     """
 
     name = "distributed-multigrid"
