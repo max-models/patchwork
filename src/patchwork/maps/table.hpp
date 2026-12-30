@@ -114,6 +114,32 @@ PATCHWORK_TABLE_HD bool inverse_jacobian(const T* jacobian, T* inverse) {
     return true;
 }
 
+// det DF, the metric G = DF^T DF (upper triangle), G^-1 (upper triangle) and
+// cof(DF) = det DF * DF^-T (row-major) in 11 outputs at local coordinates `s`, `t`.
+template <class T>
+PATCHWORK_TABLE_HD void geometry(
+    const T* coefficients, T s, T t, T inverse_hx, T inverse_hy, T* out) {
+    T jac[4];
+    eval_jacobian<T>(coefficients, s, t, inverse_hx, inverse_hy, jac);
+    const T determinant = jac[0] * jac[3] - jac[1] * jac[2];
+    const T weight = T(1) / determinant;
+    const T i00 = weight * jac[3];
+    const T i01 = -weight * jac[1];
+    const T i10 = -weight * jac[2];
+    const T i11 = weight * jac[0];
+    out[0] = determinant;
+    out[1] = jac[0] * jac[0] + jac[2] * jac[2];
+    out[2] = jac[0] * jac[1] + jac[2] * jac[3];
+    out[3] = jac[1] * jac[1] + jac[3] * jac[3];
+    out[4] = i00 * i00 + i01 * i01;
+    out[5] = i00 * i10 + i01 * i11;
+    out[6] = i10 * i10 + i11 * i11;
+    out[7] = determinant * i00;
+    out[8] = determinant * i10;
+    out[9] = determinant * i01;
+    out[10] = determinant * i11;
+}
+
 template <class T>
 PATCHWORK_TABLE_HD void pull(
     const T* jacobian, T vx, T vy, T* out_x, T* out_y) {

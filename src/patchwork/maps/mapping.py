@@ -411,6 +411,26 @@ class CoordinateMap:
             self.inverse_jacobian(logical), 0, 1
         )
 
+    def geometry(
+        self,
+        logical: tuple[Any, ...],
+        *,
+        metric: bool = True,
+        inverse_metric: bool = True,
+        cofactor: bool = True,
+    ) -> tuple[Any, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        r"""$\det DF$, the metric, its inverse and the cofactor, as asked.
+
+        A map that can evaluate several of them from one pass over the map
+        overrides this, as `TableMap` does. The default calls the separate
+        derivatives and returns ``None`` for what was not asked.
+        """
+        determinant = self.det(logical)
+        metric_values = self.metric(logical) if metric else None
+        inverse_values = self.inverse_metric(logical) if inverse_metric else None
+        cofactor_values = self.cofactor(logical) if cofactor else None
+        return determinant, metric_values, inverse_values, cofactor_values
+
 
 class IdentityMap(CoordinateMap):
     """The map that leaves the coordinates unchanged: the Cartesian hierarchy."""
@@ -1453,8 +1473,14 @@ def face_measures(
         for k, other in enumerate(others):
             points[other] = position[other] + span[other] * xi[index[k]]
         points = tuple(points)
-        determinant = mapping.det(points)
-        inverse = mapping.inverse_metric(points)
+        if type(mapping).geometry is not CoordinateMap.geometry:
+            determinant, _, inverse, _ = mapping.geometry(
+                points, metric=False, inverse_metric=True, cofactor=False
+            )
+            assert inverse is not None
+        else:
+            determinant = mapping.det(points)
+            inverse = mapping.inverse_metric(points)
         jacobian = determinant * np.sqrt(inverse[axis, axis])
         weight = float(np.prod([weights[i] for i in index]))
         area += weight * jacobian * logical

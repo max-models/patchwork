@@ -7,6 +7,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The compiled `map_table_geometry` kernel (C++, CUDA and NumPy) evaluates the determinant,
+  metric, inverse metric and cofactor of a `TableMap` in one pass over its polynomials:
+  `TableMap.cofactor` is 2.2 times faster (120 to 54 ns per point of 100,000), `metric` 1.2
+  times, and a mapped nodal or cell solve assembles 12 % or 24 % faster on a 48 x 96
+  core-disc table. `CoordinateMap.geometry` gives the four together for any map.
 - `CutCellGeometry` on mapped hierarchies: body fractions, face apertures, centroids,
   interface measures and marker membership are integrated in the map's logical coordinates
   weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella

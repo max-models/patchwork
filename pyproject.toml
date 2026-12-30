@@ -127,6 +127,7 @@ exclude = [
   "src/patchwork/kernels/core_disc_map/core_disc_map_numpy.py",
   "src/patchwork/kernels/spline_map_eval/spline_map_eval_numpy.py",
   "src/patchwork/kernels/map_table_eval/map_table_eval_numpy.py",
+  "src/patchwork/kernels/map_table_geometry/map_table_geometry_numpy.py",
   "src/patchwork/kernels/map_table_inverse/map_table_inverse_numpy.py",
   "src/patchwork/kernels/map_table_inverse_jacobian/map_table_inverse_jacobian_numpy.py",
   "src/patchwork/kernels/map_table_pullback/map_table_pullback_numpy.py",

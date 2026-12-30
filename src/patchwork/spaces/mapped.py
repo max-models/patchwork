@@ -110,24 +110,42 @@ def _at(
     logical = lower[:, None, :] + span[:, None, :] * points[None, :, :]
     flat = logical.reshape(-1, ndim)
     coordinates = tuple(flat[:, axis] for axis in range(ndim))
-    determinant = mapping.det(coordinates).reshape(count, points.shape[0])
-    cell = np.prod(span, axis=1)
-    measure = determinant * cell[:, None]
     metric_values = None
     inverse_values = None
-    if inverse and type(mapping).inverse_metric is not CoordinateMap.inverse_metric:
-        # a map with its own inverse metric (e.g. from a table) knows it cheaper
-        inverse_values = mapping.inverse_metric(coordinates).reshape(
-            ndim, ndim, count, -1
+    if (metric or inverse) and type(mapping).geometry is not CoordinateMap.geometry:
+        # a map that evaluates these together (e.g. from a table) does one pass
+        determinant, metric_data, inverse_data, _ = mapping.geometry(
+            coordinates,
+            metric=metric,
+            inverse_metric=inverse,
+            cofactor=False,
         )
+        determinant = determinant.reshape(count, points.shape[0])
         if metric:
-            metric_values = mapping.metric(coordinates).reshape(ndim, ndim, count, -1)
-    elif metric or inverse:
-        metric_values = mapping.metric(coordinates).reshape(ndim, ndim, count, -1)
+            assert metric_data is not None
+            metric_values = metric_data.reshape(ndim, ndim, count, -1)
         if inverse:
-            inverse_values = _metric_inverse(metric_values)
-        if not metric:
-            metric_values = None
+            assert inverse_data is not None
+            inverse_values = inverse_data.reshape(ndim, ndim, count, -1)
+    else:
+        determinant = mapping.det(coordinates).reshape(count, points.shape[0])
+        if inverse and type(mapping).inverse_metric is not CoordinateMap.inverse_metric:
+            # a map with its own inverse metric knows it cheaper
+            inverse_values = mapping.inverse_metric(coordinates).reshape(
+                ndim, ndim, count, -1
+            )
+            if metric:
+                metric_values = mapping.metric(coordinates).reshape(
+                    ndim, ndim, count, -1
+                )
+        elif metric or inverse:
+            metric_values = mapping.metric(coordinates).reshape(ndim, ndim, count, -1)
+            if inverse:
+                inverse_values = _metric_inverse(metric_values)
+            if not metric:
+                metric_values = None
+    cell = np.prod(span, axis=1)
+    measure = determinant * cell[:, None]
     return measure, metric_values, inverse_values, determinant
 
 
