@@ -302,6 +302,63 @@ def test_the_structured_restriction_matches_the_explicit_cell_mean():
         np.testing.assert_allclose(coarse, expected, rtol=0, atol=1e-12)
 
 
+@pytest.mark.parametrize(
+    ("ndim", "ratio", "levels"),
+    [
+        (1, 3, 1),
+        (2, 3, 1),
+        (2, (2, 3), 1),
+        (2, [2, 3], 2),
+        (3, (2, 3, 4), 1),
+        (3, [2, 3], 2),
+    ],
+)
+def test_the_structured_restriction_matches_the_general_path_for_ratios(
+    ndim, ratio, levels, monkeypatch
+):
+    """The MPI structured local mean handles per-axis and per-level ratios."""
+
+    def make():
+        mesh = AMRHierarchy(
+            base_shape=(8,) * ndim,
+            bounds=((0.0, 1.0),) * ndim,
+            base_boxes=[tuple((0, 8) for _ in range(ndim))],
+            base_ranks=(0,),
+            refinement_ratio=ratio,
+            comm=MPI.COMM_WORLD,
+        )
+        r1 = mesh.level_ratio(1)
+        box1 = tuple((2 * r1[k], 5 * r1[k]) for k in range(ndim))
+        mesh.add_patch(level=1, box=box1, ranks=0)
+        if levels > 1:
+            r2 = mesh.level_ratio(2)
+            lo = tuple(box1[k][0] * r2[k] + r2[k] for k in range(ndim))
+            hi = tuple(lo[k] + 2 * r2[k] for k in range(ndim))
+            mesh.add_patch(level=2, box=tuple(zip(lo, hi, strict=True)), ranks=0)
+        mesh.allocate_field("u", halo=1, centering="cell")
+        for patch in mesh.local_patches:
+            values = patch.field("u").local
+            seed = 31 * patch.level + sum(lo for lo, _ in patch.box)
+            values[...] = np.random.default_rng(seed).random(values.shape)
+        mesh.restrict("u")
+        return mesh, [np.array(patch.field("u").local) for patch in mesh.local_patches]
+
+    fast_mesh, fast = make()
+    if (
+        MPI.COMM_WORLD.Get_size() > 1
+        and MPI.COMM_WORLD.Get_rank() == 0
+        and halos._fast_restrict_means_kernel.selected() == "cpp"
+    ):
+        restrict = fast_mesh._default_restrict["u"][1]
+        assert restrict._structured_kernel is not None
+        assert sorted(restrict._structured_count) == list(range(1, levels + 1))
+    with monkeypatch.context() as context:
+        context.setattr(halos, "fast_capable", lambda hierarchy: False)
+        _, general = make()
+    for one, other in zip(fast, general, strict=True):
+        np.testing.assert_allclose(one, other, rtol=0, atol=1e-13)
+
+
 def test_more_ranks_than_patches_leave_empty_ranks_participating():
     size = MPI.COMM_WORLD.Get_size()
     mesh = AMRHierarchy(

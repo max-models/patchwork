@@ -1,4 +1,4 @@
-"""Structured restriction means for cell-centred 3D fine patches, ratio 2."""
+"""Structured restriction means for cell-centred fine patches, any ratio and dimension."""
 
 from patchwork.kernels import KERNEL_PACKAGE
 

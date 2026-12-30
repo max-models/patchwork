@@ -531,6 +531,84 @@ class _CountingKernel:
         return counted
 
 
+class _NoKernel:
+    """A kernel proxy that has no compiled implementation."""
+
+    def selected(self):
+        return "pyccel"
+
+    def resolve(self):
+        raise RuntimeError("no compiled kernel")
+
+
+class _NoKernelPackage:
+    """A kernel package proxy that has no compiled implementation."""
+
+    kernel = _NoKernel()
+
+
+@pytest.mark.skipif(
+    any(
+        one.selected() != "cpp"
+        for one in (
+            schedules._fast_schedules.kernel,
+            halos._fast_restrict_means_kernel,
+        )
+    ),
+    reason="no C++ compiler",
+)
+@pytest.mark.parametrize(
+    ("ndim", "ratio", "levels"),
+    [
+        (1, 3, 1),
+        (2, 2, 1),
+        (2, 3, 1),
+        (2, (2, 3), 1),
+        (2, [2, 3], 2),
+        (2, [(2, 3), (3, 2)], 2),
+        (3, 2, 1),
+        (3, 3, 1),
+        (3, (2, 3, 4), 1),
+        (3, [2, 3], 2),
+        (3, [(2, 3, 2), (2, 2, 3)], 2),
+        (1, [2, 3], 2),
+    ],
+)
+@pytest.mark.parametrize("components", [1, 2])
+def test_the_structured_restriction_takes_ratios_per_axis_and_per_level(
+    ndim, ratio, levels, components, monkeypatch
+):
+    """The structured local means match the general path for any ratio and dimension."""
+
+    def run(structured):
+        counted = _CountingKernel(halos._fast_restrict_means_kernel)
+        with monkeypatch.context() as context:
+            if structured:
+                context.setattr(halos, "_fast_restrict_kernel", _NoKernel())
+                context.setattr(schedules, "_fast_restrict", _NoKernelPackage())
+                context.setattr(halos, "_fast_restrict_means_kernel", counted)
+            else:
+                context.setattr(halos, "fast_capable", lambda hierarchy: False)
+            mesh = _ratio_mesh(ndim, ratio, levels)
+            mesh.allocate_field(
+                "u", halo=1, centering="cell", num_components=components
+            )
+            for number, patch in enumerate(mesh.patches):
+                values = patch.field("u").local_with_halos
+                values[...] = np.random.default_rng(number).random(values.shape)
+            mesh.restrict("u")
+            result = [
+                np.array(patch.field("u").local_with_halos) for patch in mesh.patches
+            ]
+        return result, counted.calls
+
+    fast, calls = run(True)
+    general, _ = run(False)
+    assert calls == levels
+    for one, other in zip(fast, general, strict=True):
+        np.testing.assert_allclose(one, other, rtol=0, atol=1e-13)
+
+
 @pytest.mark.parametrize("single_base", [True, False])
 def test_the_fast_halo_and_restriction_use_one_compiled_call(single_base, monkeypatch):
     halo_kernel = _CountingKernel(halos._fast_halo_apply_kernel)
