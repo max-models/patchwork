@@ -377,6 +377,83 @@ def test_the_saturated_operator_is_symmetric_and_has_its_limit() -> None:
     np.testing.assert_allclose(large.solve(one), plain.solve(one), rtol=1e-6)
 
 
+@pytest.mark.parametrize("ratio", [2, (3, 2)], ids=["isotropic", "per-axis"])
+def test_a_refined_saturated_solve_is_second_order(ratio) -> None:
+    """A wave on a refined slab against the Padé form, average and without it."""
+    epsilon, kappa, limit, mode = 0.05, 3.0, 2.0, 1
+    k2 = (2.0 * np.pi) ** 2 + (np.pi * mode) ** 2
+    b = epsilon * k2 / limit
+    answer = limit * b / (1.0 + b) + kappa
+    errors = {True: [], False: []}
+    sizes = (12, 24) if ratio == (3, 2) else (16, 32)
+    rs, rt = ratio if isinstance(ratio, tuple) else (ratio, ratio)
+    for n in sizes:
+        mesh = AMRHierarchy(
+            (n, 2 * n),
+            ((0.0, 1.0), (0.0, 2.0)),
+            periodic=(False, True),
+            refinement_ratio=ratio,
+        )
+        mesh.add_patch(
+            level=1, box=((rs * (n // 4), rs * (3 * n // 4)), (0, 2 * rt * n))
+        )
+        for averaged in (True, False):
+            solver = FluxSurfacePoisson(
+                mesh,
+                coefficient=epsilon,
+                reaction=kappa,
+                saturation=limit,
+                toroidal=False,
+                averaged=averaged,
+            )
+            x, y = solver.nodes.coordinates.T
+            wave = np.sin(2.0 * np.pi * x) * np.cos(np.pi * mode * y)
+            found = solver.solve(wave)
+            errors[averaged].append(np.abs(found * answer - wave).max())
+    for averaged in (True, False):
+        coarse, fine = errors[averaged]
+        assert fine < 4e-3
+        assert coarse / fine > 3.7
+
+
+def test_a_refined_saturated_operator_is_symmetric_and_has_its_limit() -> None:
+    """Reciprocity and the long-wave limit on refined patches, isotropic and per-axis."""
+    rng = np.random.default_rng(4)
+    for ratio, box in ((2, ((6, 18), (0, 80))), ((3, 2), ((6, 18), (0, 32)))):
+        mesh = AMRHierarchy(
+            (12, 40) if ratio == 2 else (8, 16),
+            solovev().bounds if ratio == 2 else ((0.0, 1.0), (0.0, 2.0)),
+            periodic=(False, True),
+            map=solovev() if ratio == 2 else None,
+            refinement_ratio=ratio,
+        )
+        if ratio == 2:
+            given = problem()
+            common = {
+                "coefficient": given["polarization"],
+                "reaction": given["electrons"],
+            }
+        else:
+            common = {
+                "coefficient": lambda x, y: 1.0 + 0.2 * x,
+                "reaction": lambda x, y: 2.0 + y,
+                "toroidal": False,
+            }
+        mesh.add_patch(level=1, box=box)
+
+        def saturation(r, z):
+            return 5.0 + np.sin(3.0 * r) + z
+
+        solver = FluxSurfacePoisson(mesh, saturation=saturation, **common)
+        one, two = rng.normal(size=(2, solver.nodes.num_nodes))
+        found = solver.solve(charge=one), solver.solve(charge=two)
+        assert two @ found[0] == pytest.approx(one @ found[1], rel=1e-10)
+        plain = FluxSurfacePoisson(mesh, **common)
+        assert one @ found[0] > one @ plain.solve(charge=one)
+        large = FluxSurfacePoisson(mesh, saturation=1e12, **common)
+        np.testing.assert_allclose(large.solve(one), plain.solve(one), rtol=1e-6)
+
+
 @pytest.mark.parametrize("limit", [None, 30.0])
 def test_without_the_average_the_reaction_acts_on_every_wave(limit) -> None:
     """In a slab: k^2 and the reaction for m = 0 as for m = 2, with either polarization."""
@@ -471,10 +548,6 @@ def test_what_the_solver_refuses() -> None:
         FluxSurfacePoisson(
             slab((4, 4)), faces={"x_lower": Dirichlet(1.0)}, saturation=1.0, **given
         )
-    refined = slab((8, 8))
-    refined.add_patch(level=1, box=((4, 12), (4, 12)))
-    with pytest.raises(NotImplementedError, match="saturation takes one level"):
-        FluxSurfacePoisson(refined, saturation=1.0, **given)
     with pytest.raises(ValueError, match="second, periodic axis"):
         FluxSurfacePoisson(AMRHierarchy((4, 4)), **given)
     with pytest.raises(ValueError, match="needs R > 0"):
@@ -526,6 +599,18 @@ assert xp.is_gpu(planes)
 np.testing.assert_allclose(
     xp.to_numpy(planes), np.stack([host, 2.0 * host]), rtol=0, atol=1e-11 * size
 )
+saturated = FluxSurfacePoisson(
+    refined,
+    coefficient=lambda x, y: 1.0 + 0.2 * x,
+    reaction=lambda x, y: 2.0 + y,
+    saturation=lambda x, y: 2.0 + x,
+    toroidal=False,
+)
+host = saturated.solve(source)
+size = np.abs(host).max()
+found = saturated.solve(xp.to_cupy(source))
+assert xp.is_gpu(found)
+np.testing.assert_allclose(xp.to_numpy(found), host, rtol=0, atol=1e-11 * size)
 print("DEVICE_OK")
 """
 
