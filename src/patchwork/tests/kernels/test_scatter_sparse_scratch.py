@@ -75,12 +75,16 @@ int main() {
                           field.data(), layout.size(), MAX_BUFFER_VALUES);
     const std::size_t first = large_allocations;
     large_allocations = 0;
+    double difference = 0.0, scale = 0.0;
+    for (i64 i = 0; i < layout.size(); ++i) {
+        difference = std::max(difference, std::fabs(reference[i] - field[i]));
+        scale = std::max(scale, std::fabs(reference[i]));
+    }
     std::fill(field.begin(), field.end(), 0.0);
     scatter<3, Spline<2>>(grid, layout, positions.data(), values.data(), markers,
                           field.data(), layout.size(), MAX_BUFFER_VALUES);
     const std::size_t second = large_allocations;
     std::printf("allocations %zu %zu\\n", first, second);
-    double difference = 0.0, scale = 0.0;
     for (i64 i = 0; i < layout.size(); ++i) {
         difference = std::max(difference, std::fabs(reference[i] - field[i]));
         scale = std::max(scale, std::fabs(reference[i]));
