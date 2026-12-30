@@ -601,6 +601,52 @@ def test_a_non_orthogonal_cell_operator_reuses_geometry(monkeypatch) -> None:
     )
 
 
+def test_a_non_orthogonal_cell_operator_shares_volumes_across_operators(
+    monkeypatch,
+) -> None:
+    """Operators on one mapped layout reuse the leaf volumes and orthogonal check."""
+    import patchwork.solvers.cell_operator as module
+    from patchwork.spaces.cells import CompositeCells
+
+    volume_calls = 0
+    original_volumes = CompositeCells._find_volumes
+
+    def counting_volumes(self, lattice, span):
+        nonlocal volume_calls
+        volume_calls += 1
+        return original_volumes(self, lattice, span)
+
+    monkeypatch.setattr(CompositeCells, "_find_volumes", counting_volumes)
+    orthogonal_calls = 0
+    original_orthogonal = module._orthogonal_mapped
+
+    def counting_orthogonal(cells):
+        nonlocal orthogonal_calls
+        orthogonal_calls += 1
+        return original_orthogonal(cells)
+
+    monkeypatch.setattr(module, "_orthogonal_mapped", counting_orthogonal)
+
+    mesh = AMRHierarchy((6, 6), map="tokamak")
+    faces = {f"{a}_{e}": Dirichlet(0.0) for a in "xy" for e in ("lower", "upper")}
+    first = module.CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+    second = module.CellOperator(mesh, reaction=2.0, faces=faces, backend="lu")
+    assert (volume_calls, orthogonal_calls) == (1, 1)
+    np.testing.assert_array_equal(second.cells.volumes, first.cells.volumes)
+    box = ((4, 8), (4, 8))
+    mesh.add_patch(level=1, box=box)
+    changed = module.CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+    assert (volume_calls, orthogonal_calls) == (2, 2)
+    reference_mesh = AMRHierarchy((6, 6), map="tokamak")
+    reference_mesh.add_patch(level=1, box=box)
+    reference = module.CellOperator(
+        reference_mesh, reaction=1.0, faces=faces, backend="lu"
+    )
+    np.testing.assert_allclose(
+        changed.matrix.toarray(), reference.matrix.toarray(), atol=1e-13
+    )
+
+
 def test_a_non_orthogonal_cell_operator_takes_periodic_coarse_fine_faces() -> None:
     """The periodic seam and the refined patch meet on the square ring."""
 
