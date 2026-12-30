@@ -1528,11 +1528,10 @@ def _measure_nonperiodic(
     unc_fixed = {
         axis: np.asarray(value, dtype=float)[uncertain] for axis, value in fixed.items()
     }
-    # breakpoints per box and subspace axis
-    breaks: list[list[list[float]]] = [
-        [[float(box_lower[i, j]), float(box_upper[i, j])] for j in range(m)]
-        for i in range(box_count)
-    ]
+    # Interior breakpoints per box and subspace axis: the body's bounds and the
+    # crossings of the box edges split a box into intervals. Most boxes have
+    # none and stay whole; only split boxes go through the interval product.
+    extra_breaks: list[dict[int, list[float]]] = [{} for _ in range(m)]
     if m > 1:
         body_lower = np.asarray(body.lower_bound, dtype=float)
         body_upper = np.asarray(body.upper_bound, dtype=float)
@@ -1540,37 +1539,41 @@ def _measure_nonperiodic(
             lo_b, hi_b = float(body_lower[axis]), float(body_upper[axis])
             if not (np.isfinite(lo_b) and np.isfinite(hi_b)):
                 continue
-            for i in range(box_count):
-                low, high = box_lower[i, j], box_upper[i, j]
-                if low < lo_b < high:
-                    breaks[i][j].append(lo_b)
-                if low < hi_b < high and hi_b != lo_b:
-                    breaks[i][j].append(hi_b)
+            low_cut = (box_lower[:, j] < lo_b) & (lo_b < box_upper[:, j])
+            high_cut = (
+                (box_lower[:, j] < hi_b) & (hi_b < box_upper[:, j]) & (hi_b != lo_b)
+            )
+            for rows, value in (
+                (np.flatnonzero(low_cut), lo_b),
+                (np.flatnonzero(high_cut), hi_b),
+            ):
+                for i in rows:
+                    extra_breaks[j].setdefault(int(i), []).append(value)
         edge_breaks = _subbox_edges(
             body, box_lower, box_upper, axes, unc_fixed, samples
         )
         for j in range(m):
-            for i in range(box_count):
-                extra = edge_breaks[j][i]
+            for i, extra in enumerate(edge_breaks[j]):
+                if not extra.size:
+                    continue
+                low, high = box_lower[i, j], box_upper[i, j]
+                extra = extra[(extra > low) & (extra < high)]
                 if extra.size:
-                    low, high = box_lower[i, j], box_upper[i, j]
-                    extra = extra[(extra > low) & (extra < high)]
-                    if extra.size:
-                        breaks[i][j].extend(float(v) for v in extra)
+                    extra_breaks[j].setdefault(i, []).extend(float(v) for v in extra)
     # form subboxes from the sorted intervals
-    sub_low_parts, sub_high_parts, owners = [], [], []
-    for i in range(box_count):
+    split_boxes = sorted({i for per_axis in extra_breaks for i in per_axis})
+    split = np.zeros(box_count, dtype=bool)
+    split[split_boxes] = True
+    whole = np.flatnonzero(~split)
+    sub_low_parts = [box_lower[whole]]
+    sub_high_parts = [box_upper[whole]]
+    owner_parts = [whole.astype(np.int64)]
+    for i in split_boxes:
         intervals = []
         for j in range(m):
+            values = np.asarray(extra_breaks[j].get(i, ()), dtype=float)
             points = np.unique(
-                np.asarray(
-                    [
-                        v
-                        for v in breaks[i][j]
-                        if box_lower[i, j] <= v <= box_upper[i, j]
-                    ],
-                    dtype=float,
-                )
+                np.concatenate(([box_lower[i, j]], values, [box_upper[i, j]]))
             )
             if points.size < 2:
                 points = np.array([box_lower[i, j], box_upper[i, j]], dtype=float)
@@ -1580,12 +1583,12 @@ def _measure_nonperiodic(
             hi = [pair[1] for pair in choice]
             if any(b <= a for a, b in zip(lo, hi, strict=True)):
                 continue
-            sub_low_parts.append(lo)
-            sub_high_parts.append(hi)
-            owners.append(i)
-    sub_lower = np.asarray(sub_low_parts, dtype=float)
-    sub_upper = np.asarray(sub_high_parts, dtype=float)
-    owner = np.asarray(owners, dtype=np.int64)
+            sub_low_parts.append(np.asarray([lo], dtype=float))
+            sub_high_parts.append(np.asarray([hi], dtype=float))
+            owner_parts.append(np.asarray([i], dtype=np.int64))
+    sub_lower = np.concatenate(sub_low_parts, axis=0).reshape(-1, m)
+    sub_upper = np.concatenate(sub_high_parts, axis=0).reshape(-1, m)
+    owner = np.concatenate(owner_parts, axis=0)
     sub_count = owner.size
     sub_width = sub_upper - sub_lower
     sub_measure = np.prod(sub_width, axis=1)
