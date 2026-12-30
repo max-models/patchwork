@@ -7,6 +7,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `show()` on every coordinate map and on `AMRHierarchy` draws the domain, or the cells of all levels, in physical space:
+  `TokamakMap(3).show()`, `mesh.show("phi")`. 3D domains are surfaces to rotate, a torus open for a quarter. plasma-plots
+  draws them (the `plot` extra, now with plotly).
 - `JoinedPoisson` on cylindrical `(r, z)` hierarchies, cut in the radius or along the axis, also with one
   side of the join finer: second order in a manufactured solve with a varying coefficient, and the potential of one
   hierarchy with the same cells to round-off. A body may cross a join; give both sides the same nodes there.
