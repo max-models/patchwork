@@ -157,9 +157,16 @@ class TableMap(CoordinateMap):
         ]
         grid_x, grid_y = np.meshgrid(*grid_axes, indexing="ij")
         targets = np.stack([grid_x.ravel(), grid_y.ravel()], axis=1)
-        tree = KDTree(sample_physical)
+        # The boundary samples set the physical box, but the guesses stay inside
+        # it: a singular corner, where DF vanishes, makes a poor Newton start.
+        interior = (
+            (logical_x > x0) & (logical_x < x1) & (logical_y > y0) & (logical_y < y1)
+        ).ravel()
+        tree = KDTree(sample_physical[interior])
         _, nearest = tree.query(targets)
-        logical_samples = np.stack([logical_x.ravel(), logical_y.ravel()], axis=1)
+        logical_samples = np.stack(
+            [logical_x.ravel()[interior], logical_y.ravel()[interior]], axis=1
+        )
         lower = np.asarray([x0, y0], dtype=float)
         spacing = np.asarray([(x1 - x0) / nx, (y1 - y0) / ny], dtype=float)
         cell_coordinates = (logical_samples - lower) / spacing

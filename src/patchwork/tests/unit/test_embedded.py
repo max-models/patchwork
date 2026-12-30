@@ -20,6 +20,8 @@ from simgeometry import (
 from patchwork.maps import AnnulusMap, ColellaMap
 from patchwork.mesh.embedded import (
     EmbeddedBody,
+    box_surface_measures,
+    box_surface_quadrature,
     embedded_body,
     from_simgeometry,
     implicit_body,
@@ -622,6 +624,44 @@ def test_measure_boxes_api_and_validation() -> None:
             np.array([[1.0, 0.0]]),
             np.array([[0.0, 1.0]]),
         )
+
+
+def test_box_surface_skips_boxes_off_the_interface() -> None:
+    evaluated: list[int] = []
+
+    def level(points: np.ndarray) -> np.ndarray:
+        evaluated.append(points.shape[1])
+        return np.hypot(points[0] - 0.1, points[1] - 0.1) - 0.05
+
+    body = implicit_body(level, (0.05, 0.05), (0.15, 0.15), ndim=2, lipschitz=1.0)
+    n = 32
+    edges = np.linspace(0.0, 1.0, n + 1)
+    first = np.repeat(edges[:-1], n)
+    second = np.tile(edges[:-1], n)
+    lower = np.column_stack([first, second])
+    upper = lower + (1.0 / n)
+    area, moment = box_surface_measures(body, lower, upper, order=4, samples=4)
+    assert area.sum() == pytest.approx(2.0 * np.pi * 0.05, rel=0.05)
+    # A box far from the circle is skipped without a level-set evaluation.
+    # Without the skip the 1024 boxes take over 50 000 points.
+    assert sum(evaluated) < 20000
+    assert not np.any(area[first > 0.5])
+    assert not np.any(moment[first > 0.5])
+    evaluated.clear()
+    empty_quad = box_surface_quadrature(body, lower[:1], upper[:1], order=2, samples=2)
+    assert not evaluated
+    assert empty_quad[0].size == 0
+    # A candidate is always sampled, even when it lies off the interface.
+    candidate_quad = box_surface_quadrature(
+        body,
+        lower[:1],
+        upper[:1],
+        order=2,
+        samples=2,
+        candidates=np.array([True]),
+    )
+    assert evaluated
+    assert candidate_quad[0].size == 0
 
 
 def test_notch_domain_and_body_touching_domain_face() -> None:

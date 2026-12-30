@@ -1120,6 +1120,43 @@ def _integrate_grouped(
     return fraction, centroid
 
 
+def _possible_surface(
+    body: EmbeddedBody,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    candidates: np.ndarray | None,
+) -> np.ndarray:
+    """Boxes that may hold part of the body's level-set zero surface.
+
+    A box is ruled out when it misses the body's bounds or, with a known
+    Lipschitz constant, when the level set at its centre is larger than the
+    Lipschitz bound over the box (the constant times the half-diagonal); the
+    level set then cannot vanish in the box. ``candidates`` are always kept.
+    """
+    count, ndim = lower.shape
+    keep = np.ones(count, dtype=bool)
+    body_lower = np.asarray(body.lower_bound, dtype=float)
+    body_upper = np.asarray(body.upper_bound, dtype=float)
+    scale = np.maximum(1.0, np.maximum(np.abs(body_lower), np.abs(body_upper)))
+    tolerance = 1e-12 * scale
+    keep &= np.all(lower <= body_upper + tolerance, axis=1)
+    keep &= np.all(upper >= body_lower - tolerance, axis=1)
+    if body.lipschitz is not None:
+        near = np.flatnonzero(keep)
+        if near.size:
+            centre = 0.5 * (lower[near] + upper[near])
+            widths = upper[near] - lower[near]
+            half_diagonal = 0.5 * np.sqrt(np.sum(widths * widths, axis=1))
+            values = body.level_set(centre.T)
+            slack = 1e-12 * float(np.max(scale))
+            keep[near] = (
+                np.abs(values) <= body.lipschitz * half_diagonal * (1.0 + 1e-9) + slack
+            )
+    if candidates is not None:
+        keep |= candidates
+    return keep
+
+
 def _box_surface(
     body: EmbeddedBody,
     lower: np.ndarray,
@@ -1151,6 +1188,13 @@ def _box_surface(
             )
         return np.zeros(lower.shape[0]), np.zeros(lower.shape), empty_none
     count, ndim = lower.shape
+    candidate_array: np.ndarray | None = None
+    if candidates is not None:
+        candidate_array = np.asarray(candidates, dtype=bool)
+        if candidate_array.shape != (count,):
+            raise ValueError(
+                f"candidates must have shape ({count},), got {candidate_array.shape}"
+            )
     if count == 0:
         empty_none = None
         if collect:
@@ -1161,15 +1205,31 @@ def _box_surface(
                 np.zeros(0),
             )
         return np.zeros(0), np.zeros((0, ndim)), empty_none
+    index = np.flatnonzero(_possible_surface(body, lower, upper, candidate_array))
+    if index.size == 0:
+        empty_none = None
+        if collect:
+            empty_none = (
+                np.zeros(0, dtype=np.int64),
+                np.zeros((0, ndim)),
+                np.zeros((0, ndim)),
+                np.zeros(0),
+            )
+        return np.zeros(count), np.zeros((count, ndim)), empty_none
+    lower = lower[index]
+    upper = upper[index]
+    if candidate_array is not None:
+        candidate_array = candidate_array[index]
+    sub_count = index.size
     widths = upper - lower
-    area = np.zeros(count)
-    moment = np.zeros((count, ndim))
+    area = np.zeros(sub_count)
+    moment = np.zeros((sub_count, ndim))
     sample_cells: list[np.ndarray] = []
     sample_points: list[np.ndarray] = []
     sample_normals: list[np.ndarray] = []
     sample_weights: list[np.ndarray] = []
     nodes, weights = _gauss_rule(order)
-    nbox = count
+    nbox = sub_count
     for axis in range(ndim):
         others = [j for j in range(ndim) if j != axis]
         if others:
@@ -1253,16 +1313,11 @@ def _box_surface(
     # Surface patches that end inside a box (sharp corners, truncated arcs,
     # bodies wholly inside a cell) need the transverse Gauss rule split at
     # the edge crossings of the interface.
-    if refine and (flat_cells.size or candidates is not None):
-        active = np.zeros(count, dtype=bool)
+    if refine and (flat_cells.size or candidate_array is not None):
+        active = np.zeros(sub_count, dtype=bool)
         if flat_cells.size:
             active[flat_cells] = True
-        if candidates is not None:
-            candidate_array = np.asarray(candidates, dtype=bool)
-            if candidate_array.shape != (count,):
-                raise ValueError(
-                    f"candidates must have shape ({count},), got {candidate_array.shape}"
-                )
+        if candidate_array is not None:
             active |= candidate_array
         boxes = np.flatnonzero(active)
         raw_breaks = _subbox_edges(
@@ -1351,8 +1406,12 @@ def _box_surface(
                 flat_weights = np.concatenate([flat_weights, sub_quad[3]])
     quadrature: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     if collect:
-        quadrature = (flat_cells, flat_points, flat_normals, flat_weights)
-    return area, moment, quadrature
+        quadrature = (index[flat_cells], flat_points, flat_normals, flat_weights)
+    full_area = np.zeros(count)
+    full_area[index] = area
+    full_moment = np.zeros((count, ndim))
+    full_moment[index] = moment
+    return full_area, full_moment, quadrature
 
 
 def box_surface_measures(

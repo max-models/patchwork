@@ -921,7 +921,7 @@ class DistributedNodes:
                 units = np.ones((1, self.ndim), dtype=np.int64)
             for unit in units:
                 if shared:
-                    here = np.arange(self.cell_span.size)
+                    here = np.arange(self.cell_span.shape[0])
                     relative = spans[:, 0] // unit[0]
                 else:
                     here = np.flatnonzero(np.all(spans == unit, axis=1))

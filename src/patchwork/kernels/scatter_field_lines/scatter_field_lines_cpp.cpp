@@ -27,10 +27,12 @@ void scatter_field_lines(
             line_scatter<DEGREE>(grid, point, (double)values[marker], buffer);
           }
         };
-        // a private grid per thread, only where it is small next to the markers
+        // a private grid per thread where the markers' stencil work pays for it
+        const i64 stencil = 2 * (DEGREE + 1) * (DEGREE + 1);
+        const double work = (double)markers * (double)(stencil + 64);
         if (max_threads() * size > MAX_BUFFER_VALUES)
             chunk(0, markers, field);
         else
-            scatter_private(markers, size, field, size, chunk);
+            scatter_private(markers, size, field, size, chunk, work);
     });
 }

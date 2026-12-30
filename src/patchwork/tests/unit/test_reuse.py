@@ -739,21 +739,22 @@ def _blocks(
     share: float = 0.02,
     **options,
 ) -> tuple[AMRHierarchy, list[np.ndarray]]:
-    """A hierarchy of patches of 4 cells per axis, and its blocks per level.
+    """A hierarchy of aligned patch blocks and its blocks per level.
 
     From ``before`` (the blocks of another one) a ``share`` of the blocks come or go,
     at least one.
     """
     under = np.ones(tuple(n // 2 for n in shape), dtype=bool)
     masks = []
-    for level in range(levels):
+    mesh = AMRHierarchy(base_shape=shape, **options)
+    for level in range(1, levels + 1):
         if before is None:
             mask = rng.random(under.shape) < 0.4
         else:
-            mask = before[level] ^ (rng.random(under.shape) < share)
-            if level == 0:
+            mask = before[level - 1] ^ (rng.random(under.shape) < share)
+            if level == 1:
                 spot = tuple(rng.integers(0, n) for n in under.shape)
-                mask[spot] = not before[level][spot]
+                mask[spot] = not before[level - 1][spot]
         mask &= under
         masks.append(mask)
         # the next level stays away from the edges of this one
@@ -762,12 +763,18 @@ def _blocks(
             for step in (1, -1):
                 inner &= np.roll(mask, step, axis)
         under = inner
-        for axis in range(len(shape)):
-            under = np.repeat(under, 2, axis)
-    mesh = AMRHierarchy(base_shape=shape, **options)
+        for axis, factor in enumerate(mesh.level_ratio(level)):
+            under = np.repeat(under, factor, axis=axis)
     for level, mask in enumerate(masks, start=1):
+        ratio = mesh.level_ratio(level)
         for block in np.argwhere(mask):
-            mesh.add_patch(level, tuple((4 * int(b), 4 * int(b) + 4) for b in block))
+            mesh.add_patch(
+                level,
+                tuple(
+                    (2 * r * int(b), 2 * r * (int(b) + 1))
+                    for b, r in zip(block, ratio, strict=True)
+                ),
+            )
     return mesh, masks
 
 
@@ -839,6 +846,12 @@ NODAL_MOVES = {
     "mapped": (SQUARE, 1, ANNULUS, {}),
     "3D": (CUBE, 1, {}, {}),
     "1D": ((128,), 2, {}, {}),
+    "ratio 3": (SQUARE, 1, {"refinement_ratio": 3}, {}),
+    "ratio (2,3)": (SQUARE, 1, {"refinement_ratio": (2, 3)}, {}),
+    "ratios [2,3]": (SQUARE, 2, {"refinement_ratio": [2, 3]}, {}),
+    "ratios [(2,1),3]": (SQUARE, 2, {"refinement_ratio": [(2, 1), 3]}, {}),
+    "graded ratio 3": (SQUARE, 1, {"refinement_ratio": 3, **GRADED}, {}),
+    "1D ratios [2,3]": ((128,), 2, {"refinement_ratio": [2, 3]}, {}),
 }
 CELL_MOVES = {
     "plain": (SQUARE, 1, {}, {}),
@@ -863,6 +876,12 @@ CELL_MOVES = {
     "3D": (CUBE, 1, {}, {}),
     "3D symmetric": (CUBE, 1, {}, {"coarse_fine": "symmetric"}),
     "1D": ((128,), 2, {}, {}),
+    "ratio 3": (SQUARE, 1, {"refinement_ratio": 3}, {}),
+    "ratio (2,3)": (SQUARE, 1, {"refinement_ratio": (2, 3)}, {}),
+    "ratios [2,3]": (SQUARE, 2, {"refinement_ratio": [2, 3]}, {}),
+    "ratios [(2,1),3]": (SQUARE, 2, {"refinement_ratio": [(2, 1), 3]}, {}),
+    "graded ratio 3": (SQUARE, 1, {"refinement_ratio": 3, **GRADED}, {}),
+    "1D ratios [2,3]": ((128,), 2, {"refinement_ratio": [2, 3]}, {}),
 }
 
 
@@ -930,6 +949,33 @@ def test_moved_patches_give_the_operator_of_a_fresh_solver(
             slack = 1 if len(shape) > 1 else 20
             assert solver.solver.iterations <= fresh.solver.iterations + slack
     assert kept >= 3, "the moves were not reused"
+
+
+@pytest.mark.parametrize("implementation", ["numpy", None])
+@pytest.mark.parametrize("ratio", [3, (2, 3), [2, 3], [(2, 1), 3]])
+def test_moves_take_ratios_per_axis_and_per_level(
+    ratio, implementation: str | None
+) -> None:
+    """Both kernel versions splice meshes whose ratio differs by axis or level."""
+    rng = np.random.default_rng(7)
+    with xp.kernels.use_host_kernel_implementation(implementation):
+        mesh, blocks = _blocks((16, 16), 2, rng, refinement_ratio=ratio)
+        solver = NodalPoisson(mesh, backend="lu")
+        for _ in range(3):
+            mesh, blocks = _blocks((16, 16), 2, rng, blocks, refinement_ratio=ratio)
+            fresh = NodalPoisson(mesh, backend="lu")
+            solver = solver.rebuild(mesh)
+            _assert_same_matrix(solver.matrix, fresh.matrix, str(ratio))
+            source = rng.standard_normal(fresh.nodes.num_nodes)
+            assert _relative(solver.solve(source), fresh.solve(source)) < 1.0e-10
+            count = solver.nodes.cell_lower.shape[0]
+            assert solver.nodes.cell_span.shape == (
+                (count,) if mesh.isotropic else (count, 2)
+            )
+            cells = CellOperator(mesh, backend="lu").cells
+            assert cells.span.shape == (
+                (cells.num_cells,) if mesh.isotropic else (cells.num_cells, 2)
+            )
 
 
 @pytest.mark.parametrize("kind", ["nodal", "cells"])

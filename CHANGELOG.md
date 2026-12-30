@@ -12,6 +12,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella
   domains (circle area and circumference to 1e-5 on the annulus and 1e-3 on Colella at 32
   cells). `CutCellOperator` and `CellOperator(cut_cells=...)` still refuse mapped hierarchies.
+- The compiled `core_disc_map` kernel (C++, CUDA and NumPy) evaluates the point and
+  Jacobian of `CoreDiscMap` and so of `TokamakMap`: `CoreDiscMap.physical` is 4 times faster
+  on the CPU (172 to 42 ns per point of 100,000) and 2 ns on the GPU, the hierarchy's table
+  inversion of physical positions is 1.7 times faster, and a `TableMap` of the tokamak
+  builds 2.2 times faster (68 to 31 ms). The core-disc `jacobian`, `det` and `metric` accept
+  CuPy arrays too.
 - `MillerMap` (`map="miller"`): a Miller D-shaped ring in 2D and its torus in 3D, written as
   one `physical` formula with the derived Jacobian and inverse, registered for files, with a
   second-order Poisson solve and the tutorial "A Miller D-shaped domain".
@@ -189,6 +195,18 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   46 iterations and 5.4 instead of 11.2 ms, and on a refined 64 x 64 annulus 14 instead of
   40 iterations and 10.7 instead of 16.7 ms (median of 5 alternating rounds, setup 47.4 to
   61.9 ms at 128 x 128, no change on isotropic levels or the 3D and tokamak cases).
+- Mapped mass blocks invert the symmetric metric in closed form instead of `np.linalg.inv` and
+  contract the quadrature points with `optimize=True`, and mapped `project` loads sum over the
+  quadrature points before scattering and skip the Jacobian on nodes. On a refined 3D annulus
+  (568 cells) the consistent edge mass falls from 5.1 to 2.2 ms, the face mass from 2.0 to
+  1.6 ms and the node mass from 1.0 to 0.7 ms; `project` of nodes falls from 7.8 to 3.4 ms at
+  order 4 and from 3.7 to 2.8 ms at order 3, of edges from 6.1 to 5.0 ms and of faces from 3.7
+  to 3.2 ms at order 3, with the same values and 2D edge mass from 1.0 to 0.6 ms.
+- `box_surface_quadrature` and `box_surface_measures` skip boxes that cannot hold the
+  interface, using the body bounds and, with a known Lipschitz constant, the level-set bound
+  times the half-diagonal at the box centre; requested candidates are always kept. Cut-cell
+  geometry setup falls from 1.21 to 0.73 s on a 24^3 3D sphere (1.7 times) and from 85.8 to
+  55.8 ms on a 128^2 2D disc (1.5 times) with identical operators and solutions.
 - `interpolate` evaluates its Gauss points and the map's Jacobian in one call per axis
   instead of one Python call per point, and mapped faces take the cofactor column from the
   Jacobian rather than calling `cofactor()`, which formed it twice. On refined 3D meshes with
@@ -396,6 +414,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The table-map inverse starts Newton's method from an interior table sample, so points near the degenerate corners of the core disc and tokamak invert back instead of stalling at a corner where the Jacobian vanishes.
 - `Extruded`, `Torus` and `Shaped` of a map that leaves out its bounds, periodic axes or kinks have those of the unit box.
 - `PolarPoisson.solve(source)` with a natural wall refused neutral sources with a jump or a narrow peak, such as a uniform beam
   less its mean. The net charge is now taken on finer points, with a bound of its error at jumps (`PolarIntegrals.net_charge`).

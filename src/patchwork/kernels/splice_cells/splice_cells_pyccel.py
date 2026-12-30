@@ -9,7 +9,8 @@ def splice_cells(
     old_lattice: "int32[:,:]",  # noqa: F821 -- a Pyccel type
     region: "int[:]",
     base_shape: "int[:]",
-    scale: int,
+    scale: "int[:]",
+    span_width: int,
     numbers: "int[:]",
     new_lower: "int32[:,:]",  # noqa: F821 -- a Pyccel type
     new_span: "int32[:]",  # noqa: F821 -- a Pyccel type

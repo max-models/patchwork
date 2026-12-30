@@ -80,7 +80,8 @@ void deposit_nodes(const double* points, i64 stride, const double* charges, i64 
             }
         }
     };
-    scatter_private(count, num_nodes, charge, num_nodes, chunk);
+    const double work = (double)count * (double)(corners + 32 * NDIM);
+    scatter_private(count, num_nodes, charge, num_nodes, chunk, work);
 }
 
 }  // namespace patchwork_grid

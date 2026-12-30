@@ -225,6 +225,28 @@ def test_the_table_inverse_reports_failures_and_freezes_converged_points() -> No
     )
 
 
+def test_the_table_inverse_reaches_a_singular_corner() -> None:
+    """Points near the four degenerate corners invert back, in both kernels."""
+    logical = np.array(
+        [
+            [0.9734602747664127, 0.01, 0.99, 0.02, 0.98],
+            [0.9705587631326238, 0.02, 0.01, 0.99, 0.97],
+        ]
+    )
+    corners = (
+        logical,
+        1.0 - logical,
+        np.stack([logical[0], 1.0 - logical[1]]),
+        np.stack([1.0 - logical[0], logical[1]]),
+    )
+    points = np.concatenate(corners, axis=1)
+    for implementation in ("numpy", "cpp"):
+        with xp.kernels.use_host_kernel_implementation(implementation):
+            table = TableMap(CoreDiscMap(2), cells=(24, 24))
+            back = table.inverse(table.physical(tuple(points)))
+            np.testing.assert_allclose(np.stack(back), points, rtol=0, atol=1e-10)
+
+
 def test_the_numpy_and_cpp_kernels_agree() -> None:
     table = TableMap(DShapedRing(), cells=(32, 64), lookup_size=32)
     points = sample_points(table, 300)

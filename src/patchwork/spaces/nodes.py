@@ -637,22 +637,23 @@ class CompositeNodes:
         # the new cells' corners: the distinct ones in the order of the numbering
         self.cell_lower, self.cell_span = lower, span
         keys, inverse = np.unique(self._corner_keys(slice(None)), return_inverse=True)
-        cells, corners = old.cell_corners.shape[0] + span.size, 2**self.ndim
+        cells, corners = old.cell_corners.shape[0] + span.shape[0], 2**self.ndim
         nodes = old.num_nodes + keys.size
         shape = tuple(int(n) + 1 for n in self._cells)
         points = np.empty((keys.size, self.ndim), dtype=old.lattice.dtype)
         for axis, values in enumerate(np.unravel_index(keys, shape)):
             points[:, axis] = values
         integer = np.dtype(index_type(nodes))
+        span_width = 1 if old.cell_span.ndim == 1 else old.cell_span.shape[1]
         self.cell_lower = np.empty((cells, self.ndim), dtype=np.int32)
-        self.cell_span = np.empty(cells, dtype=np.int32)
+        self.cell_span = np.empty((cells, *old.cell_span.shape[1:]), dtype=np.int32)
         self.cell_patch = np.empty(cells, dtype=np.int32)
         self.cell_corners = np.empty((cells, corners), dtype=integer)
         self.lattice = np.empty((nodes, self.ndim), dtype=old.lattice.dtype)
         change.to_new = np.empty(old.num_nodes, dtype=np.int64)
-        change.cells_old = np.empty(old.cell_span.size, dtype=np.int64)
-        change.cells_new = np.empty(old.cell_span.size, dtype=np.int64)
-        came = np.empty(span.size, dtype=np.int64)
+        change.cells_old = np.empty(old.cell_span.shape[0], dtype=np.int64)
+        change.cells_new = np.empty(old.cell_span.shape[0], dtype=np.int64)
+        came = np.empty(span.shape[0], dtype=np.int64)
         counts = np.empty(3, dtype=np.int64)
         run: Any = splice_cells.kernel
         kinds = {old.cell_corners.dtype, integer, old.lattice.dtype}
@@ -660,21 +661,22 @@ class CompositeNodes:
             run = splice_cells_numpy.splice_cells
         run(
             old.cell_lower,
-            old.cell_span,
+            old.cell_span.reshape(-1),
             old.cell_patch,
             old.cell_corners,
             old.lattice,
             move.region.astype(np.int64).reshape(-1),
             np.array(move.region.shape, dtype=np.int64),
-            move.ratio**move.finest,
+            np.array(move.level_scale(move.finest), dtype=np.int64),
+            span_width,
             move.new_numbers(),
             lower,
-            span,
+            span.reshape(-1),
             patch,
             points,
             inverse.reshape(-1, corners).astype(np.int64),
             self.cell_lower,
-            self.cell_span,
+            self.cell_span.reshape(-1),
             self.cell_patch,
             self.cell_corners,
             self.lattice,
