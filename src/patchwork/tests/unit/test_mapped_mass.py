@@ -528,6 +528,79 @@ def test_a_non_orthogonal_cell_operator_converges_on_coarse_fine_faces() -> None
     assert errors[0] / errors[1] > 3.5
 
 
+@pytest.mark.parametrize("ratio", [3, (2, 4)], ids=["3", "2x4"])
+def test_a_non_orthogonal_cell_operator_converges_with_other_refinement_ratios(
+    ratio: int | tuple[int, int],
+) -> None:
+    """Ratio 3 and a per-axis (2, 4) patch keep second order on the Colella map."""
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(0.7 * x + 0.3 * y)
+
+    def source(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return ((0.7**2 + 0.3**2) + 1.0) * exact(x, y)
+
+    x_ratio, y_ratio = (ratio, ratio) if isinstance(ratio, int) else ratio
+    errors = []
+    for n in (6, 12):
+        mesh = AMRHierarchy(
+            (n, n),
+            ((0.0, 1.0), (0.0, 1.0)),
+            refinement_ratio=ratio,
+            map="colella",
+        )
+        mesh.add_patch(
+            level=1,
+            box=(
+                (x_ratio * (n // 3), x_ratio * (2 * n // 3)),
+                (y_ratio * (n // 3), y_ratio * (2 * n // 3)),
+            ),
+        )
+        faces = {f"{a}_{e}": Dirichlet(exact) for a in "xy" for e in ("lower", "upper")}
+        solver = CellOperator(mesh, reaction=1.0, faces=faces, backend="lu")
+        assert np.array_equal(np.unique(solver.cells.level), [0, 1])
+        points = solver.cells.centers
+        difference = solver.solve(source) - exact(points[:, 0], points[:, 1])
+        volumes = solver.cells.volumes
+        errors.append(np.sqrt(np.sum(difference**2 * volumes) / volumes.sum()))
+    assert errors[0] / errors[1] > 3.5
+
+
+def test_a_non_orthogonal_cell_operator_reuses_geometry(monkeypatch) -> None:
+    """A new coefficient and a fresh operator reuse the face geometry."""
+    from patchwork.solvers.cell_operator import CellOperator as Operator
+
+    calls = 0
+    original = Operator._build_nonorthogonal_geometry
+
+    def counting(self):
+        nonlocal calls
+        calls += 1
+        return original(self)
+
+    monkeypatch.setattr(Operator, "_build_nonorthogonal_geometry", counting)
+
+    def exact(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sin(0.7 * x + 0.3 * y)
+
+    mesh = AMRHierarchy((8, 8), map="colella")
+    faces = {f"{a}_{e}": Dirichlet(exact) for a in "xy" for e in ("lower", "upper")}
+    solver = Operator(mesh, reaction=1.0, faces=faces, backend="lu")
+    assert calls == 1
+    solver.set_diffusion(2.0)
+    assert calls == 1
+    other = Operator(mesh, diffusion=2.0, reaction=1.0, faces=faces, backend="lu")
+    assert calls == 1
+    fresh = Operator(mesh, diffusion=2.0, reaction=1.0, faces=faces, backend="lu")
+    assert calls == 1
+    np.testing.assert_allclose(
+        solver.matrix.toarray(), fresh.matrix.toarray(), atol=1e-13
+    )
+    np.testing.assert_allclose(
+        other.matrix.toarray(), fresh.matrix.toarray(), atol=1e-13
+    )
+
+
 def test_a_non_orthogonal_cell_operator_takes_periodic_coarse_fine_faces() -> None:
     """The periodic seam and the refined patch meet on the square ring."""
 
