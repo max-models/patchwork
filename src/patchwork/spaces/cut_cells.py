@@ -41,6 +41,34 @@ from patchwork.spaces.cells import CompositeCells
 from patchwork.spaces.leaves import span_along
 
 
+def _logical_lipschitz(
+    body: EmbeddedBody,
+    mapping: Any,
+    lower: tuple[float, ...],
+    upper: tuple[float, ...],
+) -> float | None:
+    """Lipschitz bound of the physical level set pulled back to logical space.
+
+    The gradient of ``level_set(F(x))`` is ``DF(x)^T grad level_set``, so its
+    norm is bounded by the physical Lipschitz constant times the largest
+    Frobenius norm of the map's Jacobian over the logical domain. The maximum
+    is sampled on a fine grid and doubled to cover peaks between samples; an
+    overestimated bound only keeps more boxes in the exact integration.
+    """
+    if body.lipschitz is None:
+        return None
+    count = 65 if body.ndim == 2 else 11
+    axes = [np.linspace(lo, hi, count) for lo, hi in zip(lower, upper, strict=True)]
+    grids = np.meshgrid(*axes, indexing="ij")
+    coordinates = tuple(grid.ravel() for grid in grids)
+    jacobian = np.asarray(mapping.jacobian(coordinates), dtype=float)
+    jacobian = jacobian.reshape(body.ndim, body.ndim, -1)
+    largest = float(np.max(np.sqrt(np.sum(jacobian * jacobian, axis=(0, 1)))))
+    if not np.isfinite(largest) or largest <= 0.0:
+        return None
+    return 2.0 * float(body.lipschitz) * largest
+
+
 class _LogicalBody(EmbeddedBody):
     """A physical body pulled back to the logical coordinates of a map."""
 
@@ -56,9 +84,7 @@ class _LogicalBody(EmbeddedBody):
             if points.shape[1] == 0:
                 return np.zeros_like(points)
             mapped = mapping.physical(tuple(points[axis] for axis in range(body.ndim)))
-            return np.stack(
-                [np.asarray(value, dtype=float) for value in mapped], axis=0
-            )
+            return np.stack(mapped, axis=0)
 
         def contains(points: np.ndarray) -> np.ndarray:
             return body.contains_points(physical(points))
@@ -68,14 +94,36 @@ class _LogicalBody(EmbeddedBody):
             if body.has_level_set
             else None
         )
+        self._physical_body = body
+        self._logical_mapping = mapping
         super().__init__(
             body.ndim,
             lower,
             upper,
             contains,
             level_set=level,
-            lipschitz=None,
+            lipschitz=_logical_lipschitz(body, mapping, lower, upper),
         )
+
+    def _logical_to_physical(self, points: np.ndarray) -> np.ndarray:
+        mapped = self._logical_mapping.physical(
+            tuple(points[axis] for axis in range(self.ndim))
+        )
+        return np.stack(mapped, axis=0)
+
+    def level_set(self, points: Any) -> np.ndarray:
+        """Signed level-set values at logical points, negative inside."""
+        points = self._check_points(points)
+        if points.shape[1] == 0:
+            return np.zeros(0, dtype=float)
+        return self._physical_body.level_set(self._logical_to_physical(points))
+
+    def contains_points(self, points: Any) -> np.ndarray:
+        """Whether the physical body contains the given logical points."""
+        points = self._check_points(points)
+        if points.shape[1] == 0:
+            return np.zeros(0, dtype=bool)
+        return self._physical_body.contains_points(self._logical_to_physical(points))
 
 
 def _radial_midpoint(first: np.ndarray, second: np.ndarray) -> np.ndarray:
