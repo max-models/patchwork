@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import methodcard.export as mc_export
 import methodcard.testing as mc_testing
+import pytest
 from methodcard.registry import entries
 
 mc_testing.load("patchwork")
@@ -36,7 +37,18 @@ def _field_export(package: str, paths: list) -> dict:
     return cards
 
 
-mc_testing.entries = _field_entries  # type: ignore[assignment]
-mc_export.export = _field_export  # type: ignore[assignment]
+def _only_fields(patch: pytest.MonkeyPatch) -> None:
+    patch.setattr(mc_testing, "entries", _field_entries)
+    patch.setattr(mc_export, "export", _field_export)
 
-TestMethodCards = mc_testing.method_suite("patchwork")
+
+# only while this suite is made and while its tests run: left in place, the suite of the
+# whole package, collected after this file, would lose the cards of the other modules
+with pytest.MonkeyPatch.context() as _patch:
+    _only_fields(_patch)
+    TestMethodCards = mc_testing.method_suite("patchwork")
+
+
+@pytest.fixture(autouse=True)
+def _field_cards(monkeypatch: pytest.MonkeyPatch) -> None:
+    _only_fields(monkeypatch)
