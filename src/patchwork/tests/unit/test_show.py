@@ -22,9 +22,9 @@ TURN = 2.0 * np.pi
 @pytest.fixture(autouse=True)
 def quiet(monkeypatch):
     """No browser opens for a 3D domain."""
-    import plotly.io
+    import plotly.graph_objects as go
 
-    monkeypatch.setattr(plotly.io.renderers, "default", "json")
+    monkeypatch.setattr(go.Figure, "show", lambda self: None)
     yield
     plt.close("all")
 
