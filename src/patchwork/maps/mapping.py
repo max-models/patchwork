@@ -431,6 +431,25 @@ class CoordinateMap:
         cofactor_values = self.cofactor(logical) if cofactor else None
         return determinant, metric_values, inverse_values, cofactor_values
 
+    def show(self, **options: Any) -> Any:
+        """Draw the domain in physical space, with lines of constant logical coordinates.
+
+        A 2D domain is a Matplotlib figure, a 3D one a Plotly surface to rotate, a torus
+        open for a quarter. The options are those of
+        ``plasma_plots.mapped_domains.plot_mapped_domain``: ``cells`` (how many lie between
+        the lines), ``cut`` (the logical ranges left out, ``None`` for nothing), ``title``,
+        ``ax``, ``backend``. Returns its ``PlotResult``, to ``save``. Needs the ``plot``
+        extra. `AMRHierarchy.show` draws the cells of a mesh.
+
+        Examples:
+        --------
+        >>> TokamakMap(3).show()
+        >>> TokamakMap(3).show(cut={"zeta": (0.0, 1.6)}).save("tokamak.html")
+        """
+        from patchwork._show import show  # noqa: PLC0415
+
+        return show(self, **options)
+
 
 class IdentityMap(CoordinateMap):
     """The map that leaves the coordinates unchanged: the Cartesian hierarchy."""

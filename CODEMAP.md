@@ -152,6 +152,7 @@ Mesh (`src/patchwork/mesh/`):
   one rank adds in the flat field, the GPU with an `mpiarray.IndexPlan`.
 - `FluxRegister` (`mesh/reflux.py`): `update`, `reflux`, `reset`.
 - `graded_nodes` (`mesh/grading.py`), `plot_patches` (`mesh/plotting.py`).
+- `CoordinateMap.show`, `AMRHierarchy.show` (`_show.py`): the domain or the cells in physical space, drawn by plasma-plots.
 - `Line` (`mesh/line.py`): `graded_toward`, `from_tags`.
 - `EmbeddedBody`, `from_simgeometry`, `implicit_body`, `membership_body`, `embedded_body`,
   `measure_boxes` (`mesh/embedded.py`): embedded bodies (simgeometry shapes, signed level-set

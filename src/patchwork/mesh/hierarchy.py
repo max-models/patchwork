@@ -2464,6 +2464,30 @@ class AMRHierarchy:
             root=root,
         )
 
+    def show(self, field: str | None = None, **options: Any) -> Any:
+        """Draw the cells of all patches in physical space, colored by ``field`` or by level.
+
+        Coarse cells below a finer patch are left out. A 2D hierarchy is a Matplotlib
+        figure, a 3D one a Plotly surface to rotate, a torus open for a quarter. A field on
+        nodes, faces or edges is shown as its mean over each cell. The options are those of
+        ``plasma_plots.mapped_domains.plot_mapped_domain``: ``component``, ``cmap``,
+        ``clim``, ``cut`` (the logical ranges left out, ``None`` for nothing), ``grid`` (the
+        most lines along an axis), ``title``, ``ax``, ``backend``. Returns its
+        ``PlotResult``, to ``save``. Needs the ``plot`` extra. For a very large mesh write
+        the patches with ``plasma_data.write_vtk``; `plot_patches` draws in logical
+        coordinates, and a line plot in 1D.
+
+        Collective, like `gather`: rank 0 draws.
+
+        Examples:
+        --------
+        >>> mesh.show()
+        >>> mesh.show("phi", cmap="RdBu_r").save("phi.html")
+        """
+        from patchwork._show import show  # noqa: PLC0415
+
+        return show(self, field, **options)
+
     def corners(self) -> np.ndarray:
         """The lower and the upper corner of every patch, an ``(n, 2 ndim)`` array.
 
