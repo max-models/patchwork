@@ -25,5 +25,6 @@ void scatter_line_1d(
             buffer[line.right_node(left)] += fraction * value;
         }
     };
-    scatter_private(positions_shape[0], field_shape[0], field, field_shape[0], chunk);
+    const double work = (double)positions_shape[0] * (2.0 + 32.0);
+    scatter_private(positions_shape[0], field_shape[0], field, field_shape[0], chunk, work);
 }
