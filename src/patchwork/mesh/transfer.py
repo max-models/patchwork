@@ -254,13 +254,13 @@ def _minmod(*values: np.ndarray) -> np.ndarray:
     },
     assumptions=(
         "cell-centered fields; the volume-weighted mean of the fine cells of a coarse cell is its value",
-        "no new extrema (a positive density stays positive); a linear field is reproduced away from walls",
+        "no new extrema (a positive density stays positive); a linear field is reproduced away from walls, also on a graded axis",
     ),
     references=(
         "[van Leer, J. Comput. Phys. 23, 276 (1977)](https://doi.org/10.1016/0021-9991(77)90095-X): the monotonized central limiter",
     ),
 )
-def conservative_from_below(values: Any, offsets: Any) -> Any:
+def conservative_from_below(values: Any, offsets: Any, distances: Any = None) -> Any:
     """Fine cells from the coarse cells they lie in and the limited slopes there.
 
     Each fine cell takes the value of its coarse cell plus a slope along each axis times
@@ -270,13 +270,16 @@ def conservative_from_below(values: Any, offsets: Any) -> Any:
     slope can undershoot (go negative) on the side without a neighbour. So the fine cells of a coarse cell average to its value
     (weighted by their volumes in r–z and on a mapped hierarchy, whose offsets are
     measured from the coarse cell's volume-weighted centre), no new extrema appear, and a
-    linear field is reproduced away from walls (on a graded axis, where the coarse
-    neighbours have the coarse cell's size: the slope is per coarse cell).
+    linear field is reproduced away from walls (also on a graded axis, where the slopes
+    use the physical distances of the coarse centres).
 
     Args:
         values: Per fine cell, the coarse cell, then its neighbours below and above along
             each axis (the coarse cell again where there is none): ``(n, 1 + 2 ndim)``.
         offsets: The offsets along each axis, in coarse cells, ``(n, ndim)``.
+        distances: Optional ``(below, above)``, each ``(n, ndim)``: the distances from the
+            coarse cell's centre to those of its neighbours along each axis, in units of
+            its own width along that axis. ``None`` (or 1) on a uniform axis.
 
     Returns:
         The values of the fine cells.
@@ -286,6 +289,10 @@ def conservative_from_below(values: Any, offsets: Any) -> Any:
     for axis in range(offsets.shape[1]):
         up = values[:, 2 + 2 * axis] - centre
         down = centre - values[:, 1 + 2 * axis]
+        if distances is not None:
+            below, above = distances
+            up = up / np.where(above[:, axis] > 0.0, above[:, axis], 1.0)
+            down = down / np.where(below[:, axis] > 0.0, below[:, axis], 1.0)
         slope = _minmod(2.0 * up, 2.0 * down, 0.5 * (up + down))
         result += slope * offsets[:, axis]
     return result
@@ -321,6 +328,40 @@ def _offsets(hierarchy: AMRHierarchy, level: int, index: Index) -> np.ndarray:
         steps = (local + 0.5) / ratio - 0.5
         offsets -= (volumes @ steps) / volumes.sum(axis=1, keepdims=True)
     return offsets
+
+
+def _slope_distances(
+    hierarchy: AMRHierarchy, level: int, index: Index
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """The distances of the coarse centres around the fine cells, in coarse widths.
+
+    On a graded axis the coarse cells differ in size, so the difference of the two
+    coarse neighbours over their two distances (not over one coarse cell) is the slope.
+    ``None`` when no axis is graded; otherwise ``(below, above)``, each ``(n, ndim)``.
+    """
+    if not hierarchy.graded:
+        return None
+    shape = index[0].shape
+    below = np.ones((shape[0], hierarchy.ndim))
+    above = np.ones_like(below)
+    for axis in range(hierarchy.ndim):
+        if hierarchy.axis_nodes[axis] is None:
+            continue
+        ratio = hierarchy.level_ratio(level)[axis]
+        parent = index[axis] // ratio
+        widths = np.diff(
+            np.asarray(hierarchy.node_positions(level - 1, axis), dtype=float)
+        )
+        count = widths.size
+        here = np.clip(parent, 0, count - 1)
+        low = np.clip(parent - 1, 0, count - 1)
+        high = np.clip(parent + 1, 0, count - 1)
+        own = widths[here]
+        # the distance between two neighbouring cell centres is half the sum of their
+        # widths on a graded axis (the nodes are shared)
+        below[:, axis] = 0.5 * (own + widths[low]) / own
+        above[:, axis] = 0.5 * (own + widths[high]) / own
+    return below, above
 
 
 def _stencil(
@@ -379,6 +420,7 @@ class _Fill:
     stencil: np.ndarray
     weights: np.ndarray | None
     offsets: np.ndarray | None
+    distances: tuple[np.ndarray, np.ndarray] | None = None
 
 
 @dataclass
@@ -457,10 +499,11 @@ class _Geometry:
         stencil, factors = _stencil(self._points, level - 1, where, self._conservative)
         columns = np.stack([buffer.number(patch, at) for at in stencil], axis=1)
         available = holder[columns] >= 0
-        weights = offsets = None
+        weights = offsets = distances = None
         if self._conservative:
             instead = columns[:, :1]
             offsets = _offsets(self._new, level, where)
+            distances = _slope_distances(self._new, level, where)
         else:
             # without the missing coarse points, renormalised; the coarse cell under a
             # fine one is always there (`AMRHierarchy.add_patch`), so the sum is positive
@@ -485,6 +528,7 @@ class _Geometry:
             slot[columns],
             weights,
             offsets,
+            distances,
         )
 
     def _rows(self, level: int, new: tuple, old: tuple, coarse: tuple) -> _Rows:
@@ -597,6 +641,9 @@ class _Transfer:
             xp.asarray(read[fill.stencil[row]].astype(np.intp)),
             None if fill.weights is None else xp.asarray(fill.weights[row]),
             None if fill.offsets is None else xp.asarray(fill.offsets[row]),
+            None
+            if fill.distances is None
+            else tuple(xp.asarray(each[row]) for each in fill.distances),
         )
 
     def __init__(
@@ -677,17 +724,18 @@ class _Transfer:
                 plan.execute([source, target], [target, coarse])
             if fill is None:
                 continue
-            places, stencil, weights, offsets = fill
+            places, stencil, weights, offsets, distances = fill
             # a point's components are next to each other
             into = target.reshape(-1, components)
             coarse = coarse.reshape(-1, components)
             for component in range(components):
                 values = coarse[:, component][stencil]
-                into[places, component] = (
-                    _weighted_sum(values, weights)
-                    if offsets is None
-                    else conservative_from_below(values, offsets)
-                )
+                if offsets is None:
+                    into[places, component] = _weighted_sum(values, weights)
+                else:
+                    into[places, component] = conservative_from_below(
+                        values, offsets, distances
+                    )
 
 
 @sp.profile("patchwork.regrid_transfer", tags=PROFILE_TAGS)
