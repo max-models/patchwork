@@ -42,6 +42,7 @@ src/patchwork/
                          kernels and a Newton inverse from a lookup grid
     fast_inverse.py      FastInverse: what a hierarchy inverts a map with, its table corrected by the map after table_after points
     table.hpp            the shared host/device table evaluation, DF^-1, geometry and Newton inverse header
+    formulas.hpp         the shared host/device formulas of the built-in 2D maps (F alone), of `kernels/map_points`
     core_disc.hpp        the shared host/device core-disc point and Jacobian header of `kernels/core_disc_map`
     spline.hpp           the shared host/device cubic tensor-product B-spline header of `kernels/spline_map_eval`
   time.py                TimeStepper, AmrLevel: AMR time stepping with subcycling, time-interpolated

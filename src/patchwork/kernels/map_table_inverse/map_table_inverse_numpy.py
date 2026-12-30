@@ -60,8 +60,15 @@ def map_table_inverse(
     periodic_x: int,
     periodic_y: int,
     max_steps: int,
+    into_box: int,
+    upper_x: float,
+    upper_y: float,
 ) -> None:
-    """Invert the table at the physical positions into logical, reporting failures."""
+    """Invert the table at the physical positions into logical, reporting failures.
+
+    With ``into_box`` the points are clipped to the box, and those that failed or are not
+    finite count as failed and lie at its lower corner.
+    """
     x = np.asarray(positions[0], dtype=float)
     y = np.asarray(positions[1], dtype=float)
     finite = np.isfinite(x) & np.isfinite(y)
@@ -69,6 +76,9 @@ def map_table_inverse(
     logical[0] = nan
     logical[1] = nan
     failed[:] = 0
+    if into_box:
+        logical[0], logical[1] = lower_x, lower_y
+        failed[~finite] = 1
     if not finite.any():
         return
     chosen = np.flatnonzero(finite)
@@ -136,3 +146,9 @@ def map_table_inverse(
     logical[0, chosen] = lower_x + s / inverse_hx
     logical[1, chosen] = lower_y + t / inverse_hy
     failed[chosen[active]] = 1
+    if into_box:
+        for values, lower, upper in zip(
+            logical, (lower_x, lower_y), (upper_x, upper_y), strict=True
+        ):
+            values[failed != 0] = lower
+            np.clip(values, lower, upper, out=values)

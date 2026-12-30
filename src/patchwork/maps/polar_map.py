@@ -15,7 +15,7 @@ import cunumpy as xp
 import numpy as np
 from methodcard import method
 
-from patchwork.maps.mapping import CoordinateMap, Shaped
+from patchwork.maps.mapping import CoordinateMap, Shaped, compiled_points
 
 __all__ = ["PolarDiscMap", "PolarSplineMap", "polar_disc"]
 
@@ -109,13 +109,12 @@ class PolarDiscMap(CoordinateMap):
                 )
         return parts[0], parts[1], parts[2] / self.cell_size, parts[3] / self.cell_size
 
+    def _formula(self) -> tuple[str, Any]:
+        return "polar_disc", (self.num_angle, self.degree, *self.circle.ravel())
+
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         r"""The point $(s\,v_c, s\,v_s)$ of the disc."""
-        module = xp.get_array_module(*logical)
-        logical = tuple(real_values(module, values) for values in logical)
-        s = logical[0]
-        vc, vs, _, _ = self._circle(logical[1])
-        return s * vc, s * vs
+        return compiled_points(self._formula(), logical)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         r"""$DF$ at the logical points: ``(2, 2) + shape``; singular at $s = 0$."""

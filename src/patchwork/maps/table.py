@@ -615,8 +615,12 @@ class TableMap(CoordinateMap):
             )
         return result
 
-    def _invert(self, positions: Any) -> tuple[Any, Any]:
-        """The logical points ``(2, N)`` of physical ones, and which have failed (int32)."""
+    def _invert(self, positions: Any, into_box: bool = False) -> tuple[Any, Any]:
+        """The logical points ``(2, N)`` of physical ones, and which have failed (int32).
+
+        ``into_box`` clips them to the box, for a map that is defined only there, and counts
+        points that are not finite as failed.
+        """
         module = xp.get_array_module(positions)
         count = positions.shape[1]
         logical = module.empty((2, count), dtype=float)
@@ -646,6 +650,9 @@ class TableMap(CoordinateMap):
                 periodic_x,
                 periodic_y,
                 int(self.max_newton_steps),
+                int(into_box),
+                self._bounds[0][1],
+                self._bounds[1][1],
             )
         return logical, failed
 
