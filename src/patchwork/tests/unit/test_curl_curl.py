@@ -157,6 +157,29 @@ def test_face_and_edge_masses_reproduce_the_cell_coefficients() -> None:
     assert np.abs(given.solve(load) - reference.solve(load)).max() < 1e-12
 
 
+def test_a_uniform_beta_reuses_the_edge_mass(monkeypatch) -> None:
+    from patchwork.spaces.edges import CompositeEdges
+
+    calls: list[bool] = []
+    mass = CompositeEdges.mass
+
+    def counted(self, *args, **kwargs):
+        calls.append(kwargs.get("weight") is not None)
+        return mass(self, *args, **kwargs)
+
+    monkeypatch.setattr(CompositeEdges, "mass", counted)
+    CurlCurl(cube(4), beta=2.0)
+    assert calls == [False]
+    calls.clear()
+    CurlCurl(cube(4), beta=lambda x, y, z: 1.0 + x)
+    assert calls == [False, True]
+    monkeypatch.setattr(CompositeEdges, "mass", mass)
+    plain = CurlCurl(cube(4), beta=3.0)
+    edges = plain.edges
+    given = CurlCurl(cube(4), edge_mass=3.0 * edges.mass(), edges=edges)
+    assert abs(plain.matrix - given.matrix).max() < 1e-12
+
+
 def test_fixed_edges_are_held_at_zero() -> None:
     plain = CurlCurl(cube(4), beta=1.0)
     edges = plain.edges

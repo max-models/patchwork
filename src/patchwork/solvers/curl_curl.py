@@ -406,7 +406,17 @@ class CurlCurl:
         )
         self._beta_zero = not np.any(beta_cells) and (extra is None or not extra.nnz)
         if np.any(beta_cells):
-            operator = operator + edges.mass(lumped, weight=beta_cells, metric=metric)
+            uniform = bool(np.all(beta_cells == beta_cells[0]))
+            if uniform:
+                # a constant beta scales the edge mass already assembled above
+                if beta_cells[0] == 1.0:
+                    operator = operator + self._edge_mass
+                else:
+                    operator = operator + beta_cells[0] * self._edge_mass
+            else:
+                operator = operator + edges.mass(
+                    lumped, weight=beta_cells, metric=metric
+                )
         if extra is not None:
             operator = operator + extra
         if gauge:
