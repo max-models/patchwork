@@ -25,6 +25,8 @@ from typing import Any, TypeVar
 import cunumpy as xp
 import numpy as np
 
+from patchwork.kernels.core_disc_map import kernel as _core_disc_map
+
 
 def _declared_bounds(mapping: Any, ndim: int) -> tuple[tuple[float, float], ...]:
     """The logical bounds of a map, the unit box when it declares none."""
@@ -1015,48 +1017,31 @@ class CoreDiscMap(CoordinateMap):
         fv_y = (1 - s) * left_dy + s * right_dy + (top_y - bottom_y - ty) / (1 + c)
         return x, y, fu_x, fu_y, fv_x, fv_y
 
-    def _in_plane(self, logical: tuple[Any, ...]) -> tuple[np.ndarray, ...]:
+    def _in_plane(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The in-plane point and Jacobian: ``x``, ``y`` and ``DF`` with respect to the logical axes."""
-        xi = np.asarray(logical[0], dtype=float)
-        eta = np.asarray(logical[1], dtype=float)
-        shape = np.broadcast_shapes(*(np.shape(values) for values in logical))
-        u = np.broadcast_to(2.0 * xi - 1.0, shape).reshape(-1)
-        v = np.broadcast_to(2.0 * eta - 1.0, shape).reshape(-1)
-        size = u.size
-        c = self.core
-        x = np.zeros(size)
-        y = np.zeros(size)
-        jac = np.zeros((2, 2, size))
-        inside = (np.abs(u) <= c) & (np.abs(v) <= c)
-        scale = self.half_side / c
-        x[inside], y[inside] = scale * u[inside], scale * v[inside]
-        jac[0, 0, inside] = jac[1, 1, inside] = 2.0 * scale
-        done = inside.copy()
-        tolerance = 1e-12
-        for quarter in range(4):
-            cq, sq = np.cos(-quarter * 0.5 * np.pi), np.sin(-quarter * 0.5 * np.pi)
-            ur, vr = cq * u - sq * v, sq * u + cq * v
-            block = (
-                ~done
-                & (ur >= c - tolerance)
-                & (ur <= 1.0 + tolerance)
-                & (vr >= -c - tolerance)
-                & (vr <= 1.0 + tolerance)
+        module = xp.get_array_module(*logical)
+        values = [module.asarray(value, dtype=float) for value in logical]
+        broadcast = module.broadcast_arrays(*values)
+        shape = tuple(int(length) for length in broadcast[0].shape)
+        positions = module.stack([value.ravel() for value in broadcast])
+        positions = xp.kernels.as_kernel_array(positions, like=positions, dtype=float)
+        count = positions.shape[1]
+        point = module.empty((2, count), dtype=float)
+        jacobian = module.empty((4, count), dtype=float)
+        if count:
+            _core_disc_map(
+                positions,
+                point,
+                jacobian,
+                self.core,
+                self.half_side,
+                self.radius,
             )
-            if not block.any():
-                continue
-            px, py, fux, fuy, fvx, fvy = self._right(ur[block], vr[block])
-            back_c, back_s = cq, -sq
-            x[block] = back_c * px - back_s * py
-            y[block] = back_s * px + back_c * py
-            right = np.array([[fux, fvx], [fuy, fvy]])
-            rotate = np.array([[back_c, -back_s], [back_s, back_c]])
-            forward = np.array([[cq, -sq], [sq, cq]])
-            jac[:, :, block] = 2.0 * np.einsum(
-                "ij,jk...,kl->il...", rotate, right, forward
-            )
-            done |= block
-        return x.reshape(shape), y.reshape(shape), jac.reshape((2, 2) + shape)
+        return (
+            point[0].reshape(shape),
+            point[1].reshape(shape),
+            jacobian.reshape((2, 2) + shape),
+        )
 
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         """The point of the disc."""
@@ -1070,12 +1055,13 @@ class CoreDiscMap(CoordinateMap):
         edge mass) is not defined there; a corner node is evaluated just inside, and
         every other point exactly.
         """
-        x = np.asarray(logical[0], dtype=float)
-        y = np.asarray(logical[1], dtype=float)
+        module = xp.get_array_module(*logical)
+        x = module.asarray(logical[0], dtype=float)
+        y = module.asarray(logical[1], dtype=float)
         edge = 0.5 * (1.0 - self.corner_margin)
-        corner = (np.abs(x - 0.5) > edge) & (np.abs(y - 0.5) > edge)
-        x = np.where(corner, 0.5 + np.clip(x - 0.5, -edge, edge), x)
-        y = np.where(corner, 0.5 + np.clip(y - 0.5, -edge, edge), y)
+        corner = (module.abs(x - 0.5) > edge) & (module.abs(y - 0.5) > edge)
+        x = module.where(corner, 0.5 + module.clip(x - 0.5, -edge, edge), x)
+        y = module.where(corner, 0.5 + module.clip(y - 0.5, -edge, edge), y)
         return (x, y)
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:

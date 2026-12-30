@@ -12,6 +12,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella
   domains (circle area and circumference to 1e-5 on the annulus and 1e-3 on Colella at 32
   cells). `CutCellOperator` and `CellOperator(cut_cells=...)` still refuse mapped hierarchies.
+- The compiled `core_disc_map` kernel (C++, CUDA and NumPy) evaluates the point and
+  Jacobian of `CoreDiscMap` and so of `TokamakMap`: `CoreDiscMap.physical` is 4 times faster
+  on the CPU (172 to 42 ns per point of 100,000) and 2 ns on the GPU, the hierarchy's table
+  inversion of physical positions is 1.7 times faster, and a `TableMap` of the tokamak
+  builds 2.2 times faster (68 to 31 ms). The core-disc `jacobian`, `det` and `metric` accept
+  CuPy arrays too.
 - `MillerMap` (`map="miller"`): a Miller D-shaped ring in 2D and its torus in 3D, written as
   one `physical` formula with the derived Jacobian and inverse, registered for files, with a
   second-order Poisson solve and the tutorial "A Miller D-shaped domain".
