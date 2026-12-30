@@ -2746,7 +2746,10 @@ class NodalPoisson:
             else:
                 self._warn_of_the_host()
                 solution = xp.to_cupy(self.solver.solve(xp.to_numpy(right_hand_side)))
-            potential[device.array("unknowns", self._unknowns)] = solution
+            if self._unknown_slice is not None:
+                potential[self._unknown_slice] = solution
+            else:
+                potential[device.array("unknowns", self._unknowns)] = solution
         if self._has_hanging:
             assert self._reduction_rows is not None
             if self._hanging is None or self._hanging[0] is not self.nodes:
@@ -2805,13 +2808,38 @@ class NodalPoisson:
             potential[nodes.hanging] = self._reduction_rows @ potential
         return potential
 
-    @sp.profile("patchwork.nodal_poisson_solve_reduced", tags=PROFILE_TAGS)
-    def solve_plain_into(
-        self, out: np.ndarray, charge: np.ndarray, weights: np.ndarray
+    def _solve_plain_on_device(
+        self, out: Any, charge: Any, weights: np.ndarray
     ) -> bool:
+        """`solve_plain_into` for CuPy arrays."""
+        solver = self.solver
+        where = self._unknown_slice
+        if (
+            not isinstance(solver, FFTSolver)
+            or not solver.extends
+            or where is None
+            or self._has_hanging
+            or any(
+                array.dtype not in (np.float32, np.float64)
+                or array.shape != (self._values.size,)
+                for array in (out, charge)
+            )
+        ):
+            return False
+        device = self._device
+        right_hand_side = charge[where] * device.array("weights", weights)
+        right_hand_side += device.array("constant", self._constant)
+        out[...] = device.array("values", self._values)
+        # a view of ``out``: contiguous unknowns are their box in C order
+        out[where].reshape(solver.shape)[...] = solver.solve_box(right_hand_side)
+        return True
+
+    @sp.profile("patchwork.nodal_poisson_solve_reduced", tags=PROFILE_TAGS)
+    def solve_plain_into(self, out: Any, charge: Any, weights: np.ndarray) -> bool:
         """Solve for ``charge[start:] * weights + constant`` into ``out``, if it takes one pass each way.
 
-        ``charge`` and ``out`` are flat float32 or float64 host arrays over all nodes,
+        ``charge`` and ``out`` are flat float32 or float64 arrays over all nodes, both on
+        the host or both on the device,
         ``weights`` (float64) one per unknown: the right-hand side of a source that
         gives every unknown its own node's value times a weight (a uniform grid).
         ``out`` is set to the potential, the prescribed values where the potential is
@@ -2819,10 +2847,14 @@ class NodalPoisson:
         are one run of node numbers, without hanging nodes: the right-hand side is
         built, solved in place and embedded by three kernels, with no NumPy
         temporaries (the 0.1 ms of `solve_reduced`'s copies on a 33 x 32 x 32 box).
+        On the device it applies to the FFT on the extension (`FFTSolver.solve_box`):
+        no gathers and scatters between the node numbers and the box.
         Returns False, and does nothing, where it does not apply: use `solve_reduced`.
         """
         solver = self.solver
         where = self._unknown_slice
+        if xp.is_gpu(out) and xp.is_gpu(charge):
+            return self._solve_plain_on_device(out, charge, weights)
         if (
             not isinstance(solver, FFTSolver)
             or not solver.dense

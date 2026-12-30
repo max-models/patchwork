@@ -228,6 +228,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `FFTSolver` solves a CuPy right-hand side by one real FFT over all axes of its odd (Dirichlet)
+  or even (Neumann) extension instead of a sine or cosine transform per axis: 0.16 to 0.07 ms on
+  250 x 32 cells, 0.20 to 0.07 ms on 32^3, the same on large grids. With two or three axes between
+  walls and more than 2^18 points in the extension the transforms still go one axis after the other.
+- `NodalPoisson.solve_plain_into` takes CuPy arrays, for the FFT on a uniform grid.
 - `to_xarray` always has the positions of the nodes (`x_node`, ...; on a mapped hierarchy `xi_node`, ... too), also
   without a nodal field, so a mesh with only cell-centred fields can be written for ParaView with
   `plasma_data.write_vtk` without gaps between its patches.

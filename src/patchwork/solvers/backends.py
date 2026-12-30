@@ -101,9 +101,14 @@ class DeviceOperators:
         """``matrix @ x`` on the device, ``x`` a CuPy vector."""
         entry = self._forms.get(key)
         if entry is None or entry[0] is not matrix:
-            entry = [matrix, coordinate_form(matrix), None]
+            form = coordinate_form(matrix)
+            # one stored entry in every row (a uniform grid's load): nothing to sum
+            single = np.array_equal(form[0], np.arange(np.shape(matrix)[0]))
+            entry = [matrix, form, None, single]
             self._forms[key] = entry
         rows, columns, values = self._copies.get(key, entry[1])
+        if entry[3]:
+            return values * x[columns]
         if entry[2] is None:  # the summation plan of the rows, made on the device once
             entry[2] = xp.algorithms.SegmentPlan(rows, int(np.shape(matrix)[0]))
         return entry[2].sum(values * x[columns])
@@ -654,6 +659,46 @@ def _device_dst1(data: Any, axis: int) -> Any:
     return cp.moveaxis(transformed, -1, axis)
 
 
+def _extension_eigenvalues(
+    kind: str, cells: int, spacing: float, spectral: bool
+) -> np.ndarray:
+    """The eigenvalues of one axis for every frequency of the FFT over its extension (`_extension`)."""
+    if kind == "periodic" and spectral:
+        return (2.0 * np.pi * scipy.fft.fftfreq(cells, d=spacing)) ** 2
+    points = cells if kind == "periodic" else 2 * cells
+    return (4.0 / spacing**2) * np.sin(np.pi * np.arange(points) / points) ** 2
+
+
+def _extension(
+    shape: tuple[int, ...], kinds: tuple[str, ...]
+) -> tuple[np.ndarray, np.ndarray, tuple[slice, ...]]:
+    """The periodic extension of the unknowns that the Fourier transform diagonalizes.
+
+    Odd between Dirichlet faces, ``[0, x, 0, -x reversed]``, even between Neumann faces,
+    ``[x, x[-2:0:-1]]``, itself along a periodic axis: the number of the unknown at every
+    point of the extension, its sign (zero on a Dirichlet face) and the unknowns' box.
+    """
+    numbers = np.arange(int(np.prod(shape)), dtype=np.int32).reshape(shape)
+    signs = np.ones(shape)
+    box = []
+    for axis, (kind, n) in enumerate(zip(kinds, shape, strict=True)):
+        if kind == "dirichlet":
+            order = np.concatenate(([0], np.arange(n), [0], np.arange(n)[::-1]))
+            sign = np.concatenate(([0.0], np.ones(n), [0.0], -np.ones(n)))
+            box.append(slice(1, n + 1))
+        else:
+            order = np.arange(n)
+            if kind == "neumann":
+                order = np.concatenate((order, order[-2:0:-1]))
+            sign = np.ones(order.size)
+            box.append(slice(0, n))
+        numbers = np.take(numbers, order, axis=axis)
+        along = [1] * len(shape)
+        along[axis] = sign.size
+        signs = np.take(signs, order, axis=axis) * sign.reshape(along)
+    return numbers, signs, tuple(box)
+
+
 def _device_dct1(data: Any, axis: int) -> Any:
     """`scipy.fft.dct` of type 1 along ``axis`` of a CuPy array: the real part of the transform of the even extension."""
     import cupy as cp  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
@@ -711,6 +756,10 @@ class FFTSolver:
     #: A CuPy right-hand side is solved on the device (`_solve_device`).
     device: ClassVar[bool] = True
 
+    #: The most points of the extension along every axis at once (`_solve_extended`) with more
+    #: than one non-periodic axis; above it the transforms go one axis after the other.
+    EXTENSION_LIMIT: ClassVar[int] = 2**18
+
     def __init__(
         self,
         shape: tuple[int, ...],
@@ -725,6 +774,7 @@ class FFTSolver:
         self.shape = shape
         self.kinds = kinds
         self.workers = workers
+        self._axes = (cells, spacing, spectral)
         periodic = [axis for axis, kind in enumerate(kinds) if kind == "periodic"]
         # real data stays real through the sine and cosine transforms and the
         # first periodic one (rfft); the other periodic axes are complex
@@ -762,6 +812,7 @@ class FFTSolver:
         # PIC-like loop: 15.5 ms on one thread, 18.5 on four)
         self._workers = workers
         self._on_device: tuple[Any, Any] | None = None
+        self._extended: tuple[Any, ...] | None = None
         self._dense = None
         if (
             len(shape) in (2, 3)
@@ -772,13 +823,64 @@ class FFTSolver:
         ):
             self._dense = _dense_diagonalization(shape, kinds, spacing, volumes)
 
+    @property
+    def extends(self) -> bool:
+        """Whether the device solves on the extension along all axes at once (`solve_box`)."""
+        walls = sum(kind != "periodic" for kind in self.kinds)
+        points = 2**walls * int(np.prod(self._axes[0]))
+        return walls <= 1 or points <= self.EXTENSION_LIMIT
+
+    def solve_box(self, right_hand_side: Any) -> Any:
+        """The unknowns in their box ``shape`` for a CuPy right-hand side, a view (`extends`).
+
+        One real FFT over all axes of the extension that is odd about Dirichlet and even
+        about Neumann faces, the division by the eigenvalues, which keeps those
+        symmetries, and the FFT back: a few launches, where a transform per axis
+        takes several each. The launches, not the transforms, cost on a small grid.
+        """
+        import cupy as cp  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+        import cupyx.scipy.fft as cufft  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+        if self._extended is None:
+            numbers, scale, box = _extension(self.shape, self.kinds)
+            scale *= self._inverse_volumes.reshape(-1)[numbers]
+            eigenvalues = np.zeros(())
+            for axis, kind in enumerate(self.kinds):
+                cells, spacing, spectral = self._axes
+                values = _extension_eigenvalues(
+                    kind, cells[axis], spacing[axis], spectral
+                )
+                if axis == len(self.kinds) - 1:  # the half that a real FFT keeps
+                    values = values[: values.size // 2 + 1]
+                eigenvalues = np.add.outer(eigenvalues, values)
+            inverse = np.zeros(eigenvalues.shape)
+            np.divide(
+                1.0 / numbers.size, eigenvalues, out=inverse, where=eigenvalues > 0.0
+            )
+            # periodic along every axis: the unknowns themselves, nothing to gather
+            places = None if numbers.shape == self.shape else cp.asarray(numbers)
+            self._extended = (places, cp.asarray(scale), cp.asarray(inverse), box)
+        places, scale, inverse, box = self._extended
+        data = cp.asarray(right_hand_side, dtype=float).reshape(-1)
+        data = data.reshape(self.shape) if places is None else data[places]
+        data = data * scale
+        spectrum = cufft.rfftn(data, overwrite_x=True)
+        spectrum *= inverse
+        # the division by the number of points is in `inverse`
+        data = cufft.irfftn(spectrum, s=data.shape, norm="forward", overwrite_x=True)
+        return data[box]
+
     def _solve_device(self, right_hand_side: Any) -> Any:
         """`solve` for a CuPy right-hand side: the transforms of CuPy, the answer on the device.
 
-        The eigenvalues and volumes are copied to the device once. CuPy has the sine and
-        cosine transforms of types 2 and 3 only; type 1 comes from the real FFT of the odd
-        or even extension (`_device_dst1`, `_device_dct1`).
+        On the extension along all axes at once (`solve_box`), or, where that has too many
+        points (`extends`), one axis after the other. The eigenvalues and volumes are copied
+        to the device once. CuPy has the sine and cosine transforms of types 2 and 3 only;
+        type 1 comes from the real FFT of the odd or even extension (`_device_dst1`,
+        `_device_dct1`).
         """
+        if self.extends:
+            return self.solve_box(right_hand_side).reshape(-1)
         import cupy as cp  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
         import cupyx.scipy.fft as cufft  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
