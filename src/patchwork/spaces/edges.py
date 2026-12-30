@@ -373,6 +373,8 @@ class CompositeEdges:
                             offsets[:, others] % np.array(coarse)[others], axis=1
                         )
                     offsets = offsets[on_boundary]
+                    if not len(offsets):
+                        continue
                     # the weight of each parallel edge of the cell at each offset
                     fraction = offsets / np.array(coarse)
                     weight = np.ones((len(offsets), len(starts))) * (
@@ -385,19 +387,24 @@ class CompositeEdges:
                                 fraction[:, b],
                                 1.0 - fraction[:, b],
                             )
-                    for offset, row in zip(offsets, weight, strict=True):
-                        edge = self._find(
-                            np.full(cells.size, axis),
-                            lower_corner + offset,
-                            fine[axis],
-                        )
-                        found = edge >= 0
-                        slaves.append(edge[found])
-                        masters.append(self.cell_edges[cells[found]][:, columns])
-                        weights.append(
-                            np.broadcast_to(row, (int(found.sum()), row.size))
-                        )
-                        levels.append(np.full(int(found.sum()), level))
+                    lower = lower_corner[None, :, :] + offsets[:, None, :]
+                    edge = self._find(axis, lower, fine[axis])
+                    found = edge >= 0
+                    if not found.any():
+                        continue
+                    slaves.append(edge[found])
+                    masters.append(
+                        self.cell_edges[
+                            np.broadcast_to(cells[None, :], edge.shape)[found]
+                        ][:, columns]
+                    )
+                    weights.append(
+                        np.broadcast_to(
+                            weight[:, None, :],
+                            (len(offsets), cells.size, len(starts)),
+                        )[found]
+                    )
+                    levels.append(np.full(int(found.sum()), level))
         self.hanging = np.zeros(self.num_edges, dtype=bool)
         identity = sparse.csr_matrix(sparse.identity(self.num_edges))
         if not slaves or not sum(part.size for part in slaves):

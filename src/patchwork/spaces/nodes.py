@@ -503,17 +503,25 @@ class CompositeNodes:
                 ),
                 axis=2,
             )  # (p, 2**ndim)
-            lower = self.cell_lower[cells]
-            for offset, row in zip(offsets, weight, strict=True):
-                point = lower + offset
-                node = self._lookup(*(point[:, axis] for axis in range(ndim)))
-                found = node >= 0
-                if not found.any():
-                    continue
-                slaves.append(node[found])
-                masters.append(self.cell_corners[cells[found]])
-                weights.append(np.broadcast_to(row, (int(found.sum()), row.size)))
-                levels.append(np.full(int(found.sum()), level))
+            lower = self.cell_lower[cells][None, :, :] + offsets[:, None, :]
+            node = self._lookup(*(lower[:, :, axis] for axis in range(ndim)))
+            found = node >= 0
+            if not found.any():
+                continue
+            slaves.append(node[found])
+            masters.append(
+                np.broadcast_to(
+                    self.cell_corners[cells][None, :, :],
+                    node.shape + (corners.shape[0],),
+                )[found]
+            )
+            weights.append(
+                np.broadcast_to(
+                    weight[:, None, :],
+                    (len(offsets), cells.size, weight.shape[1]),
+                )[found]
+            )
+            levels.append(np.full(int(found.sum()), level))
         if not slaves:
             return None
         slave = np.concatenate(slaves)
