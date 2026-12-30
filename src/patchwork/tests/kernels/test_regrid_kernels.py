@@ -86,7 +86,16 @@ def _packed(boxes, levels, tagged):
     return np.concatenate(words), np.array(offsets, dtype=np.int64)
 
 
-def _boxes(kernel, tags, boxes, levels, shapes, *, buffer, nesting, max_size):
+def _kernel_ratios(ratio, nlevels: int) -> np.ndarray:
+    """The ``(nlevels + 1, 2)`` ratio table of the clustering kernel."""
+    normalized = normalized_ratio(ratio, 2)
+    table = np.ones((nlevels + 1, 2), dtype=np.int64)
+    for fine in range(1, nlevels + 1):
+        table[fine] = ratio_of_level(normalized, 2, fine)
+    return table
+
+
+def _boxes(kernel, tags, boxes, levels, shapes, *, buffer, nesting, max_size, ratios=2):
     """The boxes per level that ``kernel`` makes."""
     capacity = 20000
     out = np.zeros((len(shapes) + 1, capacity, 4), dtype=np.int64)
@@ -97,7 +106,7 @@ def _boxes(kernel, tags, boxes, levels, shapes, *, buffer, nesting, max_size):
         levels,
         np.array(shapes, dtype=np.int64),
         len(shapes),
-        2,
+        _kernel_ratios(ratios, len(shapes)),
         0.7,
         buffer,
         nesting,
@@ -194,6 +203,43 @@ def test_clustering_of_one_spot_at_every_place_of_two_words() -> None:
             spot = [(n + k % 2) // 2 for k, n in enumerate(spot)]
         options = {"buffer": 0, "nesting": 0, "max_size": -1}
         assert _boxes(kernel, tags, boxes, levels, shapes, **options) == expected
+
+
+@pytest.mark.parametrize("ratio", [3, 4, (2, 3), (3, 2), [2, 3], [2, (3, 2)]])
+@pytest.mark.parametrize("pattern", ["disc", "opposite corners", "scattered"])
+@pytest.mark.parametrize(
+    ("buffer", "nesting", "max_size"),
+    [(1, 1, 16), (0, 0, -1), (2, 3, 8)],
+)
+def test_clustering_with_ratios_per_axis_and_per_level(
+    ratio, pattern, buffer, nesting, max_size
+) -> None:
+    """The compiled clustering takes any per-axis, per-level ratio like the general path."""
+    kernel = _compiled(new_boxes_2d)
+    reference = importlib.import_module(
+        "patchwork.kernels.new_boxes_2d.new_boxes_2d_pyccel"
+    ).new_boxes_2d
+    rng = np.random.default_rng(17)
+    base = (24, 17)
+    shapes = _shapes(base, ratio, 3)
+    boxes, levels = _mesh(rng, shapes, 30, 0.8)
+    tags = _packed(
+        boxes, levels, lambda level, x, y: TAGS[pattern](x, y, *shapes[level], rng)
+    )
+    largest = max(
+        max(ratio_of_level(normalized_ratio(ratio, 2), 2, fine)) for fine in range(1, 4)
+    )
+    if max_size >= 0:
+        max_size = max(max_size, largest)
+    options = {
+        "buffer": buffer,
+        "nesting": nesting,
+        "max_size": max_size,
+        "ratios": ratio,
+    }
+    made = _boxes(kernel, tags, boxes, levels, shapes, **options)
+    assert made and made[0]
+    assert made == _boxes(reference, tags, boxes, levels, shapes, **options)
 
 
 def test_clustering_needs_memory_for_the_tags_not_for_the_domain() -> None:

@@ -20,11 +20,12 @@ from patchwork import (
     CompositeEdges,
     CompositeFaces,
     CompositeNodes,
+    CoordinateMap,
     CurlCurl,
     Dirichlet,
     NodalPoisson,
 )
-from patchwork.maps.flux_surface_map import FluxSurfaceMap
+from patchwork.maps.flux_surface_map import FluxSurfaceMap, FluxSurfaceTorus
 
 TURN = 2.0 * np.pi
 MAJOR, KAPPA = 3.0, 1.7
@@ -51,8 +52,9 @@ def table(num_s: int = 33, num_angle: int = 64, first: float = 0.1):
     return labels, *surface(labels[:, None], angles)
 
 
-def solovev(ndim: int = 2, *args) -> FluxSurfaceMap:
-    return FluxSurfaceMap(*table(*args), ndim=ndim)
+def solovev(ndim: int = 2, *args) -> CoordinateMap:
+    plane = FluxSurfaceMap(*table(*args))
+    return plane if ndim == 2 else FluxSurfaceTorus(plane)
 
 
 def random_points(ndim: int, count: int = 2000):
@@ -206,8 +208,6 @@ def test_an_inverse_that_does_not_converge_is_an_error() -> None:
 
 def test_what_is_no_set_of_nested_surfaces_is_refused() -> None:
     labels, radius, height = table()
-    with pytest.raises(ValueError, match="2D or the 3D"):
-        FluxSurfaceMap(labels, radius, height, ndim=1)
     with pytest.raises(ValueError, match="one row per label"):
         FluxSurfaceMap(labels[1:], radius, height)
     with pytest.raises(ValueError, match="one row per label"):
@@ -380,8 +380,10 @@ def test_the_table_comes_from_an_equilibrium(sense: float) -> None:
         mapping.physical((s, angle)), surface(s, angle), atol=1e-6
     )
     assert mapping.bounds == ((0.1, 1.0), (0.0, TURN))
-    chosen = FluxSurfaceMap.from_polarfeec(
-        Equilibrium(sense), 3, labels=np.linspace(0.3, 0.8, 9), num_angle=48
+    chosen = FluxSurfaceTorus(
+        FluxSurfaceMap.from_polarfeec(
+            Equilibrium(sense), labels=np.linspace(0.3, 0.8, 9), num_angle=48
+        )
     )
     assert chosen.ndim == 3 and chosen.bounds[0] == pytest.approx((0.3, 0.8))
 
@@ -453,8 +455,9 @@ def test_the_map_of_a_geqdsk_file(tmp_path) -> None:
     if "IMAS" not in str(unknown.value):  # the formats it knows
         pytest.skip("this polarfeec has no tokamak import (polarfeec.jl!104)")
     write_geqdsk(tmp_path / "g000001.01000")
+    plane = FluxSurfaceMap.from_polarfeec(tmp_path / "g000001.01000")
     for ndim in (3, 2):
-        mapping = FluxSurfaceMap.from_polarfeec(tmp_path / "g000001.01000", ndim)
+        mapping = plane if ndim == 2 else FluxSurfaceTorus(plane)
         check_map(mapping, random_points(ndim))
     s, angle = np.meshgrid(
         np.linspace(0.1, 1.0, 101), np.linspace(0.0, TURN, 777), indexing="ij"

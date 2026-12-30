@@ -51,7 +51,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and periods) and its inverse by Newton's method; `CoreDiscMap` and `TokamakMap` take scalar
   points. `Extruded`, `Torus` and `Shaped` compose maps by the chain rule: the 3D annulus,
   Colella, core disc and tokamak are the extrusion or torus of their 2D map, and the tokamak is
-  the shaped core disc; every map takes its geometry from the map it wraps.
+  the shaped core disc; every map takes its geometry from the map it wraps. `FluxSurfaceMap`
+  and `PolarSplineMap` are 2D maps too: `FluxSurfaceTorus` and `Extruded`/`Torus` give their 3D
+  forms, and `PolarSplines` composes them.
 - `TableMap`: one bicubic polynomial of any 2D map's `physical` per cell, rebuilt deterministically,
   with `F`, `DF`, `DF^-1` (also applied to vectors) and Newton inverse from a lookup grid in
   NumPy, C++ and CUDA (`patchwork/maps/table.hpp` is the shared device header that other packages
@@ -187,6 +189,19 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Mapped mass blocks invert the symmetric metric in closed form instead of `np.linalg.inv` and
+  contract the quadrature points with `optimize=True`, and mapped `project` loads sum over the
+  quadrature points before scattering and skip the Jacobian on nodes. On a refined 3D annulus
+  (568 cells) the consistent edge mass falls from 5.1 to 2.2 ms, the face mass from 2.0 to
+  1.6 ms and the node mass from 1.0 to 0.7 ms; `project` of nodes falls from 7.8 to 3.4 ms at
+  order 4 and from 3.7 to 2.8 ms at order 3, of edges from 6.1 to 5.0 ms and of faces from 3.7
+  to 3.2 ms at order 3, with the same values and 2D edge mass from 1.0 to 0.6 ms.
+- `interpolate` evaluates its Gauss points and the map's Jacobian in one call per axis
+  instead of one Python call per point, and mapped faces take the cofactor column from the
+  Jacobian rather than calling `cofactor()`, which formed it twice. On refined 3D meshes with
+  4912 faces it falls from 16.8 to 6.6 ms on the annulus and from 17.8 to 7.4 ms on Colella,
+  on Cartesian 3D faces from 2.7 to 1.5 ms, and mapped edges by 1.2 to 1.7 times, with the
+  same values.
 - Mapped space assembly evaluates only the map derivatives a block needs, and building the
   boundary nodes skips the empty boundary pieces instead of integrating them. On a refined 3D
   annulus (568 cells) the consistent node mass falls from 4.1 to 0.66 ms (6 times), the face
@@ -379,9 +394,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The multigrid of `CellOperator` coarsens the base level down to 1000 instead of 65536 cells by default (`coarsest_unknowns`).
   The LU of a 3D base level took nearly all of the first solve: with 90112 cells that one takes 0.45 instead of 23 s, the next 0.44
   instead of 1.5 s. 2D solves with smooth coefficients keep their structured multigrid.
+- `NodalPoisson(backend="auto")` takes the matrix-free stencil multigrid on one rank of a refined
+  Cartesian mesh instead of the distributed multigrid, above the LU's size. On a 192 x 192 base
+  with one refined patch (44,257 nodes, 4 threads) the setup falls from 0.122 to 0.0115 s
+  (10.6 times) and a solve from 6.2 to 4.0 ms; on a 32 x 32 x 32 base with one refined patch
+  (40,121 nodes) the setup falls from 0.138 to 0.0166 s (8.3 times) and a solve from 6.5 to
+  5.5 ms (median of 5 alternating rounds).
 
 ### Fixed
 
+- The table-map inverse starts Newton's method from an interior table sample, so points near the degenerate corners of the core disc and tokamak invert back instead of stalling at a corner where the Jacobian vanishes.
 - `Extruded`, `Torus` and `Shaped` of a map that leaves out its bounds, periodic axes or kinks have those of the unit box.
 - `PolarPoisson.solve(source)` with a natural wall refused neutral sources with a jump or a narrow peak, such as a uniform beam
   less its mean. The net charge is now taken on finer points, with a bound of its error at jumps (`PolarIntegrals.net_charge`).

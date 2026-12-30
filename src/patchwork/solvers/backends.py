@@ -23,7 +23,9 @@ give the same answer to round-off (or to the tolerance of an iterative one).
 - ``"auto"`` (`AutoBackend`): the tridiagonal LU on a line, the FFT
   where it applies (with bodies on boxes of more than `AUTO_LU_UNKNOWNS`
   unknowns), the LU on a refined mesh up to `AUTO_LU_UNKNOWNS` unknowns, else
-  ``"distributed-multigrid"``, on mapped patches too. With ``mass="centered"`` it is
+  the matrix-free stencil multigrid of ``"multigrid"`` on one rank of a refined
+  Cartesian mesh, and ``"distributed-multigrid"`` otherwise, on mapped patches too.
+  With ``mass="centered"`` it is
   the LU for a strongly anisotropic coefficient, else PETSc; on several ranks in 2D
   PETSc with an LU of the whole matrix on every rank, and in 3D PETSc's algebraic
   multigrid at any ratio.
@@ -1281,8 +1283,9 @@ class AutoBackend(Backend):
 
     On one rank: the tridiagonal LU on a line, the FFT where it applies (with
     its body correction above `AUTO_LU_UNKNOWNS` unknowns), the LU on a refined mesh up to
-    `AUTO_LU_UNKNOWNS` unknowns, else the geometric multigrid with its rows
-    split over the ranks (`"distributed-multigrid"`). A coefficient with
+    `AUTO_LU_UNKNOWNS` unknowns, else the geometric multigrid, matrix-free on a refined
+    Cartesian mesh and with its rows split over the ranks (`"distributed-multigrid"`)
+    otherwise. A coefficient with
     ``mass="centered"`` gets the LU where the algebraic multigrids fail: in 2D above
     an anisotropy of `AUTO_LU_ANISOTROPY`, in 3D above `AUTO_LU_ANISOTROPY_3D` up to
     `AUTO_LU_UNKNOWNS_3D` unknowns; else PETSc. On several ranks in 2D, PETSc solves it with

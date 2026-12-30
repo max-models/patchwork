@@ -40,9 +40,12 @@ extern "C" void scatter_blocks(
                     }
             }
         };
-        // Each thread writes its own copy of the whole flat buffer, so threads need at least
-        // one marker per node and their copies fit in MAX_BUFFER_VALUES; else serial.
+        // Each thread writes its own copy of the whole flat buffer where the stencil work of
+        // the markers pays for it and the copies fit in MAX_BUFFER_VALUES; else serial.
+        i64 stencil = 1;
+        for (i64 a = 0; a < ndim; ++a) stencil *= P + 1;
+        const double work = (double)markers * (double)(stencil + 32 * ndim);
         if ((i64)max_threads() * nodes > MAX_BUFFER_VALUES) chunk(0, markers, buffer);
-        else scatter_private(markers, nodes, buffer, nodes, chunk);
+        else scatter_private(markers, nodes, buffer, nodes, chunk, work);
     });
 }

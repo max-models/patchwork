@@ -39,6 +39,7 @@ from methodcard import ConvergenceProblem, Rule, method
 
 from patchwork._profiling import PROFILE_TAGS
 from patchwork.solvers.backends import (
+    AutoBackend,
     Backend,
     DeviceOperators,
     FFTSolver,
@@ -1146,7 +1147,12 @@ class NodalPoisson:
             self.solver.take(self)
             self.solver_updates += 1
         else:
-            options = cast(MultigridBackend, self.backend).options
+            backend = self.backend
+            if isinstance(backend, AutoBackend):
+                backend.reason = "matrix-free multigrid (stencils) on one rank"
+                options = MultigridBackend().options
+            else:
+                options = cast(MultigridBackend, backend).options
             self.solver = StencilMultigrid(self, options)
             self.solver_setups += 1
 

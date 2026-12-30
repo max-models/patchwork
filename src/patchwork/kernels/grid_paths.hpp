@@ -14,6 +14,33 @@ namespace patchwork_grid {
 // False for a NaN, an infinity or a position too far to follow cell by cell.
 inline bool in_range(double rel) { return rel > -1.0e300 && rel < 1.0e300; }
 
+// The mean number of cells a path crosses plus one (a path at least lies in one cell),
+// over evenly spaced samples of the paths: the work estimate of the parallel scatters.
+template <int NDIM, typename S>
+double mean_path_pieces(const Grid<NDIM>& grid, const S* start, const S* end,
+                        const S* charges, i64 paths) {
+    constexpr int SAMPLES = 32;
+    const i64 count = std::min<i64>(paths, SAMPLES);
+    double total = 0.0;
+    i64 used = 0;
+    for (i64 k = 0; k < count; ++k) {
+        const i64 path = count == 1 ? 0 : k * (paths - 1) / (count - 1);
+        if (charges[path] == 0.0) continue;
+        double cells = 0.0;
+        bool finite = true;
+        for (int d = 0; d < NDIM; ++d) {
+            const double from = grid.cells(start, paths, d, path);
+            const double to = grid.cells(end, paths, d, path);
+            finite = finite && in_range(from) && in_range(to);
+            cells += std::fabs(to - from);
+        }
+        if (!finite) continue;
+        total += cells;
+        ++used;
+    }
+    return used ? 1.0 + total / used : 1.0;
+}
+
 // The lowest-order (Whitney) edges: the path is cut at the grid planes, and in a cell the
 // average of an edge's weight over the piece is known exactly.
 template <int NDIM, typename S>
@@ -86,7 +113,11 @@ void deposit_paths(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* 
             }
         }
     };
-    scatter_private(paths, layout.size() / NDIM, edges, layout.size(), chunk);
+    const i64 per_piece = NDIM == 1 ? 1 : NDIM == 2 ? 4 : 12;
+    const double pieces = mean_path_pieces<NDIM>(grid, start, end, charges, paths);
+    const double entry = 64.0 + 32.0 * layout.components;
+    const double work = (double)paths * (pieces * (double)per_piece + entry);
+    scatter_private(paths, layout.size() / NDIM, edges, layout.size(), chunk, work);
 }
 
 // The Gauss-Legendre rule of `count` (1 to 5) points on [0, 1].
@@ -209,8 +240,19 @@ void deposit_paths_spline(const Grid<NDIM>& grid, const Layout<NDIM>& layout, i6
             }
         });
     };
+    i64 per_point = 0;
+    for (i64 c = 0; c < layout.components; ++c) {
+        i64 nodes = 1;
+        for (int d = 0; d < NDIM; ++d)
+            nodes *= d == c ? degree : degree + 1;
+        per_point += nodes;
+    }
+    const double pieces = mean_path_pieces<NDIM>(grid, start, end, charges, paths);
+    const double entry = 96.0 + 32.0 * layout.components;
+    const double work =
+        (double)paths * (pieces * (double)(num_points * per_point) + entry);
     if (max_threads() * layout.size() > MAX_BUFFER_VALUES) chunk(0, paths, edges);
-    else scatter_private(paths, layout.size(), edges, layout.size(), chunk);
+    else scatter_private(paths, layout.size(), edges, layout.size(), chunk, work);
 }
 
 }  // namespace patchwork_grid

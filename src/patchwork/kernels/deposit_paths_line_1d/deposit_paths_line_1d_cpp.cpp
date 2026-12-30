@@ -61,5 +61,8 @@ void deposit_paths_line_1d(
             }
         }
     };
-    scatter_private(charges_shape[0], edges_shape[0], edges, edges_shape[0] * components, chunk);
+    const double entry = 64.0 + 32.0 * (double)components;
+    const double work = (double)charges_shape[0] * (2.0 * (double)components + entry);
+    scatter_private(charges_shape[0], edges_shape[0], edges, edges_shape[0] * components,
+                    chunk, work);
 }

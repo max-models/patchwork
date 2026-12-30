@@ -31,6 +31,7 @@ from patchwork.fields.splines import splines
 from patchwork.kernels.push_polar_covectors import kernel as push_polar_covectors
 from patchwork.kernels.spline_cell import clamped_cell, spline_cell
 from patchwork.kernels.spline_edges import along
+from patchwork.maps.mapping import Extruded, Torus
 from patchwork.maps.polar_map import TURN, PolarSplineMap, polar_disc, real_values
 
 __all__ = ["PolarSplines"]
@@ -106,6 +107,8 @@ class PolarSplines:
             raise ValueError(
                 f"polar splines take (radial, angular[, axial]) cells, got {num_cells}"
             )
+        if toroidal and len(cells) != 3:
+            raise ValueError("a torus has 3 axes")
         if length is not None and (len(cells) == 2 or toroidal):
             raise ValueError("only a straight column has a length")
         if length is not None and not 0.0 < length < np.inf:
@@ -114,16 +117,26 @@ class PolarSplines:
         self.num_cells = cells
         self.degree = int(degree)
         self.comm = MPI.COMM_SELF if comm is None else comm
-        self.map = PolarSplineMap(
-            self.ndim,
+        cross_section = PolarSplineMap(
             cells[1],
             degree,
             minor_radius=minor_radius,
             elongation=elongation,
             triangularity=triangularity,
             major_radius=major_radius,
-            toroidal=toroidal,
         )
+        self.map = cross_section
+        if self.ndim == 3:
+            if not toroidal:
+                self.map = Extruded(cross_section)
+            else:
+                wall = np.linspace(
+                    0.0, TURN, 64 * cross_section.num_angle, endpoint=False
+                )
+                radius = cross_section.physical((np.ones_like(wall), wall))[0]
+                if not float(np.min(radius)) > 0.0:
+                    raise ValueError("the cross-section must not reach the axis R = 0")
+                self.map = Torus(cross_section)
         #: The disc of the spline circle under the shaping and composition of the map.
         self.disc = polar_disc(self.map)
         self.minor_radius = float(minor_radius)

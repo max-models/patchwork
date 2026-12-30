@@ -15,7 +15,7 @@ from patchwork import (
     Neumann,
     implicit_body,
 )
-from patchwork.maps.mapping import AnnulusMap
+from patchwork.maps.mapping import AnnulusMap, ColellaMap
 
 FACES2 = ("x_lower", "x_upper", "y_lower", "y_upper")
 FACES3 = FACES2 + ("z_lower", "z_upper")
@@ -853,15 +853,17 @@ def test_tiny_3d_body_periodic_seam_and_clear_refusals() -> None:
             faces={face: Dirichlet(_linear) for face in FACES2},
         )
 
-    # Mapped hierarchies refuse.
+    # Mapped hierarchies take cut cells.
     mapped = AMRHierarchy(
         base_shape=(4, 8),
         bounds=((0.5, 1.0), (0.0, 2.0 * np.pi)),
         periodic=(False, True),
         map=AnnulusMap(2),
     )
-    with pytest.raises(ValueError, match="Cartesian"):
-        CutCellOperator(mapped, body=Circle((0.6, 0.5), 0.1))
+    mapped_operator = CutCellOperator(
+        mapped, body=Circle((0.75, 0.0), 0.2), boundary=Dirichlet(0.0)
+    )
+    assert mapped_operator.geometry.total_body_volume > 0.0
 
 
 def test_one_cell_non_cut_comparison_and_potential_field() -> None:
@@ -1050,4 +1052,163 @@ def test_cylindrical_cut_cells_measures_and_manufactured_solve() -> None:
             - cell_balance["reaction"]
         )
         < 1.0e-8
+    )
+
+
+def test_mapped_cut_cells_manufactured_solves_and_wrapper() -> None:
+    def exact(x, y):
+        return x * x + y * y
+
+    def source(x, y):
+        return -4.0 + 0.0 * x
+
+    # Annular map: Dirichlet body and domain faces (the outer and inner
+    # boundaries carry different physical normals) converge at second order.
+    previous = None
+    for n in (16, 32):
+        mesh = AMRHierarchy(
+            base_shape=(n, 2 * n),
+            bounds=((0.5, 1.0), (0.0, 2.0 * np.pi)),
+            periodic=(False, True),
+            map=AnnulusMap(2),
+        )
+        operator = CutCellOperator(
+            mesh,
+            body=Circle((0.75, 0.0), 0.2),
+            boundary=Dirichlet(exact),
+            faces={
+                "x_lower": Dirichlet(exact),
+                "x_upper": Dirichlet(exact),
+            },
+        )
+        solution = operator.solve(source)
+        fluid = operator.fluid
+        error = np.abs(solution[fluid] - exact(*operator.geometry.centroids[fluid].T))
+        l2 = _volume_l2(error, operator.geometry.fluid_volume[fluid])
+        if previous is not None:
+            assert _repo_order(previous, l2, 2.0) > 1.5
+        previous = l2
+        balance = operator.energy_balance(solution, source)
+        assert (
+            abs(balance["source"] + balance["boundary_flux"] - balance["reaction"])
+            < 1e-10
+        )
+
+    # Mixed Neumann faces on the mapped annulus: outward derivatives of r^2
+    # are -1 at r=0.5 and 2 at r=1.
+    previous = None
+    for n in (16, 32):
+        mesh = AMRHierarchy(
+            base_shape=(n, 2 * n),
+            bounds=((0.5, 1.0), (0.0, 2.0 * np.pi)),
+            periodic=(False, True),
+            map=AnnulusMap(2),
+        )
+        operator = CutCellOperator(
+            mesh,
+            body=Circle((0.75, 0.0), 0.2),
+            boundary=Dirichlet(exact),
+            faces={
+                "x_lower": Neumann(lambda x, y: -1.0 + 0.0 * x),
+                "x_upper": Neumann(lambda x, y: 2.0 + 0.0 * x),
+            },
+        )
+        solution = operator.solve(source)
+        fluid = operator.fluid
+        error = np.abs(solution[fluid] - exact(*operator.geometry.centroids[fluid].T))
+        l2 = _volume_l2(error, operator.geometry.fluid_volume[fluid])
+        if previous is not None:
+            assert _repo_order(previous, l2, 2.0) > 1.2
+        previous = l2
+        balance = operator.energy_balance(solution, source)
+        assert (
+            abs(balance["source"] + balance["boundary_flux"] - balance["reaction"])
+            < 1e-10
+        )
+
+    # The CellOperator cut-cell wrapper takes the mapped hierarchy too.
+    wrapped = CellOperator(
+        mesh,
+        cut_cells=CutCellGeometry(mesh, Circle((0.75, 0.0), 0.2)),
+        cut_boundary=Dirichlet(exact),
+        faces={
+            "x_lower": Neumann(lambda x, y: -1.0 + 0.0 * x),
+            "x_upper": Neumann(lambda x, y: 2.0 + 0.0 * x),
+        },
+    )
+    wrapped_solution = wrapped.solve(source)
+    assert np.max(np.abs(wrapped_solution - solution)) < 1e-12
+    assert wrapped.gradient(wrapped_solution).shape == (wrapped.cells.num_cells, 2)
+    wrapped_balance = wrapped.cut_cell.energy_balance(wrapped_solution, source)
+    assert (
+        abs(
+            wrapped_balance["source"]
+            + wrapped_balance["boundary_flux"]
+            - wrapped_balance["reaction"]
+        )
+        < 1e-10
+    )
+
+    # Non-orthogonal Colella map: full body cells carry no fluid fraction and
+    # the face law uses the physical cofactor normal.
+    previous = None
+    for n in (16, 32):
+        mesh = AMRHierarchy(
+            base_shape=(n, n),
+            bounds=((0.0, 1.0), (0.0, 1.0)),
+            map=ColellaMap(2, amplitude=0.05),
+        )
+        geometry = CutCellGeometry(mesh, Circle((0.52, 0.48), 0.2))
+        assert np.any(geometry.body_cells)
+        assert np.all(geometry.volume_fraction[geometry.body_cells] == 0.0)
+        operator = CutCellOperator(
+            mesh,
+            geometry=geometry,
+            boundary=Dirichlet(exact),
+            faces={face: Dirichlet(exact) for face in FACES2},
+        )
+        solution = operator.solve(source)
+        fluid = operator.fluid
+        error = np.abs(solution[fluid] - exact(*operator.geometry.centroids[fluid].T))
+        l2 = _volume_l2(error, operator.geometry.fluid_volume[fluid])
+        if previous is not None:
+            assert _repo_order(previous, l2, 2.0) > 1.5
+        previous = l2
+        balance = operator.energy_balance(solution, source)
+        assert (
+            abs(balance["source"] + balance["boundary_flux"] - balance["reaction"])
+            < 1e-10
+        )
+
+    # 3D extruded annulus: an embedded sphere with a linear-z exact solution.
+    def exact3(x, y, z):
+        return x * x + y * y + z
+
+    def source3(x, y, z):
+        return -4.0 + 0.0 * x + 0.0 * y + 0.0 * z
+
+    spatial = AMRHierarchy(
+        base_shape=(8, 16, 8),
+        bounds=((0.5, 1.0), (0.0, 2.0 * np.pi), (0.0, 1.0)),
+        periodic=(False, True, False),
+        map=AnnulusMap(3),
+    )
+    operator = CutCellOperator(
+        spatial,
+        body=Sphere((0.75, 0.0, 0.5), 0.15),
+        boundary=Dirichlet(exact3),
+        faces={
+            "x_lower": Dirichlet(exact3),
+            "x_upper": Dirichlet(exact3),
+            "z_lower": Dirichlet(exact3),
+            "z_upper": Dirichlet(exact3),
+        },
+    )
+    solution = operator.solve(source3)
+    fluid = operator.fluid
+    error = np.abs(solution[fluid] - exact3(*operator.geometry.centroids[fluid].T))
+    assert float(np.max(error)) < 1e-2
+    balance = operator.energy_balance(solution, source3)
+    assert (
+        abs(balance["source"] + balance["boundary_flux"] - balance["reaction"]) < 1e-10
     )

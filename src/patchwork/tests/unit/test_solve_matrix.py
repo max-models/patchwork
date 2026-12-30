@@ -6,9 +6,10 @@ second order in the volume-weighted L2 norm.  The matrix covers dimensions 1 to 
 the box, annulus, core-disc, tokamak and flux-surface domains, identity, analytic
 and bicubic-table maps, ratios 2, 3 and (2, 4), and zero to two refinement levels.
 
-The nodal solver takes every mapped domain.  The cell-centred operator is consistent
-only on orthogonal maps (the Cartesian box and the annulus); a non-orthogonal map
-needs a two-point flux the cell operator does not build yet.
+The nodal solver takes every mapped domain.  The cell-centred operator takes every
+orthogonal domain (the Cartesian box and the annulus, in 1 to 3 dimensions) and, in
+two dimensions, the non-orthogonal Colella, core-disc, tokamak, Miller, square-ring
+and flux-surface maps, including table maps of them.
 """
 
 from __future__ import annotations
@@ -26,8 +27,11 @@ from patchwork import (
     CoreDiscMap,
     Dirichlet,
     FluxSurfaceMap,
+    FluxSurfaceTorus,
     IdentityMap,
+    MillerMap,
     NodalPoisson,
+    SquareRingMap,
     TableMap,
     TokamakMap,
 )
@@ -49,14 +53,14 @@ RESOLUTIONS = {
     ("annulus", 2, (2, 4)): (8, 16),
     ("annulus", 3, 2): (4, 8),
     ("annulus", 3, 3): (6, 12),
-    ("core_disc", 2, 2): (6, 12),
+    ("core_disc", 2, 2): (12, 24),
     ("core_disc", 2, 3): (6, 12),
-    ("core_disc", 2, (2, 4)): (6, 12),
+    ("core_disc", 2, (2, 4)): (12, 24),
     ("core_disc", 3, 2): (6, 12),
     ("core_disc", 3, 3): (6, 12),
-    ("tokamak", 2, 2): (6, 12),
+    ("tokamak", 2, 2): (12, 24),
     ("tokamak", 2, 3): (6, 12),
-    ("tokamak", 2, (2, 4)): (6, 12),
+    ("tokamak", 2, (2, 4)): (16, 32),
     ("tokamak", 3, 2): (6, 12),
     ("tokamak", 3, 3): (6, 12),
     ("flux_surface", 2, 2): (8, 16),
@@ -64,6 +68,12 @@ RESOLUTIONS = {
     ("flux_surface", 2, (2, 4)): (8, 16),
     ("flux_surface", 3, 2): (4, 8),
     ("flux_surface", 3, 3): (4, 8),
+    ("miller", 2, 2): (8, 16),
+    ("miller", 2, 3): (6, 12),
+    ("miller", 2, (2, 4)): (8, 16),
+    ("square_ring", 2, 2): (16, 32),
+    ("square_ring", 2, 3): (12, 24),
+    ("square_ring", 2, (2, 4)): (16, 32),
 }
 
 
@@ -87,7 +97,12 @@ def _analytic_map(domain: str, ndim: int):
         return CoreDiscMap(ndim)
     if domain == "tokamak":
         return TokamakMap(ndim)
-    return FluxSurfaceMap(*_solovev(), ndim=ndim)
+    if domain == "miller":
+        return MillerMap(2)
+    if domain == "square_ring":
+        return SquareRingMap()
+    plane = FluxSurfaceMap(*_solovev())
+    return plane if ndim == 2 else FluxSurfaceTorus(plane)
 
 
 def _base_shape(domain: str, dims: int, n: int) -> tuple[int, ...]:
@@ -97,6 +112,8 @@ def _base_shape(domain: str, dims: int, n: int) -> tuple[int, ...]:
         shape = (n, 2 * n) + ((n,) if dims == 3 else ())
     elif domain in ("core_disc", "tokamak"):
         shape = (n, n) if dims == 2 else (n, n, 2 * n)
+    elif domain in ("miller", "square_ring"):
+        shape = (n, 2 * n)
     else:
         shape = (n, 2 * n) if dims == 2 else (n, 2 * n, 2 * n)
     if domain in ("core_disc", "tokamak"):
@@ -284,6 +301,25 @@ def _cell_cases():
                         id=name.replace(" ", ""),
                     )
                 )
+    # non-orthogonal maps: the cell operator reconstructs the physical gradient
+    # across faces and kinks, with analytic and table maps in two dimensions
+    for domain in (
+        "box",
+        "core_disc",
+        "tokamak",
+        "miller",
+        "square_ring",
+        "flux_surface",
+    ):
+        for kind in ("analytic", "table"):
+            for ratio in (2, 3, (2, 4)):
+                for level in (0, 1, 2):
+                    name = f"{domain}-2d-{kind}-r{ratio}-L{level}"
+                    cases.append(
+                        pytest.param(
+                            domain, 2, kind, ratio, level, id=name.replace(" ", "")
+                        )
+                    )
     return cases
 
 

@@ -546,11 +546,11 @@ def _locate_surface_point(
 
 
 class CutCellOperator:
-    r"""Solve cut-cell diffusion on the fluid cells of a Cartesian hierarchy.
+    r"""Solve cut-cell diffusion on the fluid cells of a hierarchy.
 
     Parameters:
-        hierarchy: A Cartesian 1D, 2D or 3D or a cylindrical (r-z)
-            `AMRHierarchy`; mapped hierarchies are refused.
+        hierarchy: A Cartesian 1D, 2D or 3D, a cylindrical (r-z) or a mapped
+            `AMRHierarchy`.
         body: A simgeometry shape, an `EmbeddedBody`, or a sequence of them.
             A sequence gives their union; ``boundary`` gives one condition or
             one per body, and the last listed body's condition wins where
@@ -663,20 +663,24 @@ class CutCellOperator:
             faces = geom.faces(axis)
             low = np.asarray(faces["low"], dtype=np.int64)
             high = np.asarray(faces["high"], dtype=np.int64)
-            open_area = np.asarray(faces["open_area"], dtype=float)
-            area = np.asarray(faces["area"], dtype=float)
+            vector = np.asarray(faces["open_vector"], dtype=float)
+            area = np.linalg.norm(vector, axis=1)
+            full_area = np.asarray(faces["area"], dtype=float)
             keep = (
-                (open_area > 0.0)
-                & (open_area > 1e-14 * np.maximum(area, 1e-300))
+                (area > 0.0)
+                & (area > 1e-14 * np.maximum(full_area, 1e-300))
                 & self.fluid[low]
                 & self.fluid[high]
             )
+            normal = np.zeros_like(vector)
+            np.divide(vector, np.where(area > 0.0, area, 1.0)[:, None], out=normal)
             raw_faces.append(
                 {
                     "axis": axis,
                     "low": low[keep],
                     "high": high[keep],
-                    "area": open_area[keep],
+                    "area": area[keep],
+                    "normal": normal[keep],
                     "centroid": np.asarray(faces["centroid"])[keep].copy(),
                 }
             )
@@ -769,6 +773,7 @@ class CutCellOperator:
                     "gi": gi[keep],
                     "gj": gj[keep],
                     "area": faces["area"][keep],
+                    "normal": faces["normal"][keep],
                     "centroid": faces["centroid"][keep],
                 }
             )
@@ -803,6 +808,17 @@ class CutCellOperator:
         self._internal_low = flatten("low")
         self._internal_high = flatten("high")
         self._internal_area = flatten("area", float)
+        self._internal_normal = (
+            np.concatenate(
+                [
+                    np.asarray(face["normal"], dtype=float)
+                    for face in mapped
+                    if len(face["normal"])
+                ]
+            )
+            if any(len(face["normal"]) for face in mapped)
+            else np.zeros((0, self._ndim), dtype=float)
+        )
         self._internal_centroid = (
             np.concatenate(
                 [
@@ -836,8 +852,7 @@ class CutCellOperator:
         gj = self._internal_gj
         d = X[gj] - X[gi]
         d2 = np.einsum("ij,ij->i", d, d)
-        normal = np.zeros((count, ndim))
-        normal[np.arange(count), self._internal_axis] = 1.0
+        normal = self._internal_normal
         nd = np.einsum("ij,ij->i", normal, d)
         char_low = self._char_length[self._internal_low]
         char_high = self._char_length[self._internal_high]
@@ -852,21 +867,26 @@ class CutCellOperator:
                 self._sizes[self._internal_low[~good], self._internal_axis[~good]]
                 + self._sizes[self._internal_high[~good], self._internal_axis[~good]]
             )
+            if self.hierarchy.mapped:
+                span = np.sqrt(d2[~good])
+                distance = np.where(span > 0.0, span, distance)
             coef[~good] = 1.0 / np.maximum(distance, 1e-14)
             vec[~good] = 0.0
         # distances from the group centroids to the face centroid for abrupt
         # coefficient jumps across the face (1D exact resistance; conservative
         # harmonic-type flux in multi-D)
         face_point = self._internal_centroid.copy()
-        for axis in range(ndim):
-            if self.hierarchy.periodic[axis]:
-                period = float(
-                    self.hierarchy.upper_bound[axis] - self.hierarchy.lower_bound[axis]
-                )
-                midpoint = 0.5 * (X[gi, axis] + X[gj, axis])
-                face_point[:, axis] += period * np.round(
-                    (midpoint - face_point[:, axis]) / period
-                )
+        if not self.hierarchy.mapped:
+            for axis in range(ndim):
+                if self.hierarchy.periodic[axis]:
+                    period = float(
+                        self.hierarchy.upper_bound[axis]
+                        - self.hierarchy.lower_bound[axis]
+                    )
+                    midpoint = 0.5 * (X[gi, axis] + X[gj, axis])
+                    face_point[:, axis] += period * np.round(
+                        (midpoint - face_point[:, axis]) / period
+                    )
         from_low = face_point - X[gi]
         from_high = X[gj] - face_point
         distance_low = np.einsum("ij,ij->i", normal, from_low)
@@ -893,6 +913,9 @@ class CutCellOperator:
                     self._internal_high[~face_good], self._internal_axis[~face_good]
                 ]
             )
+            if self.hierarchy.mapped:
+                span = np.sqrt(d2[~face_good])
+                distance = np.where(span > 0.0, span, distance)
             safe_nd[~face_good] = distance
             vec_jump[~face_good] = 0.0
         self._face_nd = safe_nd
@@ -1241,7 +1264,8 @@ class CutCellOperator:
             cell = np.asarray(boundary["cell"], dtype=np.int64)
             side = np.asarray(boundary["side"], dtype=np.int64)
             rectangle = np.asarray(boundary["rectangle"], dtype=bool)
-            open_area = np.asarray(boundary["open_area"], dtype=float)
+            vector = np.asarray(boundary["open_vector"], dtype=float)
+            open_area = np.linalg.norm(vector, axis=1)
             area = np.asarray(boundary["area"], dtype=float)
             centroid = np.asarray(boundary["centroid"], dtype=float)
             keep = (
@@ -1253,6 +1277,7 @@ class CutCellOperator:
             side = side[keep]
             rectangle = rectangle[keep]
             open_area = open_area[keep]
+            vector = vector[keep]
             centroid = centroid[keep]
             if cell.size == 0:
                 continue
@@ -1265,6 +1290,7 @@ class CutCellOperator:
                 sub_groups = groups[selected]
                 sub_rect = rectangle[selected]
                 sub_area = open_area[selected]
+                sub_vector = vector[selected]
                 sub_points = centroid[selected]
                 names = np.full(sub_cells.size, INNER, dtype=object)
                 names[sub_rect] = _face_name(axis, side_value)
@@ -1273,8 +1299,12 @@ class CutCellOperator:
                     face_key = str(face_name)
                     if face_key not in self._faces:
                         continue
-                    normal = np.zeros(self._ndim)
-                    normal[axis] = 1.0 if side_value == 1 else -1.0
+                    sign = 1.0 if side_value == 1 else -1.0
+                    normal = sign * sub_vector[mine]
+                    normal = (
+                        normal
+                        / np.maximum(np.linalg.norm(normal, axis=1), 1e-300)[:, None]
+                    )
                     batch = {
                         "face": face_key,
                         "condition": self._faces[face_key],
@@ -1282,9 +1312,7 @@ class CutCellOperator:
                         "cells": sub_cells[mine].copy(),
                         "areas": sub_area[mine].copy(),
                         "points": sub_points[mine].copy(),
-                        "normals": np.broadcast_to(
-                            normal, (int(np.sum(mine)), self._ndim)
-                        ).copy(),
+                        "normals": np.asarray(normal, dtype=float).copy(),
                     }
                     batches.append(batch)
         # geometric decomposition from the group centroid to each boundary point
@@ -2081,11 +2109,6 @@ class CutCellOperator:
         maxiter: int = 200,
     ) -> None:
         """Assemble the cut-cell operator and factorize it."""
-        if hierarchy.mapped:
-            raise ValueError(
-                "cut-cell operators are defined on Cartesian and cylindrical "
-                "hierarchies; a mapped hierarchy is not supported"
-            )
         if (body is None) == (geometry is None):
             raise ValueError("give exactly one of body or geometry")
         if mean not in ("harmonic", "arithmetic"):

@@ -60,6 +60,32 @@ def _rule(ndim: int, lumped: bool, order: int) -> tuple[np.ndarray, np.ndarray]:
     return points, np.prod([part.reshape(-1) for part in weights], axis=0)
 
 
+def _metric_inverse(metric: np.ndarray) -> np.ndarray:
+    """The inverse of a symmetric metric ``(d, d, ...)``, elementwise by dimension."""
+    ndim = metric.shape[0]
+    inverse = np.empty_like(metric)
+    if ndim == 1:
+        inverse[0, 0] = 1.0 / metric[0, 0]
+        return inverse
+    if ndim == 2:
+        a, b, d = metric[0, 0], metric[0, 1], metric[1, 1]
+        determinant = a * d - b * b
+        inverse[0, 0] = d / determinant
+        inverse[0, 1] = inverse[1, 0] = -b / determinant
+        inverse[1, 1] = a / determinant
+        return inverse
+    a, b, c = metric[0, 0], metric[0, 1], metric[0, 2]
+    d, e, f = metric[1, 1], metric[1, 2], metric[2, 2]
+    determinant = a * (d * f - e * e) - b * (b * f - c * e) + c * (b * e - c * d)
+    inverse[0, 0] = (d * f - e * e) / determinant
+    inverse[0, 1] = inverse[1, 0] = (c * e - b * f) / determinant
+    inverse[0, 2] = inverse[2, 0] = (b * e - c * d) / determinant
+    inverse[1, 1] = (a * f - c * c) / determinant
+    inverse[1, 2] = inverse[2, 1] = (b * c - a * e) / determinant
+    inverse[2, 2] = (a * d - b * b) / determinant
+    return inverse
+
+
 def _at(
     mapping: CoordinateMap,
     lower: np.ndarray,
@@ -87,14 +113,21 @@ def _at(
     determinant = mapping.det(coordinates).reshape(count, points.shape[0])
     cell = np.prod(span, axis=1)
     measure = determinant * cell[:, None]
-    metric_values = (
-        mapping.metric(coordinates).reshape(ndim, ndim, count, -1) if metric else None
-    )
-    inverse_values = (
-        mapping.inverse_metric(coordinates).reshape(ndim, ndim, count, -1)
-        if inverse
-        else None
-    )
+    metric_values = None
+    inverse_values = None
+    if inverse and type(mapping).inverse_metric is not CoordinateMap.inverse_metric:
+        # a map with its own inverse metric (e.g. from a table) knows it cheaper
+        inverse_values = mapping.inverse_metric(coordinates).reshape(
+            ndim, ndim, count, -1
+        )
+        if metric:
+            metric_values = mapping.metric(coordinates).reshape(ndim, ndim, count, -1)
+    elif metric or inverse:
+        metric_values = mapping.metric(coordinates).reshape(ndim, ndim, count, -1)
+        if inverse:
+            inverse_values = _metric_inverse(metric_values)
+        if not metric:
+            metric_values = None
     return measure, metric_values, inverse_values, determinant
 
 
@@ -140,7 +173,9 @@ def node_mass_blocks(
     points, weights = _rule(lower.shape[1], lumped, order)
     measure, _, _, _ = _at(mapping, lower, span, points)
     basis = _basis(lower.shape[1], points)
-    blocks = np.einsum("mq,qi,qj->mij", measure, basis * weights[:, None], basis)
+    blocks = np.einsum(
+        "mq,qi,qj->mij", measure, basis * weights[:, None], basis, optimize=True
+    )
     return blocks
 
 
@@ -166,12 +201,18 @@ def edge_mass_blocks(
     basis = [_edge_basis(ndim, axis, points) for axis in range(ndim)]
     for a in range(ndim):
         for b in range(ndim):
-            weight = measure * inverse[a, b] / (span[:, a, None] * span[:, b, None])
+            weight = (
+                measure
+                * inverse[a, b]
+                * weights[None, :]
+                / (span[:, a, None] * span[:, b, None])
+            )
             block = np.einsum(
                 "mq,qi,qj->mij",
-                weight * weights[None, :],
+                weight,
                 basis[a],
                 basis[b],
+                optimize=True,
             )
             blocks[
                 :, a * per_axis : (a + 1) * per_axis, b * per_axis : (b + 1) * per_axis
@@ -205,14 +246,16 @@ def face_mass_blocks(
             weight = (
                 measure
                 * metric[a, b]
+                * weights[None, :]
                 / (area[:, a, None] * area[:, b, None])
                 / determinant**2
             )
             block = np.einsum(
                 "mq,qi,qj->mij",
-                weight * weights[None, :],
+                weight,
                 basis[a],
                 basis[b],
+                optimize=True,
             )
             blocks[:, 2 * a : 2 * (a + 1), 2 * b : 2 * (b + 1)] = block
     return blocks
@@ -238,7 +281,7 @@ def stiffness_blocks(
         for k, (start, end) in enumerate(edge_corners(ndim, axis)):
             gradients[axis * per_axis + k, start] = -1.0
             gradients[axis * per_axis + k, end] = 1.0
-    return np.einsum("ei,mef,fj->mij", gradients, edges, gradients)
+    return np.einsum("ei,mef,fj->mij", gradients, edges, gradients, optimize=True)
 
 
 def centered_stiffness_blocks(

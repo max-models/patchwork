@@ -8,7 +8,7 @@ def new_boxes_2d(
     levels: "int[:]",
     shapes: "int[:,:]",
     nlevels: int,
-    ratio: int,
+    ratios: "int[:,:]",
     efficiency: float,
     buffer: int,
     nesting: int,
@@ -56,31 +56,37 @@ def new_boxes_2d(
         domain = np.ones(shape, dtype=bool)
         level_tags = arrays.get(level, np.zeros(shape, dtype=bool)).copy()
         if level + 1 in grown:
+            rx, ry = int(ratios[level + 1, 0]), int(ratios[level + 1, 1])
             finer = rg._grow(grown[level + 1], nesting, periodic, outside=False)
-            level_tags |= rg._coarsen(finer, (ratio, ratio))
+            level_tags |= rg._coarsen(finer, (rx, ry))
         grown[level] = rg._grow(level_tags, buffer, periodic, outside=False) & domain
     covered = np.ones(tuple(int(n) for n in shapes[0]), dtype=bool)
     for level in range(top):
-        domain = np.ones(tuple(int(n) for n in shapes[level]), dtype=bool)
+        shape = tuple(int(n) for n in shapes[level])
+        domain = np.ones(shape, dtype=bool)
         allowed = rg._shrink(covered | ~domain, nesting, periodic) & covered
-        coarse = rg.cluster(
-            grown[level], efficiency, None if max_size < 0 else max_size, allowed, 1
+        rx, ry = int(ratios[level + 1, 0]), int(ratios[level + 1, 1])
+        max_here = (
+            None if max_size <= 0 else (max(1, max_size // rx), max(1, max_size // ry))
         )
+        coarse = rg.cluster(grown[level], efficiency, max_here, allowed, 1)
         out_level = level + 1
         counts_out[out_level] = len(coarse)
         for k, box in enumerate(coarse):
             if k >= capacity:
                 break
-            boxes_out[out_level, k, 0] = box[0][0] * ratio
-            boxes_out[out_level, k, 1] = box[0][1] * ratio
-            boxes_out[out_level, k, 2] = box[1][0] * ratio
-            boxes_out[out_level, k, 3] = box[1][1] * ratio
+            boxes_out[out_level, k, 0] = box[0][0] * rx
+            boxes_out[out_level, k, 1] = box[0][1] * rx
+            boxes_out[out_level, k, 2] = box[1][0] * ry
+            boxes_out[out_level, k, 3] = box[1][1] * ry
         if not coarse:
             break
         if level + 1 < top:
-            covered = np.zeros(tuple(int(n) * ratio for n in shapes[level]), dtype=bool)
+            covered = np.zeros(
+                (int(shapes[level, 0]) * rx, int(shapes[level, 1]) * ry), dtype=bool
+            )
             for box in coarse:
                 covered[
-                    box[0][0] * ratio : box[0][1] * ratio,
-                    box[1][0] * ratio : box[1][1] * ratio,
+                    box[0][0] * rx : box[0][1] * rx,
+                    box[1][0] * ry : box[1][1] * ry,
                 ] = True

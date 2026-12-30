@@ -25,6 +25,7 @@ from patchwork import (
     CoordinateMap,
     CoreDiscMap,
     FluxSurfaceMap,
+    FluxSurfaceTorus,
     MillerMap,
     SquareRingMap,
     TableMap,
@@ -198,12 +199,13 @@ def test_every_geometry_comes_back(path, kind: str) -> None:
     )
 
 
-def flux_surfaces(ndim: int = 2) -> FluxSurfaceMap:
+def flux_surfaces(ndim: int = 2):
     """Shifted ellipses, from a table with no round numbers in it."""
     labels = np.linspace(0.1, 1.0, 7)[:, None]
     angle = 2.0 * np.pi * np.arange(16) / 16
     radius = 3.0 - 0.1 * labels**2 + labels * np.cos(angle) / 3.0
-    return FluxSurfaceMap(labels[:, 0], radius, 0.7 * labels * np.sin(angle), ndim)
+    plane = FluxSurfaceMap(labels[:, 0], radius, 0.7 * labels * np.sin(angle))
+    return plane if ndim == 2 else FluxSurfaceTorus(plane)
 
 
 @register_map("test_miller")
