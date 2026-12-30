@@ -229,7 +229,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - The full CI runs measure the coverage of all tests together, with the ranks and fake-GPU processes that they start, and
-  fail below 95 %. Four tests under `mpirun` that no CI job ran are in it now. The unused Python loop of the
+  fail below 95 %. Six tests under `mpirun` that no CI job ran are in it now. The unused Python loop of the
   compiled cell solver (`_bicgstab`) and `AMRHierarchy._marker_tables` are removed.
 - `FFTSolver` solves a CuPy right-hand side by one real FFT over all axes of its odd (Dirichlet)
   or even (Neumann) extension instead of a sine or cosine transform per axis: 0.16 to 0.07 ms on
