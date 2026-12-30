@@ -74,7 +74,7 @@ from patchwork.solvers.multigrid import (
     _galerkin_of_diagonal,
     _linear_1d,
     _usable,
-    coarser_hierarchies,
+    multigrid_hierarchies,
 )
 from patchwork.solvers.reuse import copy_cycle
 from patchwork.solvers.warm_start import SolutionHistory
@@ -1147,7 +1147,7 @@ class DistributedMultigrid:
 
         fixed = [f for f, c in system.faces.items() if isinstance(c, Dirichlet)]
         scale = np.ones_like(finest.cells)
-        for hierarchy in coarser_hierarchies(finest.hierarchy, coarsest_unknowns):
+        for hierarchy in multigrid_hierarchies(finest.hierarchy, coarsest_unknowns):
             coarse = LeafLattice(hierarchy)
             scale = finest.cells // coarse.cells
             # the unknowns in this rank's box: neither hanging nor on a Dirichlet face
