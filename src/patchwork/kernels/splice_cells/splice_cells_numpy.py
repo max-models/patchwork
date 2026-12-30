@@ -21,7 +21,8 @@ def splice_cells(
     old_lattice: np.ndarray,
     region: np.ndarray,
     base_shape: np.ndarray,
-    scale: int,
+    scale: np.ndarray,
+    span_width: int,
     numbers: np.ndarray,
     new_lower: np.ndarray,
     new_span: np.ndarray,
@@ -41,7 +42,9 @@ def splice_cells(
 ) -> None:
     """Merge the old cells outside ``region`` with the new ones in it, and their nodes.
 
-    ``region`` flags the base cells (C order) of ``scale`` finest cells along an axis.
+    ``region`` flags the base cells (C order) of ``scale`` finest cells along an axis,
+    ``scale`` holding one number per axis. The spans are flat, ``span_width`` numbers
+    per cell: one in an isotropic hierarchy, one per axis otherwise.
     ``numbers`` is the new number of every old patch; the new cells are in the order
     of their patches and positions. ``points`` are the distinct corners of the new
     cells on the finest lattice, in order, and ``new_corners`` each cell's among them.
@@ -52,10 +55,10 @@ def splice_cells(
     ``cells_new``, those of the new cells to ``cells_came``, and to ``counts`` how many
     cells there are, how many of them stay and how many nodes there are.
     """
-    base = [old_lower[:, axis] // scale for axis in range(old_lower.shape[1])]
+    base = [old_lower[:, axis] // scale[axis] for axis in range(old_lower.shape[1])]
     inside = region[np.ravel_multi_index(base, tuple(base_shape))] != 0
     stays = np.flatnonzero(~inside)
-    shape = tuple(int(n) * scale + 1 for n in base_shape)
+    shape = tuple(int(n) * int(s) + 1 for n, s in zip(base_shape, scale, strict=True))
     size = int(np.prod(shape))
 
     # the nodes: those of the cells that stay, and the points that are not among them
@@ -84,12 +87,14 @@ def splice_cells(
     )
     for result, from_old, from_new in (
         (lower, old_lower[stays], new_lower),
-        (span, old_span[stays], new_span),
         (patch, old_number, new_patch),
         (corners, to_new[old_corners[stays]], place[new_corners]),
     ):
         result[old_at] = from_old
         result[new_at] = from_new
+    span_rows = span.reshape(-1, span_width)
+    span_rows[old_at] = old_span.reshape(-1, span_width)[stays]
+    span_rows[new_at] = new_span.reshape(-1, span_width)
     cells_old[: stays.size] = stays
     cells_new[: stays.size] = old_at
     cells_came[:] = new_at
