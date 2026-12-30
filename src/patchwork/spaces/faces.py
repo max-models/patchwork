@@ -155,17 +155,21 @@ class CompositeFaces:
                         offsets = np.stack(
                             np.meshgrid(*grids, indexing="ij"), axis=-1
                         ).reshape(-1, ndim)
-                        for offset in offsets:
-                            face = self._find(
-                                np.full(cells.size, axis),
-                                nodes.cell_lower[cells] + offset,
-                                fine if self._sizes is not None else fine[0],
-                            )
-                            found = face >= 0
-                            slaves.append(face[found])
-                            masters.append(master[found])
-                            weights.append(np.full(int(found.sum()), share))
-                            levels.append(np.full(int(found.sum()), level))
+                        lower = (
+                            nodes.cell_lower[cells][None, :, :] + offsets[:, None, :]
+                        )
+                        face = self._find(
+                            axis, lower, fine if self._sizes is not None else fine[0]
+                        )
+                        found = face >= 0
+                        if not found.any():
+                            continue
+                        slaves.append(face[found])
+                        masters.append(
+                            np.broadcast_to(master[None, :], face.shape)[found]
+                        )
+                        weights.append(np.full(int(found.sum()), share))
+                        levels.append(np.full(int(found.sum()), level))
         self.hanging = np.zeros(self.num_faces, dtype=bool)
         identity = sparse.csr_matrix(sparse.identity(self.num_faces))
         if not slaves or not sum(part.size for part in slaves):
