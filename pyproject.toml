@@ -124,6 +124,7 @@ exclude = [
   "src/patchwork/kernels/gather_line_gradient/gather_line_gradient_numpy.py",
   "src/patchwork/kernels/push_polar_covectors/push_polar_covectors_numpy.py",
   "src/patchwork/kernels/scatter_field_lines/scatter_field_lines_numpy.py",
+  "src/patchwork/kernels/core_disc_map/core_disc_map_numpy.py",
   "src/patchwork/kernels/map_table_eval/map_table_eval_numpy.py",
   "src/patchwork/kernels/map_table_inverse/map_table_inverse_numpy.py",
   "src/patchwork/kernels/map_table_inverse_jacobian/map_table_inverse_jacobian_numpy.py",

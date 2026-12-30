@@ -4,9 +4,9 @@ import numpy as np
 
 
 def core_disc_map(
-    positions: np.ndarray,
-    values: np.ndarray,
-    jacobian: np.ndarray,
+    positions: "float[:,:]",
+    values: "float[:,:]",
+    jacobian: "float[:,:]",
     core: float,
     half_side: float,
     radius: float,
