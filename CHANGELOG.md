@@ -190,6 +190,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   1.6 ms and the node mass from 1.0 to 0.7 ms; `project` of nodes falls from 7.8 to 3.4 ms at
   order 4 and from 3.7 to 2.8 ms at order 3, of edges from 6.1 to 5.0 ms and of faces from 3.7
   to 3.2 ms at order 3, with the same values and 2D edge mass from 1.0 to 0.6 ms.
+- `box_surface_quadrature` and `box_surface_measures` skip boxes that cannot hold the
+  interface, using the body bounds and, with a known Lipschitz constant, the level-set bound
+  times the half-diagonal at the box centre; requested candidates are always kept. Cut-cell
+  geometry setup falls from 1.21 to 0.73 s on a 24^3 3D sphere (1.7 times) and from 85.8 to
+  55.8 ms on a 128^2 2D disc (1.5 times) with identical operators and solutions.
 - `interpolate` evaluates its Gauss points and the map's Jacobian in one call per axis
   instead of one Python call per point, and mapped faces take the cofactor column from the
   Jacobian rather than calling `cofactor()`, which formed it twice. On refined 3D meshes with
