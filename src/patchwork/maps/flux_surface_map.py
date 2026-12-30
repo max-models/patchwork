@@ -13,10 +13,12 @@ import os
 from collections.abc import Callable
 from typing import Any
 
+import cunumpy as xp
 import numpy as np
 import scipy
 from methodcard import method
 
+from patchwork.kernels.spline_map_eval import kernel as _spline_map_eval
 from patchwork.maps.mapping import CoordinateMap, Torus, register_map
 from patchwork.maps.polar_map import TURN, _in_turn, real_values
 
@@ -26,6 +28,65 @@ __all__ = ["FluxSurfaceMap", "FluxSurfaceTorus"]
 def _cross(first: np.ndarray, second: np.ndarray) -> np.ndarray:
     """The cross product of vectors of the plane on the last axis."""
     return first[..., 0] * second[..., 1] - first[..., 1] * second[..., 0]
+
+
+def _span_values(knots: np.ndarray, span: int, x: np.ndarray) -> np.ndarray:
+    """The four cubic B-splines nonzero in ``span`` at ``x``, ``(len(x), 4)``."""
+    ndu = np.zeros((4, 4) + x.shape)
+    left = np.zeros((4,) + x.shape)
+    right = np.zeros((4,) + x.shape)
+    ndu[0, 0] = 1.0
+    for j in range(1, 4):
+        left[j] = x - knots[span + 1 - j]
+        right[j] = knots[span + j] - x
+        saved = np.zeros_like(x)
+        for r in range(j):
+            denominator = right[r + 1] + left[j - r]
+            ndu[j, r] = denominator
+            temp = ndu[r, j - 1] / denominator
+            ndu[r, j] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        ndu[j, j] = saved
+    return np.stack([ndu[r, 3] for r in range(4)], axis=-1)
+
+
+def _x_spans(knots: np.ndarray, num_basis: int) -> np.ndarray:
+    """The cubic basis polynomials of every knot span of the first axis.
+
+    Each span holds ``left, inverse_h`` and the four power coefficients of the
+    four nonzero basis functions, 18 doubles in all.
+    """
+    num_spans = num_basis - 3
+    nodes = np.array([0.125, 0.375, 0.625, 0.875])
+    inverse_vandermonde = np.linalg.inv(np.vander(nodes, 4, increasing=True))
+    spans = np.empty((num_spans, 18), dtype=float)
+    for index in range(num_spans):
+        span = 3 + index
+        left = float(knots[span])
+        width = float(knots[span + 1]) - left
+        values = _span_values(knots, span, left + width * nodes)
+        polynomials = (inverse_vandermonde @ values).T
+        spans[index, 0] = left
+        spans[index, 1] = 1.0 / width
+        spans[index, 2:] = polynomials.reshape(-1)
+    flat = np.ascontiguousarray(spans.reshape(-1))
+    flat.flags.writeable = False
+    return flat
+
+
+def _x_lookup(
+    knots: np.ndarray, num_basis: int, lower: float, upper: float
+) -> tuple[np.ndarray, float]:
+    """A uniform bin's first span, and the inverse of the bin width."""
+    num_spans = num_basis - 3
+    bins = max(64, 4 * num_spans)
+    width = (upper - lower) / bins
+    edges = lower + np.arange(bins) * width
+    spans = np.searchsorted(knots, edges, side="right") - 1
+    spans = np.clip(spans, 3, num_basis - 1) - 3
+    lookup = np.ascontiguousarray(spans, dtype=np.int64)
+    lookup.flags.writeable = False
+    return lookup, 1.0 / width
 
 
 @register_map("flux_surface_torus")
@@ -89,10 +150,69 @@ class FluxSurfaceMap(CoordinateMap):
     #: Newton steps after which `inverse` gives up on a point.
     max_newton_steps = 50
 
+    def _in_plane(
+        self, logical: tuple[Any, ...], need_jacobian: bool = True
+    ) -> tuple[Any, ...]:
+        """The point and Jacobian of the spline at the logical points."""
+        module = xp.get_array_module(*logical)
+        values = [module.asarray(value, dtype=float) for value in logical[:2]]
+        broadcast = module.broadcast_arrays(*values)
+        shape = tuple(int(length) for length in broadcast[0].shape)
+        positions = module.stack([broadcast[0].ravel(), broadcast[1].ravel()])
+        positions = xp.kernels.as_kernel_array(positions, like=positions, dtype=float)
+        count = positions.shape[1]
+        point = module.empty((2, count), dtype=float)
+        jacobian = module.empty((4, count) if need_jacobian else (4, 1), dtype=float)
+        if count:
+            on_gpu = bool(xp.is_gpu(positions))
+            if on_gpu:
+                coefficients, spans, lookup = self._device_copies.get(
+                    "spline",
+                    (self._coefficients, self._x_spans, self._lookup),
+                )
+            else:
+                coefficients = self._coefficients
+                spans = self._x_spans
+                lookup = self._lookup
+            _spline_map_eval(
+                coefficients,
+                spans,
+                lookup,
+                positions,
+                point,
+                jacobian,
+                self._num_basis[0],
+                self._num_basis[1],
+                self._nspans,
+                self._bins,
+                int(need_jacobian),
+                self._lower_x,
+                self._upper_x,
+                self._inverse_bin,
+                self._angle_inverse_h,
+                TURN,
+                self._inverse_period,
+                float(self.center[0]),
+                float(self.center[1]),
+            )
+        return (
+            point[0].reshape(shape),
+            point[1].reshape(shape),
+            jacobian.reshape((2, 2) + shape) if need_jacobian else None,
+        )
+
     def _at(self, s: Any, angle: Any, order: tuple[int, int] = (0, 0)) -> np.ndarray:
         """The point $(R, Z)$ on the last axis, or its derivative of ``order``."""
-        s, angle = np.broadcast_arrays(s, np.mod(angle, TURN))
-        return self._spline(np.stack([s, angle], axis=-1), nu=order)
+        module = xp.get_array_module(s, angle)
+        if order == (0, 0):
+            radius, height, _ = self._in_plane((s, angle), False)
+            return module.stack([radius, height], axis=-1)
+        _, _, jacobian = self._in_plane((s, angle))
+        if order == (1, 0):
+            return module.stack([jacobian[0, 0], jacobian[1, 0]], axis=-1)
+        if order == (0, 1):
+            return module.stack([jacobian[0, 1], jacobian[1, 1]], axis=-1)
+        raise ValueError(f"the flux-surface map has no derivative of order {order}")
 
     def __init__(self, labels: Any, radius: Any, height: Any) -> None:
         r"""The map through the points $(R, Z)$ of the surfaces.
@@ -139,7 +259,20 @@ class FluxSurfaceMap(CoordinateMap):
         along = scipy.interpolate.make_interp_spline(
             labels, np.moveaxis(around.c, 0, 1), k=3, axis=0
         )
-        self._spline = scipy.interpolate.NdBSpline((along.t, around.t), along.c, k=3)
+        coefficients = np.ascontiguousarray(along.c, dtype=float)
+        self._coefficients = coefficients.reshape(-1)
+        self._num_basis = (coefficients.shape[0], coefficients.shape[1])
+        self._nspans = self._num_basis[0] - 3
+        self._x_spans = _x_spans(along.t, self._num_basis[0])
+        self._lower_x, self._upper_x = float(labels[0]), float(labels[-1])
+        self._lookup, self._inverse_bin = _x_lookup(
+            along.t, self._num_basis[0], self._lower_x, self._upper_x
+        )
+        self._bins = int(self._lookup.size)
+        self._angle_inverse_h = num_angle / TURN
+        self._inverse_period = 1.0 / TURN
+        self._coefficients.flags.writeable = False
+        self._device_copies = xp.memory.DeviceCopies()
         #: The centre $(R, Z)$ of the hole, about which the end surfaces are scaled.
         self.center = points[0].mean(axis=0)
 
@@ -265,17 +398,18 @@ class FluxSurfaceMap(CoordinateMap):
             )
         return cls(rho, radius, height)
 
-    def _inside(self, s: Any) -> np.ndarray:
+    def _inside(self, s: Any) -> Any:
         """The labels, those within round-off of an end moved onto it; others are refused."""
-        s = real_values(np, s)
+        module = xp.get_array_module(s)
+        s = real_values(module, s)
         low, high = self.labels[0], self.labels[-1]
         slack = 1e-9 * (high - low)
-        if np.any(s < low - slack) or np.any(s > high + slack):
+        if bool(module.any(s < low - slack)) or bool(module.any(s > high + slack)):
             raise ValueError(
                 f"the map has flux surfaces for s in [{low:g}, {high:g}] only: the "
                 "bounds of a hierarchy must lie within its bounds"
             )
-        return np.clip(s, low, high)
+        return module.clip(s, low, high)
 
     # Magnetic field lines -------------------------------------------------------------#
     def field_line_pitch(
@@ -358,31 +492,26 @@ class FluxSurfaceMap(CoordinateMap):
         ends = (float(self.labels[0]), float(self.labels[-1]))
         return (ends, (0.0, TURN))
 
-    def _poloidal(self, logical: tuple[Any, ...]) -> tuple[np.ndarray, np.ndarray]:
-        """The point $(R, Z)$, scaled about the centre beyond the end surfaces."""
-        s, angle = np.broadcast_arrays(*(real_values(np, v) for v in logical[:2]))
-        held = np.clip(s, self.labels[0], self.labels[-1])
-        points = self._at(held, angle)
-        scaled = self.center + (points - self.center) * (s / held)[..., None]
-        points = np.where((s == held)[..., None], points, scaled)
-        return points[..., 0], points[..., 1]
-
     def physical(self, logical: tuple[Any, ...]) -> tuple[Any, ...]:
         r"""$(R, Z)$ of the logical points."""
-        return self._poloidal(logical)
+        radius, height, _ = self._in_plane(logical, False)
+        return radius, height
 
     def jacobian(self, logical: tuple[Any, ...]) -> np.ndarray:
         """The analytic derivatives of the splines."""
+        module = xp.get_array_module(*logical)
         s = self._inside(logical[0])
-        angle = real_values(np, logical[1])
-        slopes = [self._at(s, angle, order) for order in ((1, 0), (0, 1))]
-        return np.moveaxis(np.stack(slopes, axis=-1), (-2, -1), (0, 1))
+        angle = real_values(module, logical[1])
+        _, _, jacobian = self._in_plane((s, angle))
+        return jacobian
 
-    def det(self, logical: tuple[Any, ...]) -> np.ndarray:
+    def det(self, logical: tuple[Any, ...]) -> Any:
         r"""$\partial_s R\,\partial_\theta Z - \partial_\theta R\,\partial_s Z$."""
+        module = xp.get_array_module(*logical)
         s = self._inside(logical[0])
-        angle = real_values(np, logical[1])
-        return _cross(self._at(s, angle, (1, 0)), self._at(s, angle, (0, 1)))
+        angle = real_values(module, logical[1])
+        _, _, jacobian = self._in_plane((s, angle))
+        return jacobian[0, 0] * jacobian[1, 1] - jacobian[0, 1] * jacobian[1, 0]
 
     def _along_ray(self, ray: np.ndarray, end: int) -> tuple[np.ndarray, ...]:
         """Where rays from the centre cross an end surface.
@@ -399,11 +528,12 @@ class FluxSurfaceMap(CoordinateMap):
         unit = ray / np.where(length > 0.0, length, 1.0)[:, None]
         unit[length == 0.0] = np.cos(polar[0]), np.sin(polar[0])
         for _ in range(4):  # from an error of the fine grid's spacing squared
-            edge = self._at(s, angle) - self.center
-            angle = angle - _cross(unit, edge) / _cross(
-                unit, self._at(s, angle, (0, 1))
-            )
-        edge = self._at(s, angle) - self.center
+            radius, height, jacobian = self._in_plane((s, angle))
+            edge = np.stack([radius, height], axis=-1) - self.center
+            around = np.stack([jacobian[0, 1], jacobian[1, 1]], axis=-1)
+            angle = angle - _cross(unit, edge) / _cross(unit, around)
+        radius, height, _ = self._in_plane((s, angle))
+        edge = np.stack([radius, height], axis=-1) - self.center
         return angle, np.hypot(edge[:, 0], edge[:, 1]), length
 
     def _newton(self, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -415,8 +545,11 @@ class FluxSurfaceMap(CoordinateMap):
             if not active.size:
                 break
             here = s[active], angle[active]
-            miss = target[active] - self._at(*here)
-            along_s, along_angle = self._at(*here, (1, 0)), self._at(*here, (0, 1))
+            radius, height, jacobian = self._in_plane(here)
+            here_points = np.stack([radius, height], axis=-1)
+            miss = target[active] - here_points
+            along_s = np.stack([jacobian[0, 0], jacobian[1, 0]], axis=-1)
+            along_angle = np.stack([jacobian[0, 1], jacobian[1, 1]], axis=-1)
             determinant = _cross(along_s, along_angle)
             new = np.clip(here[0] + _cross(miss, along_angle) / determinant, low, high)
             turn = np.clip(_cross(along_s, miss) / determinant, -0.5, 0.5)

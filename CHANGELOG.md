@@ -12,6 +12,11 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   weighted by the Jacobian and cofactor, for 2D and 3D maps such as the annulus and Colella
   domains (circle area and circumference to 1e-5 on the annulus and 1e-3 on Colella at 32
   cells). `CutCellOperator` and `CellOperator(cut_cells=...)` still refuse mapped hierarchies.
+- The compiled `spline_map_eval` kernel (C++, CUDA and NumPy) evaluates the cubic
+  tensor-product B-spline of `FluxSurfaceMap` and its Jacobian: `physical` is 8.5 times
+  faster on one CPU thread (144 to 17 ns per point of 1,000,000) and 1.3 ns per point on the
+  GPU, `jacobian` 7 times and `det` 14 times faster; `physical`, `jacobian` and `det` accept
+  CuPy arrays too.
 - The compiled `core_disc_map` kernel (C++, CUDA and NumPy) evaluates the point and
   Jacobian of `CoreDiscMap` and so of `TokamakMap`: `CoreDiscMap.physical` is 4 times faster
   on the CPU (172 to 42 ns per point of 100,000) and 2 ns on the GPU, the hierarchy's table
