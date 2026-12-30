@@ -204,6 +204,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `FFTSolver` solves a CuPy right-hand side by one real FFT over all axes of its odd (Dirichlet)
+  or even (Neumann) extension instead of a sine or cosine transform per axis: 0.16 to 0.07 ms on
+  250 x 32 cells, 0.20 to 0.07 ms on 32^3, the same on large grids. With two or three axes between
+  walls and more than 2^18 points in the extension the transforms still go one axis after the other.
+- `NodalPoisson.solve_plain_into` takes CuPy arrays, for the FFT on a uniform grid.
+
 - `measure_boxes` keeps boxes without interior breakpoints whole instead of sorting and
   forming an interval product for every box. Mapped cut-cell geometry setup falls from 121 to
   57 ms on the 32 x 64 annulus (2.1 times) and from 78.5 to 46.4 ms on 32 x 32 Colella (1.7
