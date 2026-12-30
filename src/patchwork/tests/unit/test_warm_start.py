@@ -7,6 +7,7 @@ import pytest
 
 from patchwork import (
     AMRHierarchy,
+    AnnulusMap,
     CellOperator,
     DistributedMultigridBackend,
     EmbeddedDirichlet,
@@ -114,17 +115,51 @@ def test_the_same_source_twice_and_a_zero_one(kind: str) -> None:
 
 
 @pytest.mark.parametrize("kind", NODAL)
-def test_a_new_operator_forgets_the_solutions(kind: str) -> None:
+def test_a_new_operator_keeps_the_solutions(kind: str) -> None:
     solver = _nodal(kind, 3)
     source = _blob(solver.nodes.coordinates, 0)
     solver.solve(source)
     assert len(solver.solver.history) == 1
     solver.set_coefficient(np.full(solver.nodes.cell_centers.shape[0], 7.0))
-    assert not len(solver.solver.history)
+    assert len(solver.solver.history) == 1
     assert _relative_residual(solver, source) < 1e-9
     solver.set_reaction(np.full(solver.nodes.num_nodes, 5.0))
-    assert not len(solver.solver.history)
+    assert len(solver.solver.history) == 2
     assert _relative_residual(solver, source) < 1e-9
+
+
+def test_a_stencil_solver_keeps_the_solutions() -> None:
+    mesh = _mesh()
+    solver = NodalPoisson(
+        mesh, backend=MultigridBackend(warm_start=3, matrix_free=True)
+    )
+    source = _blob(solver.nodes.coordinates, 0)
+    solver.solve(source)
+    assert len(solver.solver.history) == 1
+    solver.set_reaction(5.0)
+    assert len(solver.solver.history) == 1
+    assert _relative_residual(solver, source) < 1e-9
+
+
+def test_a_changed_operator_takes_fewer_iterations() -> None:
+    mesh = AMRHierarchy((32, 64), map=AnnulusMap(2))
+    bounds = mesh.bounds
+    x0 = 0.5 * (bounds[0][0] + bounds[0][1])
+    y0 = 0.5 * (bounds[1][0] + bounds[1][1])
+    counts = {}
+    for warm_start in (0, 4):
+        solver = NodalPoisson(mesh, backend=MultigridBackend(warm_start=warm_start))
+        x, y = solver.nodes.coordinates.T
+        iterations = []
+        for step in range(10):
+            solver.set_reaction(0.2 + 0.1 * step)
+            source = np.exp(-((x - x0 - 0.05 * step) ** 2 + (y - y0) ** 2) / 0.02)
+            found = solver.solve(source)
+            iterations.append(solver.solver.iterations)
+        counts[warm_start] = iterations
+        assert _relative_residual(solver, source) < 1e-9
+        assert np.all(np.isfinite(found))
+    assert sum(counts[4][2:]) <= sum(counts[0][2:]) - 8
 
 
 @pytest.mark.parametrize("kind", NODAL)
@@ -152,6 +187,24 @@ def test_a_copied_solver_has_a_history_of_its_own(kind: str) -> None:
     other = solver.rebuild(_mesh())
     other.solve(_blob(solver.nodes.coordinates, 1))
     assert (len(solver.solver.history), len(other.solver.history)) == (1, 2)
+
+
+def test_retargeting_takes_the_images_of_the_new_operator() -> None:
+    rng = np.random.default_rng(4)
+    square = rng.normal(size=(20, 20))
+    first = square @ square.T + 20.0 * np.eye(20)
+    second = first + np.diag(rng.uniform(0.1, 2.0, 20))
+    history = SolutionHistory(3)
+    x, y = rng.normal(size=20), rng.normal(size=20)
+    history.add(x, first @ x)
+    history.add(y, first @ y)
+    history.retarget(lambda v: second @ v)
+    wanted = second @ (2.0 * x - 0.5 * y)
+    guess = history.start(wanted)
+    assert guess is not None
+    assert np.linalg.norm(second @ guess - wanted) < 1e-10 * np.linalg.norm(wanted)
+    history.retarget(lambda v: v[:5])  # wrong shape: the history is forgotten
+    assert not len(history)
 
 
 def test_dependent_solutions_do_no_harm() -> None:

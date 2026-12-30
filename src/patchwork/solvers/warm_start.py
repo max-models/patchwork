@@ -6,7 +6,9 @@ starts a solve for $b$ from the combination $\sum_i c_i x_i$ with the smallest r
 (Fischer, Comput. Methods Appl. Mech. Eng. 163, 193 (1998), who takes the smallest energy
 norm of the error instead). The Krylov method then solves only for what is left. A smooth
 source is predicted well, to about the extrapolation error of its last values; the noise of
-particles is not, as the last steps do not hold it.
+particles is not, as the last steps do not hold it. A new operator on the same unknowns (a
+reaction or coefficient change) keeps the solutions and replaces the images by the new
+operator's (`retarget`).
 """
 
 from __future__ import annotations
@@ -48,6 +50,31 @@ class SolutionHistory:
     def clear(self) -> None:
         """Forget the solutions: the operator has changed."""
         self._added = 0
+
+    def retarget(self, product: Callable[[Any], Any]) -> None:
+        """Replace the images of the kept solutions by ``product(x)`` of a new operator.
+
+        The solutions stay valid when the unknowns keep their meaning (a reaction or a
+        coefficient changed, not the mesh); the projected start is then a combination of
+        those solutions with the residual of the new operator. Solutions not in NumPy,
+        or whose images do not have their shape or are not finite, are forgotten.
+        """
+        count = len(self)
+        if not count:
+            return
+        if xp.is_gpu(self._solutions):
+            self.clear()
+            return
+        images = np.asarray(
+            [np.asarray(product(x), dtype=float) for x in self._solutions[:count]]
+        )
+        if images.shape != self._images[:count].shape or not np.all(
+            np.isfinite(images)
+        ):
+            self.clear()
+            return
+        self._images[:count] = images
+        self._gram[:count, :count] = images @ images.T
 
     def copied(self) -> SolutionHistory:
         """A history of its own for a copy of the solver, with the same solutions."""
