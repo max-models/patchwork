@@ -743,6 +743,45 @@ def test_the_mapped_edges_and_faces_have_their_physical_measure() -> None:
     np.testing.assert_allclose(faces.area[faces.normal == 1], 0.25 / 3.0)
 
 
+def test_the_mapped_face_areas_agree_with_the_metric_quadrature() -> None:
+    from patchwork.maps.mapping import face_measures
+    from patchwork.spaces.leaves import span_rows
+    from patchwork.spaces.mapped import face_measures_at
+
+    cube = AMRHierarchy((4, 4, 2), map="colella")
+    cube.add_patch(level=1, box=((2, 4), (2, 4), (2, 4)))
+    for mesh in (
+        annulus(4, 3),
+        AMRHierarchy((4, 4), map="colella"),
+        AMRHierarchy(
+            (8, 64),
+            ((0.0, 2.0), (0.0, 4.0)),
+            periodic=(False, True),
+            map="square_ring",
+        ),
+        cube,
+    ):
+        nodes = CompositeNodes(mesh)
+        faces = CompositeFaces(CompositeEdges(nodes))
+        ndim = nodes.ndim
+        spacing = np.asarray(nodes._spacing, dtype=float)
+        position = np.asarray(mesh.lower_bound, dtype=float) + faces.lattice * spacing
+        extent = span_rows(np.asarray(faces.span, dtype=float)) * spacing
+        for axis in range(ndim):
+            mine = np.nonzero(faces.normal == axis)[0]
+            if not mine.size:
+                continue
+            face_span = extent[mine].copy()
+            face_span[:, axis] = 0.0
+            here = tuple(position[mine][:, a] for a in range(ndim))
+            side = tuple(face_span[:, a] for a in range(ndim))
+            np.testing.assert_allclose(
+                face_measures_at(mesh.map, axis, here, side, order=4),
+                face_measures(mesh.map, axis, here, side, order=4),
+                rtol=1e-12,
+            )
+
+
 def test_mapped_fft_and_cylindrical_are_refused_but_multigrid_runs() -> None:
     mesh = annulus()
     nodes = CompositeNodes(mesh)

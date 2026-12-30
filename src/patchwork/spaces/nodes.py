@@ -825,7 +825,7 @@ class CompositeNodes:
                     edges[name][2].append(np.zeros((0, self.ndim)))
                     continue
                 if self.mapped:
-                    from patchwork.maps.mapping import face_measures
+                    from patchwork.spaces.mapped import face_measures_at
 
                     mapping = hierarchy.map
                     assert mapping is not None
@@ -834,7 +834,7 @@ class CompositeNodes:
                         position[:, axis] += self.logical_span[cells, axis]
                     face_span = self.logical_span[cells].copy()
                     face_span[:, axis] = 0.0
-                    area = face_measures(
+                    area = face_measures_at(
                         mapping,
                         axis,
                         tuple(position[:, a] for a in range(self.ndim)),
