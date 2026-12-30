@@ -28,6 +28,7 @@ from patchwork.kernels import (
     csr_chebyshev,
     csr_combine,
     csr_relax,
+    dense_apply,
     deposit_nodes,
     deposit_nodes_1d,
     deposit_nodes_3d,
@@ -68,6 +69,7 @@ def test_every_kernel_has_a_cuda_version() -> None:
         csr_chebyshev,
         csr_combine,
         csr_relax,
+        dense_apply,
         stencil_apply,
         stencil_cg,
         stencil_cycle,
@@ -1002,7 +1004,7 @@ def test_the_cuda_stencil_kernels_give_what_the_host_ones_give() -> None:
 
 
 def test_the_device_cycle_runs_as_captured_cuda_graphs() -> None:
-    """Both ways of the device V-cycle are CUDA graphs that replay their new input."""
+    """The device V-cycle is a CUDA graph that replays its new input."""
     cupy = pytest.importorskip("cupy")
     if "fake" in cupy.__version__:
         pytest.skip("cunumpy's fake CuPy has no CUDA graphs")
@@ -1028,7 +1030,8 @@ def test_the_device_cycle_runs_as_captured_cuda_graphs() -> None:
     np.testing.assert_allclose(kept, host, rtol=0, atol=1e-9 * abs(host).max())
     cycle = solver.solver._device_cycle
     assert cycle is not None
-    assert cycle._graph_down.captured and cycle._graph_up.captured
+    assert cycle._graph is not None and cycle._graph.captured
+    assert cycle._graph_down is None and cycle._graph_up is None
 
     other = np.random.default_rng(4).standard_normal(solver.nodes.num_nodes)
     expected = solver.solve(other)
@@ -1052,6 +1055,7 @@ def test_the_device_cycle_runs_as_captured_cuda_graphs() -> None:
         )
         cycle = large.solver._device_cycle
         assert cycle is not None and callable(cycle._coarsest)
+        assert cycle._graph is None
         assert cycle._graph_down.captured and cycle._graph_up.captured
     finally:
         multigrid.DENSE_COARSEST = limit
