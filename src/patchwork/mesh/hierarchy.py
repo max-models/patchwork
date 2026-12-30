@@ -2435,7 +2435,9 @@ class AMRHierarchy:
         ... for nodes, so fields of any centering share one dataset. On a mapped hierarchy
         they are the logical ``xi, eta, zeta``, and the physical position of every point is
         in the coordinates ``x, y, z`` (``x_node``, ... ``x_x_face``, ... for the other
-        centerings). Fields carry the ``units`` and ``long_name`` of `allocate_field`,
+        centerings). The nodes are always there, also without a nodal field: they are the
+        corners of the cells, for a picture or a file of the grid
+        (``plasma_data.write_vtk``). Fields carry the ``units`` and ``long_name`` of `allocate_field`,
         lengths the ``length_units`` given here, and the dataset ``attrs``. The components
         of a field with ``num_components`` are its last dimension, ``component``
         (``component_2``, ``component_3``, ... where the fields differ in their number).

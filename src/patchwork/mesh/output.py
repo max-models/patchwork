@@ -1040,9 +1040,11 @@ def to_xarray(
             # by its length: fields with different numbers of components share a dataset
             dims = (*dims, "component" if len(counts) == 1 else f"component_{count}")
         variables[name] = (dims, np.array(values), attrs)
-    taken = [name for name in variables if name in coords]
     if not wanted:
         return None
+    # the corners of the cells, also without a nodal field: what draws or writes the grid needs them
+    coords.update(_coordinates(hierarchy, level, box, "node", length_units)[1])
+    taken = [name for name in variables if name in coords]
     if taken:
         raise ValueError(
             f"field {taken[0]!r} has the name of a coordinate of the dataset, one of "
