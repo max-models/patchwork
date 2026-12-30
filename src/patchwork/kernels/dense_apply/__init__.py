@@ -2,8 +2,8 @@
 
 ``kernel(...)`` runs the CUDA version on CuPy arrays (one block of 32 threads per row),
 else the C++ version, or the NumPy version if there is no compiler. A CUDA graph can
-record it, where CuPy refuses a cuBLAS product: `patchwork.solvers.device_cycle` applies the inverse of the
-coarsest operator with it. The arrays are all 32- or all 64-bit floats.
+record it, where CuPy refuses a cuBLAS product: `patchwork.solvers.device_cycle` applies
+the inverse of the coarsest operator with it. The arrays are all 32- or all 64-bit floats.
 """
 
 from patchwork.kernels import KERNEL_PACKAGE, no_pyccel
