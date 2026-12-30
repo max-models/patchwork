@@ -8,7 +8,6 @@
 #define PATCHWORK_KERNELS_GRID_MARKERS_HPP
 
 #include <algorithm>
-#include <memory>
 #include <vector>
 
 #ifdef _OPENMP
@@ -259,16 +258,18 @@ void scatter(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* positi
                          : (fits && cheap &&
                             3 * buffer_values < updates * (threads - 1));
             if (worth) {
-                std::unique_ptr<double[]> buffer(new double[used * plane]);
+                // the calling thread's scratch: repeated calls skip the page faults of a
+                // fresh allocation
+                double* buffer = scatter_buffer(used * plane);
 #pragma omp parallel num_threads(threads)
                 {
 #pragma omp for schedule(static)
                     for (int part = 0; part < threads; ++part) {
                         const i64* own = start.data() + part * planes;
                         for (i64 i = 0; i < planes; ++i)
-                            if (own[i] >= 0) std::fill_n(buffer.get() + own[i], plane, 0.0);
+                            if (own[i] >= 0) std::fill_n(buffer + own[i], plane, 0.0);
                         const i64 first = std::min(part * chunk, markers);
-                        chunk_of(first, std::min(first + chunk, markers), buffer.get(), own);
+                        chunk_of(first, std::min(first + chunk, markers), buffer, own);
                     }
 #pragma omp for schedule(dynamic, 1)
                     for (i64 i = 0; i < planes; ++i) {
@@ -276,7 +277,7 @@ void scatter(const Grid<NDIM>& grid, const Layout<NDIM>& layout, const S* positi
                             const i64 place = start[part * planes + i];
                             if (place < 0) continue;
                             double* to = field + i * plane;
-                            const double* from = buffer.get() + place;
+                            const double* from = buffer + place;
 #pragma omp simd
                             for (i64 at = 0; at < plane; ++at) to[at] += from[at];
                         }
