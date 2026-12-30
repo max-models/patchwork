@@ -630,6 +630,32 @@ def test_a_warm_start() -> None:
     assert np.abs(found - expected).max() <= 1e-8 * expected.max()
 
 
+@pytest.mark.parametrize(("ndim", "n"), [(2, 48), (3, 16)])
+def test_auto_takes_the_stencil_multigrid_on_one_refined_mesh(
+    ndim: int, n: int
+) -> None:
+    """A large refined Cartesian mesh is matrix-free on one rank; small and varying ones are not."""
+    mesh = AMRHierarchy(base_shape=(n,) * ndim)
+    mesh.add_patch(level=1, box=((n // 2, 3 * n // 2),) * ndim)
+    solver = NodalPoisson(mesh, backend="auto")
+    assert solver.free.size > 2000
+    assert isinstance(solver.solver, StencilMultigrid)
+    assert "matrix-free" in solver.backend.reason
+    source = np.random.default_rng(1).standard_normal(solver.nodes.num_nodes)
+    expected = NodalPoisson(mesh, backend="lu").solve(source)
+    assert np.allclose(solver.solve(source), expected, atol=1e-8 * abs(expected).max())
+    old = NodalPoisson(mesh, backend="distributed-multigrid").solve(source)
+    assert np.allclose(solver.solve(source), old, atol=1e-8 * abs(old).max())
+    small = AMRHierarchy(base_shape=(8, 8))
+    small.add_patch(level=1, box=((4, 12), (4, 12)))
+    assert not isinstance(NodalPoisson(small, backend="auto").solver, StencilMultigrid)
+    cells = CompositeNodes(mesh).cell_centers.shape[0]
+    varying = NodalPoisson(
+        mesh, backend="auto", coefficient=np.linspace(1.0, 2.0, cells)
+    )
+    assert not isinstance(varying.solver, StencilMultigrid)
+
+
 def test_what_is_assembled() -> None:
     """The cases without a stencil keep the matrix, and say why."""
     mesh = nested(2, 12)

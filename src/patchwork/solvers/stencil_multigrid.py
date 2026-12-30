@@ -39,6 +39,7 @@ from patchwork.kernels.stencil_cg import kernel as stencil_cg
 from patchwork.kernels.stencil_cycle import kernel as stencil_cycle
 from patchwork.kernels.stencil_nodes import kernel as stencil_nodes
 from patchwork.solvers import multigrid
+from patchwork.solvers.backends import AUTO_LU_UNKNOWNS, AutoBackend
 from patchwork.solvers.warm_start import SolutionHistory
 from patchwork.spaces.boundaries import INNER, Dirichlet, Neumann, faces_of
 
@@ -84,17 +85,35 @@ def _boxes(boxes: list[Any]) -> np.ndarray:
 
 
 def why_assembled(solver: NodalPoisson) -> str | None:
-    """Why `StencilMultigrid` cannot solve the operator of ``solver``; ``None`` if it can."""
+    """Why `StencilMultigrid` cannot solve the operator of ``solver``; ``None`` if it can.
+
+    ``"auto"`` takes the stencil multigrid on one rank where it would otherwise take the
+    distributed multigrid: a refined lumped Cartesian hierarchy above the LU's size.
+    """
     backend, hierarchy = solver.backend, solver.nodes.hierarchy
-    if type(backend) is not multigrid.MultigridBackend or (
-        backend.matrix_free is False
+    if isinstance(backend, AutoBackend):
+        if hierarchy.comm.Get_size() > 1:
+            return "several ranks take the distributed multigrid"
+        if not hierarchy.max_level:
+            return "an unrefined mesh is not a refined solve"
+        if solver.free.size <= AUTO_LU_UNKNOWNS:
+            return "a small operator is solved by the LU"
+        options = multigrid.MultigridBackend().options
+    elif (
+        type(backend) is multigrid.MultigridBackend and backend.matrix_free is not False
     ):
+        options = backend.options
+    else:
         return "the backend takes a matrix"
-    if backend.options["smoother"] != "chebyshev":
+    if options["smoother"] != "chebyshev":
         return "Gauss-Seidel needs the rows"
-    if backend.options["smoothing_steps"] < 1:
+    if options["smoothing_steps"] < 1:
         return "a cycle without smoothing"
-    if backend.matrix_free is None and stencil_cycle.selected() == "numpy":
+    if (
+        isinstance(backend, multigrid.MultigridBackend)
+        and backend.matrix_free is None
+        or isinstance(backend, AutoBackend)
+    ) and stencil_cycle.selected() == "numpy":
         return "the stencils are slow without a compiler"
     if hierarchy.ndim < 2:
         return "a line has a tridiagonal matrix"
@@ -113,7 +132,7 @@ def why_assembled(solver: NodalPoisson) -> str | None:
         and not ((solver._reaction >= 0.0) & np.isfinite(solver._reaction)).all()
     ):
         return "a negative reaction can make the operator indefinite"
-    if len(_base_hierarchies(hierarchy, backend.options["coarsest_unknowns"])) < (
+    if len(_base_hierarchies(hierarchy, options["coarsest_unknowns"])) < (
         1 if hierarchy.max_level else 2
     ):
         return "one level is solved directly"
@@ -671,6 +690,12 @@ class StencilMultigrid:
         gives the solution of zero volume-weighted mean. A CuPy right-hand side is solved on
         the device by the assembled multigrid.
         """
+        size = self.unknowns.size
+        if np.shape(right_hand_side) != (size,):
+            raise ValueError(
+                f"expected a right-hand side of length {size}, got "
+                f"{np.shape(right_hand_side)}"
+            )
         if self._replaced or xp.is_gpu(right_hand_side):
             solver = self.assembled
             result = solver.solve(right_hand_side)

@@ -379,6 +379,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The multigrid of `CellOperator` coarsens the base level down to 1000 instead of 65536 cells by default (`coarsest_unknowns`).
   The LU of a 3D base level took nearly all of the first solve: with 90112 cells that one takes 0.45 instead of 23 s, the next 0.44
   instead of 1.5 s. 2D solves with smooth coefficients keep their structured multigrid.
+- `NodalPoisson(backend="auto")` takes the matrix-free stencil multigrid on one rank of a refined
+  Cartesian mesh instead of the distributed multigrid, above the LU's size. On a 192 x 192 base
+  with one refined patch (44,257 nodes, 4 threads) the setup falls from 0.122 to 0.0115 s
+  (10.6 times) and a solve from 6.2 to 4.0 ms; on a 32 x 32 x 32 base with one refined patch
+  (40,121 nodes) the setup falls from 0.138 to 0.0166 s (8.3 times) and a solve from 6.5 to
+  5.5 ms (median of 5 alternating rounds).
 
 ### Fixed
 
