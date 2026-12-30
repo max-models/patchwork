@@ -313,6 +313,11 @@ class CutCellGeometry:
             out=np.zeros(count),
             where=volumes > 0.0,
         )
+        # A cell wholly in the body or wholly in the fluid is exact: the
+        # midpoint determinant must not turn a full body cell into a sliver.
+        body_fraction = np.where(body_fraction_cell >= 1.0, 1.0, body_fraction)
+        body_fraction = np.where(body_fraction_cell <= 0.0, 0.0, body_fraction)
+        body_fraction = np.clip(body_fraction, 0.0, 1.0)
         self.volume_fraction = _clamp_inside_fraction(1.0 - body_fraction)
         self.body_fraction = 1.0 - self.volume_fraction
         self.fluid_fraction = self.volume_fraction

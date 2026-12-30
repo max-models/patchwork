@@ -2937,11 +2937,6 @@ class CellOperator:
                 raise ValueError("give cut_cells or embedded bodies, not both")
             if component != "scalar":
                 raise ValueError("cut cells take only component='scalar'")
-            if hierarchy.mapped:
-                raise ValueError(
-                    "cut-cell operators need a Cartesian or cylindrical "
-                    "hierarchy; mapped hierarchies are refused"
-                )
             from patchwork.solvers.cut_cell_operator import CutCellOperator
 
             cut_backend = (
