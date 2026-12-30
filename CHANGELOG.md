@@ -216,6 +216,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The quadratic and cubic spline deposit and gather on patches add and read each row of nodes
+  with vector instructions unless it is folded at the patch's edge. For 200,000 markers in 3D
+  `interpolate` takes 12 to 19 % less time, `deposit` 19 to 24 % (cubic) or 5 % (quadratic) less.
 - `measure_boxes` keeps boxes without interior breakpoints whole instead of sorting and
   forming an interval product for every box. Mapped cut-cell geometry setup falls from 121 to
   57 ms on the 32 x 64 annulus (2.1 times) and from 78.5 to 46.4 ms on 32 x 32 Colella (1.7
