@@ -6,7 +6,8 @@ solves $-\nabla\cdot(\mathsf{K}\nabla\phi) = f$ on all of them together. The
 meshes meet along a line where their nodes coincide, so nothing is interpolated
 between two meshes and no cell is cut (`SquareRingMap` gives a ring such a line
 around a flux surface). Where one side is refined, its extra nodes hang from the
-nodes both sides have, as at a coarse-fine edge inside a hierarchy.
+nodes both sides have, as at a coarse-fine edge inside a hierarchy. The blocks may also
+all be $(r, z)$ planes of one axisymmetric device.
 """
 
 from __future__ import annotations
@@ -113,7 +114,7 @@ def _along(
         "problem": r"-\nabla\cdot(\mathsf{K}\nabla\phi) = f \ \text{on } \Omega = \cup_b \Omega_b, \qquad \phi \text{ and } \mathbf{n}\cdot\mathsf{K}\nabla\phi \text{ continuous across the joins}",
         "joint": r"\Big(\sum_b J_b^\top A_b J_b\Big)\,\phi = \sum_b J_b^\top (r_b - A_b\, g_b), \qquad \phi_b = J_b\,\phi + g_b",
         "hanging": r"\phi_p = \frac{s_2\,\phi_1 + s_1\,\phi_2}{s_1 + s_2} \quad \text{for a node } p \text{ of one side only, at the distances } s_{1,2} \text{ along the join from the shared nodes } 1, 2",
-        "flux": r"\int_\Gamma \mathbf{n}\cdot\mathsf{K}\nabla\phi\, ds = \sum_{p \in \Gamma} (A_b\,\phi_b - r_b)_p, \qquad \text{the same from both sides}",
+        "flux": r"\int_\Gamma \mathbf{n}\cdot\mathsf{K}\nabla\phi\, ds = \sum_{p \in \Gamma} (A_b\,\phi_b - r_b)_p, \qquad \text{the same from both sides } (2\pi r\,ds \text{ for } ds \text{ in } (r, z))",
     },
     order=2,
     assumptions=(
@@ -139,19 +140,21 @@ class JoinedPoisson:
     prescribed value, so give both blocks the same one.
 
     The blocks may all be axisymmetric ``(r, z)`` hierarchies
-    (``geometry="cylindrical"``), which are solved with the cylindrical metric
-    and ``mass="lumped"``; they cannot be mixed with Cartesian or mapped blocks,
-    and the axis ``x_lower`` of a block that reaches it is no join. A radial
-    split joins ``x_upper`` of the inner block to ``x_lower`` of the outer one,
-    and an axial split cuts at a radius above zero.
+    (``geometry="cylindrical"``): they are solved with the cylindrical metric and need
+    ``mass="lumped"``. They cannot be mixed with Cartesian or mapped blocks, and the axis
+    is no side of a join, but a join may end on it. As at a coarse-fine edge that reaches
+    the axis inside one hierarchy, the error at the node on the axis is first order where
+    one side of such a join is finer; the root mean square error stays second order.
 
     ``faces``, ``coefficient`` and ``embedded`` have one entry per block, each
     as `NodalPoisson` takes it (``None``: its default, so a face that is
     neither listed nor joined is grounded). ``mass`` is that of all blocks:
     ``"consistent"``, ``"lumped"`` or, for a strongly anisotropic coefficient,
     ``"centered"``. Embedded bodies need ``"lumped"`` or ``"centered"``; a body on a
-    join has to be given to both blocks. With ``"lumped"`` in Cartesian blocks the nodes
-    next to its surface on the join have the two-point flux of a boundary node.
+    join has to be given to both blocks. With ``"lumped"`` in Cartesian and cylindrical
+    blocks the nodes next to its surface on the join have the two-point flux of a boundary
+    node. Where the surface crosses a join with hanging nodes the error next to it can stop
+    falling, as at a coarse-fine edge: give both sides the same nodes there.
 
     Example::
 
@@ -481,8 +484,11 @@ class JoinedPoisson:
 
         ``potentials`` is what `solve` gave for ``sources``. The normal points out
         of each side's block, so the two numbers are opposite: their sum is
-        zero to round-off (of the largest conductivity), unless the join ends at a node of a third block. The ends
-        on a face with a prescribed value are left out.
+        zero to round-off (of the largest conductivity), unless the join ends at a node
+        of a third block. The ends on a face with a prescribed value are left out, so the
+        value is first order there, and the sum too if a node next to such an end hangs
+        from it. For ``(r, z)`` blocks it is the flux through the surface of revolution,
+        $\int \mathbf{n}\cdot\mathsf{K}\nabla\phi\,2\pi r\,ds$.
         """
         sides = self._right_hand_sides(sources)
         found = []
