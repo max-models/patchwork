@@ -307,13 +307,16 @@ def many_patches() -> None:
             pair = [(mesh(), whole) for whole in (False, True)]
             times.append([seconds(lambda p=p: build(*p)) for p in pair])
         faster(what, 1.5, times)
-    for what, mesh in (
-        ("a field on 4096 periodic patches", lambda: flat(4, **periodic)),
+    # The whole numbering reads the boxes without a loop over the patches, twice as fast as
+    # each rank's part: 1.6 to 2 times its time is right, comparing pairs of patches took 55.
+    for what, limit, mesh in (
+        ("a field on 4096 periodic patches", 1.5, lambda: flat(4, **periodic)),
         (
             "a field on 4096 periodic patches on all ranks",
+            1.5,
             lambda: flat(4, periodic=(True, True)),
         ),
-        ("a field on 4096 periodic boxes", cubes),
+        ("a field on 4096 periodic boxes", 4.0, cubes),
     ):
         times = []
         for _ in range(2):
@@ -321,7 +324,7 @@ def many_patches() -> None:
             here.allocate_field("rho", centering="node")
             spaces = DistributedNodes(here), CompositeNodes(here)
             times.append([seconds(lambda n=n: n.from_patches("rho")) for n in spaces])
-        faster(what, 1.5, times)
+        faster(what, limit, times)
 
 
 def raises(what: str, error, build, text: str = "") -> None:
