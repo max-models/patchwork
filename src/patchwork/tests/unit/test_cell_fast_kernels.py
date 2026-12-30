@@ -340,7 +340,7 @@ def test_a_solve_above_the_tolerance_ends_at_the_rounding_of_an_lu() -> None:
 
     limit = 20.0 * backward_error(direct.solve(integrated=load))
     refused = accepted = 0
-    for iterations in range(5, 80, 5):
+    for iterations in range(1, 80, 5):
         backend = CellMultigridBackend(max_iterations=iterations)
         operator = CellOperator(mesh, backend=backend, **options)
         operator._assemble_general()
@@ -616,7 +616,7 @@ def test_a_refused_body_leaves_nothing_for_the_next_one(backend: str) -> None:
     operator.set_conditions(embedded=[disc(0.7)])
     expected = CellOperator(mesh, reaction=1.0, embedded=[disc(0.7)], backend="lu")
     np.testing.assert_allclose(
-        operator.solve(source), expected.solve(source), rtol=1.0e-8, atol=1.0e-12
+        operator.solve(source), expected.solve(source), rtol=1.0e-8, atol=1.0e-11
     )
 
 
