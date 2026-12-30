@@ -250,6 +250,11 @@ def _adjoint_solve(rows: list[np.ndarray], rhs: np.ndarray) -> np.ndarray:
 _NONORTHOGONAL_CACHE: weakref.WeakKeyDictionary[Any, dict[tuple, dict[str, Any]]] = (
     weakref.WeakKeyDictionary()
 )
+#: Per hierarchy and layout: whether a mapped hierarchy is orthogonal at the leaf
+#: centres and its leaf-cell volumes, shared by the operators on the same layout.
+_MAPPED_LAYOUT_CACHE: weakref.WeakKeyDictionary[Any, dict[tuple, dict[str, Any]]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _evaluate_complex(value: Any, *coordinates: np.ndarray) -> np.ndarray:
@@ -2177,6 +2182,14 @@ class CellOperator:
             self._domain_boundary(axis, diagonal)
         return stencil_cells, stencil_weights, strengths, diagonal
 
+    def _mapped_layout_cache(self) -> dict[str, Any] | None:
+        """What the operators on this mapped hierarchy and layout share."""
+        if not self._share_geometry or not self.cells.mapped:
+            return None
+        hierarchy = self.cells.hierarchy
+        table = _MAPPED_LAYOUT_CACHE.setdefault(hierarchy, {})
+        return table.setdefault(self._layout, {})
+
     def _reduce(self) -> None:
         """The stiffness of the free cells and the couplings of the floating bodies."""
         cells = self.cells
@@ -2189,7 +2202,12 @@ class CellOperator:
             self._stiffness_free = self._stiffness.tocsc()
         else:
             self._stiffness_free = self._stiffness[self.free][:, self.free].tocsc()
+        cache = self._mapped_layout_cache()
+        if cache is not None and "volumes" not in cells._cache and "volumes" in cache:
+            cells._cache["volumes"] = cache["volumes"]
         self._volumes_free = cells.volumes[self.free]
+        if cache is not None and "volumes" not in cache:
+            cache["volumes"] = cells._cache["volumes"]
         self._position = np.full(n, -1, dtype=np.int64)
         self._position[self.free] = np.arange(self.free.size)
         count = len(self._floating)
@@ -3254,17 +3272,24 @@ class CellOperator:
             cells = CompositeCells(hierarchy, change=change)
         self._share_geometry = cells is None and _moved is None
         self.cells = CompositeCells(hierarchy) if cells is None else cells
-        self._nonorthogonal_mapped = bool(
-            self.cells.mapped and not _orthogonal_mapped(self.cells)
+        self._layout = (
+            hierarchy_layout(hierarchy) if _moved is None else _moved[1].layouts[1]
         )
+        if self.cells.mapped:
+            cache = self._mapped_layout_cache()
+            orthogonal = None if cache is None else cache.get("orthogonal")
+            if orthogonal is None:
+                orthogonal = _orthogonal_mapped(self.cells)
+                if cache is not None:
+                    cache["orthogonal"] = orthogonal
+            self._nonorthogonal_mapped = not orthogonal
+        else:
+            self._nonorthogonal_mapped = False
         if self._nonorthogonal_mapped:
             if hierarchy.ndim not in (2, 3):
                 raise NotImplementedError(
                     "a non-orthogonal mapped CellOperator is built in 2D or 3D only"
                 )
-        self._layout = (
-            hierarchy_layout(hierarchy) if _moved is None else _moved[1].layouts[1]
-        )
         self.solver_setups = 0
         self.solver_updates = 0
         self.condition_updates = 0
