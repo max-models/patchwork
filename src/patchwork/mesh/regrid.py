@@ -31,6 +31,7 @@ below.
 from __future__ import annotations
 
 import itertools
+import math
 from typing import TYPE_CHECKING, Any
 
 import cunumpy as xp
@@ -58,6 +59,8 @@ _GRADIENT_KERNEL: Any = None
 _BOXES_KERNEL: Any = None
 _BOX_SCRATCH: dict[int, list] = {}
 _FLOAT64 = np.dtype(np.float64)
+#: Default quadtree block size, rounded up to a multiple of the refinement ratios.
+_DEFAULT_BLOCK_SIZE = 16
 
 
 def _unpack_words_into(
@@ -1465,10 +1468,11 @@ def _block_cells(
 @method(
     equations={
         "blocks": r"B^{k}_{\mathbf m} = \prod_{d} [\, m_d b,\ (m_d + 1) b \,) \text{ (cells of level } k\text{)}, \quad \text{refined} \iff B^{k}_{\mathbf m} \text{ holds a tag of level } k - 1",
-        "children": r"B^{k+1}_{\mathbf m'} \subset B^{k}_{\mathbf m} \iff \lfloor \mathbf m' / r \rfloor = \mathbf m \quad (2^d \text{ children for } r = 2)",
+        "children": r"B^{k+1}_{\mathbf m'} \subset B^{k}_{\mathbf m} \iff \lfloor \mathbf m' / \mathbf r \rfloor = \mathbf m \quad (\prod_d r_d \text{ children})",
     },
     assumptions=(
         "each patch is one block of `block_size` cells of its level, aligned to multiples of `block_size`; the last block of a level may be shorter, and a block that crosses the edge of the domain or a forbidden cell is cut into rectangles of its allowed cells",
+        "`block_size` is a multiple of every refinement ratio of the hierarchy; by default it is 16 rounded up to such a multiple",
         "a level is refined, with a margin of `nesting` cells, wherever a finer block needs it, so the blocks are properly nested (a balanced tree)",
     ),
     references=(
@@ -1480,7 +1484,7 @@ def quadtree_boxes(
     hierarchy: AMRHierarchy,
     tags: Mapping[int, np.ndarray],
     *,
-    block_size: int,
+    block_size: int | None = None,
     buffer: int,
     nesting: int,
     min_patch_size: int = 1,
@@ -1493,22 +1497,36 @@ def quadtree_boxes(
     ``buffer`` cells, lies under it, or when a finer block needs it: each block
     keeps ``nesting`` cells of the level below between itself and that level's
     edge (the edge of the domain excepted), so the level below is refined
-    around it too. With a refinement ratio of two, the blocks of level ``k + 1``
-    under a block of level ``k`` are its four children (eight in 3D): the
-    patches are the nodes of a tree, all of one size, and the tree is balanced.
+    around it too. With a refinement ratio ``r`` per axis, the ``r**d`` blocks
+    of level ``k + 1`` under a block of level ``k`` are its children (four or
+    eight for ratio 2): the patches are the nodes of a tree, all of one size,
+    and the tree is balanced.
 
     A block that crosses the edge of the domain (the notch of an L), a
     forbidden cell (``forbid`` as for `AMRHierarchy.regrid`) or the margin
     the level below needs is cut into rectangles of its allowed cells, which may
     then be narrower than ``block_size``; ``min_patch_size`` widens those
     pieces as `cluster` does. ``block_size`` is in cells of the new level and
-    must be a multiple of the refinement ratio.
+    must be a multiple of every refinement ratio of the hierarchy; the default
+    is 16 rounded up to such a multiple (16 for ratios 2, 4 and 8; 18 for
+    ratio 3; 20 for ratio 5).
     """
     periodic = hierarchy.periodic
     levels = [level for level, values in tags.items() if values.any()]
     top = max(levels) + 1 if levels else 0
-    ratios = [hierarchy.level_ratio(level + 1) for level in range(max(top, 1))]
-    for ratio in sorted({r for one in ratios for r in one}):
+    stored = 1
+    spec = hierarchy.refinement_ratio
+    if isinstance(spec, tuple) and spec and isinstance(spec[0], tuple):
+        stored = len(spec)
+    count = max(top, hierarchy.max_level, stored, 1)
+    ratios = [hierarchy.level_ratio(level) for level in range(1, count + 1)]
+    factors = sorted({r for one in ratios for r in one})
+    if block_size is None:
+        multiple = 1
+        for factor in factors:
+            multiple = math.lcm(multiple, factor)
+        block_size = -(-_DEFAULT_BLOCK_SIZE // multiple) * multiple
+    for ratio in factors:
         if int(block_size) != block_size or block_size < ratio or block_size % ratio:
             raise ValueError(
                 f"block_size must be a multiple of the refinement ratio {ratio}, "
