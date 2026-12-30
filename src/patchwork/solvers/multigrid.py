@@ -126,7 +126,10 @@ ORPHAN_DIAGONAL = 1.0e-6
 COARSEST_UNKNOWNS = 1000
 
 #: Power iterations for the largest eigenvalue of the preconditioned operator.
-POWER_ITERATIONS = 12
+POWER_ITERATIONS = 20
+
+#: Power iterations for the line smoother's largest eigenvalue.
+LINE_POWER_ITERATIONS = 12
 
 #: The ratio of the strongest lattice-axis coupling to the next one from which the
 #: Chebyshev smoother solves along lines instead of by point Jacobi.
@@ -780,11 +783,16 @@ def _galerkin(
     return _regular_at(coarse, _orphans(interpolation)) if nodal else coarse
 
 
-def _largest_eigenvalue(matrix: sparse.csr_matrix, apply: Any, seed: int) -> float:
-    """The largest eigenvalue of ``apply A``, by `POWER_ITERATIONS` from a random vector."""
+def _largest_eigenvalue(
+    matrix: sparse.csr_matrix,
+    apply: Any,
+    seed: int,
+    iterations: int = POWER_ITERATIONS,
+) -> float:
+    """The largest eigenvalue of ``apply A``, by ``iterations`` from a random vector."""
     vector = np.random.default_rng(seed).standard_normal(np.shape(matrix)[0])
     largest = 1.0
-    for _ in range(POWER_ITERATIONS):
+    for _ in range(iterations):
         vector /= np.linalg.norm(vector)
         vector = apply(matrix @ vector)
         largest = float(np.linalg.norm(vector))
@@ -1045,7 +1053,9 @@ class _Level:
                 if lines is not None:
                     self._lines = lines
                     self._line_lower, self._line_upper = _interval(
-                        _largest_eigenvalue(matrix, lines.apply, seed)
+                        _largest_eigenvalue(
+                            matrix, lines.apply, seed, LINE_POWER_ITERATIONS
+                        )
                     )
         if estimate and bounds is None:
             if self._lines is None:
