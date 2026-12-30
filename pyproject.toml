@@ -150,10 +150,27 @@ markers = [
 
 [tool.coverage.run]
 source = [ "patchwork" ]
-omit = [ "*/tests/*" ]
+# the Pyccel kernels of these families only run compiled (the tests compare them with their
+# NumPy versions); the others also run as Python and are counted
+omit = [
+  "*/kernels/block_*/*_pyccel.py",
+  "*/kernels/cell_*/*_pyccel.py",
+  "*/kernels/deposit_*/*_pyccel.py",
+  "*/kernels/gather_*/*_pyccel.py",
+  "*/kernels/line_cell_pyccel.py",
+  "*/kernels/scatter_*/*_pyccel.py",
+  "*/kernels/spline_*_pyccel.py",
+  "*/tests/*",
+]
+# the tests start ranks and fake GPUs in processes of their own
+parallel = true
+patch = [ "subprocess" ]
 
 [tool.coverage.report]
 show_missing = true
+# of all jobs of a full CI run together (the "coverage" job); one alone passes
+# --cov-fail-under=0
+fail_under = 95
 
 # PRs to devel test against the devel branches of the max-models packages (pinned in
 # uv.lock); PRs to main and the release use PyPI only (CI sets UV_NO_SOURCES).

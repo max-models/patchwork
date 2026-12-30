@@ -91,7 +91,7 @@ def test_many_exchanges(ndim: int) -> None:
     shutil.which("mpirun") is None or importlib.util.find_spec("mpi4py") is None,
     reason="needs mpirun and mpi4py",
 )
-@pytest.mark.parametrize("ranks", [2, 4])
+@pytest.mark.parametrize("ranks", [2, pytest.param(4, marks=pytest.mark.slow)])
 def test_the_same_on_several_ranks(ranks: int) -> None:
     """All cases, with split patches, an idle rank and the message count (see the job)."""
     # ranks that wait let the others run where there are fewer cores than ranks

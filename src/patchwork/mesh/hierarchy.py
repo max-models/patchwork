@@ -1157,7 +1157,6 @@ class AMRHierarchy:
         self._deferred_patches: Any = None
         self._deferred_fields: Any = None
         # the leaf-cell tables of the fast marker deposit and gather (single rank)
-        self._marker_nodes: Any = None
         self._marker_cache: dict[Any, Any] = {}
         # which patch owns each cell of every level, rebuilt after add_patch (locate)
         self._locators: tuple[Any, ...] | None = None
@@ -1981,7 +1980,6 @@ class AMRHierarchy:
         self._fast_capable_flag = None
         self._placements.clear()
         self._patch_meta = None
-        self._marker_nodes = None
         self._marker_cache.clear()
         self._locators = None
         self._fast_transfer_meta = None
@@ -2861,7 +2859,6 @@ class AMRHierarchy:
         new._placements = {}
         new._point_layouts = {}
         new._patch_meta = None
-        new._marker_nodes = None
         new._marker_cache = {}
         new._locators = None
         new._device_copies = xp.memory.DeviceCopies()
@@ -4166,79 +4163,6 @@ class AMRHierarchy:
         return np.ascontiguousarray(
             np.stack([np.asarray(array, dtype=float) for array in flat])
         )
-
-    def _marker_tables(self, name: str) -> tuple | None:
-        """The leaf-cell maps of the fast single-rank deposit and gather of field ``name``.
-
-        Returns ``(origin, spacing, cells, periodic, leaf_map, cell_corners,
-        cell_lower, cell_span, cell_patch, flat)`` where ``cell_corners`` holds the
-        corners' flat indices in the field's flat storage on this rank (the same
-        arrays as ``CompositeNodes._deposit_maps``, with the corners pointing into
-        `flat_field` instead of the composite node numbers). Cached until a patch
-        is added; None unless one rank and a uniform Cartesian hierarchy.
-        """
-        if self.comm.Get_size() != 1 or self.mapped or self.graded or self.cylindrical:
-            return None
-        cached = self._marker_cache.get(name)
-        if cached is not None:
-            return cached
-        from patchwork.mesh.schedules import flat_field
-        from patchwork.spaces.nodes import CompositeNodes, _corner_offsets
-
-        if self._marker_nodes is None:
-            self._marker_nodes = CompositeNodes(self)
-        nodes = self._marker_nodes
-        flat = flat_field(self, name)
-        ndim = self.ndim
-        corners = np.empty((nodes.cell_lower.shape[0], 2**ndim), dtype=np.int64)
-        offsets = _corner_offsets(ndim)
-        for number, patch in enumerate(self.patches):
-            chosen = nodes.cell_patch == number
-            if not chosen.any():
-                continue
-            span = nodes.cell_span[chosen]
-            box_lo = np.array([lo for lo, _ in patch.box], dtype=np.int64)
-            local = nodes.cell_lower[chosen] // span[:, None] - box_lo[None, :]
-            array = patch.field(name)
-            storage = array.local_with_halos
-            shape = storage.shape
-            strides = np.array(
-                [int(np.prod(shape[axis + 1 :])) for axis in range(ndim)],
-                dtype=np.int64,
-            )
-            halo = np.asarray(array.layout.halo, dtype=np.int64)
-            base = int(flat.offsets[number]) + (
-                (local + halo[None, :]) * strides[None, :]
-            ).sum(axis=1)
-            for k, offset in enumerate(offsets):
-                corners[chosen, k] = base + (offset * strides).sum()
-        (
-            origin,
-            spacing,
-            cells,
-            periodic,
-            leaf_map,
-            _,
-            cell_lower,
-            cell_span,
-            cell_patch,
-        ) = nodes._deposit_maps(on_device=False)
-        cell_span = np.ascontiguousarray(cell_span, dtype=np.int64)
-        result = (
-            origin,
-            spacing,
-            cells,
-            periodic,
-            np.ascontiguousarray(leaf_map, dtype=np.int64),
-            corners,
-            np.ascontiguousarray(cell_lower, dtype=np.int64),
-            cell_span,
-            np.ascontiguousarray(cell_patch, dtype=np.int64),
-            flat,
-            1.0 / cell_span,
-        )
-        self._marker_cache[name] = result
-        return result
 
     def _deposit_tables(self, name: FieldLike) -> tuple | None:
         """The tables of the fused deposit of field ``name`` on many patches.

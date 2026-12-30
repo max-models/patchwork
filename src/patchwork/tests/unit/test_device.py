@@ -1063,3 +1063,48 @@ def test_the_device_cycle_runs_as_captured_cuda_graphs() -> None:
         assert cycle._graph_down.captured and cycle._graph_up.captured
     finally:
         multigrid.DENSE_COARSEST = limit
+
+
+FFT_BY_AXIS_CHECK = """
+import itertools
+
+import cunumpy as xp
+import numpy as np
+from cunumpy import kernel_testing
+
+from patchwork.solvers.backends import FFTSolver
+
+FFTSolver.EXTENSION_LIMIT = 0  # as on large grids: one axis after the other
+unknowns = {"periodic": 0, "dirichlet": -1, "neumann": 1}
+cells, spacing = (8, 6, 5), (0.5, 0.25, 0.2)
+checked = 0
+for kinds in itertools.product(unknowns, repeat=3):
+    shape = tuple(n + unknowns[kind] for n, kind in zip(cells, kinds))
+    volumes = np.full(shape, np.prod(spacing))
+    for axis, kind in enumerate(kinds):
+        if kind == "neumann":  # half a cell at the walls
+            sides = np.moveaxis(volumes, axis, 0)
+            sides[0] *= 0.5
+            sides[-1] *= 0.5
+    solver = FFTSolver(shape, kinds, cells, spacing, volumes.ravel())
+    if solver.extends:  # at most one axis with walls: never by axis
+        continue
+    source = np.random.default_rng(3).normal(size=volumes.size)
+    if "dirichlet" not in kinds:
+        source -= source.mean()  # singular: only such a source has a solution
+    host = solver.solve(source)
+    with kernel_testing.fake_cupy_session():
+        device = solver.solve(xp.asarray(source))
+        assert xp.is_gpu(device)
+        device = xp.to_numpy(device)
+    assert np.abs(host).max() > 1e-3
+    np.testing.assert_allclose(device, host, rtol=0, atol=1e-12 * np.abs(host).max())
+    checked += 1
+print("FFT_BY_AXIS_OK", checked)
+"""
+
+
+def test_the_transforms_by_axis_on_the_device_give_what_the_host_gives() -> None:
+    """All 20 mixes of sides with walls along two or three axes."""
+    done = kernel_testing.run_in_fake_cupy_subprocess(FFT_BY_AXIS_CHECK, timeout=300)
+    assert "FFT_BY_AXIS_OK 20" in done.stdout
