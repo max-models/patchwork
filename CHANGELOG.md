@@ -397,6 +397,7 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The table-map inverse starts Newton's method from an interior table sample, so points near the degenerate corners of the core disc and tokamak invert back instead of stalling at a corner where the Jacobian vanishes.
 - `Extruded`, `Torus` and `Shaped` of a map that leaves out its bounds, periodic axes or kinks have those of the unit box.
 - `PolarPoisson.solve(source)` with a natural wall refused neutral sources with a jump or a narrow peak, such as a uniform beam
   less its mean. The net charge is now taken on finer points, with a bound of its error at jumps (`PolarIntegrals.net_charge`).
