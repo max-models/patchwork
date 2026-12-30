@@ -24,7 +24,8 @@ extern "C" void splice_cells(
     const int32_t* old_lattice, const int64_t* old_lattice_shape,
     const int64_t* region, const int64_t* region_shape,
     const int64_t* base_shape, const int64_t* base_shape_shape,
-    int64_t scale,
+    const int64_t* scale, const int64_t* scale_shape,
+    int64_t span_width,
     const int64_t* numbers, const int64_t* numbers_shape,
     const int32_t* new_lower, const int64_t* new_lower_shape,
     const int32_t* new_span, const int64_t* new_span_shape,
@@ -45,6 +46,7 @@ extern "C" void splice_cells(
     (void)old_patch_shape;
     (void)region_shape;
     (void)base_shape_shape;
+    (void)scale_shape;
     (void)numbers_shape;
     (void)new_span_shape;
     (void)new_patch_shape;
@@ -72,7 +74,7 @@ extern "C" void splice_cells(
     for (int64_t cell = 0; cell < old_cells; ++cell) {
         int64_t base = 0;
         for (int64_t axis = 0; axis < ndim; ++axis) {
-            base = base * base_shape[axis] + old_lower[cell * ndim + axis] / scale;
+            base = base * base_shape[axis] + old_lower[cell * ndim + axis] / scale[axis];
         }
         if (region[base]) continue;
         cells_old[kept++] = cell;
@@ -109,7 +111,7 @@ extern "C" void splice_cells(
     int64_t came = 0;
     const auto take_cell = [&]() {
         std::copy_n(new_lower + came * ndim, ndim, lower + at * ndim);
-        span[at] = new_span[came];
+        std::copy_n(new_span + came * span_width, span_width, span + at * span_width);
         patch[at] = new_patch[came];
         for (int64_t k = 0; k < width; ++k) {
             corners[at * width + k] =
@@ -128,7 +130,7 @@ extern "C" void splice_cells(
             take_cell();
         }
         std::copy_n(here, ndim, lower + at * ndim);
-        span[at] = old_span[cell];
+        std::copy_n(old_span + cell * span_width, span_width, span + at * span_width);
         patch[at] = static_cast<int32_t>(number);
         for (int64_t j = 0; j < width; ++j) {
             corners[at * width + j] =

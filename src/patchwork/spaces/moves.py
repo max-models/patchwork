@@ -21,6 +21,7 @@ from patchwork.kernels import cells_touching, splice_rows, transpose_rows
 from patchwork.kernels.cells_touching import cells_touching_numpy
 from patchwork.kernels.splice_rows import splice_rows_numpy
 from patchwork.kernels.transpose_rows import transpose_rows_numpy
+from patchwork.mesh.ratios import scale_of_level
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -36,9 +37,15 @@ MAX_MOVED_SHARE = 0.4
 class Closure:
     """The closed set of some base cells: which nodes of a lattice lie in it."""
 
-    def __init__(self, mask: np.ndarray, span: int, periodic: tuple[bool, ...]) -> None:
-        """Take the base cells ``mask``, each of ``span`` lattice cells along an axis."""
+    def __init__(
+        self, mask: np.ndarray, span: int | tuple[int, ...], periodic: tuple[bool, ...]
+    ) -> None:
+        """Take the base cells ``mask``, each of ``span`` lattice cells along an axis.
+
+        ``span`` is one number per axis, or one for all axes.
+        """
         ndim = mask.ndim
+        spans = (span,) * ndim if isinstance(span, int) else tuple(int(s) for s in span)
         # base nodes at the even places, what is between them at the odd ones
         closed = np.zeros(tuple(2 * n + 1 for n in mask.shape), dtype=bool)
         closed[(slice(1, None, 2),) * ndim] = mask
@@ -56,9 +63,9 @@ class Closure:
                 closed[tuple(odd)] = ends
         self._closed = closed
         self._places = []
-        for n in mask.shape:
-            steps = np.arange(n * span + 1)
-            self._places.append(2 * (steps // span) + (steps % span != 0))
+        for n, width in zip(mask.shape, spans, strict=True):
+            steps = np.arange(n * width + 1)
+            self._places.append(2 * (steps // width) + (steps % width != 0))
 
     def holds(self, lattice: np.ndarray) -> np.ndarray:
         """Whether the nodes with the coordinates ``lattice``, ``(n, ndim)``, lie in it."""
@@ -72,7 +79,7 @@ class PatchMove:
 
     Attributes:
         region: The base cells under the patches that came or went.
-        ratio: The refinement ratio.
+        ratio: The refinement ratio, as `hierarchy_layout` holds it.
         finest: The finest level of both hierarchies.
         lowest: The coarsest level on which a patch came or went.
         layouts: The two layouts (`hierarchy_layout`).
@@ -84,8 +91,10 @@ class PatchMove:
         flat = itertools.chain.from_iterable
         bounds = list(flat(flat([entry[1] for entry in patches])))
         boxes = np.array(bounds, dtype=np.int64).reshape(-1, len(self.base_shape), 2)
-        levels = np.array([entry[0] for entry in patches], dtype=np.int64)
-        scale = self.ratio ** levels[:, None]
+        levels = np.array([entry[0] for entry in patches])
+        scale = np.array(
+            [self.level_scale(int(level)) for level in levels], dtype=np.int64
+        ).reshape(-1, len(self.base_shape))
         return boxes[:, :, 0] // scale, -(-boxes[:, :, 1] // scale)
 
     def __init__(
@@ -93,7 +102,7 @@ class PatchMove:
     ) -> None:
         """Mark the base cells of ``changed``, a list of ``(level, box)``."""
         self.base_shape = tuple(new[0])
-        self.ratio = int(new[1])
+        self.ratio = new[1]
         self.periodic = tuple(new[3])
         self._changed = changed
         self.layouts = (old, new)
@@ -111,6 +120,10 @@ class PatchMove:
             np.cumsum(steps, axis=axis, out=steps)
         self.region = steps[(slice(-1),) * ndim] > 0
 
+    def level_scale(self, level: int, below: int = 0) -> tuple[int, ...]:
+        """The cells of ``level`` along one of ``below``, per axis."""
+        return scale_of_level(self.ratio, len(self.base_shape), level, below)
+
     @classmethod
     def between(cls, old: tuple, new: tuple) -> PatchMove | None:
         """The move between two layouts (`hierarchy_layout`); ``None`` if a fresh setup is due.
@@ -121,8 +134,6 @@ class PatchMove:
         # the patches are in the order of their levels
         if old[:-1] != new[:-1] or old[-1][-1][0] != new[-1][-1][0]:
             return None
-        if not isinstance(new[1], int):
-            return None  # the splices take one refinement ratio for all axes and levels
         # a patch that only changed its ranks is on both sides: twice in the list
         parts = sorted(
             entry[:2] for entry in set(old[-1]).symmetric_difference(new[-1])
@@ -195,14 +206,18 @@ class PatchMove:
 
     def cells_in(self, mask: np.ndarray, lower: np.ndarray) -> np.ndarray:
         """Whether the cells with the finest-lattice corners ``lower`` lie in base cells ``mask``."""
-        span = self.ratio**self.finest
-        return mask[tuple(lower[:, axis] // span for axis in range(lower.shape[1]))]
+        span = self.level_scale(self.finest)
+        return mask[
+            tuple(lower[:, axis] // span[axis] for axis in range(lower.shape[1]))
+        ]
 
     def base_cells(self, lower: np.ndarray) -> np.ndarray:
         """The base cells (a mask) of the cells with the finest-lattice corners ``lower``."""
-        span = self.ratio**self.finest
+        span = self.level_scale(self.finest)
         mask = np.zeros(self.base_shape, dtype=bool)
-        mask[tuple(lower[:, axis] // span for axis in range(lower.shape[1]))] = True
+        mask[tuple(lower[:, axis] // span[axis] for axis in range(lower.shape[1]))] = (
+            True
+        )
         return mask
 
     def closure(self, mask: np.ndarray, level: int | None = None) -> Closure:
@@ -211,7 +226,7 @@ class PatchMove:
         The finest one by default.
         """
         level = self.finest if level is None else level
-        return Closure(mask, self.ratio**level, self.periodic)
+        return Closure(mask, self.level_scale(level), self.periodic)
 
 
 def any_corner(nodes: np.ndarray, corners: np.ndarray) -> np.ndarray:
@@ -270,7 +285,7 @@ class NodeChange:
         new = self.came | any_corner(moved, nodes.cell_corners)
         if cells is not None:
             new |= cells
-        old = np.ones(self.old.cell_span.size, dtype=bool)
+        old = np.ones(self.old.cell_span.shape[0], dtype=bool)
         old[self.cells_old] = new[self.cells_new]
         return new, old
 
@@ -289,7 +304,7 @@ class NodeChange:
 
     def cells_gone(self) -> np.ndarray:
         """The old leaf cells that are gone (a mask)."""
-        gone = np.ones(self.old.cell_span.size, dtype=bool)
+        gone = np.ones(self.old.cell_span.shape[0], dtype=bool)
         gone[self.cells_old] = False
         return gone
 
