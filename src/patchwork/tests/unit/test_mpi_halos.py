@@ -345,7 +345,8 @@ def test_the_structured_restriction_matches_the_general_path_for_ratios(
 
     fast_mesh, fast = make()
     if (
-        MPI.COMM_WORLD.Get_rank() == 0
+        MPI.COMM_WORLD.Get_size() > 1
+        and MPI.COMM_WORLD.Get_rank() == 0
         and halos._fast_restrict_means_kernel.selected() == "cpp"
     ):
         restrict = fast_mesh._default_restrict["u"][1]
