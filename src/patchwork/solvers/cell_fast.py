@@ -28,6 +28,8 @@ from patchwork.kernels.cell_solve import kernel as solve_kernel
 from patchwork.kernels.cell_solve.cell_solve_numpy import coarsest_solve
 from patchwork.kernels.cell_transfer import kernel as transfer_kernel
 from patchwork.kernels.cell_vector import kernel as vector_kernel
+from patchwork.kernels.csr_apply import kernel as csr_apply
+from patchwork.kernels.csr_smooth import kernel as csr_smooth
 from patchwork.solvers.warm_start import SolutionHistory
 from patchwork.spaces.boundaries import Dirichlet, Neumann
 
@@ -214,6 +216,172 @@ class ZeroDiagonalError(NotConvergedError):
 #: Up to this share of the reaction the diagonal counts as cancelled by it: what the
 #: float32 levels leave of a difference that is zero.
 CANCELLED_DIAGONAL = 1.0e-5
+
+
+#: The largest coarsest operator inverted densely by `CompiledCellCycle`; above it the
+#: cycle uses the V-cycle's sparse factorization.
+DENSE_CYCLE_COARSEST = 256
+
+
+def _csr_arrays(matrix: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A CSR matrix as contiguous 32-bit pointers and indices with double values."""
+    csr = matrix.tocsr()
+    return (
+        np.ascontiguousarray(csr.indptr, dtype=np.int32),
+        np.ascontiguousarray(csr.indices, dtype=np.int32),
+        np.ascontiguousarray(csr.data, dtype=np.float64),
+    )
+
+
+class CompiledCellCycle:
+    """A Chebyshev cell multigrid V-cycle in the compiled CSR kernels.
+
+    The levels and transfers are those of a `VCycle` with ``smoother="chebyshev"``
+    and point-Jacobi smoothing on every level (no line smoother). `csr_smooth` runs
+    the Chebyshev steps, `csr_apply` the residuals, restrictions and prolongations,
+    on the cycle's threads; a small coarsest operator is inverted densely and a
+    larger one solved by the V-cycle's sparse factorization. Values stay in double
+    precision.
+    """
+
+    def __init__(self, vcycle: Any) -> None:
+        """Copy the operators, transfers and smoother intervals of ``vcycle``."""
+        tests = [level.chebyshev and level._lines is None for level in vcycle.levels]
+        if not all(tests):
+            raise ValueError("the compiled cycle needs Chebyshev point smoothing")
+        self.num_levels = vcycle.num_levels
+        self.threads = vcycle.num_threads
+        operators = [level.matrix for level in vcycle.levels]
+        operators.append(vcycle._coarsest_operator)
+        self.matrices = [_csr_arrays(matrix) for matrix in operators]
+        self.prolongations = [
+            _csr_arrays(interpolation) for interpolation in vcycle.interpolations
+        ]
+        self.restrictions = [
+            _csr_arrays(interpolation.T) for interpolation in vcycle.interpolations
+        ]
+        self.inverse_diagonal = [
+            np.ascontiguousarray(level.inverse_diagonal, dtype=np.float64)
+            for level in vcycle.levels
+        ]
+        self.theta: list[float] = []
+        self.step_counts = [int(level.steps) for level in vcycle.levels]
+        self.coefficients: list[list[tuple[float, float]]] = []
+        for level in vcycle.levels:
+            theta = 0.5 * (level.upper + level.lower)
+            delta = 0.5 * (level.upper - level.lower)
+            sigma = theta / delta
+            rho = 1.0 / sigma
+            steps: list[tuple[float, float]] = []
+            for _ in range(1, level.steps):
+                rho_next = 1.0 / (2.0 * sigma - rho)
+                steps.append((rho_next * rho, 2.0 * rho_next / delta))
+                rho = rho_next
+            self.theta.append(theta)
+            self.coefficients.append(steps)
+        size = int(np.shape(vcycle._coarsest_operator)[0])
+        self.coarse: np.ndarray | None = None
+        self._coarsest_solve = None
+        if size <= DENSE_CYCLE_COARSEST:
+            self.coarse = np.ascontiguousarray(
+                np.linalg.inv(vcycle._coarsest_operator.toarray()), dtype=np.float64
+            )
+        else:
+            self._coarsest_solve = vcycle._coarsest_solve
+        sizes = [int(np.shape(matrix)[0]) for matrix in operators]
+        self.x = [np.zeros(size) for size in sizes]
+        self.step = [np.zeros(size) for size in sizes[:-1]]
+        self.right_hand_side = [np.zeros(size) for size in sizes]
+        self.residual = [np.zeros(size) for size in sizes[:-1]]
+
+    def _smooth(self, level: int, zero: bool) -> None:
+        """Chebyshev smoothing of ``right_hand_side[level]`` into ``x[level]``."""
+        if self.step_counts[level] < 1:
+            if zero:
+                self.x[level].fill(0.0)
+            return
+        pointers, index, values = self.matrices[level]
+        inverse = self.inverse_diagonal[level]
+        right = self.right_hand_side[level]
+        step = self.step[level]
+        solution = self.x[level]
+        csr_smooth(
+            pointers,
+            index,
+            values,
+            inverse,
+            0.0,
+            1.0 / self.theta[level],
+            int(zero),
+            self.threads,
+            right,
+            step,
+            solution,
+        )
+        for keep, scale in self.coefficients[level]:
+            csr_smooth(
+                pointers,
+                index,
+                values,
+                inverse,
+                keep,
+                scale,
+                0,
+                self.threads,
+                right,
+                step,
+                solution,
+            )
+
+    def cycle(self, right_hand_side: np.ndarray) -> np.ndarray:
+        """One V-cycle from zero for ``right_hand_side``."""
+        self.right_hand_side[0][:] = right_hand_side
+        last = self.num_levels - 1
+        for level in range(last):
+            self._smooth(level, zero=True)
+            pointers, index, values = self.matrices[level]
+            residual = self.residual[level]
+            np.copyto(residual, self.right_hand_side[level])
+            csr_apply(
+                pointers,
+                index,
+                values,
+                1.0,
+                -1.0,
+                self.threads,
+                self.x[level],
+                residual,
+            )
+            pointers, index, values = self.restrictions[level]
+            csr_apply(
+                pointers,
+                index,
+                values,
+                0.0,
+                1.0,
+                self.threads,
+                residual,
+                self.right_hand_side[level + 1],
+            )
+        if self.coarse is not None:
+            np.matmul(self.coarse, self.right_hand_side[last], out=self.x[last])
+        else:
+            assert self._coarsest_solve is not None
+            self.x[last][:] = self._coarsest_solve(self.right_hand_side[last])
+        for level in range(last - 1, -1, -1):
+            pointers, index, values = self.prolongations[level]
+            csr_apply(
+                pointers,
+                index,
+                values,
+                1.0,
+                1.0,
+                self.threads,
+                self.x[level + 1],
+                self.x[level],
+            )
+            self._smooth(level, zero=False)
+        return self.x[0].copy()
 
 
 class CompiledCellSolver:
