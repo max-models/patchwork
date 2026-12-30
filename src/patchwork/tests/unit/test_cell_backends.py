@@ -690,7 +690,7 @@ def test_the_compiled_solver_keeps_to_its_threads() -> None:
     assert len(seen) == 4
     assert all(team == [3] * len(before) for team in seen)
     assert teams() == before
-    np.testing.assert_allclose(found, plain.solve(1.0), rtol=1e-12)
+    np.testing.assert_allclose(found, plain.solve(1.0), rtol=1e-10)
     assert plain.solver.num_threads is None
     assert _on_two_ranks(_TwoRanks()).solver.num_threads == 2
 

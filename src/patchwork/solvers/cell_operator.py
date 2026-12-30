@@ -559,6 +559,23 @@ def _coarse_free_cells(cells: CompositeCells, embedded: tuple[Body, ...]) -> np.
     return np.nonzero(owner < 0)[0]
 
 
+def _cell_level_coordinates(
+    cells: CompositeCells, free: np.ndarray
+) -> np.ndarray | None:
+    """Integer lattice coordinates of a uniform cell level, else ``None``.
+
+    Fine and coarse leaf cells at different levels share no lattice indexing, so
+    only a level whose free cells all have the same span is coloured or smoothed
+    along lattice lines.
+    """
+    if not free.size:
+        return None
+    span = cells.span[free]
+    if not np.all(span == span[0]):
+        return None
+    return np.asarray(cells.index[free])
+
+
 class CellMultigrid:
     r"""Cell-centred geometric multigrid preconditioning CG or GMRES.
 
@@ -567,7 +584,8 @@ class CellMultigrid:
     to the fine ones (in logical coordinates on a mapped hierarchy); floating
     bodies keep one unknown at every level, mapped by the identity. The coarse operators are the Galerkin products $P^\top A P$
     via `patchwork.solvers.multigrid.VCycle`, smoothed by Chebyshev—Jacobi
-    (the default, fast in NumPy) or multicolour Gauss--Seidel. Symmetric
+    (the default, fast in NumPy, along lattice lines on strongly anisotropic mapped
+    levels) or multicolour Gauss--Seidel. Symmetric
     operators use CG, unsymmetric ones GMRES, both from zero to ``rtol``.
 
     The base level is coarsened until it has at most ``coarsest_unknowns`` cells, which
@@ -730,7 +748,7 @@ class CellMultigrid:
         *,
         rtol: float = 1.0e-10,
         max_iterations: int = 200,
-        smoothing_steps: int = 1,
+        smoothing_steps: int = 2,
         coarsest_unknowns: int = COARSEST_UNKNOWNS,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
@@ -774,9 +792,13 @@ class CellMultigrid:
             interpolations = self._build_spaces(system, coarsest_unknowns, self._spaces)
         else:
             interpolations, changes, points = spaces
-        coordinates: list[Any] = (
-            [None] * (len(interpolations) + 1) if smoother == "gauss-seidel" else []
-        )
+        if smoother == "gauss-seidel" or system.cells.mapped:
+            coordinates: list[Any] = [
+                _cell_level_coordinates(cells, np.asarray(free))
+                for cells, free in ((system.cells, system.free), *self._spaces)
+            ]
+        else:
+            coordinates = []
         self.vcycle = VCycle(
             interpolations,
             coordinates,
@@ -1105,7 +1127,7 @@ class CellMultigridBackend:
         self,
         rtol: float = 1.0e-10,
         max_iterations: int = 200,
-        smoothing_steps: int = 1,
+        smoothing_steps: int = 2,
         coarsest_unknowns: int = COARSEST_UNKNOWNS,
         smoother: str = "chebyshev",
         num_threads: int | None = None,
