@@ -43,6 +43,22 @@ The composite Poisson example solves a smooth source across the coarse-fine inte
 ![Composite Poisson solution on a refined patch](/patchwork/figures/composite_poisson.png)
 For nested levels and a complete script, run `python examples/nested_patches.py`.
 
+## Show a curved domain
+
+A mesh on a coordinate map draws its cells in physical space, and the map its domain before there
+is a mesh:
+
+```python
+from patchwork import TokamakMap
+
+TokamakMap(3).show()  # turn it with the mouse
+mesh = AMRHierarchy((12, 12, 24), map=TokamakMap(3))
+mesh.show()  # mesh.show("phi") colors the cells by a field
+```
+
+[Show a domain](/patchwork/examples/show-domains/) has interactive figures of the built-in maps, a
+domain of your own and refined meshes.
+
 The [examples](/patchwork/examples/) go further, step by step: fields on patches, the
 cell-centered and node-centered Poisson solves (faces with different conditions, periodic
 axes, electrodes), domains that are not rectangles, halos, and regridding.

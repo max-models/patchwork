@@ -41,6 +41,7 @@ jobs:
         fields/quickstart/index.html
         fields/live-demo/index.html
         showcase/index.html
+        examples/show-domains/index.html
         examples/wildfire/index.html
         examples/coffee-swirl/index.html
         examples/kelvin-helmholtz/index.html
