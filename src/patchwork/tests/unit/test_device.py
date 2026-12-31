@@ -50,6 +50,13 @@ pytestmark = pytest.mark.skipif(shutil.which("c++") is None, reason="no C++ comp
 MESHES = list(_meshes())
 
 
+def _run_in_fake_cupy(code: str, timeout: float):
+    """Run `code` with cunumpy's fake CuPy, from NumPy whatever this run's backend is."""
+    return kernel_testing.run_in_fake_cupy_subprocess(
+        code, timeout=timeout, env={"CUNUMPY_BACKEND": "numpy"}
+    )
+
+
 def test_every_kernel_has_a_cuda_version() -> None:
     for module in (
         locate_points,
@@ -280,7 +287,7 @@ for name, mesh in meshes.items():
 
 
 def test_locate_deposit_and_wrap_stay_on_the_device() -> None:
-    kernel_testing.run_in_fake_cupy_subprocess(DEVICE_CHECK, timeout=900)
+    _run_in_fake_cupy(DEVICE_CHECK, timeout=900)
 
 
 def _block_arguments(ndim: int, seed: int) -> tuple:
@@ -514,14 +521,14 @@ for singular in (False, True):
 
 
 def test_the_multigrid_solve_stays_on_the_device() -> None:
-    kernel_testing.run_in_fake_cupy_subprocess(SOLVE_CHECK, timeout=900)
+    _run_in_fake_cupy(SOLVE_CHECK, timeout=900)
 
 
 @pytest.mark.slow
 def test_the_default_multigrid_solve_on_the_device_gives_what_the_host_one_gives() -> (
     None
 ):
-    done = kernel_testing.run_in_fake_cupy_subprocess(
+    done = _run_in_fake_cupy(
         "import cunumpy as xp\n"
         "from cunumpy import kernel_testing\n"
         "from patchwork.tests.unit._device_solve_job import main\n"
@@ -535,7 +542,7 @@ def test_the_default_multigrid_solve_on_the_device_gives_what_the_host_one_gives
 
 @pytest.mark.slow
 def test_the_cell_solve_on_the_device_gives_what_the_host_one_gives() -> None:
-    done = kernel_testing.run_in_fake_cupy_subprocess(
+    done = _run_in_fake_cupy(
         "import cunumpy as xp\n"
         "from cunumpy import kernel_testing\n"
         "from patchwork.tests.unit._device_cell_job import main\n"
@@ -593,7 +600,7 @@ for degree in (1, 2):
 
 
 def test_deposit_halos_restriction_and_gather_stay_on_the_device() -> None:
-    kernel_testing.run_in_fake_cupy_subprocess(FIELDS_CHECK, timeout=900)
+    _run_in_fake_cupy(FIELDS_CHECK, timeout=900)
 
 
 POISSON_CHECK = """
@@ -632,7 +639,7 @@ for solver in (multigrid, lu):
 
 def test_a_nodal_solve_stays_on_the_device() -> None:
     """A CuPy source: the multigrid's potential on the device, the LU's through the host."""
-    kernel_testing.run_in_fake_cupy_subprocess(POISSON_CHECK, timeout=900)
+    _run_in_fake_cupy(POISSON_CHECK, timeout=900)
 
 
 BLOCK_CHECK = """
@@ -695,7 +702,7 @@ for backend in backends:
 
 def test_a_block_solve_stays_on_the_device() -> None:
     """A CuPy source of `BlockPoisson`: the block multigrid on the device, PETSc through the host."""
-    kernel_testing.run_in_fake_cupy_subprocess(BLOCK_CHECK, timeout=900)
+    _run_in_fake_cupy(BLOCK_CHECK, timeout=900)
 
 
 SCHEDULES_CHECK = """
@@ -777,11 +784,11 @@ for ndim, periodic, levels in product((1, 2, 3), (False, True), (1, 2)):
 
 
 def test_a_second_halo_fill_and_restriction_build_and_copy_nothing() -> None:
-    kernel_testing.run_in_fake_cupy_subprocess(SCHEDULES_CHECK, timeout=900)
+    _run_in_fake_cupy(SCHEDULES_CHECK, timeout=900)
 
 
 def test_the_device_halo_fill_and_restriction_give_what_the_host_ones_give() -> None:
-    done = kernel_testing.run_in_fake_cupy_subprocess(
+    done = _run_in_fake_cupy(
         "import cunumpy as xp\n"
         "from cunumpy import kernel_testing\n"
         "from patchwork.tests.unit._device_halos_job import main\n"
@@ -897,7 +904,7 @@ for ndim in (1, 2, 3):
 
 def test_a_second_deposit_and_gather_copy_nothing() -> None:
     """One kernel call on the device gives the host's fields and values."""
-    kernel_testing.run_in_fake_cupy_subprocess(MARKERS_CHECK, timeout=900)
+    _run_in_fake_cupy(MARKERS_CHECK, timeout=900)
 
 
 def test_the_cuda_stencil_kernels_give_what_the_host_ones_give() -> None:
@@ -1106,5 +1113,5 @@ print("FFT_BY_AXIS_OK", checked)
 
 def test_the_transforms_by_axis_on_the_device_give_what_the_host_gives() -> None:
     """All 20 mixes of sides with walls along two or three axes."""
-    done = kernel_testing.run_in_fake_cupy_subprocess(FFT_BY_AXIS_CHECK, timeout=300)
+    done = _run_in_fake_cupy(FFT_BY_AXIS_CHECK, timeout=300)
     assert "FFT_BY_AXIS_OK 20" in done.stdout
