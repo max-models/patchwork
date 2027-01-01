@@ -1017,7 +1017,7 @@ wheels = [
 [[package]]
 name = "cunumpy"
 version = "0.8.0"
-source = { git = "https://github.com/max-models/cunumpy?branch=devel#7e4d1739b990b59b69d53f55552c3b7fefbd63c9" }
+source = { git = "https://github.com/max-models/cunumpy?branch=devel#c0bead9ea004b122569a7f433976ec060481fed4" }
 dependencies = [
     { name = "array-api-compat" },
     { name = "maybempi" },

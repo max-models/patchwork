@@ -7,4 +7,6 @@ C++ version, the Pyccel version, or the NumPy version if the compiler is unavail
 
 from patchwork.kernels import KERNEL_PACKAGE
 
-kernel = KERNEL_PACKAGE.from_folder(__name__)
+# positions and results of a wider marker store: the Pyccel version on the strided array
+# is at least as fast as a copy and the C++ version
+kernel = KERNEL_PACKAGE.from_folder(__name__, strided=True)

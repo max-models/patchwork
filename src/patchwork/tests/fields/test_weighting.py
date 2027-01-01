@@ -199,3 +199,31 @@ def test_block_grid_from_geometry_runs_a_weighting_on_any_array():
     np.testing.assert_allclose(array[:, :, 0].sum(axis=1), [0.75, 0.125, 0.125])
     with pytest.raises(ValueError, match="differ in length"):
         BlockGrid.from_geometry((0.0,), (0.5, 0.5), (3, 3))
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_a_gather_from_a_wider_store_passes_the_layout_check(ndim):
+    """The kernel takes strided positions and results on purpose (``strided=True``)."""
+    rng = np.random.default_rng(3)
+    grid = BlockGrid.from_geometry((0.0,) * ndim, (0.25,) * ndim, (5,) * ndim)
+    field = rng.random((5,) * ndim + (2,))
+    positions, result = rng.random((ndim, 40))[:, :25], np.zeros((2, 40))[:, :25]
+    expected = np.zeros((2, 25))
+    LINEAR.gather_block(positions.copy(), field, expected, grid)
+    with xp.kernels.use_layout_check(True):
+        LINEAR.gather_block(positions, field, result, grid)
+    np.testing.assert_allclose(result, expected, rtol=1e-13)
+
+
+def test_a_1d_deposit_of_two_components_passes_the_layout_check():
+    """It writes into the columns of the field."""
+    rng = np.random.default_rng(3)
+    grid = BlockGrid.from_geometry((0.0,), (0.25,), (5,))
+    positions, values, field = (
+        rng.random((1, 25)),
+        rng.random((2, 25)),
+        np.zeros((5, 2)),
+    )
+    with xp.kernels.use_layout_check(True):
+        LINEAR.scatter_block(positions, values, field, grid)
+    np.testing.assert_allclose(field.sum(axis=0), values.sum(axis=1), rtol=1e-13)
