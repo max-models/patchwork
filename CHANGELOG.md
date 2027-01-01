@@ -7,6 +7,8 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The kernels `gather_linear_2d`, `gather_linear_3d` and `scatter_linear_1d` say that they take strided arrays on purpose
+  (`strided=True`): with `CUNUMPY_CHECK_LAYOUT=1`, cunumpy's check for the tests of a code, such a call may run Pyccel.
 - The `Torus` conversion is compiled in both directions (the `torus_points` kernel in C++, CUDA and NumPy), around any
   map: on 8 threads `logical_points` on the 3D tokamak is 1.5 to 1.8 times faster. The inverse of `CoreDiscMap`, and
   of the tokamak made of it, no longer runs all its Newton steps because of a point in the Cartesian core: a batch
